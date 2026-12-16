@@ -19,7 +19,7 @@
 //         pushes, opens a draft PR labelled vendor:<vendor>, runs doctor, then launches the CLI headlessly with
 //         agents/prompts/task.md. The agent only edits files and writes .agent/commit.md (+ .agent/pr.md); the
 //         runner checks scope, the commit header and the Result section, commits (no hooks) and pushes (the
-//         pre-push gate suite runs). Then it verifies: every accept command runs in the worktree itself, outside
+//         CI runs just check on the pushed head). Then it verifies: every accept command runs in the worktree itself, outside
 //         any sandbox (sandboxes blocked Node or shell approval in Last Light's runs), the outcomes and the gate
 //         suite result are appended to the PR body, a failed round is recorded per
 //         head under ../spiral-wt/_verify/ (input for the next fix), and the PR goes ready only when the task says
@@ -1494,7 +1494,7 @@ async function run(
 }
 
 /** The checks every hand-in passes before the runner commits (run and fix): a .agent/commit.md whose header
- * commitlint accepts, at least one change, and every change inside owns:. Stages everything; returns the message
+ * the commit-header rule accepts, at least one change, and every change inside owns:. Stages everything; returns the message
  * and the changed paths. */
 function handIn(h, wt, fm, file) {
   const msgFile = join(wt, HAND, 'commit.md');
@@ -1693,7 +1693,7 @@ async function fix(
   const pushErr = pushFixHead(wt, branch, sha);
   if (pushErr)
     fail(
-      `push to ${branch} rejected: the pre-push gate suite failed, the remote is no longer at the snapshot ${sha.slice(0, 7)}, or the lease could not check it:\n${pushErr}\nNothing was published and the PR is a draft. Fix a gate failure in ${wt} (the commit is local), or re-run fix on the current head.`,
+      `push to ${branch} rejected: the remote is no longer at the snapshot ${sha.slice(0, 7)}, or the lease could not check it:\n${pushErr}\nNothing was published and the PR is a draft. Fix a gate failure in ${wt} (the commit is local), or re-run fix on the current head.`,
     );
   rmSync(recordFile, { force: true }); // the consumed record is about the head this push just replaced
   const head = sh('git', ['rev-parse', 'HEAD'], { cwd: wt }); // the head this round published and verifies below
