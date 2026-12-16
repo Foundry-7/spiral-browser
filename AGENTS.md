@@ -115,6 +115,12 @@ discipline starts at M1.
 | `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit (part of `just check`) |
 | `bash scripts/audit-doc-drift.sh` | Live-SSOT invariant audit (part of `just check`) |
 | `cargo test --workspace` | Full suite |
+| `bash scripts/agent.sh usage` | Dispatcher subscription headroom by harness |
+| `bash scripts/agent.sh run <task> --agent auto` | Dispatch a task headlessly (see `agents/skills/spiral-task-loop/SKILL.md`) |
+| `bash scripts/agent.sh review <pr> --agent auto` | Cross-vendor review; posts the `review/cross-vendor` status |
+| `bash scripts/agent.sh ship <pr> --wait` | Merge a gated PR (checks + review + task done) |
+| `bash scripts/wave.sh task <id>` | Run one task through review/fix/ship; prints one outcome line |
+| `node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs` | Dispatcher test suites |
 
 ## 6. Rules
 

@@ -1,0 +1,21 @@
+{
+  "_provenance": "Miton salvage under ADR-0009 (owner grant, 2026-12-17), adapted for Spiral; see docs/decisions/0009-miton-salvage.md",
+  "permissions": {
+    "allow": [
+      "read_file(regex:.*)",
+      "command(regex:[\\s\\S]*)"
+    ],
+    "deny": [
+      "read_file(regex:.*[.]env.*)",
+      "command(regex:[\\s\\S]*(^|[\\s/\\\\\"'=])\\.env\\b[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\bgit\\b[\\s\\S]*\\bpush\\b[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\bgit\\b[\\s\\S]*\\b(reset\\s+--hard|clean)\\b[\\s\\S]*)",
+      "command(regex:[\\s\\S]*--no-verify[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\brm\\b[\\s\\S]*( -[a-zA-Z]*[rR]|--recursive)[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\b(Remove-Item|rmdir|rd|del|erase)\\b[\\s\\S]*(-Recurse|/[sS]\\b)[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\b(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer|ssh|scp|nc|telnet|ftp|sftp)\\b[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\bgh\\b[\\s\\S]*\\b(pr|issue|release|run|secret|variable|workflow|repo|label|ruleset)\\s+(merge|review|comment|create|edit|close|reopen|ready|cancel|rerun|delete|set|upload|run)\\b[\\s\\S]*)",
+      "command(regex:[\\s\\S]*\\bgh api\\b[\\s\\S]*(-X|--method|-f|-F|--field|--raw-field)\\b[\\s\\S]*)"
+    ]
+  }
+}

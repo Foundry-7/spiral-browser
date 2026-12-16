@@ -31,3 +31,6 @@ desktop.ini
 *.dll
 *.so
 *.dylib
+
+# Agent hand-in runtime state (never committed)
+.agent/
