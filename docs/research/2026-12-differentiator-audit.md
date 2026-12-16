@@ -316,8 +316,8 @@ M2 ordering reaches it — it is not implied by M2-11.
 
 Miton the product is discontinued; its owner (copyright holder of
 both repos) grants the salvaged components for Spiral under ADR 0009.
-Four feasibility tracks (TS coupling audit, Rust/dispatcher audit,
-Rust ecosystem review, plus the inventory above) converge:
+Three feasibility audits (TS coupling audit, Rust/dispatcher audit,
+Rust ecosystem review) plus the inventory above converge:
 
 **Copy as-is:** the JS dispatcher (`scripts/agent/*`, Node builtins
 only, 151 `node:test` tests) → M0-05 (3–5 days; port runner-loop

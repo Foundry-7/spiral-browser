@@ -1,7 +1,7 @@
 ---
 id: M0-06
 title: Differentiator audit — pillars, bet dispositions, packet reissue
-status: claimed
+status: done
 agent: opencode (Muse Ember 1.1)
 branch: task/M0-06-differentiator-audit
 depends_on:
@@ -95,5 +95,20 @@ M2-01 mentioned in PLAN, decisions README next number, CHANGELOG
 entry, STATE orchestrator exception recorded). Miton salvage
 feasibility (owner-directed) folded in as audit §11, ADR 0009
 (owner grant + copy/port/leave dispositions), task M2-18, and the
-M0-05 runner-loop test-port decision. Remaining accept item: fresh
-cross-vendor APPROVE on the fix head, then auto-merge.
+M0-05 runner-loop test-port decision. Round-2 re-review (DeepSeek) verified round-1 blockers 1–4 fixed
+and returned REQUEST CHANGES on the new salvage material (failure
+status posted on `a49c5e9`, whose CI completed green). Round-3 fixes:
+ADR 0009 authorisation list aligned (M2-10 added, Wiring updated);
+ADR-0009 provenance-notice acceptance added to M0-05/M2-10/M2-13/
+M2-18 (grep-verifiable) with Miton-lift scope named in each body;
+M2-18 scope completed (browser-process enforcement integration with
+parameter-bound approvals + egress ledger wired into spiral-browser/
+spiral-network and owned there, baselines-first + fault-injection in
+the eval harness, cache/token + spend-window item, `eval_harness`
+acceptance test, 10–19 engineer-week programme estimate stated);
+nits folded (M1-01 fuzz_smoke acceptance, ADR 0008 wiring M2-18,
+PLAN M2 agent-crate mention, decisions README numbering, audit
+§11 track count). This task's status flips to done here per
+AGENTS §4.5 (all four accept commands pass); STATE.md flip lands in
+the post-merge wave update. Remaining: fresh cross-vendor APPROVE
+on this head, then auto-merge.

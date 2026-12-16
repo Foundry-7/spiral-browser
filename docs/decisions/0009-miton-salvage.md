@@ -52,7 +52,8 @@ so distributors and future agents do not have to infer them.
 
 ## Consequences
 
-- M0-05 (dispatcher), M2-13 (sandbox lift), and M2-18 (agent crate)
+- M0-05 (dispatcher), M2-13 (sandbox lift), M2-10 (network-egress
+  confinement via `policy/network.rs`), and M2-18 (agent crate)
   are the only tasks authorised to take Miton material, each within
   its `owns:`.
 - `cargo deny` remains the arbiter for any dependency that comes
@@ -64,5 +65,6 @@ so distributors and future agents do not have to infer them.
 ## Wiring
 
 - Tasks: M0-05 (dispatcher copy), M2-13 (Rust confinement lift),
-  M2-18 (TS→Rust port programme).
+  M2-10 (`policy/network.rs` egress confinement), M2-18
+  (TS→Rust port programme).
 - Audit: `docs/research/2026-12-differentiator-audit.md` §11.

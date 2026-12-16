@@ -100,7 +100,7 @@ invented targets with no harness capable of measuring them.
   Wasm embed decision (Wasmtime-behind-trait vs wasmi), Bet-1
   slope/accounting measurement, Bet-4 checkpoint benchmark — each
   decided by its pre-registered metric and recorded in an ADR.
-  Includes M2-01 (crate consolidation) as sequencing context.
+  Includes M2-01 (crate consolidation) as sequencing context. Pillar 1 lands via M2-18 (the `spiral-agent` crate) in the same phase.
   _Exit: WPT/Test262 trajectories climbing from baseline with no
   regressions; JS-driven pages render; Speedometer baseline recorded
   against Ladybird/Chrome references on the same machine._

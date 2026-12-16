@@ -76,6 +76,6 @@ survive contact with real pages (optimizing JIT, Oct 2026).
 ## Wiring
 
 - Tasks: M0-06 (this audit), M1-01…M1-04 (measurement, unchanged),
-  M2-02…M2-17 (reissued KEEPs and spikes per audit §7).
+  M2-02…M2-18 (reissued KEEPs and spikes per audit §7; M2-18 owns Pillar 1, see ADR 0009).
 - Gates: pre-registered kill criteria in audit §8; each spike task
   records its go/no-go by ADR amendment or a new ADR.

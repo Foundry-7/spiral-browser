@@ -8,6 +8,9 @@ depends_on:
   - M1-03
 owns:
   - crates/spiral-agent/
+  - crates/spiral-browser/
+  - crates/spiral-network/
+  - crates/spiral-core/
   - Cargo.toml
   - Cargo.lock
   - deny.toml
@@ -16,6 +19,8 @@ owns:
 accept:
   - "cargo test -p spiral-agent"
   - "cargo deny check"
+  - "cargo test -p spiral-agent --test eval_harness"
+  - "grep -rq ADR-0009 crates/spiral-agent"
   - "just check"
 ---
 
@@ -51,11 +56,30 @@ Scope, in order (effort per Dec-2026 salvage audits):
    behind the grant checker. Grant/approval/ledger enforcement
    lives in the browser process, not the client.
 7. Fake-origin evaluation harness (fake mail/shop/bank with
-   server-side canaries) + AgentDojo/WASP/Brave-PoC replays;
-   adaptive Best-of-N attacker who knows the policy.
+   server-side canaries) + AgentDojo/WASP/Brave-PoC replays.
+   Baselines FIRST (undefended vs plain tool_filter on identical
+   suites), then an adaptive Best-of-N>=20 attacker who knows the
+   policy, plus fault-injection directly against the enforcement
+   API. Server-side state is the grader, never agent text.
+8. Browser-process enforcement integration: parameter-bound
+   approvals (hash of exact action parameters + grant + expiry,
+   atomically consumed in the browser process) and the append-only
+   tamper-evident egress ledger (write-ahead, hash-chained,
+   digest-only payloads) wired into `spiral-browser` and
+   `spiral-network` — the item-6 MCP server enforces through this,
+   it does not hold enforcement itself. This wiring is also the
+   crate's consumer for the orphan-exports audit (its own tests
+   count meanwhile; M1-04 may tighten).
+9. Cache/token heuristics (forge subset: stable-prefix cache
+   directives, stable/volatile split, token estimates) and
+   spend-window math re-derived from provider usage counters
+   (Miton harness readers stay behind).
 
 Kill gates are pre-registered in the audit (section 8): adaptive
 high-severity ASR, utility drop, unledgered egress, approval counts.
 Any trigger stops the pillar claim, not just the feature.
 WebDriver BiDi server subset is a separate later packet (M3) — out
 of scope here except the snapshot/act primitives it will reuse.
+Programme estimate (audit §11): ~10-19 engineer-weeks for the MVP
+slice — this is a multi-PR programme task, not a single PR.
+Provenance (ADR-0009): every copied or ported file carries an origin notice recording its Miton source and this grant; no file enters the tree without it.
