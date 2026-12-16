@@ -58,6 +58,7 @@ Last wave: 2026-12-17 (M0-06 merged; salvage wave update)._
 | M0-02 Hygiene | done | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. Merged via PR #7. |
 | M0-03 Process consolidation | done | AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). Merged via PR #7. |
 | M0-06 Differentiator audit | done | Three-pillar plan + packet dispositions + ADRs 0008/0009 + M2 task reissue (M2-02…M2-18). PR #9 auto-merged 2026-12-16T14:36:55Z after cross-vendor round-3 APPROVE; main run 49821790731 green (check + deny) on merge commit `7844bb2`. |
+| — | none in flight | All M0 rows above are done; next tasks are todo in `tasks/` (M0-05 first). |
 
 ## Next
 
