@@ -1,9 +1,9 @@
 ---
 id: M0-05
 title: Adopt agent dispatcher and orchestration skills (Miton/Last Light pattern)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M0-05-orchestrator-adoption
+agent: opencode (Muse Ember 1.1)
 depends_on:
   - M0-03
 owns:
