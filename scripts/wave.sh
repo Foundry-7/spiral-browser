@@ -47,7 +47,7 @@ reviewers_for() {
   local agy=""; available antigravity-cli && agy="$ag"
   local cdx=""; available codex-cli && cdx="$cx"
   case "$1" in
-    anthropic) printf '%s\n' "$ds" "$agy" "$cl" ;;
+    anthropic) printf '%s\n' "$ds" "$agy" ;;
     deepseek)  printf '%s\n' "$cdx" "$agy" "$cl" ;;
     google)    printf '%s\n' "$ds" "$cl" ;;
     *)         printf '%s\n' "$ds" "$agy" "$cl" ;;

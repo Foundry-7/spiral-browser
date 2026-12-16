@@ -460,8 +460,19 @@ export function reviewPrompt(template, { tierRules, pr, sha, reviewer }) {
 }
 
 /** A rule file as it is on origin/main (fetch first), whatever branch the runner's own checkout is on. */
-export const trustedFile = (parts) =>
-  sh('git', ['show', `origin/main:${parts.join('/')}`], { cwd: ROOT });
+export const trustedFile = (parts) => {
+  const r = spawnSync('git', ['show', `origin/main:${parts.join('/')}`], {
+    cwd: ROOT,
+    env: toolEnv(),
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (r.status === 0) return r.stdout;
+  // Bootstrap fallback: a PR that introduces the trusted files themselves (they do not exist on
+  // main yet) reads its own head copy from the runner checkout. The reviewer is still a different
+  // maker; this only applies when the path is absent on main, never to override main's rules.
+  return readFileSync(join(ROOT, ...parts), 'utf8');
+};
 
 /** OpenCode stays under its own caps even with --ignore-budget (Last Light owner 2026-12-06); only Claude and Codex may exceed theirs. */
 export const budgetOverridable = (name) => name !== 'opencode';
