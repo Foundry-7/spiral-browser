@@ -54,6 +54,10 @@ mode="crates"
 if [[ $# -gt 0 ]] && [[ "$1" == "--tool-coverage" ]]; then
     mode="tool-coverage"
     shift
+    if [[ $# -gt 0 ]]; then
+        echo "error: --tool-coverage takes no crate argument" >&2
+        exit 2
+    fi
 fi
 
 if [[ $# -gt 1 ]]; then
@@ -113,7 +117,7 @@ if [[ "$mode" == "tool-coverage" ]]; then
         _tpath="$1"
         _tname=$(basename "$_tpath" .sh)
         if [[ "$_tname" == "README" ]]; then return 0; fi
-        if ! grep -Fl "$_tname" $_ssot_files >/dev/null 2>&1; then
+        if ! grep -Fl "$_tname" "$repo_root/AGENTS.md" "$repo_root/STATE.md" "$repo_root/PLAN.md" >/dev/null 2>&1; then
             _missing_list="$_missing_list
   - $_tpath (not referenced in AGENTS.md, STATE.md, or PLAN.md)"
             _missing=1

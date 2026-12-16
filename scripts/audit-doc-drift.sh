@@ -33,14 +33,17 @@ check_ssot() {
 check_tasks() {
   local f id status owns accept branch
   field() { # frontmatter scalar: text after first colon, quotes stripped
-    awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {sub(/^[^:]*:[[:space:]]*/,""); gsub(/"/,""); print; exit}' "$2"
+    awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {sub(/^[^:]*:[[:space:]]*/,""); n=length($0); f=substr($0,1,1); l=substr($0,n,1); if ((f=="\"" || f==sprintf("%c",39)) && (l=="\"" || l==sprintf("%c",39))) $0=substr($0,2,n-2); print; exit}' "$2"
+  }
+  has_list() { # frontmatter list key has at least one "- item" before the next key
+    awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {saw=1; next} c==1 && saw && /^[[:space:]]*-[[:space:]]/ {print "yes"; exit} c==1 && saw && /^[^[:space:]-]/ {saw=0}' "$2"
   }
   for f in tasks/*.md; do
     [ -f "$f" ] || continue
     id=$(field id "$f")
     status=$(field status "$f")
-    owns=$(awk '/^---$/{c++; next} c==1 && /^owns:/{print "yes"; exit}' "$f")
-    accept=$(awk '/^---$/{c++; next} c==1 && /^accept:/{print "yes"; exit}' "$f")
+    owns=$(has_list owns "$f")
+    accept=$(has_list accept "$f")
     branch=$(field branch "$f")
     [ -n "$id" ] || note "$f" 1 "task frontmatter missing id:"
     [ -n "$owns" ] || note "$f" 1 "task frontmatter missing owns:"
@@ -58,9 +61,9 @@ check_tasks() {
 check_owner() {
   local hits
   hits=$(/usr/bin/git grep -n "foundryseven/spiral-browser" -- ':!archive' ':!scripts/doctor.sh' ':!scripts/audit-doc-drift.sh' 2>/dev/null || true)
-  [ -z "$hits" ] || note README.md 1 "live files reference the pre-transfer owner URL: $(printf '%s' "$hits" | head -1)"
+  [ -z "$hits" ] || note "$(printf '%s' "$hits" | head -1 | cut -d: -f1)" 1 "live files reference the pre-transfer owner URL: $(printf '%s' "$hits" | head -1)"
   hits=$(/usr/bin/git grep -n "your-org" -- ':!archive' ':!scripts/doctor.sh' ':!scripts/audit-doc-drift.sh' 2>/dev/null || true)
-  [ -z "$hits" ] || note Cargo.toml 1 "placeholder your-org still present: $(printf '%s' "$hits" | head -1)"
+  [ -z "$hits" ] || note "$(printf '%s' "$hits" | head -1 | cut -d: -f1)" 1 "placeholder your-org still present: $(printf '%s' "$hits" | head -1)"
 }
 
 check_vendored() {

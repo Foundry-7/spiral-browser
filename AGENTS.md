@@ -78,8 +78,10 @@ checks on `main`: `check`, `deny`, `review/cross-vendor`.
 4. **Verify:** every command in `accept:` passes, and `just check` is
    green. Visual work attaches screenshots to the PR.
 5. **Record:** update the task's "Result" section (what changed, exact
-   commands run with their outcomes, anything left over). **Don't edit
-   `STATE.md` in a task PR**: the orchestrator updates it once per wave.
+   commands run with their outcomes, anything left over), and set
+   `status: done` in the PR when every `accept:` item passes. **Don't
+   edit `STATE.md` in a task PR**: the orchestrator updates it once per
+   wave, confirms done flips, and records the merge/CI evidence.
 6. **Open a PR** to `main`. An agent running a **different maker's model**
    than the author reviews it and posts the `review/cross-vendor` status
    (`gh api -X POST repos/{owner}/{repo}/statuses/{head_sha}` with
@@ -91,7 +93,13 @@ checks on `main`: `check`, `deny`, `review/cross-vendor`.
 
 Bootstrap deviation (M0 only): the infrastructure tasks M0-01…M0-03 land
 in one PR because the runner, CI, and process files are mutually
-dependent and none can be accept-verified alone. Normal one-task-one-PR
+dependent and none can be accept-verified alone. The bootstrap PR's
+widened scope (recorded here per the touch-only-`owns:` rule) covers:
+`deny.toml`, crate `Cargo.toml` files, the two clippy-fix `src/` files,
+`scripts/audit-orphan-exports.sh`, `.github/` templates, `CHANGELOG.md`,
+`CONTRIBUTING.md`, `SECURITY.md`, and `README.md` — in addition to the
+three tasks' listed `owns:` (which overlap on `rust-toolchain.toml`
+and `README.md`, also part of this exception). Normal one-task-one-PR
 discipline starts at M1.
 
 ## 5. Commands

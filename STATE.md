@@ -19,8 +19,10 @@ Last wave: 2026-12-16 (consolidation bootstrap)._
   never dials; Gyre has block layout only (no flex/grid code exists);
   Vortex is a tree-walking interpreter (no bytecode VM yet); rendering is
   a software PNG path with a 5×7 bitmap font; the binary renders a
-  hardcoded hello-world frame and does not depend on fmt/gyre/vortex/
-  network/filter at all. There is no WPT or Test262 harness, so no
+  hardcoded hello-world frame and does not directly depend on or
+  invoke fmt/vortex/network/filter (Gyre is linked only transitively
+  via `spiral-paint` types and never invoked). There is no WPT or
+  Test262 harness, so no
   compliance percentage in any older doc was ever measured. Detail:
   `docs/architecture.md`.
 - **Old CI never ran.** The pre-consolidation workflow triggered only on
@@ -38,28 +40,31 @@ Last wave: 2026-12-16 (consolidation bootstrap)._
   `publish = false` workspace-wide, an explicit
   `[bans.workspace-dependencies] unused = "allow"` for the staged
   workspace deps (pruning owned by M2-01), one time-boxed bincode ignore
-  (M0-04), and updating `Cargo.lock` (now tracked). Local green is not
-  CI green: the first `spiral-macos` PR run is in flight (PR #7);
-  a green run on `main` after merge completes M0-01.
+  (M0-04), and updating `Cargo.lock` (now tracked). CI green on
+  `spiral-macos` for PR heads `3d5bf11` (run 49782640848) and `5f0f5a7`
+  (run 49784325708) — `check` + `deny` success on both; a green run on
+  `main` after merge completes M0-01.
 
 ## In flight
 
 | Task | State | Notes |
 |---|---|---|
 | M0-01 Org runner + CI | claimed | `spiral-macos` registered repo-scoped to `Foundry-7/spiral-browser` and running as a service (2026-12-16, labels self-hosted/macOS/ARM64/spiral-macos, online). Remaining: first green CI run on `main` after M0-03 merges, then the ruleset. |
-| M0-02 Hygiene | claimed (this wave) | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. |
+| M0-02 Hygiene | claimed, `task/M0-03-consolidation` | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. |
 | M0-03 Process consolidation | claimed, `task/M0-03-consolidation` | This PR: AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). |
 
 ## Next
 
-1. Owner generates the org runner token; agent registers `spiral-macos`
-   as a service and confirms it online. (Only manual step in M0.)
-2. Merge M0-03 → first real CI run on `main` (`check` + `deny` required).
-   Build/tests are locally verified (2026-12-16, above) but not yet
-   CI-verified on the runner.
-3. M1-01 WPT parser harness → first measured compliance baseline.
-4. M1-02 Test262 smoke subset → first measured Vortex baseline.
-5. M1-03 Vertical slice: real fetch → filter → parse → layout → paint →
+1. Merge M0-03 (PR #7; auto-merge armed, needs cross-vendor success on
+   the final head) → first CI run on `main` completes M0-01. The
+   ruleset requiring `check` + `deny` + `review/cross-vendor` on
+   `main` is already active.
+2. Wave update: flip M0-01/M0-02/M0-03 to done, record main-run evidence
+   here (orchestrator, in the wave-update PR).
+3. M0-05 agent dispatcher + orchestration skills adoption (see tasks/).
+4. M1-01 WPT parser harness → first measured compliance baseline.
+5. M1-02 Test262 smoke subset → first measured Vortex baseline.
+6. M1-03 Vertical slice: real fetch → filter → parse → layout → paint →
    PNG of actual content from the binary.
 
 ## Not yet decided

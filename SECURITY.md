@@ -61,7 +61,7 @@ We are interested in reports against the following surfaces, ordered by user-imp
 Report privately via one of the following channels:
 
 1. **GitHub Security Advisories:** open a draft advisory on the upstream repository. This is the preferred channel; it scopes the conversation to the reporter, the maintainers, and any co-ordinated disclosure partners.
-2. **Email:** `security@spiral-browser.example` (replace with the real address before publishing the public repo).
+2. **GitHub private vulnerability reporting** (above) is the only channel until a dedicated security address exists.
 
 Please include:
 

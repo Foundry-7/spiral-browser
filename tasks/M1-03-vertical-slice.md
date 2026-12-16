@@ -20,8 +20,9 @@ accept:
 # M1-03 — Vertical slice
 
 The first honest end-to-end path. Today the binary renders a hardcoded
-hello-world display list and does not depend on the parser, layout, JS,
-network, or filter crates; the HTTP client logs a resolved IP and
+hello-world display list and does not directly depend on or invoke the
+parser, JS, network, or filter crates (Gyre is linked only transitively
+via `spiral-paint` types); the HTTP client logs a resolved IP and
 returns an empty 200. This task wires the real chain for one fixture
 page and deletes the stub behaviour it replaces. JavaScript execution
 in the slice is out of scope (Vortex binds in M2); the slice proves

@@ -21,7 +21,7 @@ The bet is straightforward: building a from-scratch browser in 2026 is feasible,
 - **Engine independence.** No `html5ever`, no `Servo`, no Blink, no WebKit, no Gecko. Every parser, layout engine, and JavaScript engine that touches a web page is written by us in Spiral-native Rust.
 - **Memory safety end-to-end.** The render path is 100% safe Rust. The only `unsafe` in the tree is in audited dependencies and in FFI shims with narrow surface area.
 - **From-spec implementations.** Our HTML5 parser follows the WHATWG HTML Living Standard section-by-section. Our CSS parser follows the CSS Syntax Level 3 module. Our layout engine is the CSS Display + Box Model specs. Comments in the code cite the spec section.
-- **Capability-typed page context.** Every cross-origin or sensitive operation is gated by a compile-time-checked capability. A page cannot reach the network unless it holds a `Network` capability. This is the *Filter* and *Context* work — research-grade in 2026, but the design is end-state.
+- **Capability-typed page context (planned enforcement).** The goal: every cross-origin or sensitive operation gated by a compile-time-checked capability, so a page cannot reach the network without one. Today these are types only with no runtime enforcement (see `docs/architecture.md`) — this is the *Filter* and *Context* work, research-grade in 2026, with the design as end-state.
 - **A working browser, eventually.** Spiral is a real product, not a research project. M1 delivers measured parsers and a vertical slice (fetch → parse → layout → paint); M2 deepens the engines by measured WPT/Test262 failures; M3 ships the windowed browser. See `PLAN.md`.
 - **Open source, MPL-2.0.** All code is published. Decisions are ADRs in `docs/decisions/`. Live progress is `STATE.md` plus the `tasks/` queue and their Result sections.
 
@@ -37,7 +37,7 @@ The bet is straightforward: building a from-scratch browser in 2026 is feasible,
 1. **Independence over performance.** A slower browser you can inspect beats a faster browser you cannot.
 2. **From-spec over upstream.** If the spec says so, we do what the spec says. If the spec is ambiguous, we file an issue.
 3. **Memory safety as architecture, not patch.** No `unsafe` in the engines. No `unsafe` in the parser. `unsafe` only at the FFI boundary, and every `unsafe` block has a safety comment.
-4. **Per-packet completeness.** A `pub` symbol is not done when it compiles; it is done when an external consumer uses it. The `audit-orphan-exports.sh` gate enforces this.
+4. **Per-task completeness.** A `pub` symbol is not done when it compiles; it is done when an external consumer uses it. The `audit-orphan-exports.sh` gate enforces this.
 5. **The brand belongs to the engine.** A new engine gets a name. A wire protocol does not.
 
 ---
@@ -48,7 +48,7 @@ Three engines in the Spiral stack bear the brand. Each is fully in-house Rust.
 
 | Brand | Crate | One-liner | Replaces |
 |-------|-------|-----------|----------|
-| **Gyre** | `spiral-gyre` | Layout — box model and block layout today; flex/grid are planned packets | Taffy, Servo layout |
+| **Gyre** | `spiral-gyre` | Layout — box model and block layout today; flex/grid are planned tasks | Taffy, Servo layout |
 | **Vortex** | `spiral-vortex` | JavaScript — lexer, parser, AST, tree-walking interpreter, GC; bytecode VM is planned | V8, JSC, SpiderMonkey |
 | **Fmt** *(the "Forge")* | `spiral-fmt` | From-spec HTML5 + CSS Syntax Level 3 parsers | html5ever, cssparser |
 
@@ -56,8 +56,8 @@ Two more are in design and partial shipping:
 
 | Brand | Crate | One-liner |
 |-------|-------|-----------|
-| **Filter** | `spiral-filter` | Compile-time HTML/CSS policy. Decides at parse time whether a request or selector is allowed. |
-| **Context** | `spiral-context` | Capability-typed page context. `Context<'brand, Mode>`, `CapabilitySet<'brand>`. The "Bet 1" runtime. |
+| **Filter** | `spiral-filter` | Planned compile-time HTML/CSS policy: decide at parse time whether a request or selector is allowed. Today a rule engine not yet in the document path. |
+| **Context** | `spiral-context` | Planned capability-typed page context (`Context<'brand, Mode>`, `CapabilitySet<'brand>`) — the "Bet 1" runtime-to-be. Today: branded types only, nothing enforces them. |
 
 Everything else (`spiral-core`, `spiral-ipc`, `spiral-dom`, `spiral-render`, `spiral-paint`, `spiral-gpu`, `spiral-network`, `spiral-net`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-sandbox`, `spiral-ui`, `spiral-theme`, `spiral-browser`, the deprecated `spiral-css` shim) is plumbing. It wires the engines together. The brand belongs to the engine, not the wire.
 

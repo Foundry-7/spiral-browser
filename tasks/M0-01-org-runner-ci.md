@@ -36,4 +36,10 @@ neither half can be accept-verified alone.
 ## Result
 
 - Transfer: completed and verified 2026-12-16 (secrets, branches intact).
-- Runner registration: blocked on owner token (see STATE.md).
+- Runner registration: done 2026-12-16 — `spiral-macos` registered
+  repo-scoped to `Foundry-7/spiral-browser`, running as a service,
+  GitHub status online (labels self-hosted/macOS/ARM64/spiral-macos).
+- CI evidence: PR runs 49782640848 (`3d5bf11`) and 49784325708
+  (`5f0f5a7`) completed SUCCESS for `check` + `deny` on the runner.
+  Remaining accept items: green run on `main` after M0-03 merges
+  (ruleset already active requiring check + deny + review/cross-vendor).

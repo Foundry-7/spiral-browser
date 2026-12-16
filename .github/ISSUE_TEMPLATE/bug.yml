@@ -24,7 +24,7 @@ body:
       description: Minimal HTML, CSS, JS, URL, or command sequence that triggers the bug.
       placeholder: |
         1. cargo build --workspace
-        2. cargo run -p spiral-browser -- --url file:///tmp/repro.html
+        2. cargo run -p spiral-browser  # renders the built-in hello-world frame; main parses no URL args yet
         3. Observe ...
     validations:
       required: true

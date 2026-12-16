@@ -6,20 +6,20 @@ export PATH := "/usr/bin:/bin:/opt/homebrew/bin:" + env_var_or_default("PATH", "
 default: check
 
 # The canonical gate: identical commands to .github/workflows/ci.yml.
-check: fmt clippy test build wiring docs
+check: fmt clippy test build wiring tool-coverage docs
 	@echo "=== just check: ALL GREEN ==="
 
 fmt:
 	cargo fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 
 test:
-	cargo test --workspace
+	cargo test --locked --workspace
 
 build:
-	cargo build --workspace
+	cargo build --locked --workspace
 
 # Mid-task iteration: one crate, optional test-name pattern.
 test-fast crate pattern="":
@@ -27,6 +27,9 @@ test-fast crate pattern="":
 
 wiring:
 	bash scripts/audit-orphan-exports.sh
+
+tool-coverage:
+	bash scripts/audit-orphan-exports.sh --tool-coverage
 
 docs:
 	bash scripts/audit-doc-drift.sh
@@ -36,5 +39,5 @@ doctor:
 
 # Licence/advisory policy (CI `deny` job).
 deny:
-	@command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --root "$HOME/.cargo"
+	@command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --version 0.22.3 --root "$HOME/.cargo"
 	cargo deny check

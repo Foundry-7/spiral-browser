@@ -23,7 +23,9 @@ spiral-render ── software rasteriser + 5×7 bitmap font (ASCII only)
 
 spiral-vortex ── JS tree-walker; not invoked by the binary
 spiral-browser binary ── renders a hardcoded hello-world PNG;
-                        does not depend on fmt/gyre/vortex/network/filter
+                        directly depends on/invokes none of
+                        fmt/vortex/network/filter (Gyre linked only
+                        transitively via spiral-paint types, never invoked)
 ```
 
 The M1-03 vertical-slice task replaces this diagram with a real path.
@@ -36,7 +38,7 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 | `spiral-vortex` | **Partial.** Lexer, Pratt parser, AST, tree-walking interpreter (HashMap environment chains; closures capture by copy — a known semantic deviation), mark-sweep GC types not on the execution path, four small builtin modules (array/console/math/object). No bytecode VM, no Promise/async/classes surface yet. No Test262 score (M1-02). |
 | `spiral-gyre` | **Partial.** Box model, margin collapsing, block flow, selector matching + a small style resolver. No flex, grid, inline formatting, floats, or positioning algorithms. |
 | `spiral-filter` | **Works, unwired.** Rule model, network-rule matching, cosmetic rules, default "worst offenders" policy, runtime. Consumed only via a `FilterHook` trait in `spiral-core`; the network stub classifies everything as third-party. |
-| `spiral-context` | **Types only.** Branded capability tokens (`FsCap`, `NetCap`, …) and per-origin `Context`. Nothing enforces capabilities at runtime; `run_script` shells to Vortex but no pipeline calls it. |
+| `spiral-context` | **Types only.** Branded capability tokens (`FsCap`, `NetCap`, …) and per-origin `Context`. Nothing enforces capabilities at runtime; `run_script` is a hardcoded placeholder (fixed string for one exact input, error otherwise) — the crate does not depend on `spiral-vortex`, and no pipeline calls it. |
 | `spiral-dom` | **Works, basic.** Arena `Vec<Node>` + indices, iterators, fragment transplant helpers. IDL surface (NodeList, collections, dataset, URL) largely absent. |
 | `spiral-network` | **Stub.** `Client::get/post` resolve DNS, consult the filter hook, log, and return an empty `200 OK`. No HTTP client dependency is even linked today (`hyper` returns in M1-03). |
 | `spiral-net` | **Types + stub resolver.** `Resolver` trait and a `DnsResolver` stub. The rustls/hickory/webpki deps were removed in the consolidation PR — nothing in `src/` ever used them, and the 0.25 hickory line carries 17 open advisories. Real DNS arrives with M1-03. Overlaps `spiral-network` (M2-01 decides merges). |
@@ -50,7 +52,7 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 | `spiral-ipc` | **Works.** Length-prefixed bincode framing over Unix sockets/named pipes + mock transport. Decode bounds-checks frame length before deserialising. |
 | `spiral-crypto` | **Works.** Thin wrappers over `sha2` + `getrandom`. No hand-rolled primitives. |
 | `spiral-imagedecoder` | **Partial.** PNG decode implemented via the `png` crate; JPEG/WebP/AVIF arms are Phase-2 stubs (their crates were removed as unused in the consolidation PR). |
-| `spiral-sandbox` | **Placeholder — applies nothing.** `init()` logs the platform name and sets `active = true`. `caps`/`rustix` are declared but unused. Do not describe this crate as sandboxing anything until M2 gives it behaviour. |
+| `spiral-sandbox` | **Placeholder — applies nothing.** `init()` logs the platform name and sets `active = true`. `caps`/`rustix` are declared but unused. Planned design: Landlock + seccomp-bpf on Linux, Seatbelt on macOS, restricted tokens on Windows. Do not describe this crate as sandboxing anything until M2 gives it behaviour. |
 | `spiral-css` | **Deprecated shim.** Forwards to `spiral-fmt::css`; exists so `spiral-gyre` imports needn't churn. Retires in M2-01. |
 
 Workspace dependencies declared in the root table but inherited by no
@@ -66,8 +68,10 @@ in its `src/`.)
 
 - Zero `unsafe` in `crates/*/src` (verified by grep, 2026-12-16 audit).
 - No custom cryptography.
-- IPC framing length-checks before `bincode` deserialisation; there is
-  no cap on a peer-supplied frame length in the socket read path yet.
+- IPC framing length-checks before `bincode` deserialisation, and both
+  socket and pipe recv paths reject frames over 64 MiB. `decode_message`
+  itself takes a pre-sliced buffer and defers bounds to callers, so any
+  new transport must cap peer-supplied lengths before reading.
 - `spiral-sandbox` enforces nothing. `spiral-context` capabilities are
   compile-time types with no runtime enforcement. Neither must be
   presented as a security boundary (see the Bet 1 adjustment in `PLAN.md`).

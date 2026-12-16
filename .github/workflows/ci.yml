@@ -6,6 +6,7 @@
 #   - actions pinned to commit SHAs; bump deliberately (version in comment)
 #   - system git first on PATH (agent bin/ shims break `git` on this Mac)
 #   - workspace-local cargo target dir (dev machines export CARGO_TARGET_DIR)
+#   - cache restored before toolchain setup, so a hit avoids installs
 #
 # Safety: jobs run ONLY for same-repo events. Fork PRs must never execute
 # on a self-hosted runner attached to the owner's machine. The `if:`
@@ -41,21 +42,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prefer the system git on the self-hosted Mac
         run: |
           echo /usr/bin >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
           PATH="/usr/bin:$PATH" which -a git
           /usr/bin/git --version
-      - name: Toolchain (rustup, per rust-toolchain.toml)
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          command -v cargo >/dev/null 2>&1 || {
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          }
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup show
-          cargo --version
       - name: Tool caches (rustup, cargo registry)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -66,11 +60,21 @@ jobs:
           key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             tools-${{ runner.os }}-
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+          cargo --version
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --workspace
       - run: bash scripts/audit-orphan-exports.sh
+      - run: bash scripts/audit-orphan-exports.sh --tool-coverage
       - run: bash scripts/audit-doc-drift.sh
 
   deny:
@@ -82,18 +86,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prefer the system git on the self-hosted Mac
         run: |
           echo /usr/bin >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
-      - name: Toolchain (rustup, per rust-toolchain.toml)
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          command -v cargo >/dev/null 2>&1 || {
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          }
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup show
       - name: Tool caches (rustup, cargo registry)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -104,9 +102,17 @@ jobs:
           key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             tools-${{ runner.os }}-
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
       - name: Install cargo-deny if absent
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --root "$HOME/.cargo"
+          command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --version 0.22.3 --root "$HOME/.cargo"
           cargo deny --version
       - run: cargo deny check
