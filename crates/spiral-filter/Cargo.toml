@@ -3,6 +3,7 @@ name = "spiral-filter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Spiral — compile-time ad filter and policy engine"
 
 [dependencies]

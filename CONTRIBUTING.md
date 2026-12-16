@@ -1,8 +1,14 @@
 # Spiral Browser — Contributing Guide
 
+> **Post-consolidation note (2026-12-16):** the live workflow contract is
+> [`AGENTS.md`](AGENTS.md) (task loop in `tasks/`, status in `STATE.md`).
+> Where this guide's older packet workflow disagrees, `AGENTS.md` wins.
+> The June 2026 role contracts it references are archived under
+> `archive/2026-06-pre-consolidation/docs/agents/`.
+>
 > **The workflow contract is the contributing contract.** Spiral is an agent-driven project: the same rules apply to a human contributor and an AI agent. The rules are in [`AGENTS.md`](AGENTS.md); this file is the human-friendly entry point.
 >
-> If you are an AI agent landing work, read [`AGENTS.md`](AGENTS.md) and the relevant role contract in [`docs/agents/`](docs/agents/) instead.
+> If you are an AI agent landing work, read [`AGENTS.md`](AGENTS.md) and `STATE.md` instead.
 
 ---
 
@@ -177,7 +183,7 @@ The full list is in [`AGENTS.md`](AGENTS.md) § File Editing and the rule files 
 
 ## 6. Filing an issue
 
-We track issues at `https://github.com/foundryseven/spiral-browser/issues`. Use the appropriate template:
+We track issues at `https://github.com/Foundry-7/spiral-browser/issues`. Use the appropriate template:
 
 - **Bug report:** what you did, what you expected, what happened, your environment.
 - **Feature request:** the capability you want, the user story, the trade-offs you'd accept.

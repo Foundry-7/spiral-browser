@@ -1,0 +1,81 @@
+# Architecture — what exists today
+
+_Accuracy over aspiration: this file describes the code as of the
+December 2026 consolidation audit. Planned components are labelled as
+such. Strategy lives in `PLAN.md`; live status in `STATE.md`._
+
+## Pipeline reality
+
+```text
+network ──✂ stub (empty 200, never dials)
+  │
+filter ── rule engine works; nothing feeds it real documents yet
+  │
+spiral-fmt ── HTML/CSS parsers (subset, unmeasured vs WPT)
+  │
+spiral-dom ── arena DOM (basics)
+  │
+spiral-gyre ── box model + block layout only (no flex/grid code)
+  │
+spiral-paint ── display list types
+  │
+spiral-render ── software rasteriser + 5×7 bitmap font (ASCII only)
+
+spiral-vortex ── JS tree-walker; not invoked by the binary
+spiral-browser binary ── renders a hardcoded hello-world PNG;
+                        does not depend on fmt/gyre/vortex/network/filter
+```
+
+The M1-03 vertical-slice task replaces this diagram with a real path.
+
+## Crate status
+
+| Crate | Status |
+|---|---|
+| `spiral-fmt` | **Works, subset.** Tokeniser + tree builder over a strict subset of WHATWG insertion modes (Initial…AfterAfterBody plus table modes from foster parenting); CSS Syntax 3 tokenizer/parser/selectors/specificity. No `var()`/`calc()` resolution. No WPT score (M1-01 builds the harness). |
+| `spiral-vortex` | **Partial.** Lexer, Pratt parser, AST, tree-walking interpreter (HashMap environment chains; closures capture by copy — a known semantic deviation), mark-sweep GC types not on the execution path, four small builtin modules (array/console/math/object). No bytecode VM, no Promise/async/classes surface yet. No Test262 score (M1-02). |
+| `spiral-gyre` | **Partial.** Box model, margin collapsing, block flow, selector matching + a small style resolver. No flex, grid, inline formatting, floats, or positioning algorithms. |
+| `spiral-filter` | **Works, unwired.** Rule model, network-rule matching, cosmetic rules, default "worst offenders" policy, runtime. Consumed only via a `FilterHook` trait in `spiral-core`; the network stub classifies everything as third-party. |
+| `spiral-context` | **Types only.** Branded capability tokens (`FsCap`, `NetCap`, …) and per-origin `Context`. Nothing enforces capabilities at runtime; `run_script` shells to Vortex but no pipeline calls it. |
+| `spiral-dom` | **Works, basic.** Arena `Vec<Node>` + indices, iterators, fragment transplant helpers. IDL surface (NodeList, collections, dataset, URL) largely absent. |
+| `spiral-network` | **Stub.** `Client::get/post` resolve DNS, consult the filter hook, log, and return an empty `200 OK`. No HTTP client dependency is even linked today (`hyper` returns in M1-03). |
+| `spiral-net` | **Types + stub resolver.** `Resolver` trait and a `DnsResolver` stub. The rustls/hickory/webpki deps were removed in the consolidation PR — nothing in `src/` ever used them, and the 0.25 hickory line carries 17 open advisories. Real DNS arrives with M1-03. Overlaps `spiral-network` (M2-01 decides merges). |
+| `spiral-render` | **Works, software only.** `SoftwareRenderer` draws the `DisplayList` to RGBA8, PNG-encodes. Text is a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are workspace deps but unused in `src/` today. |
+| `spiral-paint` | **Types.** `DisplayList`/`RenderOp` shared by browser and render. |
+| `spiral-gpu` | **Skeleton.** 49-line device wrapper with no external deps linked (its `wgpu`/`spiral-core` deps were removed as unused in the consolidation PR). |
+| `spiral-browser` | **Hello-world only.** Shell/tab registry/theme + IPC event loop over mock/unix transports; `main` renders the hardcoded display list to `target/hello-world.png`. No windowing (`winit` is not a dependency). |
+| `spiral-ui` | **Skeleton.** Tab/chrome state types. No rendering or windowing. |
+| `spiral-theme` | **Works, small.** Colour tokens, light/dark modes. |
+| `spiral-core` | **Works, small.** Shared types (`BrowserConfig`, `TabId`, colours), the `IPCMessage` enum, `FilterHook`/`Decision`/`Party`, error types. |
+| `spiral-ipc` | **Works.** Length-prefixed bincode framing over Unix sockets/named pipes + mock transport. Decode bounds-checks frame length before deserialising. |
+| `spiral-crypto` | **Works.** Thin wrappers over `sha2` + `getrandom`. No hand-rolled primitives. |
+| `spiral-imagedecoder` | **Partial.** PNG decode implemented via the `png` crate; JPEG/WebP/AVIF arms are Phase-2 stubs (their crates were removed as unused in the consolidation PR). |
+| `spiral-sandbox` | **Placeholder — applies nothing.** `init()` logs the platform name and sets `active = true`. `caps`/`rustix` are declared but unused. Do not describe this crate as sandboxing anything until M2 gives it behaviour. |
+| `spiral-css` | **Deprecated shim.** Forwards to `spiral-fmt::css`; exists so `spiral-gyre` imports needn't churn. Retires in M2-01. |
+
+Workspace dependencies declared but used by no crate's `src/` today:
+`harfrust`, `swash`, `cosmic-text` (text stack — the actual text path is
+the bitmap font), `vello`, `wgpu` (render/gpu). M2-01 prunes or wires them.
+
+## Security posture (honest version)
+
+- Zero `unsafe` in `crates/*/src` (verified by grep, 2026-12-16 audit).
+- No custom cryptography.
+- IPC framing length-checks before `bincode` deserialisation; there is
+  no cap on a peer-supplied frame length in the socket read path yet.
+- `spiral-sandbox` enforces nothing. `spiral-context` capabilities are
+  compile-time types with no runtime enforcement. Neither must be
+  presented as a security boundary (see the Bet 1 adjustment in `PLAN.md`).
+- CI runs on the owner's self-hosted `spiral-macos` runner and **never**
+  executes fork-PR code (workflow guard, same-repo events only).
+
+## Process architecture
+
+One agent harness-agnostic loop (`AGENTS.md`): task files in `tasks/`
+with `owns:`/`accept:`, one branch/worktree/agent per task, draft-PR
+claims, cross-vendor review status, orchestrator-owned `STATE.md`.
+Gates: `scripts/doctor.sh` (environment), `just check` (fmt/clippy/
+test/build/audits — identical to CI), `scripts/audit-orphan-exports.sh`
+(pub-symbol consumers), `scripts/audit-doc-drift.sh` (live-SSOT
+invariants). The June 2026 process lives in
+`archive/2026-06-pre-consolidation/` and the archived bot branch.

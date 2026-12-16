@@ -3,11 +3,10 @@ name = "spiral-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Browser chrome UI for Spiral Browser"
 
 [dependencies]
 spiral-core.workspace = true
-spiral-gpu.workspace = true
-spiral-theme.workspace = true
 log.workspace = true
 thiserror.workspace = true

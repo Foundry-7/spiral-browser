@@ -87,7 +87,7 @@ We may deviate from this timeline for issues that require upstream co-ordination
 
 ## Security advisories
 
-Published security advisories live at `https://github.com/foundryseven/spiral-browser/security/advisories`. Subscribe to the repository's "Security" tab to get notifications for new advisories.
+Published security advisories live at `https://github.com/Foundry-7/spiral-browser/security/advisories`. Subscribe to the repository's "Security" tab to get notifications for new advisories.
 
 ---
 

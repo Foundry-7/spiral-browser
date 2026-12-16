@@ -90,7 +90,7 @@ impl ImageDecoder {
                 let mut rgba_data = Vec::with_capacity((info.width * info.height * 4) as usize);
                 match info.color_type {
                     png::ColorType::Rgb => {
-                        for chunk in bytes.chunks_exact(3) {
+                        for chunk in bytes.as_chunks::<3>().0 {
                             rgba_data.push(chunk[0]);
                             rgba_data.push(chunk[1]);
                             rgba_data.push(chunk[2]);
@@ -109,7 +109,7 @@ impl ImageDecoder {
                         }
                     }
                     png::ColorType::GrayscaleAlpha => {
-                        for chunk in bytes.chunks_exact(2) {
+                        for chunk in bytes.as_chunks::<2>().0 {
                             rgba_data.push(chunk[0]);
                             rgba_data.push(chunk[0]);
                             rgba_data.push(chunk[0]);

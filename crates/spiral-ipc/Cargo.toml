@@ -3,6 +3,7 @@ name = "spiral-ipc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "IPC transport layer for Spiral Browser"
 
 [dependencies]

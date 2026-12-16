@@ -28,7 +28,7 @@ The bet is straightforward: building a from-scratch browser in 2026 is feasible,
 ### Non-goals
 
 - **Not a Chromium competitor on performance.** A from-scratch engine will not match V8 in 2026. The aim is *correctness* and *independence*, not benchmark leadership.
-- **Not a privacy browser.** Spiral is a general-purpose browser. The capability types *enable* a strong privacy story; we are not building one in the engine itself.
+- **Private by default.** No telemetry, no phone-home, no Safe-Browsing lookups that leak browsing history. The capability types are the enforcement mechanism, not a settings page.
 - **Not a drop-in Chrome replacement.** Sites that depend on Chrome-only Web Platform features will not work. We track the standards, not the implementation shortcuts.
 - **Not a proprietary codebase.** Everything is public from day one. There is no private fork.
 
@@ -48,8 +48,8 @@ Three engines in the Spiral stack bear the brand. Each is fully in-house Rust.
 
 | Brand | Crate | One-liner | Replaces |
 |-------|-------|-----------|----------|
-| **Gyre** | `spiral-gyre` | Layout — box model, block, flex, grid, all in-house | Taffy, Servo layout |
-| **Vortex** | `spiral-vortex` | JavaScript — lexer, parser, AST, bytecode VM, GC, JIT (future) | V8, JSC, SpiderMonkey |
+| **Gyre** | `spiral-gyre` | Layout — box model and block layout today; flex/grid are planned packets | Taffy, Servo layout |
+| **Vortex** | `spiral-vortex` | JavaScript — lexer, parser, AST, tree-walking interpreter, GC; bytecode VM is planned | V8, JSC, SpiderMonkey |
 | **Fmt** *(the "Forge")* | `spiral-fmt` | From-spec HTML5 + CSS Syntax Level 3 parsers | html5ever, cssparser |
 
 Two more are in design and partial shipping:
@@ -61,27 +61,23 @@ Two more are in design and partial shipping:
 
 Everything else (`spiral-core`, `spiral-ipc`, `spiral-dom`, `spiral-render`, `spiral-paint`, `spiral-gpu`, `spiral-network`, `spiral-net`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-sandbox`, `spiral-ui`, `spiral-theme`, `spiral-browser`, the deprecated `spiral-css` shim) is plumbing. It wires the engines together. The brand belongs to the engine, not the wire.
 
-The full canonical mapping is at [`docs/glossary.md`](docs/glossary.md).
+The full canonical mapping is archived at [`archive/2026-06-pre-consolidation/docs/glossary.md`](archive/2026-06-pre-consolidation/docs/glossary.md); live status is [`STATE.md`](STATE.md).
 
 ---
 
 ## Status
 
-**Alpha.** Phase 0 (workspace, IPC shell, hello-world render) is complete. Phase 1.5 (SSOT Restructure) shipped at `v0.0.0-bootstrap` on 2026-06-16. **Phase 1 (Engines Foundation) is in flight** — Vortex's first slice (`console.log` and basic expressions), Fmt's HTML5 + CSS parsers (8 insertion modes + 8 CSS modules), Gyre's box model, and the Filter runtime are landing in 1.6.x packets.
+**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes, no WPT score yet); Vortex is a tree-walking interpreter with a small builtin set; Gyre does box-model/block layout only; networking is a stub that returns an empty 200 without dialling; and the binary still renders a hardcoded hello-world frame. None of this is wired into an end-to-end fetch → parse → layout → paint path yet — that is the M1 work in [`STATE.md`](STATE.md).
 
-**Phase 2 (Engines Depth)** is also in flight — DOM quirks mode propagation (Packets 2.1.1 ✅ and 2.1.2 ✅), fragment parsing, adoption agency algorithm, active formatting elements list, foster parenting.
-
-The **no-code-agentic workflow refactor (R1–R8)** shipped on 2026-06-18. The agent-driven workflow is the canonical surface for the next packet: session start runs `bin/spiral-context.sh`, work lands via `just verify-fast` + `just verify-rules`, and PRs go out via `bin/spiral-pr.sh`. See the [Workflow](#workflow) section below.
-
-The single source of truth for what is built, in flight, and missing is [`docs/implementation_tracker.md`](docs/implementation_tracker.md) (Group → Phase → Step → Packet). The time-based Month / Sprint / Chunk / Item vocabulary is retired as of 2026-06-16.
+The repository moved to the `Foundry-7` org in December 2026 and CI now runs on the owner's self-hosted `spiral-macos` runner (the same fleet pattern as Last Light and Miton). The previous agent-workflow apparatus (progress ledger, implementation tracker, `.spiral/rules/`, bot workflows) is archived under [`archive/2026-06-pre-consolidation/`](archive/2026-06-pre-consolidation/); the live process is `AGENTS.md` + `STATE.md` + `tasks/`.
 
 ---
 
 ## Quickstart
 
 ```bash
-# Clone (replace with the real URL before publishing)
-git clone https://github.com/foundryseven/spiral-browser.git
+# Clone
+git clone https://github.com/Foundry-7/spiral-browser.git
 cd spiral-browser
 
 # Build all 20 crates
@@ -97,7 +93,7 @@ cargo clippy --workspace -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The canonical end-to-end gate is `just verify` (= `just verify-fast` + `just verify-rules`). It is the same gate CI runs. See the [Workflow](#workflow) section below.
+The canonical gate is `just check` (fmt + clippy + test + build + audits), the same commands CI runs on the `spiral-macos` runner. See `AGENTS.md` for the task loop.
 
 Detailed build instructions: [`BUILD.md`](BUILD.md).
 Test strategy and conventions: [`TESTING.md`](TESTING.md).
@@ -141,31 +137,25 @@ Network Response (HTML bytes)
     → Render (Vello + wgpu) → GPU texture → screen
 ```
 
-Full architecture with per-crate responsibilities, data flows, security model, and configuration: [`ARCHITECTURE.md`](ARCHITECTURE.md).
+Current architecture (what exists today, including known stubs): [`docs/architecture.md`](docs/architecture.md). Strategy and bets: [`PLAN.md`](PLAN.md).
 
-The 20-crate workspace is described in [`docs/glossary.md`](docs/glossary.md) and [`PLAN.md`](PLAN.md).
+The 20-crate workspace is described in [`docs/architecture.md`](docs/architecture.md) and [`PLAN.md`](PLAN.md).
 
 ---
 
 ## Workflow
 
-The agent-driven workflow is the canonical surface for landing work. It is enforced by `just` and `bin/` scripts, and mirrored in GitHub Actions.
+Work follows the Last Light task loop: pick a task in `tasks/`, claim it with a `task/<id>` branch and draft PR, work in a worktree touching only the task's `owns:` paths, and land it when every `accept:` command passes and a different-maker model has posted the `review/cross-vendor` status. `STATE.md` is the only live status doc and is edited by the orchestrator once per wave. Full contract: [`AGENTS.md`](AGENTS.md).
 
 | Command | What it runs | When |
 |---------|-------------|------|
-| `bin/spiral-context.sh` | Prints the 5–7 most relevant files for the current task (or the 6 always-relevant files if no packet). | **Session start.** Replaces 6 manual file reads. |
-| `bin/spiral-context.sh --rules-check` | Same, plus a fast scan of the R5 audit gates. | **Session start** when you want to confirm the contract is green before reading anything. |
-| `just verify-fast` | `cargo fmt --check` + `cargo clippy -D warnings` + `cargo test --workspace` + `cargo build --workspace`. | **Pre-commit** (mandatory gate per `AGENTS.md`). |
-| `just verify-rules` | `cargo +nightly clippy -D warnings` + `audit-orphan-exports.sh` (default + `--tool-coverage`) + `audit-doc-drift.sh`. | **Pre-merge** and **CI nightly**. |
-| `just verify` | `verify-fast` + `verify-rules`. | End-to-end canonical gate. |
-| `bin/spiral-pr.sh <packet-id>` | Runs all pre-flight checks, pushes, opens a PR with a standardised body and reviewer checklist. | **End of session** when a PR is wanted. Do not invoke `gh pr create` directly. |
-| `./scripts/audit-orphan-exports.sh` | Walks every `pub` symbol in every crate and confirms at least one consumer outside the home crate imports it. | **Before claiming "wiring complete."** |
-| `./scripts/audit-orphan-exports.sh --tool-coverage` | Confirms every `bin/` and `scripts/` tool is named in a `.spiral/rules/*.md` file. | **Before claiming "workflow done."** |
-| `./scripts/audit-doc-drift.sh` | Walks the SSOT docs and flags stale crate refs, retired vocabulary, and the R5 rule-file contract. | **Before claiming "docs done."** |
+| `bash scripts/doctor.sh` | Environment checks (toolchain, system git, repo invariants). Fails with fix commands. | **Session start.** |
+| `just check` | `cargo fmt --check` + clippy `-D warnings` + `cargo test --workspace` + `cargo build --workspace` + both audits. | **Before claiming a task done.** |
+| `just test-fast <crate> [pattern]` | One crate's tests, no full-workspace build. | Mid-task iteration. |
+| `./scripts/audit-orphan-exports.sh` | Confirms every `pub` symbol is named by a consumer outside its home crate. | Part of `just check`. |
+| `./scripts/audit-doc-drift.sh` | Checks the live SSOT invariants (AGENTS size, task frontmatter, org URL, no tracked `node_modules`). | Part of `just check`. |
 
-Full workflow contract: [`AGENTS.md`](AGENTS.md) § Workflow Discipline and the rule files under [`.spiral/rules/`](.spiral/rules/).
-
-CI runs 11 jobs on every push to `main` and on every PR: `fmt`, `clippy` × 3 OSes, `test` × 3, `build` × 3, `audit`, `deny`, `secrets`, `wiring`, `tool-coverage`, `doc-drift`, `nightly-clippy`. The workflow is at [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+CI runs two jobs (`check`, `deny`) on the owner's self-hosted `spiral-macos` runner — the same fleet pattern as Last Light (`ll-macos`) and Miton (`miton-macos`). The workflow is at [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and never runs on fork PRs.
 
 ---
 
@@ -176,52 +166,26 @@ CI runs 11 jobs on every push to `main` and on every PR: `fmt`, `clippy` × 3 OS
 | Document | Purpose |
 |----------|---------|
 | [`README.md`](README.md) | This file. Project vision, status, quickstart, brand identity. |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | System design, process model, per-crate responsibilities, data flows, security model, configuration. |
-| [`PLAN.md`](PLAN.md) | Strategic plan: engine identity, vision, principles, crate structure, IPC protocol. |
-| [`ROADMAP.md`](ROADMAP.md) | One-page Group → Phase index with project goals narrative. |
-| [`CODEX.md`](CODEX.md) | Quick reference for LLM agents — a session-start cheatsheet, not a re-statement of the above. |
+| [`PLAN.md`](PLAN.md) | Strategy: ethos, the four bets, phases, and measurement gates. |
+| [`STATE.md`](STATE.md) | Live status: verified, in flight, next. The only status doc. |
+| [`AGENTS.md`](AGENTS.md) | The single instruction file for every agent harness, plus the task loop. |
+| [`tasks/`](tasks/) | The task queue (one file per task, with `owns:`/`accept:`). |
+| [`docs/architecture.md`](docs/architecture.md) | What exists today, crate by crate, including known stubs. |
+| [`docs/decisions/`](docs/decisions/) | New ADRs (pre-consolidation ADRs are archived, see its README). |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history. |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability disclosure policy and supported versions. |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to land a packet, run the gates, name a branch, open a PR. |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to land a task (superseded in details by `AGENTS.md` where they disagree). |
 | [`LICENSE`](LICENSE) | MPL-2.0 licence terms. |
 
-### Build and operation
-
-| Document | Purpose |
-|----------|---------|
-| [`BUILD.md`](BUILD.md) | Platform-specific build instructions and dependencies. |
-| [`TESTING.md`](TESTING.md) | Test strategy, commands, and conventions. |
-| [`ERRORS.md`](ERRORS.md) | Common errors and their fixes. |
-
-### Source of truth (SSOT) — for the agent workflow
-
-| Document | Purpose |
-|----------|---------|
-| [`AGENTS.md`](AGENTS.md) | AI agent instructions for this repository (canonical workflow contract). |
-| [`docs/active_context.md`](docs/active_context.md) | Live state: current phase, blockers, "do not touch" zones. |
-| [`docs/implementation_tracker.md`](docs/implementation_tracker.md) | Group → Phase → Step → Packet status (SSOT). |
-| [`docs/progress_ledger.md`](docs/progress_ledger.md) | Append-only change log. |
-| [`docs/glossary.md`](docs/glossary.md) | Engine brand names (Gyre, Vortex, Fmt, Forge, Filter, Context). |
-| [`docs/decisions/`](docs/decisions/) | ADRs (cross-cutting decisions; link from tracker). |
-| [`docs/agents/`](docs/agents/) | Role contracts (implementer, reviewer, architect, tester, security, release, onboarding). |
-| [`docs/architecture/`](docs/architecture/) | Per-subsystem architecture stubs. |
-| [`docs/plans/`](docs/plans/) | Multi-step refactor plans (e.g. `no-code-agentic-refactor.md`). |
-| [`.spiral/rules/`](.spiral/rules/) | Rule files (architecture, coding-standards, performance, testing, unsafe-standards, workflow, doc-drift-prevention). |
-| [`bin/README.md`](bin/README.md) | Workflow scripts in `bin/`. |
-
-### Specs and gaps
-
-| Document | Purpose |
-|----------|---------|
-| [`specs/GAP_ANALYSIS.md`](specs/GAP_ANALYSIS.md) | P0/P1/P2/P3 gap tracker across 4 engine sub-domains (spec-only; status lives in the tracker). |
+Everything from the June 2026 process (ledger, tracker, rules, agent contracts, research, innovations backlog, gap analysis, old root docs) is preserved under [`archive/2026-06-pre-consolidation/`](archive/2026-06-pre-consolidation/) for traceability. It is not live state.
 
 ---
 
 ## Contributing
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for the workflow contract. The short version: branch, code, run `just verify`, open a PR via `bin/spiral-pr.sh <packet-id>`. The CI gate runs the same `just verify` end-to-end, so a green local gate is a green CI gate.
+Read [`AGENTS.md`](AGENTS.md) for the task loop. The short version: claim a task with a `task/<id>` branch and draft PR, work in a worktree, run `just check`, and land only with every `accept:` command passing and a cross-vendor review posted. CI runs the same commands on `spiral-macos`.
 
-If you are an AI agent landing work, start with [`AGENTS.md`](AGENTS.md) and then `bin/spiral-context.sh` at session start.
+If you are an AI agent landing work, start with [`AGENTS.md`](AGENTS.md), then [`STATE.md`](STATE.md), then `bash scripts/doctor.sh`.
 
 ---
 

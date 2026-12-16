@@ -3,6 +3,7 @@ name = "spiral-dom"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "DOM tree representation for Spiral Browser"
 
 [dependencies]

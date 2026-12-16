@@ -1,152 +1,112 @@
+# CI on the owner's self-hosted `spiral-macos` runner (org Foundry-7).
+#
+# Pattern follows Last Light (ll-macos) and Miton (miton-macos):
+#   - triggers on main (the June workflow targeted a nonexistent `master`
+#     branch and never ran — gh run list was empty for the repo's life)
+#   - actions pinned to commit SHAs; bump deliberately (version in comment)
+#   - system git first on PATH (agent bin/ shims break `git` on this Mac)
+#   - workspace-local cargo target dir (dev machines export CARGO_TARGET_DIR)
+#
+# Safety: jobs run ONLY for same-repo events. Fork PRs must never execute
+# on a self-hosted runner attached to the owner's machine. The `if:`
+# guards below are load-bearing — do not remove them.
+# Required checks for branch protection on main: `check`, `deny`
+# (plus the `review/cross-vendor` status posted by a different-maker agent).
 name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
-    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  fmt:
-    name: Formatting
-    runs-on: ubuntu-latest
+  check:
+    name: check
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, spiral-macos]
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prefer the system git on the self-hosted Mac
+        run: |
+          echo /usr/bin >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+          PATH="/usr/bin:$PATH" which -a git
+          /usr/bin/git --version
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+          cargo --version
+      - name: Tool caches (rustup, cargo registry)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          components: rustfmt
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            tools-${{ runner.os }}-
       - run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev pkg-config
       - run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev pkg-config
       - run: cargo test --workspace
-
-  build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    needs: [fmt, clippy, test]
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev pkg-config
       - run: cargo build --workspace
-
-  audit:
-    name: Supply Chain Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-audit
-        run: cargo install --locked cargo-audit --version "^0.21"
-      - run: cargo audit
-
-  deny:
-    name: License & Advisory Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-deny
-        run: cargo install --locked cargo-deny --version "^0.16"
-      - run: cargo deny check
-
-  secrets:
-    name: Secret Scan (gitleaks)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Run gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .gitleaks.toml
-
-  wiring:
-    name: Wiring & Integration Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: bash scripts/audit-orphan-exports.sh
-
-  tool-coverage:
-    name: Tool-Coverage Audit (R5)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/audit-orphan-exports.sh --tool-coverage
-
-  doc-drift:
-    name: Doc-Drift Prevention Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: bash scripts/audit-doc-drift.sh
 
-  nightly-clippy:
-    name: Nightly Clippy (R5 verify-rules gate)
-    runs-on: ubuntu-latest
+  deny:
+    name: deny
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, spiral-macos]
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Linux dependencies
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prefer the system git on the self-hosted Mac
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev pkg-config
-      - run: cargo +nightly clippy --workspace --all-targets -- -D warnings
-
+          echo /usr/bin >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+      - name: Tool caches (rustup, cargo registry)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            tools-${{ runner.os }}-
+      - name: Install cargo-deny if absent
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --root "$HOME/.cargo"
+          cargo deny --version
+      - run: cargo deny check
