@@ -28,6 +28,17 @@ owns:
   - tasks/M2-15-spike-baseline-jit.md
   - tasks/M2-16-spike-wasm-engine.md
   - tasks/M2-17-spike-memory-measurement.md
+  - tasks/M2-18-spiral-agent-crate.md
+  - tasks/M1-01-wpt-parser-harness.md
+  - tasks/M0-05-orchestrator-adoption.md
+  - docs/decisions/0009-miton-salvage.md
+  - docs/decisions/README.md
+  - AGENTS.md
+  - README.md
+  - docs/architecture.md
+  - CHANGELOG.md
+  - scripts/doctor.sh
+  - crates/spiral-fmt/src/lib.rs
 accept:
   - "bash scripts/doctor.sh"
   - "bash scripts/audit-doc-drift.sh"
@@ -45,9 +56,44 @@ ADR 0008 (three pillars; Bet 2 demoted; Bet 4 → spike), rewritten
 `PLAN.md` with per-phase exit metrics and pre-registered kill gates,
 and the KEEP list reissued as executable `tasks/M2-*.md` files.
 Wave-2 research (privacy-mechanism depth, filter-correctness
-science) runs in parallel and amends the audit if it changes any
-disposition.
+science) ran in parallel and folded in as audit sections 9-10.
+Miton salvage feasibility (four Dec-2026 audits) folded in as audit
+section 11 + ADR 0009 + task M2-18.
+
+STATE.md exception: this is an orchestrator-run task, so the wave
+update to STATE.md (in-flight row, Next list) lands in this PR
+rather than a follow-up wave PR — the AGENTS.md sole-editor rule
+assigns STATE.md to the orchestrator, and the orchestrator is the
+author here. Cross-vendor review fixes widened scope to AGENTS.md,
+README.md, docs/architecture.md, CHANGELOG.md, decisions/README.md,
+doctor.sh, one fmt comment, and the M0-05 runner-loop test decision;
+all recorded in the fix commit.
 
 ## Result
 
-Recorded on the PR before merge.
+Landed on this branch 2026-12-16/17. Commands run in the worktree
+(cargo 1.100.1): `bash scripts/doctor.sh` healthy (exit 0);
+`bash scripts/audit-doc-drift.sh` 0 findings across 6 checks;
+`bash scripts/audit-orphan-exports.sh --tool-coverage` OK;
+`just check` ALL GREEN — fmt clean, clippy `-D warnings` clean,
+558 tests passed / 0 failed, build clean, all audits 0 findings;
+`cargo deny check` clean (advisories/bans/licenses/sources ok).
+
+Cross-vendor review (DeepSeek V4.1 Flash) round 1 returned
+REQUEST CHANGES on head `e11c415` (failure status posted); fixes in
+the follow-up commit: Pillar-3 default-OFF wording aligned across
+PLAN/ADR/STATE with the gate added to PLAN decision gates, M2-09/
+M2-10 dependency direction corrected, ADR-writing tasks gained
+`docs/decisions/` in owns, M0-06 owns widened to the files this PR
+touches, stale four-bets framing updated in AGENTS/README/architecture,
+audit §7 mappings completed (theme in M2-14, IPC checksum in M2-13,
+parser fuzz in M1-01, unmapped dev-overlay dropped), PLAN M1 exit
+reworded with Pillar 1 owned by new task M2-18, plus nits (M2-03/04
+M1-gate deps, M2-06 owns + profile artefact, harfrust wording,
+SPIKE title quoting, vendor-number labels + sources appendix,
+M2-01 mentioned in PLAN, decisions README next number, CHANGELOG
+entry, STATE orchestrator exception recorded). Miton salvage
+feasibility (owner-directed) folded in as audit §11, ADR 0009
+(owner grant + copy/port/leave dispositions), task M2-18, and the
+M0-05 runner-loop test-port decision. Remaining accept item: fresh
+cross-vendor APPROVE on the fix head, then auto-merge.

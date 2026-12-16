@@ -6,6 +6,8 @@ branch:
 agent:
 depends_on:
   - M2-03
+  - M1-01
+  - M1-02
 owns:
   - crates/spiral-dom/
   - crates/spiral-vortex/src/dom_bindings/

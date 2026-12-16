@@ -32,12 +32,14 @@ end-to-end fetch → parse → layout → paint path. See `STATE.md` and
 `docs/architecture.md` for what is actually true today. Full strategy in
 `PLAN.md`.
 
-The four architectural bets (detail in `PLAN.md`): shared-everything
-contexts with process isolation for untrusted content (capability types
-are an API discipline, not a sandbox); Vortex is bytecode-first and
-JIT-optional behind a profiling gate; Filter is a parse-time policy
-engine; the persistent-renderer checkpoint is deferred until a basic
-vertical slice exists.
+The three pillars (detail in `PLAN.md`, decision rationale in
+`docs/decisions/0008-bets-and-pillars.md`): agent-safe browsing with
+capability grants and an egress ledger; a hybrid shared-everything
+memory engine (capability types are an API discipline, not a sandbox;
+isolated processes by default for untrusted content); engine policy
+filtering, default-OFF until its correctness gate passes. Vortex is
+bytecode-first behind a measured JIT gate; the persistent-renderer
+checkpoint is a spike, deferred until a basic vertical slice exists.
 
 ## 3. Stack and layout
 

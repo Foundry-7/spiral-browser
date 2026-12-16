@@ -11,6 +11,7 @@ owns:
   - scripts/agent.sh
   - scripts/wave.sh
   - scripts/agent-runner.test.mjs
+  - scripts/agent-runner-loop.test.mjs
   - scripts/agent-ship.test.mjs
   - scripts/agent-spend.test.mjs
   - scripts/agent-usage.test.mjs
@@ -23,7 +24,7 @@ owns:
   - GEMINI.md
   - .gitignore
 accept:
-  - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs"
+  - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/agent-runner-loop.test.mjs"
   - "bash scripts/agent.sh usage"
   - "bash scripts/agent.sh run M1-01 --agent auto --dry-run"
   - "bash scripts/wave.sh review \"$(gh pr view --json number -q .number)\""
@@ -73,3 +74,5 @@ adapted — not copied blind:
 Proof of adoption: dispatch M1-01 and M1-02 in parallel through the
 runner as the first wave; this task's own PR is reviewed through
 `wave.sh review` and merged through `agent.sh ship`.
+
+Test-port decision (salvage audit): `agent-runner-loop.test.mjs` (50 tests, fix/verifyStep coverage) IS ported — fix must not ship untested. Antigravity tests are NOT ported: the committed `.agents/agy-settings.json` replaces agents-sync; antigravity runs are covered by the dry-run acceptance instead.

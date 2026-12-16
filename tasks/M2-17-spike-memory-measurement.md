@@ -1,12 +1,13 @@
 ---
 id: M2-17
-title: SPIKE: Bet-1/Bet-4 measurement programme — slope, accounting, checkpoint
+title: "SPIKE: Bet-1/Bet-4 measurement programme — slope, accounting, checkpoint"
 status: todo
 branch:
 agent:
 depends_on:
   - M1-03
 owns:
+  - docs/decisions/
   - benches/
   - tests/
   - crates/spiral-vortex/src/gc/

@@ -18,4 +18,4 @@ accept:
 
 # M2-13 — Hybrid isolation — real OS sandbox profiles and process escalation
 
-Two halves. (1) spiral-sandbox actually enforces: Landlock+seccomp-bpf (Linux), Seatbelt (macOS), restricted tokens/job objects (Windows), with tests proving blocked operations fail — replacing the log-and-set-active placeholder. (2) Per-site renderer processes for untrusted web content over existing IPC transports (Hello handshake, per-tab spawn); shared/typed contexts reserved for trusted and agent workspaces per ADR 0008. IPC backpressure on real transports lands here; framing caps already exist.
+Two halves. (1) spiral-sandbox actually enforces: Landlock+seccomp-bpf (Linux), Seatbelt (macOS), restricted tokens/job objects (Windows), with tests proving blocked operations fail — replacing the log-and-set-active placeholder. (2) Per-site renderer processes for untrusted web content over existing IPC transports (Hello handshake, per-tab spawn); shared/typed contexts reserved for trusted and agent workspaces per ADR 0008. IPC checksum and backpressure land here; framing length caps already exist.

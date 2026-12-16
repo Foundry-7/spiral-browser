@@ -1,6 +1,6 @@
 # Decisions (ADRs)
 
-New ADRs start at **0008** and live here. One decision per file:
+New ADRs start at **0010** and live here. (0008 = three pillars and bet dispositions; 0009 = Miton salvage grant and dispositions.) One decision per file:
 `NNNN-short-title.md`, structured as Context / Decision / Consequences
 plus a "Wiring" note naming the task that implements it (template:
 `archive/2026-06-pre-consolidation/docs/decisions/0000-template.md`).

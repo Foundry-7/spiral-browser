@@ -57,7 +57,7 @@ Last wave: 2026-12-16 (M0 merge + wave update)._
 | M0-01 Org runner + CI | done | `spiral-macos` registered repo-scoped, online, service running. PR #7 merged via auto-merge; main run 49803316768 green; classic branch protection active (replaced the initial ruleset — see Verified). |
 | M0-02 Hygiene | done | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. Merged via PR #7. |
 | M0-03 Process consolidation | done | AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). Merged via PR #7. |
-| M0-06 Differentiator audit | claimed, `task/M0-06-differentiator-audit` | Three-pillar plan + packet dispositions + ADR 0008 + M2 task reissue, from six research tracks (see `docs/research/2026-12-differentiator-audit.md`). Wave-2 privacy addendum folded in; filter-correctness track pending at write time. |
+| M0-06 Differentiator audit | claimed, `task/M0-06-differentiator-audit` | Three-pillar plan + packet dispositions + ADR 0008 + M2 task reissue, from six research tracks (see `docs/research/2026-12-differentiator-audit.md`). Both wave-2 addenda folded in (privacy §9; filter correctness §10 — Pillar 3 default-OFF until gated). Round-1 review fixes + Miton salvage (ADR 0009, M2-18) in the fix commit. |
 
 ## Next
 

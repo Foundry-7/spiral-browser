@@ -1,6 +1,6 @@
 ---
 id: M2-16
-title: SPIKE: Wasm engine decision — embed behind a trait
+title: "SPIKE: Wasm engine decision — embed behind a trait"
 status: todo
 branch:
 agent:

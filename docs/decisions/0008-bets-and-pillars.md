@@ -37,8 +37,9 @@ survive contact with real pages (optimizing JIT, Oct 2026).
    parameter-bound approvals, append-only egress ledger;
    (2) shared-everything memory engine, hybridised with per-site
    process isolation as the default for untrusted web content;
-   (3) default-on engine policy filtering, fail-closed on
-   SRI/CSP-hashed/Signed-Exchange content.
+   (3) engine policy filtering — default-OFF until its
+   pre-registered conformance/breakage gate passes (audit §10),
+   then fail-closed on SRI/CSP-hashed/Signed-Exchange content.
 2. **Bet 2 is demoted** from differentiator to engineering posture:
    bytecode+feedback foundation, Cranelift baseline-JIT spike gated
    on measured long-task/profile data.

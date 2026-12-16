@@ -5,7 +5,7 @@ status: todo
 branch:
 agent:
 depends_on:
-  - M2-10
+  - M1-03
 owns:
   - crates/spiral-storage/
   - Cargo.toml

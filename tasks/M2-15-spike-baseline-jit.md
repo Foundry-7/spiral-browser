@@ -1,12 +1,13 @@
 ---
 id: M2-15
-title: SPIKE: Cranelift baseline JIT with differential fuzzing
+title: "SPIKE: Cranelift baseline JIT with differential fuzzing"
 status: todo
 branch:
 agent:
 depends_on:
   - M2-06
 owns:
+  - docs/decisions/
   - crates/spiral-vortex/
   - Cargo.toml
   - Cargo.lock

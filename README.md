@@ -136,7 +136,7 @@ CI runs two jobs (`check`, `deny`) on the owner's self-hosted `spiral-macos` run
 | Document | Purpose |
 |----------|---------|
 | [`README.md`](README.md) | This file. Project vision, status, quickstart, brand identity. |
-| [`PLAN.md`](PLAN.md) | Strategy: ethos, the four bets, phases, and measurement gates. |
+| [`PLAN.md`](PLAN.md) | Strategy: ethos, the three pillars, phases, and measurement gates. |
 | [`STATE.md`](STATE.md) | Live status: verified, in flight, next. The only status doc. |
 | [`AGENTS.md`](AGENTS.md) | The single instruction file for every agent harness, plus the task loop. |
 | [`tasks/`](tasks/) | The task queue (one file per task, with `owns:`/`accept:`). |

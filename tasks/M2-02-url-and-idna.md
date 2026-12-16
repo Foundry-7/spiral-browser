@@ -7,6 +7,7 @@ agent:
 depends_on:
   - M1-03
 owns:
+  - docs/decisions/
   - crates/spiral-core/
   - Cargo.toml
   - Cargo.lock

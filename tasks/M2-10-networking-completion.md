@@ -6,6 +6,7 @@ branch:
 agent:
 depends_on:
   - M1-03
+  - M2-09
 owns:
   - crates/spiral-net/
   - crates/spiral-network/

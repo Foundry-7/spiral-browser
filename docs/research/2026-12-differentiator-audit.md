@@ -11,8 +11,11 @@ lands as an addendum to this file, not silently._
 
 ## Executive decision
 
-Spiral will be a **fifth real browser option** by being the first engine
-to ship three things together, each with a pre-registered kill gate:
+Spiral will be a **fifth real browser option** by shipping three things
+together (no shipped browser offers the three together, searched Dec
+2026 across Chrome/Firefox/Safari/Ladybird/Servo/Brave and the
+agentic browsers), each with a pre-registered kill gate — if a gate
+fails, that pillar is dropped or scoped down, not marketed around:
 
 | # | Pillar | Classification | Kill gate (pre-registered) |
 |---|---|---|---|
@@ -30,7 +33,7 @@ from pillars to engineering posture and research spike respectively
 - **Ladybird** shipped a multi-process alpha (23 Nov 2026, macOS/Linux):
   per-site renderers/network/image processes with seccomp/Landlock/
   Seatbelt sandboxing, ~2.20M WPT subtests (≈Chrome 2.25M) but
-  Speedometer 3 ≈12.6 vs Chrome's 61 — WPT parity still reads as slow.
+  Speedometer 3 ≈12.6 vs Chrome's 61 (newsletter/vendor-reported; different hardware/versions) — WPT parity still reads as slow.
   LibJS gained an optimizing JIT (Oct 2026) after interpreter tuning
   proved insufficient; Wasm replaced with an own interpreter+JIT
   (~7× on comparable JetStream workloads); half the web-API surface
@@ -66,7 +69,7 @@ anchor positioning).
 
 | Bet / candidate | Verdict | Key prior art / evidence |
 |---|---|---|
-| Bet 1 shared-everything | **Novel combination** (narrow claim holds: origin-tagged shared heap + per-origin GC + brands, no shipped browser equivalent found) | SpiderMonkey zones/compartments (per-origin collection proven since 2011, −69–83% GC pause), V8 isolates (total isolation, opposite construction), JSC shared VM (embedding API), Cloudflare isolates (per-isolate 128 MB caps, eviction), Chromium/Firefox/Ladybird process-per-site |
+| Bet 1 shared-everything | **Novel combination** (narrow claim holds: origin-tagged shared heap + per-origin GC + brands, no shipped browser equivalent found) | SpiderMonkey zones/compartments (per-origin collection proven since 2011, −69–83% GC pause (SpiderMonkey compartment studies)), V8 isolates (total isolation, opposite construction), JSC shared VM (embedding API), Cloudflare isolates (per-isolate 128 MB caps, eviction), Chromium/Firefox/Ladybird process-per-site |
 | Bet 2 JIT-optional | **Known technique** | Hermes, QuickJS, Boa, MuJS all ship interpreter-first; Ladybird shipped an optimizing JIT Oct 2026 after finding interpreter tuning insufficient (300 ms hang → 150 ms still unacceptable) |
 | Bet 3 parse-time filtering | **Known technique**; novel only as default-on engine policy | uBlock Origin Firefox HTML filtering (`filterResponseData`), Brave adblock-rust, Safari declarative blockers; SRI/CSP-hash/Signed-Exchange invalidation risks undocumented in June plan |
 | Bet 4 persistent renderer | **Known systems technique, novel browser application, unbuilt** | CRIU/userfaultfd, Firecracker snapshots (restore cheap, write expensive — 2–22 s pause+write), gVisor checkpoint (71 ms from page cache), Sinatra/Imagen academic replay; "~30 ms reopen" unverifiable (NOT STARTED) |
@@ -105,7 +108,7 @@ anchor positioning).
 
 ## 4. Memory evidence (bounded prize)
 
-- Marginal tab ≈54 MB private (Chrome, linear to 100 tabs); 50–90 MB
+- Marginal tab ≈54 MB private (blog measurement, single machine) (Chrome, linear to 100 tabs); 50–90 MB
   live-renderer floor per tab under site isolation. Site Isolation's
   field cost: **+9–13% total browser memory** (USENIX '19) — the
   process-elimination prize is bounded by this; per-isolate builtins
@@ -113,7 +116,7 @@ anchor positioning).
   p50 saving 1.9 MB/site). Win must come from the marginal-tab slope.
 - Biggest *proven* levers are not the heap: never loading ads/trackers
   (40%+ deltas, vendor-measured) and never decoding off-screen media
-  (Ladybird: 54 autoplay videos ~9 GB → ~0.5 GB). Accounting must
+  (Ladybird: 54 autoplay videos ~9 GB → ~0.5 GB (Ladybird newsletter-reported)). Accounting must
   charge media/compositor costs to origins from day one.
 - Accounting realism: report **live traced bytes**, not committed
   pages (Blink forensic case: 93% fragmentation). macOS ground truth
@@ -208,7 +211,7 @@ uneconomic), **ORACLE** (use upstream as dev oracle only), **SPIKE**
 | 3.2, GAP G13/G14 | Cookies, pooling, TLS, WebSockets, HTTP/2 (HTTP/3 DEFER) | KEEP → M2-10; HTTP/3 DEFER to M3 |
 | 3.4, 5.1–5.3 | OS sandbox profiles; per-origin isolate/types; capability tokens in prod paths; disposable tabs | KEEP reframed → M2-13 (hybrid: real OS sandbox + process isolation default; brand types = internal discipline). Disposable/ephemeral tabs fold into storage M2-09 |
 | 3.5 | IPC checksum + backpressure | KEEP → M2-13 (with framing caps already shipped) |
-| 3.6 | Diet dashboard UI | DROP as user feature; metrics surface lands as dev overlay under M2-17 instrumentation |
+| 3.6 | Diet dashboard UI | DROP (user feature and dev-overlay idea alike; metrics live in M2-17 benches/harness output, no UI surface) |
 | 4.1 | Vello fork/member, wgpu adapter, Gyre→paint glue | KEEP reframed → M2-14 (tile cache first, no fork; vello_cpu interim) |
 | 4.2 | Chrome (tabs/URL/status, sidebar, floating URL bar), Chameleon Chrome, Tab Origin Provenance | DEFER chrome to M3; DROP Chameleon + provenance trees (no proven value; provenance returns as ledger data in Pillar 1) |
 | 4.3 | Theme light/dark + system detection | KEEP (small) → M2-14 windowed-shell surface; detection stub finished there |
@@ -220,7 +223,7 @@ uneconomic), **ORACLE** (use upstream as dev oracle only), **SPIKE**
 | 8.1–8.4 | Checkpoint serialisation (heap/gyre/DOM), Ghost Tabs UI | SPIKE → M2-17 (§3 gates); UI deferred on spike outcome |
 | 9.1 | Memory budget CI gate + perf sentinel | KEEP reframed → M2-17 measurement programme (budgets only after baselines exist) |
 | 9.2 | WPT runner in CI, targets, progress widget | KEEP → M1-01 (harness+baseline); widget DROP |
-| 9.3 | Fuzz harnesses (parser, bytecode) | KEEP sequenced → parser fuzz after M1-01; bytecode differential fuzz inside M2-06/M2-15 |
+| 9.3 | Fuzz harnesses (parser, bytecode) | KEEP sequenced → parser fuzz targets owned by M1-01 (`crates/spiral-fmt/fuzz/`); bytecode differential fuzz inside M2-06/M2-15 |
 | 9.4 | Supply-chain review per dep | DONE in substance (cargo-deny gates, M0) |
 | GAP-only | Flex/grid/subgrid (no packet existed), BFC/IFC/floats/positioning, lazy relayout, cascade/var()/calc(), WebGL/WebGPU, storage suite + `spiral-storage`, security-policy suite (SOP/CSP/HSTS/CORS/COOP…), WebExtensions, ARIA/ICU ergonomics, criterion benches | Flex/grid/positioning → M2-07; cascade → M2-08; storage → M2-09; security policy → M2-11 (new); WebGL DEFER M3, WebGPU DROP-as-binding (wgpu is the substrate); WebExtensions DEFER-to-M3-evaluate (default drop); ARIA DEFER M3 (a11y tree with windowed browser); benches → M1-01/M2-17 |
 | Backlog-only (~50 net-new) | UX novelties (Reader Mode, Anti-Doom Scroll, Spaced Repetition…), profile/workspace ideas, engine novelties (wound lattice, sectional reload, self-patching…), permission/compute budgets, visual search, collaborative tabs | DROP as roadmap items (recorded as explored directions); salvageable mechanisms fold into pillars — Type-Verified URL → optional layer in M2-02, display-list diffs/tile compositing → M2-14, permission budgets → Pillar 1 grants, layout streaming → M2-07 input. Explicitly rejected already in June audit: cross-origin property cache + DOM-as-SQL stay rejected |
@@ -308,3 +311,67 @@ baseline, <10% incremental bytes/JS saved, or p95 transform latency
 §7's M2-11 security-policy task carries the CSP/SRI interaction
 requirements; the transform itself needs its own gated task when
 M2 ordering reaches it — it is not implied by M2-11.
+
+## 11. Miton salvage (feasibility-audited Dec 2026)
+
+Miton the product is discontinued; its owner (copyright holder of
+both repos) grants the salvaged components for Spiral under ADR 0009.
+Four feasibility tracks (TS coupling audit, Rust/dispatcher audit,
+Rust ecosystem review, plus the inventory above) converge:
+
+**Copy as-is:** the JS dispatcher (`scripts/agent/*`, Node builtins
+only, 151 `node:test` tests) → M0-05 (3–5 days; port runner-loop
+tests too — fix/verifyStep must not ship untested; antigravity tests
+deliberately skipped, committed settings replace agents-sync).
+Rust `shell_confinement/` (Seatbelt/Landlock/Windows confinement,
+0% Tauri) → `spiral-sandbox` in M2-13, plus `policy/path.rs` and
+`policy/network.rs`. Prompt/skill/manifest text assets → `agents/`.
+
+**Port as specification (clean-room Rust, Miton tests as fixtures):**
+provider adapters (Anthropic/OpenAI-compatible/Ollama), policy +
+safety-net grant logic (best value/effort in the audit), registry/
+validator, keychain pattern (via `keyring` 4 — not Miton's shell-outs,
+not Stronghold), models.dev client (~300 lines, ETag cache; the
+stale `models-dev` crate is not used), spend-window math. Relevant
+MVP ≈10–19 engineer-weeks, owned by M2-18 (`spiral-agent` crate).
+Underneath, the Rust ecosystem is commodity: `rmcp` 3.15 (official
+MCP SDK, Tier 1; pin exactly — fast churn, Host-validation history),
+`eventsource-stream` for SSE framing, `keyring` 4.2 meta-crate.
+BiDi server remains Spiral's own later subset (Ladybird's full
+implementation was +9,222 lines; Rust has clients only).
+
+**Leave behind:** ~98% of Miton's Rust (Tauri IDE glue), UI surfaces,
+billing/auth/catalogue product surface, generated endpoint tables,
+subagent roster system, automaton, Stronghold/vendored libsodium.
+
+**Pillar 1 consequence:** the agent layer is BYOM/BYOA at the
+protocol level (any API key, Ollama, any MCP/BiDi client) with
+enforcement in the browser process; Miton contributes machinery and
+fixtures, never a runtime dependency. A JS sidecar was evaluated and
+rejected (60–115 MB binary, second runtime to patch, keys crossing
+IPC) in favour of Rust-native behind Spiral's own Provider trait.
+
+## Appendix: key sources
+
+Landscape: ladybird.org (alpha post, Oct/Nov 2026 newsletters,
+ProcessArchitecture.md), security.googleblog.com (Chrome agentic
+architecture, Dec 2025), brave.com/blog (Leo AI browsing, Comet
+disclosures), blogs.windows.com (Edge Actions), servo.org/about,
+webkit.org Interop 2025, hacks.mozilla.org Interop 2026.
+Agent safety: NCSC prompt-injection guidance, OWASP LLM01/agentic,
+Meta Rule of Two, CaMeL (arXiv:2503.18813), Progent (arXiv:2504.11703),
+DRIFT (arXiv:2506.12104), AgentDojo (arXiv:2510.05244), Nasr et al.
+(USENIX Security 2026), WASP (NeurIPS 2025), Anthropic Claude for
+Chrome + auto-mode engineering posts, Wiz agentic-browser review,
+Trail of Bits Comet audit.
+Memory/GC: USENIX Security '19 Site Isolation measurement, Wagner et
+al. compartments (2011) + TOPLAS 2016, V8 Orinoco/embedded-builtins
+posts, Chromium MemoryInfra docs, SpiderMonkey GC docs (zones,
+Sweeping.cpp SCC), Cloudflare Workers hardening, Firecracker NSDI'20,
+gVisor checkpoint/restore post (Nov 2026), Merkle transparency
+RFC 6962 / AI-Act logging articles.
+Engine tech: Ladybird LibJS JIT ARCHITECTURE.md + newsletters,
+Hermes JIT docs, Boa Cranelift discussion #4487, CPython PEP 744
+copy-and-patch, Wasmtime 51 release notes, harfrust/skrifa/ICU4X
+crates.io + RFC 9458 (OHTTP), wgpu 31 / Vello release notes.
+Vendor-reported figures are flagged inline where they appear.

@@ -6,6 +6,7 @@ branch:
 agent:
 depends_on:
   - M0-03
+  - M1-01
 owns:
   - crates/spiral-dom/
   - crates/spiral-fmt/

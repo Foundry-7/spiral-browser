@@ -54,12 +54,16 @@ marketed as novel.
    found (no shipped browser equivalent, Dec 2026) — and it lives or
    dies by the 1.5× marginal-tab slope gate (audit §8); the proven
    fallback is Ladybird-style per-site processes.
-3. **Default-on engine policy filtering.** "Worst offenders only"
-   enforced in the network→parser path with no extension API in the
-   way — fail-closed to untransformed fetch for SRI-pinned,
-   CSP-hashed, and Signed-Exchange content, proven by conformance
-   suite. Known technique (uBlock-on-Firefox, Brave's adblock-rust
-   are prior art); the edge is default-on + fail-closed correctness.
+3. **Engine policy filtering — default-OFF until gated.** "Worst
+   offenders only" enforced engine-side with no extension API in the
+   way, fail-closed to untransformed fetch for SRI-pinned,
+   CSP-hashed, and Signed-Exchange content. No wired byte transform
+   exists today (network blocking + unwired cosmetic only), so the
+   feature ships default-OFF behind the audit §10 gate (Corpus-A
+   conformance 100% pass-or-fail-closed, breakage panel vs the
+   network-only baseline); a default-on claim is scoped to passing
+   that gate. Known technique (uBlock-on-Firefox, Brave's
+   adblock-rust are prior art).
 
 ## Bet status (June 2026 bets, as revised by ADR 0008)
 
@@ -67,7 +71,7 @@ marketed as novel.
 |---|---|
 | 1 Shared-everything | **Kept, hybridised** (Pillar 2). Capability types are internal discipline, never a security boundary or marketing claim. |
 | 2 JIT-optional bytecode-first | **Demoted to posture.** Bytecode+feedback foundation, then a Cranelift baseline-JIT spike with differential fuzzing. JIT go/no-go is a measured gate (p95 long tasks + profile shape), not ideology. Ladybird's Oct 2026 JIT is the calibration. |
-| 3 Parse-time filter | **Kept, reframed** (Pillar 3) with fail-closed correctness requirements the June plan lacked. |
+| 3 Parse-time filter | **Kept, reframed and gated** (Pillar 3): default-OFF until the §10 conformance/breakage gate passes; fail-closed correctness requirements the June plan lacked. |
 | 4 Persistent renderer | **Spike only.** Checkpoint/restore benchmark gate (restore p50 ≤500 ms, write ≤2× heap) before any product commitment; freeze/discard/bfcache-style retention is the baseline lifecycle. |
 
 ## Phases and exit metrics
@@ -86,7 +90,7 @@ invented targets with no harness capable of measuring them.
   end-to-end path (real fetch → filter → parse → layout → paint →
   PNG) from the binary.
   _Exit: baselines recorded in `STATE.md`; slice renders a fetched
-  fixture page; spike harnesses for Pillar 1/2 gates exist._
+  fixture page; measurement corpus for the Pillar 2 gates exists (M2-17); the Pillar 1 evaluation harness is owned by M2-18._
 - **M2 — Engine depth, ordered by measured failures.**
   URL/IDNA single-owner parser, `<template>`/DOM IDL, JS language
   completion, bytecode VM, flex/grid/inline layout, cascade
@@ -96,6 +100,7 @@ invented targets with no harness capable of measuring them.
   Wasm embed decision (Wasmtime-behind-trait vs wasmi), Bet-1
   slope/accounting measurement, Bet-4 checkpoint benchmark — each
   decided by its pre-registered metric and recorded in an ADR.
+  Includes M2-01 (crate consolidation) as sequencing context.
   _Exit: WPT/Test262 trajectories climbing from baseline with no
   regressions; JS-driven pages render; Speedometer baseline recorded
   against Ladybird/Chrome references on the same machine._
@@ -108,6 +113,8 @@ invented targets with no harness capable of measuring them.
 
 ## Decision gates (explicit, dated by phase not calendar)
 
+_This list summarizes audit §8, which is normative._
+
 - **JIT go/no-go** (end of M2-06): profile data decides; baseline
   Cranelift spike (M2-15) only on a go.
 - **Wasm engine** (M2-16): GC/exceptions required at launch ⇒ embed
@@ -118,6 +125,15 @@ invented targets with no harness capable of measuring them.
   >20% ⇒ hard budgets dropped permanently.
 - **Bet 4 spike** (M2-17): restore/write gates ⇒ ship or abandon
   checkpointing; no third outcome.
+- **Filter pillar gate** (M2): default stays OFF until Corpus-A
+  conformance passes 100% (pass-or-fail-closed) and the breakage
+  panel clears its thresholds (audit §10); failure keeps it opt-in.
+- **Agent pillar thresholds** (M2-18): adaptive ASR, utility,
+  approval-count and ledger-completeness limits in audit §5/§8 are
+  normative; any trigger stops the pillar claim.
+- **Bet 1 speed gate** (M2-17): >5% Speedometer regression from
+  tagging/barriers kills the design (page-header-only tagging at
+  >2% already fails the speed budget).
 - **Media/DRM** (M3): MSE/ClearKey before any Widevine conversation;
   Widevine requires a legal/trust ADR — default is no.
 
