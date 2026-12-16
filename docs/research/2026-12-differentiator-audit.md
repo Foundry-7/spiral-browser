@@ -325,7 +325,7 @@ tests too — fix/verifyStep must not ship untested; antigravity tests
 deliberately skipped, committed settings replace agents-sync).
 Rust `shell_confinement/` (Seatbelt/Landlock/Windows confinement,
 0% Tauri) → `spiral-sandbox` in M2-13, plus `policy/path.rs` and
-`policy/network.rs`. Prompt/skill/manifest text assets → `agents/`.
+`policy/network.rs`. Prompt/skill/manifest text assets → `agents/` under M0-05.
 
 **Port as specification (clean-room Rust, Miton tests as fixtures):**
 provider adapters (Anthropic/OpenAI-compatible/Ollama), policy +

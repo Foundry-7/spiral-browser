@@ -14,7 +14,7 @@ owns:
 accept:
   - "cargo test -p spiral-sandbox -p spiral-browser -p spiral-ipc"
   - "just check"
-  - "grep -rq ADR-0009 crates/spiral-sandbox"
+  - "test -z \"$(find crates/spiral-sandbox -name '*.rs' -exec grep -L ADR-0009 {} +)\""
 ---
 
 # M2-13 — Hybrid isolation — real OS sandbox profiles and process escalation

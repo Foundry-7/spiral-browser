@@ -31,8 +31,8 @@ so distributors and future agents do not have to infer them.
      builtins only) → task M0-05, adapted constants only.
    - Rust `apps/desktop/src-tauri/src/shell_confinement/` (8 files,
      0% Tauri-coupled) → `spiral-sandbox` under M2-13.
-   - Rust `policy/path.rs` + `policy/network.rs` → download/egress
-     confinement under M2-13/M2-10.
+   - Rust `policy/path.rs` → download confinement under M2-13;
+     `policy/network.rs` → egress confinement under M2-10.
    - Prompt/skill/manifest text assets → `agents/` under M0-05.
 3. **Port as specification (clean-room Rust, Miton tests as
    fixtures):** provider adapters (Anthropic/OpenAI-compatible/
