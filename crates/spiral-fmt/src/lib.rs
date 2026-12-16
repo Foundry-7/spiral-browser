@@ -41,7 +41,7 @@ pub use error::FormatError;
 /// minimum-viable parser is lenient: malformed input is
 /// recovered from rather than rejected.
 ///
-/// See [`html`] for the implementation and the M4.4.1 scope.
+/// See [`html`] for the implementation and the current scope.
 pub fn parse_html(source: &str) -> Result<spiral_dom::Dom, FormatError> {
     html::parse(source)
 }
@@ -96,14 +96,14 @@ pub fn parse_html_fragment(
 
 /// Parse `source` as a CSS stylesheet.
 ///
-/// M4.4.1 ships a from-spec CSS Syntax Level 3 parser. The
-/// surface is the M4.4.1 minimum — selectors with type,
+/// Ships a from-spec CSS Syntax Level 3 parser. The
+/// surface is the minimum-viable subset — selectors with type,
 /// class, ID, attribute, pseudo-class, pseudo-element, and
 /// all four combinators; specificity per Selectors Level 4;
 /// at-rule recognition (block-form and semicolon-form);
 /// colour, length, percentage, keyword, string, and
 /// function values. The full cascade and `var()` / `calc()`
-/// resolution are M5+.
+/// resolution are M2+.
 ///
 /// See [`css`] for the implementation and the precise scope.
 pub fn parse_css(source: &str) -> Result<css::Stylesheet, FormatError> {

@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **Wave update (2026-12-16, PR #8).** M0-01…M0-03 marked done after the PR #7 auto-merge and green `main` run 49803316768; doc-drift pass over live docs and crate doc comments; drift audit gains a relative-links check; tasks M0-05 (orchestrator adoption) and M1-04 (audit strengthening) added.
 - **M0 consolidation (2026-12-16, PR #7).** Repository transferred to the `Foundry-7` org. Agent process consolidated onto the Last Light task loop (`AGENTS.md` + `STATE.md` + `PLAN.md` + `tasks/`); the June 2026 ledger/tracker/rules/bot apparatus is archived under `archive/2026-06-pre-consolidation/`. CI rewritten for the self-hosted `spiral-macos` runner on `main` (the old workflow targeted a nonexistent `master` branch and never ran). `Cargo.lock` now tracked (and updated); toolchain pinned via `rust-toolchain.toml`; `publish = false` workspace-wide; `cargo-deny` config migrated (advisories/bans/licenses/sources all pass); verified-unused dependencies removed (hickory 0.25 line, hyper stack in the stub client, ravif/webp/zune-jpeg, rustls-pemfile) to return with real code in M1-03. Two clippy fixes for cargo 1.100.
 
 ### Added

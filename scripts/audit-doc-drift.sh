@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/audit-doc-drift.sh — live-SSOT invariant checks (post-consolidation).
 #
-# Replaces the June 2026 818-line drift script (archived) with the five
+# Replaces the June 2026 818-line drift script (archived) with the
 # invariants the Last Light-style process actually depends on:
 #   ssot      AGENTS.md < 24 KB; STATE/PLAN/docs/architecture exist
 #   tasks     every tasks/*.md has id/status/owns/accept in frontmatter;
@@ -77,8 +77,14 @@ check_toolchain() {
   [ -f rust-toolchain.toml ] || note rust-toolchain.toml 1 "missing toolchain pin"
 }
 
+# Known limits: inline links only (no reference-style or multi-line
+# links); untracked files are not checked (tracked-tree gate by design).
 check_links() {
   local out hit
+  if [ ! -x /usr/bin/python3 ]; then
+    note scripts/audit-doc-drift.sh 1 "python3 missing; links check cannot run (fix: xcode-select --install)"
+    return
+  fi
   out=$(/usr/bin/python3 - <<'PY'
 import pathlib, re, subprocess
 files = subprocess.check_output(['/usr/bin/git', 'ls-files'], text=True).splitlines()
@@ -96,7 +102,7 @@ for f in files:
                 bad.append(f"{f}:{i}: broken link -> {url}")
 print("\n".join(bad))
 PY
-)
+) || note scripts/audit-doc-drift.sh 1 "links check python failed"
   while IFS= read -r hit; do
     [ -n "$hit" ] || continue
     note "$(printf '%s' "$hit" | cut -d: -f1)" "$(printf '%s' "$hit" | cut -d: -f2)" "${hit#*:*: }"

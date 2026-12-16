@@ -49,10 +49,12 @@ pub use value::JsValue;
 
 /// One-shot Vortex entry point: lex, parse, and run a script.
 ///
-/// This is the canonical packet-1.6.2 surface. Use it when the caller
-/// does not need to keep a [`Vortex`] runtime alive between calls (e.g.
-/// throwaway scripts, tests, the Phase-1 `spiral_context::Context`
-/// binding). The returned [`JsValue`] is the value of the last evaluated
+/// This is the canonical one-shot entry point (historical packet-1.6.2
+/// surface). Use it when the caller does not need to keep a [`Vortex`]
+/// runtime alive between calls (e.g. throwaway scripts, tests). No
+/// pipeline binds it into `spiral_context` today — that crate's
+/// `run_script` is a hardcoded placeholder (see `docs/architecture.md`).
+/// The returned [`JsValue`] is the value of the last evaluated
 /// expression statement (matches the `Vortex::execute` contract).
 ///
 /// If the script calls `console.log`, the output is captured in the

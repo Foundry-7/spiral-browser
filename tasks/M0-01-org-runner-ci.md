@@ -41,8 +41,6 @@ neither half can be accept-verified alone.
   GitHub status online (labels self-hosted/macOS/ARM64/spiral-macos).
 - CI evidence: PR runs 49782640848 (`3d5bf11`) and 49784325708
   (`5f0f5a7`) completed SUCCESS for `check` + `deny` on the runner.
-  Remaining accept items: green run on `main` after M0-03 merges
-  (ruleset already active requiring check + deny + review/cross-vendor).
 - Main evidence: PR #7 auto-merged 2026-12-16T13:04:46Z under classic
   branch protection (initial ruleset replaced — rulesets do not consume
   user-posted commit statuses); main run 49803316768 SUCCESS

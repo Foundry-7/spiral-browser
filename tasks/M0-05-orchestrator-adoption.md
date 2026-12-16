@@ -10,6 +10,11 @@ owns:
   - scripts/agent/
   - scripts/agent.sh
   - scripts/wave.sh
+  - scripts/agent-runner.test.mjs
+  - scripts/agent-ship.test.mjs
+  - scripts/agent-spend.test.mjs
+  - scripts/agent-usage.test.mjs
+  - scripts/agent-review-tiers.test.mjs
   - agents/toolchain.toml
   - agents/skills/
   - agents/prompts/
@@ -21,7 +26,7 @@ accept:
   - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs"
   - "bash scripts/agent.sh usage"
   - "bash scripts/agent.sh run M1-01 --agent auto --dry-run"
-  - "bash scripts/wave.sh review <this-task-pr-number>"
+  - "bash scripts/wave.sh review \"$(gh pr view task/M0-05-orchestrator-adoption --json number -q .number)\""
   - "just check"
 ---
 
@@ -33,7 +38,8 @@ Port the headless runner the owner already runs in Miton and Last Light
 adapted — not copied blind:
 
 - Worktrees under `../spiral-wt/<id>`, reviews under `../spiral-review/`;
-  hand-in folder `.agent/`.
+  hand-in folder `.agent/` (runtime state, gitignored — never committed;
+  the `.gitignore` entry is in `owns:`).
 - Verify = task `accept:` commands only (CI runs `just check` on the
   head); no pnpm install step (Rust: `cargo fetch` at most).
 - No ledger check: a `done` hand-in must update its own task file's
