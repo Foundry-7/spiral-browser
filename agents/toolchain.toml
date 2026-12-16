@@ -1,0 +1,170 @@
+# Provenance (ADR-0009): copied from Miton agents/toolchain.toml (owner grant), trimmed for Spiral.
+# Headless agent toolchain for scripts/agent.ps1 (scripts/agent/agent.mjs). Guide: agents/skills/spiral-orchestrate.
+# Mirrors the Last Light runner: same subscriptions, model tiers and budget caps, so both repos draw on one budget.
+#
+# [harnesses.<name>]: one per agent CLI the runner can drive.
+#   headless      the command line; {prompt}, {model}, {reasoning}, {cwd}, {parent} (the worktree parent) and
+#                 {timeout} (the run's limit, e.g. 90m) are replaced per run.
+#   effort_args   extra arguments added only when a reasoning level is set for the tier or given with --reasoning.
+#   auto_tiers    tiers --agent auto may pick this harness for (all when unset).
+#   model_<tier>  model per task effort (light|standard|heavy) and for reviews: cheapest that fits.
+#   budget_*      percent of each rolling window headless runs may use; the rest is kept for the owner.
+#   vendor        the model maker for the cross-vendor review rule ("by-model" = look it up in [model_makers]).
+#   env           extra environment for the CLI ({home} = the user's home folder).
+#   available     false = never picked (no subscription).
+
+[harnesses.claude-code]
+description = "Claude Code CLI. Reads AGENTS.md (imported by the root instructions file) and the generated .claude/settings.json. Owner subscription: Claude."
+available = true
+vendor = "anthropic"
+cli = "claude"
+cli_package = "@anthropic-ai/claude-code"
+cli_version = "2.1.330"
+model_light = "claude-haiku-5-5"
+model_standard = "claude-sonnet-5-5"
+model_heavy = "claude-opus-5-5"
+model_review = "claude-sonnet-5-5"
+budget_five_hour = 60
+budget_weekly = 90 # standing split with desktop use (subscriptions shared with Last Light/Miton)
+# Bash permissions come from the generated .claude/settings.json allow list, which headless runs only honour once
+# the workspace is trusted (agents/skills/spiral-orchestrate § One-time setup).
+# --add-dir {parent}: like codex, headless Claude may read sibling folders of its worktree (../mt-wt).
+headless = ["claude", "-p", "{prompt}", "--model", "{model}", "--permission-mode", "acceptEdits", "--add-dir", "{parent}"]
+# claude --effort (low|medium|high|xhigh|max): passed only when a tier sets reasoning_<tier> or the run gives
+# --reasoning; otherwise the CLI default applies.
+effort_args = ["--effort", "{reasoning}"]
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+# Pinned CLIs never self-update in runs.
+env = ["DISABLE_AUTOUPDATER=1"]
+
+[harnesses.codex-cli]
+description = "Codex CLI (shares %USERPROFILE%/.codex with the Codex desktop app). Reads AGENTS.md natively. RETIRED 2026-12-10: the owner's ChatGPT membership lapses in December 2026 and Google's models replace it through antigravity-cli (Last Light M0-06g). The entry stays because history and old PRs reference it; set available = true to bring it back."
+available = false
+vendor = "openai"
+cli = "codex"
+cli_package = "@openai/codex"
+cli_version = "0.171.0"
+model_light = "gpt-reserve"
+model_standard = "gpt-6.2-sol"
+model_heavy = "gpt-6.2-astra"
+model_review = "gpt-6.2-sol"
+reasoning_light = "low"
+reasoning_standard = "medium"
+reasoning_heavy = "high"
+reasoning_review = "medium"
+reasoning_levels = ["low", "medium", "high", "xhigh", "max", "ultra"] # gpt-reserve stops at max
+budget_five_hour = 60
+budget_weekly = 90 # standing split with desktop use (subscriptions shared with Last Light/Miton)
+# workspace-write sandbox with network on (pnpm, cargo).
+headless = ["codex", "exec", "--model", "{model}", "-c", "model_reasoning_effort={reasoning}", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "--add-dir", "{parent}", "-c", "check_for_update_on_startup=false", "{prompt}"]
+# --add-dir {parent}: in workspace-write on Windows, Node gets EPERM stat-ing the worktree parent (../mt-wt), so
+# doctor and the checks cannot run inside Codex without it. check_for_update_on_startup=false: a self-update once
+# removed the pinned binary; it rides on the headless line so runs never depend on project trust.
+
+[harnesses.antigravity-cli]
+description = "Antigravity CLI (agy) on the owner's Google AI subscription: Gemini 4 models (and Claude, in a separate quota group). Reads AGENTS.md natively. Shares ~/.ll-agy and its login with the Last Light runner."
+available = true
+vendor = "by-model"
+# Tiers follow Last Light's M0-06g spec: the effort is baked into the model slug (agy models). review_critical must
+# differ from model_heavy, because heavyReviewRefusal refuses a review on the heavy model.
+# Terminal-Bench 4.1 (searched 2026-12-10, so re-check before moving a tier): Hydrogen 56.4 (Snorkel leaderboard, high
+# effort, run through agy), Argon 55.5 (Snorkel), Neon 65.2 (Google's own model card, via The New Stack). No figure
+# found for Carbon. Hydrogen-high is within a point of Argon at the cheapest price, so the tiers stand; Neon is the
+# heavy pick. Aggregator pages disagree with each other, so none of them was used.
+model_light = "gemini-4-hydrogen-low"
+model_standard = "gemini-4-hydrogen-medium"
+model_heavy = "gemini-4-neon-high"
+model_review = "gemini-4-hydrogen-high"
+model_review_docs = "gemini-4-hydrogen-low"
+model_review_critical = "gemini-4-hydrogen-xhigh"
+# The Gemini group's 5-hour and weekly windows are read with `agy usage --json` (scripts/agent/usage.mjs). The owner
+# also uses this subscription interactively, so the caps leave room.
+budget_five_hour = 60
+budget_weekly = 80
+cli = "agy"
+cli_install = "Google's script, manual and owner-approved: https://antigravity.google/cli/install.ps1 --dir ~/.ll-agy/bin --skip-aliases, then agy login once"
+# agy self-updates in the background and has no documented switch to stop it, so the doctor checks the minor line
+# instead of an exact version; each run's spend row records the version.
+cli_version_pattern = '^1\.5\.'
+cli_version = "1.5.x"
+# image_gen: the CLI has a generate_image tool ("Nano Banana"; no version is exposed) that works headlessly. It saves a
+# JPEG under ~/.gemini/antigravity-cli/brain/<conversation id>/, not in the workspace, and copying it out needs a
+# permission rule (cp or Copy-Item) that AGY_PERMISSIONS does not grant. Tested 2026-12-10 with a plain test image.
+image_gen = true
+# Per-run permissions come from --settings (generated by pnpm agents:sync); nothing is written to the user's own
+# settings. accept-edits covers writes inside the workspace; a tool call outside the allow list is soft-denied (exit 0,
+# listed in the JSON envelope's denied_actions), which the runner turns into a failed run.
+headless = ["agy", "-p", "{prompt}", "--model", "{model}", "--mode", "accept-edits", "--settings", "{settings}", "--print-timeout", "{timeout}", "--output-format", "json"]
+
+[harnesses.gemini-cli]
+description = "Gemini CLI. NOT AVAILABLE: no Gemini subscription. Google models are reachable through opencode instead."
+available = false
+vendor = "google"
+cli = "gemini"
+cli_package = "@google/gemini-cli"
+cli_version = "0.70.0"
+headless = ["gemini", "--approval-mode", "auto_edit", "-p", "{prompt}"]
+
+[harnesses.opencode]
+description = "opencode CLI with the owner's OpenCode Go subscription: many makers' models as opencode-go/<id>. Its vendor for the cross-vendor rule is the MODEL's maker (see [model_makers]), never 'opencode'."
+available = true
+vendor = "by-model"
+# Tier picks and their rationale are kept in step with the Last Light toolchain (agents/toolchain.toml there).
+model_light = "opencode-go/deepseek-v4.1-flash"
+# Last Light owner, 2026-12-07: GLM unsustainable, so standard and review run on Flash (Flash 1017 = Terminal-Bench 42.3
+# against GLM-5.3's 41.8, at about 16x the requests per window). No Kimi (2026-12-06, too expensive): model_heavy is
+# unset, so a named heavy run falls back to `model`. Owner 2026-12-10: no glm-5.3 and no longcat-2.5 for reviews
+# (LongCat took about 15 minutes on a docs review); name either only by hand.
+model_standard = "opencode-go/deepseek-v4.1-flash"
+model = "opencode-go/deepseek-v4.1-flash"
+model_review = "opencode-go/deepseek-v4.1-flash"
+# Doc and record reviews go to DeepSeek Flash (cheapest strong model, huge 5-hour allowance).
+model_review_docs = "opencode-go/deepseek-v4.1-flash"
+# A DeepSeek-written PR cannot be reviewed by Flash (same maker): review it with --agent claude or --agent codex.
+budget_five_hour = 80
+budget_weekly = 90 # Last Light owner 2026-12-06: same weekly limit as Claude and Codex (was 80)
+budget_monthly = 85
+# Cheap models only: --agent auto never sends a heavy or critical review here (two heavy-tier reviews used a whole
+# 5-hour window); that work goes to Claude or Codex. A named --agent opencode --effort heavy still runs.
+auto_tiers = ["light", "standard", "review_docs", "review"]
+# Monthly pacing (allowed use = budget_monthly x min(1, (completed days + pace_float_days) / days in window)) is
+# back on since 2026-12-07 (Last Light owner: GLM spend outran the month). The 14-day float stops the cheap models
+# locking OpenCode out early in the window. Set pace_monthly false to use the flat caps only.
+pace_monthly = true
+pace_float_days = 14
+cli = "opencode"
+cli_package = "opencode-ai"
+cli_version = "1.18.4"
+# Uses the default opencode data folder (~/.local/share/opencode on this Mac), where the owner's
+# OpenCode Go login already lives. Do not point XDG_DATA_HOME at an empty directory.
+# OPENCODE_ENABLE_EXA=1 turns on opencode's built-in websearch tool (Exa's hosted MCP, no key needed).
+env = ["OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_ENABLE_EXA=1"]
+headless = ["opencode", "run", "--dir", "{cwd}", "--model", "{model}", "{prompt}"]   # --dir: without it opencode resolves a git worktree to the main checkout
+
+# Subscription budgeting (scripts/agent/usage.mjs). A run starts only if the harness has at least need_<tier> points
+# of headroom (its budget cap minus current use, over every window). --agent auto picks the harness with the most
+# headroom; among those within `near` points of the best, the first in `prefer` (cheapest first). A harness with
+# `auto_tiers` is only auto-picked for those tiers.
+[budget]
+need_light = 5
+need_standard = 10
+need_heavy = 20
+need_review = 5
+need_review_docs = 2
+need_review_critical = 8
+near = 15
+prefer = ["opencode", "antigravity-cli", "codex-cli", "claude-code"]
+
+[model_makers]
+gpt = "openai"
+claude = "anthropic"
+gemini = "google"
+glm = "zhipu"
+deepseek = "deepseek"
+qwen = "alibaba"
+kimi = "moonshot"
+grok = "xai"
+minimax = "minimax"
+mimo = "xiaomi"
+hy = "tencent"
+longcat = "meituan"

@@ -1,0 +1,82 @@
+// Provenance (ADR-0009): copied from Miton (owner grant — docs/decisions/0009-miton-salvage.md), adapted for Spiral.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { describe, it } from 'node:test';
+import { nextStep, shipBlockers, touchedPaths } from './agent/ship.mjs';
+
+const ok = {
+  files: ['scripts/x.mjs'],
+  headRefName: 'task/MT-002',
+  taskStatus: 'done',
+  reviewState: 'success',
+};
+
+describe('ship merge rules', () => {
+  it('lets an approved, done task PR merge', () => {
+    assert.deepEqual(shipBlockers(ok), []);
+  });
+  it('blocks without an approving cross-vendor review', () => {
+    assert.match(shipBlockers({ ...ok, reviewState: 'failure' })[0], /review\/cross-vendor/);
+    assert.match(shipBlockers({ ...ok, reviewState: undefined })[0], /missing/);
+  });
+  it('blocks a task PR whose task file is not done', () => {
+    assert.match(shipBlockers({ ...ok, taskStatus: 'blocked' })[0], /status: blocked/);
+    assert.deepEqual(shipBlockers({ ...ok, taskStatus: 'done' }), []);
+  });
+  it('does not need a task file for a PR on another branch', () => {
+    assert.deepEqual(shipBlockers({ ...ok, headRefName: 'chore/x', taskStatus: undefined }), []);
+  });
+});
+
+describe('complete file list', () => {
+  it('blocks when the changed-file list is incomplete or missing', () => {
+    assert.match(
+      shipBlockers({ ...ok, files: Array(100).fill('scripts/x.mjs'), changedFiles: 101 })[0],
+      /100 of 101/,
+    );
+    assert.match(shipBlockers({ ...ok, files: undefined })[0], /could not list/);
+    assert.deepEqual(shipBlockers({ ...ok, changedFiles: 1 }), []);
+  });
+});
+
+describe('renames and base branch', () => {
+  it('counts both ends of a rename', () => {
+    assert.deepEqual(
+      touchedPaths([
+        ['docs/new.md', 'docs/old.md'],
+        ['a.md', ''],
+      ]),
+      ['docs/new.md', 'docs/old.md', 'a.md'],
+    );
+    assert.equal(touchedPaths(undefined), undefined);
+  });
+  it('only ships PRs into main', () => {
+    assert.match(shipBlockers({ ...ok, baseRefName: 'integration' })[0], /targets integration/);
+    assert.deepEqual(shipBlockers({ ...ok, baseRefName: 'main' }), []);
+  });
+});
+
+describe('merge step', () => {
+  it('merges only when GitHub reports the merge state clean', () => {
+    assert.equal(nextStep('CLEAN'), 'merge');
+    assert.equal(nextStep('BEHIND'), 'update');
+    for (const st of ['BLOCKED', 'UNSTABLE', 'UNKNOWN', undefined])
+      assert.equal(nextStep(st), 'wait');
+  });
+  it('never queues a GitHub auto-merge that could outlive the gated head', () => {
+    const src = readFileSync(new URL('./agent/ship.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /'--auto'/);
+    // Formatter-proof: the flag and the head it is bound to, whatever the line breaks.
+    assert.match(src, /'--match-head-commit',\s*info\.headRefOid/);
+  });
+});
+
+describe('draft and conflicted PRs', () => {
+  it('blocks a draft: runner verification has not passed', () => {
+    assert.match(shipBlockers({ ...ok, isDraft: true })[0], /draft/);
+  });
+  it('blocks a PR that conflicts with main', () => {
+    assert.match(shipBlockers({ ...ok, mergeStateStatus: 'DIRTY' })[0], /conflicts with main/);
+    assert.deepEqual(shipBlockers({ ...ok, mergeStateStatus: 'BEHIND' }), []);
+  });
+});

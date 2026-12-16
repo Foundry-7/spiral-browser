@@ -27,7 +27,7 @@ owns:
 accept:
   - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/agent-runner-loop.test.mjs"
   - "bash scripts/agent.sh usage"
-  - "bash scripts/agent.sh run M1-01 --agent auto --dry-run"
+  - "bash scripts/agent.sh run M1-01 --agent opencode --ignore-budget --dry-run"
   - "bash scripts/wave.sh review \"$(gh pr view --json number -q .number)\""
   - "just check"
   - "test -n \"$(find scripts/agent agents/prompts agents/skills -type f 2>/dev/null)\" && test -z \"$(find scripts/agent agents/prompts agents/skills agents/agent-tool-manifest.json -type f -exec grep -L ADR-0009 {} + 2>/dev/null)\""

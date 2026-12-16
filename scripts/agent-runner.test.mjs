@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// Provenance (ADR-0009): copied from Miton (owner grant — docs/decisions/0009-miton-salvage.md), adapted for Spiral.
+/**
+ * Spiral-specific unit tests for the headless agent runner (scripts/agent/): the committed task
+ * files, model tiers, the commit-header and task-Result checks, runner verification reporting and
+ * the Windows tool PATH. (Miton's check/doctor/agents-sync CLIs are not ported: `just check` and
+ * `scripts/doctor.sh` serve here.) The runner loop shared with Last Light/Miton is covered by
+ * agent-runner-loop.test.mjs, spend logging by agent-spend.test.mjs and subscription usage by
+ * agent-usage.test.mjs.
+ *
+ * Runs directly: `node --test scripts/agent-runner.test.mjs`.
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  commitHeaderProblem,
+  frontmatter,
+  resultProblem,
+  pickModel,
+  PUSH_GATE,
+  promptLine,
+  verifySection,
+} from './agent/agent.mjs';
+import { gitUsrBin, ROOT } from './agent/env.mjs';
+import { parseToml } from './agent/toml.mjs';
+
+const toolchain = () => parseToml(readFileSync(join(ROOT, 'agents', 'toolchain.toml'), 'utf8'));
+
+const task = `---
+id: MT-900
+title: "Trivial runner test"
+status: todo   # comment
+agent:
+branch:
+depends_on: [MT-001, MT-002]
+owns: [scripts/agent/, AGENTS.md]
+needs: []
+---
+## Goal
+`;
+
+describe('task frontmatter', () => {
+  it('parses lists, quoted values, empty values and comments', () => {
+    const fm = frontmatter(task);
+    assert.equal(fm.status, 'todo');
+    assert.equal(fm.title, 'Trivial runner test');
+    assert.equal(fm.agent, '');
+    assert.deepEqual(fm.depends_on, ['MT-001', 'MT-002']);
+    assert.deepEqual(fm.needs, []);
+  });
+
+  it('parses a committed Spiral task file', () => {
+    const seed = frontmatter(
+      readFileSync(join(ROOT, 'tasks', 'M1-01-wpt-parser-harness.md'), 'utf8'),
+    );
+    assert.equal(seed.id, 'M1-01');
+    assert.equal(seed.status, 'todo');
+    assert.ok(seed.owns.length > 0);
+    assert.ok(seed.accept.length > 0);
+  });
+});
+
+describe('model tiers', () => {
+  it('every usable harness names a model for each tier, and auto keeps heavy runs off OpenCode', () => {
+    const h = toolchain().harnesses;
+    for (const name of ['claude-code', 'codex-cli', 'opencode'])
+      for (const tier of ['light', 'standard', 'heavy', 'review'])
+        if (!(name === 'opencode' && tier === 'heavy'))
+          assert.ok(h[name][`model_${tier}`], `${name} model_${tier}`);
+    assert.equal(pickModel(h['claude-code'], 'light').model, 'claude-haiku-5-5');
+    assert.deepEqual(h.opencode.auto_tiers, ['light', 'standard', 'review_docs', 'review']);
+  });
+});
+
+describe('hand-in checks', () => {
+  it('enforces the commitlint header shape', () => {
+    assert.equal(commitHeaderProblem('feat(workflow): add agent runner\n\nbody'), undefined);
+    assert.equal(commitHeaderProblem('fix(vortex): clamp the retry delay'), undefined);
+    assert.equal(commitHeaderProblem('docs: update the plan'), undefined);
+    assert.match(commitHeaderProblem('MT-001: do it'), /type\(scope\)/);
+    assert.match(commitHeaderProblem('feat(workflow): add a thing.'), /full stop/);
+    assert.match(commitHeaderProblem(`feat(workflow): ${'x'.repeat(95)}`), /max 100/);
+    assert.match(commitHeaderProblem(''), /empty/);
+  });
+
+  it('requires a Result update for a done task', () => {
+    assert.equal(resultProblem(['a.ts'], 'tasks/M0-01-x.md', 'blocked'), undefined);
+    assert.equal(resultProblem(['a.ts', 'tasks/M0-01-x.md'], 'tasks/M0-01-x.md', 'done'), undefined);
+    assert.match(resultProblem(['a.ts'], 'tasks/M0-01-x.md', 'done'), /Result/);
+  });
+});
+
+describe('runner verification', () => {
+  it('reports the CI gate beside the accept commands the runner re-ran', () => {
+    const table = verifySection(
+      [
+        { cmd: PUSH_GATE, code: 0, summary: 'CI check: PASSED' },
+        { cmd: 'node --test scripts/x.test.mjs', code: 1, summary: '# fail 1' },
+      ],
+      false,
+    );
+    assert.ok(table.includes('just check on spiral-macos'));
+    assert.ok(table.includes('| `node --test scripts/x.test.mjs` | 1 | # fail 1 |'));
+    assert.match(verifySection([], true), /Skipped/);
+  });
+
+  it('asks agents for just check; reviewers read CI for the full check', () => {
+    for (const name of ['task', 'review', 'fix']) {
+      const line = promptLine(readFileSync(join(ROOT, 'agents', 'prompts', `${name}.md`), 'utf8'));
+      // The review prompt carries the check instruction in its tier rules (reviewers read CI for the full check).
+      if (name !== 'review') assert.match(line, /just check/, name);
+      assert.doesNotMatch(line, /pnpm/, name);
+      assert.doesNotMatch(line, /[%^&|<>`"]/, name);
+      assert.ok(line.length < 8000, `${name} fits a cmd.exe command line`);
+    }
+  });
+});
+
+describe('Windows tool PATH', () => {
+  it("appends Git's usr/bin once on Windows, and nothing elsewhere", () => {
+    const pf = join(tmpdir(), `mt-pf-${process.pid}`);
+    const dir = join(pf, 'Git', 'usr', 'bin');
+    mkdirSync(dir, { recursive: true });
+    try {
+      const win = join(pf, 'Windows');
+      assert.deepEqual(gitUsrBin(win, true, pf), [dir]);
+      assert.deepEqual(gitUsrBin([win, dir.toUpperCase()].join(delimiter), true, pf), []);
+      assert.deepEqual(gitUsrBin('/usr/bin', false, pf), []);
+      assert.deepEqual(gitUsrBin(win, true, join(pf, 'missing')), []);
+    } finally {
+      rmSync(pf, { recursive: true, force: true });
+    }
+  });
+});
