@@ -18,7 +18,8 @@ accept:
 # M1-01 — WPT parser harness and baseline
 
 The June blueprint (`docs/architecture/wpt-integration.md`, archived)
-described this harness but it was never built; `tests/` is empty today.
+described this harness but it was never built; `tests/` holds only a
+`.gitkeep` today.
 Build the smallest honest version: a dev-only runner crate under
 `tests/parser-wpt/` consuming vendored html5lib-tests JSON fixtures
 (tokenizer.dat / tree-construction `.dat` files), reporting per-subset

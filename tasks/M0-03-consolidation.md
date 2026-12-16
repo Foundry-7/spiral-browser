@@ -42,12 +42,22 @@ cross-vendor status posted by a different-maker agent, as in Last Light.
 Landed on this branch 2026-12-16. Commands run in the worktree
 (cargo 1.100.1): `bash scripts/doctor.sh` healthy; `bash
 scripts/audit-doc-drift.sh` 0 findings (5 checks); `bash
-scripts/audit-orphan-exports.sh` 0 orphans / 20 crates; `cargo fmt
+scripts/audit-orphan-exports.sh` 0 orphans / 20 crates (and
+`--tool-coverage` OK after repointing to the live SSOT); `cargo fmt
 --all -- --check` clean; `cargo test --workspace` 558 passed, 0 failed;
 `cargo clippy --workspace --all-targets -- -D warnings` clean after
 three current-toolchain fixes (vortex `drain_collect`, imagedecoder
 `as_chunks`, vortex deprecated `std::f64` constants);
 `cargo deny check` clean (advisories/bans/licenses/sources ok) after
 the deny.toml migration described in STATE.md. `just check` =
-ALL GREEN. Remaining accept item: first CI run on `spiral-macos`
+ALL GREEN. A same-maker pre-review (spiral-reviewer subagent) flagged
+stale pointers in CONTRIBUTING/SECURITY/PR-template/CHANGELOG, the
+broken `--tool-coverage` paths, and two claims (unused workspace deps
+failing deny; `std::f64::consts` failing clippy) that re-running the
+commands in this worktree disproved — `cargo deny check` reports
+bans ok and clippy is clean on the original constants (`f64::consts`
+is ambiguous-typed and was reverted). All pointer fixes landed;
+`[bans.workspace-dependencies] unused = "allow"` added explicitly so
+the staged workspace deps stay green across cargo-deny versions.
+Remaining accept item: first CI run on `spiral-macos`
 (blocked on the M0-01 owner token, not on this PR's contents).

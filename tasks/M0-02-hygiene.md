@@ -20,6 +20,10 @@ accept:
 
 # M0-02 — Hygiene
 
+**Branch note:** frontmatter `branch:` names the shared bootstrap PR
+branch `task/M0-03-consolidation`, per the AGENTS.md M0 exception — not
+`task/M0-02`.
+
 Fixes found by the December 2026 audit: `.gitignore` ignored
 `Cargo.lock` (untracked in a binary workspace) but not `node_modules/`
 (162 vendored files were committed on the archived bot branch);

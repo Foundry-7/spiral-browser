@@ -40,8 +40,7 @@
 # Implementation notes:
 #   - Written for portability across macOS bash 3.2
 #     (no `mapfile`, no `declare -a`).
-#   - Prefers ripgrep (`rg`) if installed; falls back
-#     to `grep -R` + `find` otherwise.
+#   - Uses `find` + `grep` unconditionally (implementation below).
 #   - Integration tests in `tests/`, examples in
 #     `examples/`, and benchmarks in `benches/` count as
 #     consumers (separate compilation units). Only the
@@ -102,9 +101,11 @@ fi
 # -- tool-coverage check --------------------------------------------------
 
 if [[ "$mode" == "tool-coverage" ]]; then
-    _tools_dir="$repo_root/bin"
+    # Post-consolidation: every scripts/ tool must be named in the live
+    # SSOT (AGENTS.md / STATE.md / PLAN.md). The June .spiral/rules/ and
+    # bin/ trees are archived; do not point this there.
     _scripts_dir="$repo_root/scripts"
-    _rules_dir="$repo_root/.spiral/rules"
+    _ssot_files="$repo_root/AGENTS.md $repo_root/STATE.md $repo_root/PLAN.md"
     _missing=0
     _missing_list=""
 
@@ -112,24 +113,24 @@ if [[ "$mode" == "tool-coverage" ]]; then
         _tpath="$1"
         _tname=$(basename "$_tpath" .sh)
         if [[ "$_tname" == "README" ]]; then return 0; fi
-        if ! grep -rFl "$_tname" "$_rules_dir"/*.md >/dev/null 2>&1; then
+        if ! grep -Fl "$_tname" $_ssot_files >/dev/null 2>&1; then
             _missing_list="$_missing_list
-  - $_tpath (not referenced in any .spiral/rules/*.md)"
+  - $_tpath (not referenced in AGENTS.md, STATE.md, or PLAN.md)"
             _missing=1
         fi
     }
 
-    for tf in "$_tools_dir"/* "$_scripts_dir"/*; do
+    for tf in "$_scripts_dir"/*; do
         [[ -f "$tf" ]] || continue
         _check_tool "$tf"
     done
 
     if [[ $_missing -eq 1 ]]; then
-        echo "FAIL: tool-coverage: the following workflow scripts are not referenced in any rule file:"
+        echo "FAIL: tool-coverage: the following scripts are not referenced in the live SSOT:"
         printf '%s\n' "$_missing_list" | sed '/^$/d'
         exit 1
     fi
-    echo "OK: tool-coverage — every bin/ and scripts/ tool is referenced in .spiral/rules/."
+    echo "OK: tool-coverage — every scripts/ tool is referenced in AGENTS.md, STATE.md, or PLAN.md."
     exit 0
 fi
 

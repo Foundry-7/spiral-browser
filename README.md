@@ -22,8 +22,8 @@ The bet is straightforward: building a from-scratch browser in 2026 is feasible,
 - **Memory safety end-to-end.** The render path is 100% safe Rust. The only `unsafe` in the tree is in audited dependencies and in FFI shims with narrow surface area.
 - **From-spec implementations.** Our HTML5 parser follows the WHATWG HTML Living Standard section-by-section. Our CSS parser follows the CSS Syntax Level 3 module. Our layout engine is the CSS Display + Box Model specs. Comments in the code cite the spec section.
 - **Capability-typed page context.** Every cross-origin or sensitive operation is gated by a compile-time-checked capability. A page cannot reach the network unless it holds a `Network` capability. This is the *Filter* and *Context* work — research-grade in 2026, but the design is end-state.
-- **A working browser, eventually.** Spiral is a real product, not a research project. The Phase 1 line delivers a browser that can render HTML+CSS and run trivial JavaScript. The Phase 2 line delivers DOM depth. The Phase 5 line delivers the capability-typed runtime. The Phase 9 line ships the production browser.
-- **Open source, MPL-2.0.** All code is published. All decisions are ADRs. All progress is in the public ledger.
+- **A working browser, eventually.** Spiral is a real product, not a research project. M1 delivers measured parsers and a vertical slice (fetch → parse → layout → paint); M2 deepens the engines by measured WPT/Test262 failures; M3 ships the windowed browser. See `PLAN.md`.
+- **Open source, MPL-2.0.** All code is published. Decisions are ADRs in `docs/decisions/`. Live progress is `STATE.md` plus the `tasks/` queue and their Result sections.
 
 ### Non-goals
 
@@ -95,47 +95,17 @@ cargo fmt --all -- --check
 
 The canonical gate is `just check` (fmt + clippy + test + build + audits), the same commands CI runs on the `spiral-macos` runner. See `AGENTS.md` for the task loop.
 
-Detailed build instructions: [`BUILD.md`](BUILD.md).
-Test strategy and conventions: [`TESTING.md`](TESTING.md).
-Common errors: [`ERRORS.md`](ERRORS.md).
+Detailed build instructions: [`BUILD.md`](archive/2026-06-pre-consolidation/root/BUILD.md).
+Test strategy and conventions: [`TESTING.md`](archive/2026-06-pre-consolidation/root/TESTING.md).
+Common errors: [`ERRORS.md`](archive/2026-06-pre-consolidation/root/ERRORS.md).
 
 ---
 
 ## Architecture at a glance
 
-Spiral uses a multi-process architecture with separate processes for browsing, rendering, networking, and GPU operations. Each renderer is isolated per-tab for security.
+Target shape (PLAN.md): fetch -> Filter policy -> Fmt parse -> DOM/CSSOM -> Gyre layout -> Paint display list -> Render. Per-origin contexts share the Vortex heap and engine state; untrusted content gets process isolation.
 
-```
-┌──────────────────────────────────────────────────────────┐
-│                    Browser Process                        │
-│  ┌─────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐ │
-│  │ Tab Mgr │ │ IPC Rtr  │ │ UI Chrome│ │ Config Mgr   │ │
-│  └─────────┘ └──────────┘ └──────────┘ └──────────────┘ │
-├──────────────────────────────────────────────────────────┤
-│                     IPC Layer                            │
-│  Unix Domain Sockets (Linux/macOS) · Named Pipes (Win)   │
-│  bincode length-prefixed framing · tokio async runtime   │
-├────────┬────────┬────────────┬──────────────────────────┤
-│Render-1│Render-2│  Network   │         GPU              │
-│ (Tab1) │ (Tab2) │  Process   │       Process            │
-│  Fmt   │  Fmt   │   HTTP/1.1 │     wgpu Device/Queue    │
-│  Gyre  │  Gyre  │   HTTP/2   │     Vello Renderer       │
-│  Vortex│  Vortex│   DNS/TLS  │     Texture Management   │
-│  Paint │  Paint │   Cookies  │     Swap Chain           │
-└────────┴────────┴────────────┴──────────────────────────┘
-```
-
-The renderer pipeline:
-
-```
-Network Response (HTML bytes)
-    → Fmt (HTML tokeniser + tree builder) → DOM
-    → Fmt (CSS parser) → Stylesheet
-    → Style Resolution → Computed Styles
-    → Gyre (layout) → Layout Tree
-    → Paint (display list construction) → Display List
-    → Render (Vello + wgpu) → GPU texture → screen
-```
+Today (docs/architecture.md has the full, honest map): the parsers and a block-only layout engine exist as libraries, networking is a stub that returns an empty 200 without dialling, Vortex is a tree-walking interpreter not yet invoked by the binary, and rendering is a software PNG path with a bitmap font. The binary still renders a hardcoded hello-world frame. M1-03 wires the first real vertical slice.
 
 Current architecture (what exists today, including known stubs): [`docs/architecture.md`](docs/architecture.md). Strategy and bets: [`PLAN.md`](PLAN.md).
 

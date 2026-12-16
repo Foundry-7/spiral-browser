@@ -32,13 +32,16 @@ check_ssot() {
 
 check_tasks() {
   local f id status owns accept branch
+  field() { # frontmatter scalar: text after first colon, quotes stripped
+    awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {sub(/^[^:]*:[[:space:]]*/,""); gsub(/"/,""); print; exit}' "$2"
+  }
   for f in tasks/*.md; do
     [ -f "$f" ] || continue
-    id=$(awk '/^---$/{c++; next} c==1 && /^id:/{print $2; exit}' "$f")
-    status=$(awk '/^---$/{c++; next} c==1 && /^status:/{print $2; exit}' "$f")
+    id=$(field id "$f")
+    status=$(field status "$f")
     owns=$(awk '/^---$/{c++; next} c==1 && /^owns:/{print "yes"; exit}' "$f")
     accept=$(awk '/^---$/{c++; next} c==1 && /^accept:/{print "yes"; exit}' "$f")
-    branch=$(awk '/^---$/{c++; next} c==1 && /^branch:/{print $2; exit}' "$f")
+    branch=$(field branch "$f")
     [ -n "$id" ] || note "$f" 1 "task frontmatter missing id:"
     [ -n "$owns" ] || note "$f" 1 "task frontmatter missing owns:"
     [ -n "$accept" ] || note "$f" 1 "task frontmatter missing accept:"

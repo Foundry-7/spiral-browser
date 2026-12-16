@@ -13,10 +13,11 @@ echo "== toolchain"
 if [ -x /usr/bin/git ]; then ok "/usr/bin/git present"
 else bad "/usr/bin/git missing" "install Xcode Command Line Tools: xcode-select --install"; fi
 # Prefer the system git over any agent bin/ shim ahead of it on PATH.
-case "$PATH" in
-  /usr/bin:*) ok "PATH starts with /usr/bin (no git shim shadow)" ;;
-  *) warn "PATH does not start with /usr/bin; a broken agent git shim may shadow git — doctor and CI export /usr/bin first" ;;
-esac
+# (Observed on this Mac 2026-12-16: ~/.opencode/bin/git is a shim to a
+# missing fallback binary and breaks every git call until /usr/bin wins.)
+resolved_git=$(command -v git 2>/dev/null || echo none)
+if [ "$resolved_git" = "/usr/bin/git" ]; then ok "git resolves to /usr/bin/git"
+else warn "git resolves to $resolved_git; system git is /usr/bin/git (agent shims have broken git here) — fix: export PATH=/usr/bin:\$PATH"; fi
 if command -v cargo >/dev/null 2>&1; then ok "cargo: $(cargo --version 2>/dev/null | head -1)"
 else bad "cargo not found" "install Rust via rustup: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; fi
 

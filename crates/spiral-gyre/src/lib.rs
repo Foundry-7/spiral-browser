@@ -1,9 +1,8 @@
 //! Spiral Browser — Gyre Layout Engine
 //!
-//! Gyre is Spiral's custom layout engine. It computes the box model,
-//! block flow, flex layout, and grid layout for every element in the
-//! DOM. Gyre is fully in-house — no Taffy, no Servo layout code — and
-//! is the only piece of the engine that is genuinely *ours*.
+//! Gyre is Spiral's custom layout engine. Today it computes the box
+//! model and block flow; flex and grid are planned packets (M2).
+//! Gyre is fully in-house — no Taffy, no Servo layout code.
 
 pub mod block;
 pub mod box_model;

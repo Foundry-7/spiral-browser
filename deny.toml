@@ -52,6 +52,13 @@ highlight = "all"
 skip = []
 skip-tree = []
 
+# Root [workspace.dependencies] intentionally stages crates for upcoming
+# tasks (hyper/hickory/rustls return in M1-03; text stack in M2) that no
+# member inherits yet. Explicit allow keeps this green across
+# cargo-deny versions that might otherwise flip the default.
+[bans.workspace-dependencies]
+unused = "allow"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

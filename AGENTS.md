@@ -102,6 +102,8 @@ discipline starts at M1.
 | `just check` | fmt + clippy + test + build + both audits (the CI gate) |
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
+| `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit (part of `just check`) |
+| `bash scripts/audit-doc-drift.sh` | Live-SSOT invariant audit (part of `just check`) |
 | `cargo test --workspace` | Full suite |
 
 ## 6. Rules
@@ -125,6 +127,9 @@ discipline starts at M1.
   the M1 audit-strengthening task lands (see `tasks/`).
 - Compliance and performance claims need a harness number (WPT, Test262,
   benches). If no harness produced the number, don't write the claim.
+- Dependency direction is down-only toward `spiral-core` (with
+  `spiral-dom` beneath the engines); an upward edge needs an ADR in
+  `docs/decisions/` first.
 - Commit format: `type(scope): description` — types `feat`, `fix`,
   `refactor`, `test`, `docs`, `chore`; scopes are crate short-names or
   `workflow`.
