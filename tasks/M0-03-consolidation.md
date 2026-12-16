@@ -1,7 +1,7 @@
 ---
 id: M0-03
 title: Process consolidation onto the Last Light task loop
-status: claimed
+status: done
 agent: opencode (Muse Ember 1.1)
 branch: task/M0-03-consolidation
 depends_on: []
@@ -59,5 +59,7 @@ bans ok and clippy is clean on the original constants (`f64::consts`
 is ambiguous-typed and was reverted). All pointer fixes landed;
 `[bans.workspace-dependencies] unused = "allow"` added explicitly so
 the staged workspace deps stay green across cargo-deny versions.
-Remaining accept item: first CI run on `spiral-macos`
-(blocked on the M0-01 owner token, not on this PR's contents).
+Accept completed post-merge: PR #7 auto-merged 2026-12-16T13:04:46Z
+after cross-vendor round-2 APPROVE (DeepSeek V4.1 Flash) under
+classic branch protection; first `main` CI run 49803316768 green
+(check + deny on `spiral-macos`).

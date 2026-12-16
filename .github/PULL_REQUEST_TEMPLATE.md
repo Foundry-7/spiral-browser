@@ -20,7 +20,7 @@
 
 ## Checklist
 
-- [ ] `just check` passes locally (fmt, clippy `-D warnings`, test, build, both audits) — paste the summary line
+- [ ] `just check` passes locally (fmt, clippy `-D warnings`, test, build, audits: orphan-exports, tool-coverage, doc-drift) — paste the summary line
 - [ ] Every command in the task's `accept:` list passes — outcomes recorded in the task's Result section
 - [ ] `bash scripts/doctor.sh` healthy
 - [ ] New public APIs have unit tests in the same file under `#[cfg(test)] mod tests`

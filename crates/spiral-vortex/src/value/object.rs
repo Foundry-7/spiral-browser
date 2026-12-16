@@ -1,18 +1,18 @@
 //! JS object representation.
 //!
-//! Objects in Vortex are stored as property maps backed by `IndexMap` for
-//! stable insertion order (required by `for...in` and `Object.keys()`).
-//! The future GC will manage object lifetimes; for now objects are
-//! reference-counted.
+//! Objects in Vortex are stored as property maps backed by `HashMap`.
+//! Insertion order is not preserved today (`for...in` / `Object.keys()`
+//! ordering is an M2 concern). Objects are plain cloned values today;
+//! the future GC will manage object lifetimes.
 
 use crate::value::JsValue;
 use std::collections::HashMap;
 
 /// A JavaScript object.
 ///
-/// In Phase 1 (tree-walking interpreter) objects are ref-counted via
-/// `Rc<RefCell<...>>`. The bytecode VM will switch to GC-managed heap
-/// objects with `Handle<T>` pointers.
+/// Today (tree-walking interpreter) objects are cloned values
+/// (`#[derive(Clone)]`). The M2 bytecode VM will switch to GC-managed
+/// heap objects with `Handle<T>` pointers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsObject {
     /// Named properties: `"foo" → JsValue`.

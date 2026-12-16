@@ -107,7 +107,7 @@ discipline starts at M1.
 | Command | What |
 |---|---|
 | `bash scripts/doctor.sh` | Environment + repo invariant checks |
-| `just check` | fmt + clippy + test + build + both audits (the CI gate) |
+| `just check` | fmt + clippy + test + build + audits (the CI gate) |
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
 | `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit (part of `just check`) |

@@ -44,7 +44,7 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 | `spiral-net` | **Types + stub resolver.** `Resolver` trait and a `DnsResolver` stub. The rustls/hickory/webpki deps were removed in the consolidation PR — nothing in `src/` ever used them, and the 0.25 hickory line carries 17 open advisories. Real DNS arrives with M1-03. Overlaps `spiral-network` (M2-01 decides merges). |
 | `spiral-render` | **Works, software only.** `SoftwareRenderer` draws the `DisplayList` to RGBA8, PNG-encodes. Text is a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are workspace deps but unused in `src/` today. |
 | `spiral-paint` | **Types.** `DisplayList`/`RenderOp` shared by browser and render. |
-| `spiral-gpu` | **Skeleton.** 49-line device wrapper with no external deps linked (its `wgpu`/`spiral-core` deps were removed as unused in the consolidation PR). |
+| `spiral-gpu` | **Skeleton.** 49-line device wrapper; only `log`/`thiserror` declared (both unused — its `wgpu`/`spiral-core` deps were removed as unused in the consolidation PR). |
 | `spiral-browser` | **Hello-world only.** Shell/tab registry/theme + IPC event loop over mock/unix transports; `main` renders the hardcoded display list to `target/hello-world.png`. No windowing (`winit` is not a dependency). |
 | `spiral-ui` | **Skeleton.** Tab/chrome state types. No rendering or windowing. |
 | `spiral-theme` | **Works, small.** Colour tokens, light/dark modes. |

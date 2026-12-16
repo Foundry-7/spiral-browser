@@ -1,4 +1,4 @@
-//! Spiral's vendored parser crate.
+//! Spiral's parser crate (HTML + CSS, from-spec).
 //!
 //! `spiral-fmt` provides the format-parsing surface for the
 //! engine: HTML and CSS. The implementation is from-spec —
@@ -18,10 +18,9 @@
 //!
 //! ## Scope
 //!
-//! M4.4.1 is the minimum-viable parser that unblocks the rest
-//! of the engine. See the module-level docs for the precise
-//! limitations. The 80 additional WPT cases the stretch target
-//! requires land in M4.4.2 (Chunk 4 of the gap-analysis plan).
+//! The parser is a minimum-viable subset (see the module-level docs
+//! for precise limitations). WPT measurement and the failure-driven
+//! completion work are tasks M1-01/M2 in the repo-root `tasks/`.
 
 #![allow(clippy::result_large_err)]
 #![allow(clippy::module_name_repetitions)]
@@ -42,7 +41,7 @@ pub use error::FormatError;
 /// minimum-viable parser is lenient: malformed input is
 /// recovered from rather than rejected.
 ///
-/// See [`html`] for the implementation and the M4.4.1 scope.
+/// See [`html`] for the implementation and the current scope.
 pub fn parse_html(source: &str) -> Result<spiral_dom::Dom, FormatError> {
     html::parse(source)
 }
@@ -97,14 +96,14 @@ pub fn parse_html_fragment(
 
 /// Parse `source` as a CSS stylesheet.
 ///
-/// M4.4.1 ships a from-spec CSS Syntax Level 3 parser. The
-/// surface is the M4.4.1 minimum — selectors with type,
+/// Ships a from-spec CSS Syntax Level 3 parser. The
+/// surface is the minimum-viable subset — selectors with type,
 /// class, ID, attribute, pseudo-class, pseudo-element, and
 /// all four combinators; specificity per Selectors Level 4;
 /// at-rule recognition (block-form and semicolon-form);
 /// colour, length, percentage, keyword, string, and
 /// function values. The full cascade and `var()` / `calc()`
-/// resolution are M5+.
+/// resolution are M2+.
 ///
 /// See [`css`] for the implementation and the precise scope.
 pub fn parse_css(source: &str) -> Result<css::Stylesheet, FormatError> {

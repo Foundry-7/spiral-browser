@@ -2,19 +2,18 @@
 //!
 //! Vortex is Spiral's **from-scratch** JavaScript engine, written entirely in
 //! safe Rust. It implements ECMAScript (ES2015+) from the ground up:
-//! lexer, parser, AST, bytecode compiler, interpreter, mark-sweep GC,
-//! and (future) a baseline JIT — no QuickJS, no V8, no Boa.
+//! lexer, parser, AST, and a tree-walking interpreter today (bytecode
+//! VM planned for M2; baseline JIT only if profiling demands it) —
+//! no QuickJS, no V8, no Boa.
 //!
 //! # Architecture
 //!
 //! ```text
 //!   source ──▶ Lexer ──▶ Tokens ──▶ Parser ──▶ AST
 //!                                                 │
-//!                                           BytecodeCompiler
-//!                                                 │
-//!                                              Bytecode
-//!                                                 │
-//!                                           VM (interpreter)
+//!                                           Interpreter
+//!                                       (tree-walking today;
+//!                                        bytecode VM planned, M2)
 //!                                                 │
 //!                                            Builtins / GC
 //!                                                 │
@@ -50,10 +49,12 @@ pub use value::JsValue;
 
 /// One-shot Vortex entry point: lex, parse, and run a script.
 ///
-/// This is the canonical packet-1.6.2 surface. Use it when the caller
-/// does not need to keep a [`Vortex`] runtime alive between calls (e.g.
-/// throwaway scripts, tests, the Phase-1 `spiral_context::Context`
-/// binding). The returned [`JsValue`] is the value of the last evaluated
+/// This is the canonical one-shot entry point (historical packet-1.6.2
+/// surface). Use it when the caller does not need to keep a [`Vortex`]
+/// runtime alive between calls (e.g. throwaway scripts, tests). No
+/// pipeline binds it into `spiral_context` today — that crate's
+/// `run_script` is a hardcoded placeholder (see `docs/architecture.md`).
+/// The returned [`JsValue`] is the value of the last evaluated
 /// expression statement (matches the `Vortex::execute` contract).
 ///
 /// If the script calls `console.log`, the output is captured in the

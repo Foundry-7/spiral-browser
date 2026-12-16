@@ -3,7 +3,7 @@
 //! Supports ASCII 0x20 (space) through 0x7E (`~`) — 95 glyphs. Each glyph is
 //! stored as 7 rows of 5 bits, least significant bit on the left.
 //!
-//! This is the only text path in Phase 1. Phase 2 will swap in
+//! This is the only text path today. M2 will swap in
 //! `swash`/`cosmic-text` for shaped text, but every existing call site
 //! continues to use the `DrawText` op unchanged.
 

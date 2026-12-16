@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/audit-doc-drift.sh — live-SSOT invariant checks (post-consolidation).
 #
-# Replaces the June 2026 818-line drift script (archived) with the five
+# Replaces the June 2026 818-line drift script (archived) with the
 # invariants the Last Light-style process actually depends on:
 #   ssot      AGENTS.md < 24 KB; STATE/PLAN/docs/architecture exist
 #   tasks     every tasks/*.md has id/status/owns/accept in frontmatter;
@@ -9,6 +9,7 @@
 #   owner     no live file references the pre-transfer owner URL or your-org
 #   vendored  no tracked node_modules or .miton state
 #   toolchain rust-toolchain.toml exists
+#   links     relative Markdown links in live files resolve to real paths
 #
 # Usage: bash scripts/audit-doc-drift.sh [check]
 # Exit: 0 clean, 1 drift, 2 usage error.
@@ -76,11 +77,45 @@ check_toolchain() {
   [ -f rust-toolchain.toml ] || note rust-toolchain.toml 1 "missing toolchain pin"
 }
 
-ALL="ssot tasks owner vendored toolchain"
+# Known limits: inline links only (no reference-style or multi-line
+# links); untracked files are not checked (tracked-tree gate by design).
+check_links() {
+  local out hit
+  if [ ! -x /usr/bin/python3 ]; then
+    note scripts/audit-doc-drift.sh 1 "python3 missing; links check cannot run (fix: xcode-select --install)"
+    return
+  fi
+  out=$(/usr/bin/python3 - <<'PY'
+import pathlib, re, subprocess
+files = subprocess.check_output(['/usr/bin/git', 'ls-files'], text=True).splitlines()
+bad = []
+for f in files:
+    if not f.endswith('.md') or f.startswith('archive/'):
+        continue
+    p = pathlib.Path(f)
+    for i, line in enumerate(p.read_text(errors='ignore').splitlines(), 1):
+        for m in re.finditer(r'\[[^\]]*\]\(([^)]+)\)', line):
+            url = m.group(1).strip().split('#')[0].split(' ')[0].strip('<>')
+            if not url or url.startswith(('http://', 'https://', 'mailto:')):
+                continue
+            if not (p.parent / url).exists():
+                bad.append(f"{f}:{i}: broken link -> {url}")
+print("\n".join(bad))
+PY
+) || note scripts/audit-doc-drift.sh 1 "links check python failed"
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    note "$(printf '%s' "$hit" | cut -d: -f1)" "$(printf '%s' "$hit" | cut -d: -f2)" "${hit#*:*: }"
+  done <<EOF
+$out
+EOF
+}
+
+ALL="ssot tasks owner vendored toolchain links"
 run_one() {
   case "$1" in
     ssot) check_ssot ;; tasks) check_tasks ;; owner) check_owner ;;
-    vendored) check_vendored ;; toolchain) check_toolchain ;;
+    vendored) check_vendored ;; toolchain) check_toolchain ;; links) check_links ;;
     *) echo "error: unknown check '$1' (available: $ALL)" >&2; exit 2 ;;
   esac
 }

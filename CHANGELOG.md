@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **Wave update (2026-12-16, PR #8).** M0-01…M0-03 marked done after the PR #7 auto-merge and green `main` run 49803316768; doc-drift pass over live docs and crate doc comments; drift audit gains a relative-links check; tasks M0-05 (orchestrator adoption) and M1-04 (audit strengthening) added.
 - **M0 consolidation (2026-12-16, PR #7).** Repository transferred to the `Foundry-7` org. Agent process consolidated onto the Last Light task loop (`AGENTS.md` + `STATE.md` + `PLAN.md` + `tasks/`); the June 2026 ledger/tracker/rules/bot apparatus is archived under `archive/2026-06-pre-consolidation/`. CI rewritten for the self-hosted `spiral-macos` runner on `main` (the old workflow targeted a nonexistent `master` branch and never ran). `Cargo.lock` now tracked (and updated); toolchain pinned via `rust-toolchain.toml`; `publish = false` workspace-wide; `cargo-deny` config migrated (advisories/bans/licenses/sources all pass); verified-unused dependencies removed (hickory 0.25 line, hyper stack in the stub client, ravif/webp/zune-jpeg, rustls-pemfile) to return with real code in M1-03. Two clippy fixes for cargo 1.100.
 
 ### Added
@@ -62,7 +63,7 @@ Full release notes: [`docs/releases/0.0.0-bootstrap.md`](archive/2026-06-pre-con
 - **Phase 0 Step 0.1 — Workspace skeleton (2026-06-08).** Cargo.toml, 20-crate skeleton, CI pipeline.
 - **Foundation documents:** `README.md`, `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`.
 - **Multi-model agent definitions** under `~/.config/opencode/agents/`: architect, implementer, reviewer, tester.
-- **GitHub CI:** 11-job pipeline (fmt, clippy, test, build, audit, deny, secrets, wiring, tool-coverage, doc-drift, nightly-clippy) across Linux, macOS, Windows. Clippy runs with `-D warnings`.
+- **GitHub CI:** 11-job pipeline (fmt, clippy, test, build, audit, deny, secrets, wiring, tool-coverage, doc-drift, nightly-clippy) across Linux, macOS, Windows. Clippy runs with `-D warnings`. (Claimed then; never ran — the workflow targeted a nonexistent `master` branch. See `STATE.md`.)
 
 ### Removed
 - **`spiral-html` retired (2026-06-15).** All HTML parsing is in `spiral-fmt` (Fmt). The pre-rename `spiral-html` crate was removed from the workspace.
@@ -85,4 +86,4 @@ Full release notes: [`docs/releases/0.0.0-bootstrap.md`](archive/2026-06-pre-con
 
 ## Earlier history
 
-Pre-bootstrap development (2026-06-08 through 2026-06-15) is documented in the `docs/progress_ledger.md` entries. The bootstrap release is the first version that is publicly tagged.
+Pre-bootstrap development (2026-06-08 through 2026-06-15) is documented in the archived `docs/progress_ledger.md` entries (`archive/2026-06-pre-consolidation/docs/progress_ledger.md`). The bootstrap release is the first version that is publicly tagged.
