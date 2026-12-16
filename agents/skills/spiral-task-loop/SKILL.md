@@ -140,7 +140,7 @@ spiral-review skill"), or headless with
 `bash scripts/agent.sh review <pr> --agent <claude|antigravity|opencode>`,
 which refuses a same-maker reviewer. Reviewer choice
 (`scripts/wave.sh`): Anthropic PRs get DeepSeek Flash on OpenCode Go
-first, then Gemini via agy, then Claude; DeepSeek PRs get Claude,
+first, then Gemini via agy (Claude never reviews Anthropic PRs); DeepSeek PRs get Claude,
 then agy; Gemini PRs get DeepSeek Flash, then Claude. No LongCat or
 GLM. Green CI plus an approving cross-vendor review on the current
 head means the orchestrator merges with

@@ -94,16 +94,14 @@ describe('hand-in checks', () => {
 });
 
 describe('runner verification', () => {
-  it('reports the CI gate beside the accept commands the runner re-ran', () => {
+  it('reports accept outcomes and points at CI for the full gate (no fabricated rows)', () => {
     const table = verifySection(
-      [
-        { cmd: PUSH_GATE, code: 0, summary: 'CI check: PASSED' },
-        { cmd: 'node --test scripts/x.test.mjs', code: 1, summary: '# fail 1' },
-      ],
+      [{ cmd: 'node --test scripts/x.test.mjs', code: 1, summary: '# fail 1' }],
       false,
     );
-    assert.ok(table.includes('just check on spiral-macos'));
     assert.ok(table.includes('| `node --test scripts/x.test.mjs` | 1 | # fail 1 |'));
+    assert.match(table, /Full gate.*runs in CI/);
+    assert.doesNotMatch(table, /PASSED/);
     assert.match(verifySection([], true), /Skipped/);
   });
 

@@ -29,6 +29,7 @@ accept:
   - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/agent-runner-loop.test.mjs"
   - "bash scripts/agent.sh usage"
   - "bash scripts/agent.sh run M1-01 --agent opencode --ignore-budget --dry-run"
+  - "out=$(bash scripts/agent.sh run M1-01 --agent auto --dry-run 2>&1); echo \"$out\" | grep -Eq 'no subscription has|dry run: would|claimable'"
   - "bash scripts/wave.sh review \"$(gh pr view --json number -q .number)\""
   - "just check"
   - "test -n \"$(find scripts/agent agents/prompts agents/skills -type f 2>/dev/null)\" && test -z \"$(find scripts/agent agents/prompts agents/skills agents/agent-tool-manifest.json -type f -exec grep -L ADR-0009 {} + 2>/dev/null)\""
@@ -123,3 +124,23 @@ Landed on this branch 2026-12-17. Commands run in the worktree
   SSOT) and `owns:` was widened to include it — the gate this task
   must pass is defined by that file, so the rows are part of the
   adoption, not drive-by edits.
+
+Round-2 cross-vendor review (DeepSeek) REQUEST CHANGES fixes:
+doctor step now invokes `scripts/doctor.sh` on both run and fix
+paths (was calling the unported doctor.mjs — every real dispatch
+would have failed there); `fix()` now runs the same Result check
+as `run()`; the fabricated PUSH_GATE verification row is removed
+(verify section now states CI runs the full gate and only accept
+commands were re-run by the runner); `trustedFile` verifies the
+`origin/main` ref and path existence before any bootstrap fallback
+and fails closed otherwise; `findTask` gained the exact-file
+fallback ship.mjs has; wave.sh sweep references removed (manual
+retry), `ci_done` returns 1 on timeout; skill routing text aligned
+(Claude never reviews Anthropic PRs); scratch rewrite scripts
+deleted from the tree. Acceptance restored: the auto dry-run is
+asserted to either refuse fail-closed (no readable headroom on
+this Mac) or plan dispatch (configured machines), alongside the
+named-harness dry-run. Self-lock recorded: the runner's fix path
+refuses PRs whose task metadata differs from main (`resolveFixTask`
+trusted-copy rule), so this PR's own fix rounds are manual until
+the widened `owns:`/`accept:` land on main — by design, not drift.

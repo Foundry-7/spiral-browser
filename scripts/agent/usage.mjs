@@ -251,7 +251,7 @@ async function readGo(h) {
   // Spiral adaptation: the owner's Mac may carry the Go key in the environment instead of the CLI
   // auth file (desktop-app sessions inject OPENCODE_API_KEY); env-sourced keys are a supported
   // opencode auth source, so fall back to them before giving up.
-  if (!key) key = process.env.OPENCODE_GO_API_KEY ?? process.env.OPENCODE_API_KEY;
+  if (!key) { const srcEnv = { ...process.env, ...(h.env ?? {}) }; key = srcEnv.OPENCODE_GO_API_KEY ?? srcEnv.OPENCODE_API_KEY; }
   if (!key) return undefined;
   try {
     const r = await fetch('https://opencode.ai/inference/go/v1/usage', {

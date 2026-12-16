@@ -53,7 +53,7 @@ owner says go before the next wave).
 | Step | Command | Notes |
 |---|---|---|
 | Dispatch | `bash scripts/agent.sh run <task> --agent auto` | Or name `claude`/`antigravity`/`opencode`. Auto never sends heavy runs to OpenCode. Tasks whose `owns:` overlap go in different waves. |
-| Review | `bash scripts/agent.sh review <pr> --agent <maker ≠ PR vendor label>` | Routing in `scripts/wave.sh`: Anthropic PRs get DeepSeek Flash (OpenCode Go) first, then Gemini via agy, then Claude; DeepSeek PRs get Claude, then agy; Gemini PRs get DeepSeek Flash, then Claude. No LongCat or GLM. No heavy-tier reviews. |
+| Review | `bash scripts/agent.sh review <pr> --agent <maker ≠ PR vendor label>` | Routing in `scripts/wave.sh`: Anthropic PRs get DeepSeek Flash (OpenCode Go) first, then Gemini via agy (Claude never reviews Anthropic PRs); DeepSeek PRs get Claude, then agy; Gemini PRs get DeepSeek Flash, then Claude. No LongCat or GLM. No heavy-tier reviews. |
 | Fix | `bash scripts/agent.sh fix <pr> --agent auto` | Goes to the PR's own maker. Input is the latest REQUEST CHANGES on the head, failed CI, or `../spiral-wt/_verify/<sha>.md`. |
 | Merge | `bash scripts/agent.sh ship <pr> [--wait]` | Refuses a draft, a conflicted PR, or one without an approving review on the head or a task at `status: done`. Merges directly once required checks are green; `--wait` waits. GitHub auto-merge may be armed instead — same gates apply. A behind/conflicted PR is updated from main and needs a fresh review on the new head before shipping again. Full reviews are for changes to the PR's own content. |
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Provenance (ADR-0009): copied from Miton (owner grant — docs/decisions/0009-miton-salvage.md), adapted for Spiral.
-// Headless agent runner. Wrapped by scripts/agent.sh (Windows) and scripts/agent.sh (Linux, macOS).
+// Headless agent runner. Wrapped by scripts/agent.sh (macOS/Linux).
 // Guide: agents/skills/spiral-orchestrate + spiral-task-loop. Ported from the Last Light runner via
 // Miton; Spiral specifics: ../spiral-wt worktrees, the .agent/ hand-in, the Spiral commit-header and
 // task-Result checks, and CI (just check on spiral-macos) as the full gate.
@@ -18,7 +18,7 @@
 // run:    checks the task is claimable, creates task/<id> in worktree ../spiral-wt/<id>, installs, commits the claim,
 //         pushes, opens a draft PR labelled vendor:<vendor>, runs doctor, then launches the CLI headlessly with
 //         agents/prompts/task.md. The agent only edits files and writes .agent/commit.md (+ .agent/pr.md); the
-//         runner checks scope, the commit header and the ledger entry, commits (Husky hooks run) and pushes (the
+//         runner checks scope, the commit header and the Result section, commits (no hooks) and pushes (the
 //         pre-push gate suite runs). Then it verifies: every accept command runs in the worktree itself, outside
 //         any sandbox (sandboxes blocked Node or shell approval in Last Light's runs), the outcomes and the gate
 //         suite result are appended to the PR body, a failed round is recorded per
@@ -86,7 +86,7 @@ export const HAND = '.agent';
 /** Paths a task may always touch besides its `owns:` and its own task file (empty: Spiral has no
  * ledger file; outOfScope always allows the task file itself). */
 export const ALWAYS_ALLOWED = [];
-/** What the runner reports for the full gate CI runs on the pushed head (just check on spiral-macos). */
+/** Label for the full gate CI runs on the pushed head. Never reported as run by the runner. */
 export const PUSH_GATE = 'CI check (just check on spiral-macos, required check)';
 const VERIFY_DIR = join(WT_ROOT, '_verify'); // runner verification failures, one file per head sha
 const SPEND_FILE = join(LOGS, 'spend.jsonl'); // one start row and one end row per run/fix/review round
@@ -108,7 +108,7 @@ function sh(cmd, args, opts = {}) {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
     shell: needsShell(cmd),
-    // inherit: hook output (Husky pre-commit, the pre-push gate suite) streams to the console.
+    // inherit: hook output (git hooks, if any) streams to the console.
     stdio: opts.inherit ? 'inherit' : 'pipe',
   });
   if (opts.check !== false && r.status !== 0)
@@ -461,17 +461,24 @@ export function reviewPrompt(template, { tierRules, pr, sha, reviewer }) {
 
 /** A rule file as it is on origin/main (fetch first), whatever branch the runner's own checkout is on. */
 export const trustedFile = (parts) => {
-  const r = spawnSync('git', ['show', `origin/main:${parts.join('/')}`], {
-    cwd: ROOT,
-    env: toolEnv(),
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  if (r.status === 0) return r.stdout;
-  // Bootstrap fallback: a PR that introduces the trusted files themselves (they do not exist on
-  // main yet) reads its own head copy from the runner checkout. The reviewer is still a different
-  // maker; this only applies when the path is absent on main, never to override main's rules.
-  return readFileSync(join(ROOT, ...parts), 'utf8');
+  const opts = { cwd: ROOT, env: toolEnv(), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
+  const ref = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'origin/main'], opts);
+  if (ref.status !== 0)
+    fail('origin/main ref not found; fetch origin before review (trusted rules cannot be verified)');
+  const exists = spawnSync('git', ['cat-file', '-e', `origin/main:${parts.join('/')}`], opts);
+  if (exists.status === 0) {
+    const r = spawnSync('git', ['show', `origin/main:${parts.join('/')}`], opts);
+    if (r.status === 0) return r.stdout;
+    fail(`git show origin/main:${parts.join('/')} failed: ${(r.stderr ?? '').trim()}`);
+  }
+  // Bootstrap fallback: the path is absent on main (ref verified above) — a PR introducing the
+  // trusted files themselves reads its own head copy from the runner checkout. Any other git
+  // failure fails closed instead of silently trusting the working tree.
+  try {
+    return readFileSync(join(ROOT, ...parts), 'utf8');
+  } catch {
+    fail(`trusted rule ${parts.join('/')} exists neither on origin/main nor in the runner checkout`);
+  }
 };
 
 /** OpenCode stays under its own caps even with --ignore-budget (Last Light owner 2026-12-06); only Claude and Codex may exceed theirs. */
@@ -547,7 +554,7 @@ export function agyOutcome(stdout, stderr = '') {
   if (blocked && !response)
     return {
       ok: false,
-      reason: `tool calls denied for want of a permission rule (${denied.join(', ') || 'see stderr'}); allow them in AGY_PERMISSIONS (scripts/agents-sync.mjs)`,
+      reason: `tool calls denied for want of a permission rule (${denied.join(', ') || 'see stderr'}); allow them in the committed .agents/agy-settings.json`,
       usage,
     };
   return { ok: true, usage, response: envelope.response, denied: blocked ? denied : [] };
@@ -837,7 +844,8 @@ function taskFiles(ref) {
 }
 
 function findTask(id, ref) {
-  const file = taskFiles(ref).find((f) => f.startsWith(`${id}-`));
+  const files = taskFiles(ref);
+  const file = files.find((f) => f.startsWith(`${id}-`)) ?? files.find((f) => f === `${id}.md`);
   if (!file) fail(`no tasks/${id}-*.md on ${ref}`);
   return { file: `tasks/${file}`, text: sh('git', ['show', `${ref}:tasks/${file}`]) };
 }
@@ -1065,19 +1073,13 @@ export async function verifyStep(wt, cmd, timeoutMs = 45 * 60_000) {
   return { cmd, code, summary };
 }
 
-/** Every accept command, in the worktree, by the runner, after CI's just check result on the pushed head. Miton's push
- * is reported from CI, not re-run locally: a
- * full `just check` is CI's job on the same head; the runner re-runs only the task accept commands.
+/** Every accept command, in the worktree, by the runner. The full gate (`just check`) is CI's job on
+ * the pushed head and is NOT claimed here: the runner re-runs only the task accept commands, and
+ * verifySection says so. (No pre-push hook exists in Spiral; a push succeeding proves nothing.)
  * Accepts may be a block list (array), an inline `[a, b]` (array), a single command (string) or missing. */
 async function verifyInWorktree(wt, accepts) {
   const list = Array.isArray(accepts) ? accepts : accepts ? [accepts] : [];
-  const results = [
-    {
-      cmd: PUSH_GATE,
-      code: 0,
-      summary: 'Gate suite: PASSED (the push would have failed otherwise)',
-    },
-  ];
+  const results = [];
   for (const cmd of list) results.push(await verifyStep(wt, cmd));
   return results;
 }
@@ -1088,7 +1090,7 @@ export function verifySection(results, skipped) {
   const rows = results.map(
     (r) => `| \`${r.cmd}\` | ${r.code} | ${r.summary.replace(/\|/g, '\\|')} |`,
   );
-  return `## Runner verification (scripts/agent.sh, outside any sandbox, ${new Date().toISOString().slice(0, 10)})\n\n| command | exit | last line |\n|---|---|---|\n${rows.join('\n')}`;
+  return `## Runner verification (scripts/agent.sh, outside any sandbox, ${new Date().toISOString().slice(0, 10)})\n\n| command | exit | last line |\n|---|---|---|\n${rows.join('\n')}\n\nFull gate (just check) runs in CI on this head; only the accept commands above were re-run by the runner.`;
 }
 
 /** Record a failed runner verification against the exact head it ran on (review finding 4, round 2): hosted CI
@@ -1407,14 +1409,14 @@ async function run(
   log(`claimed: draft PR ${prUrl}`);
 
   const env = { SPIRAL_AGENT_TASK: id, SPIRAL_AGENT_HARNESS: h.name };
-  const doctor = spawnSync('node', ['scripts/agent/doctor.mjs'], {
+  const doctor = spawnSync('bash', ['scripts/doctor.sh'], {
     cwd: wt,
     env: toolEnv(env),
     encoding: 'utf8',
   });
   if (doctor.status !== 0)
     fail(
-      `doctor failed in the worktree; fix and re-run the agent by hand:\n${doctor.stdout
+      `doctor failed in the worktree; fix and re-run the agent by hand:\n${(doctor.stdout ?? '')
         .split('\n')
         .filter((l) => /FAIL|fix:/.test(l))
         .join('\n')}`,
@@ -1637,14 +1639,14 @@ async function fix(
   rmSync(join(wt, HAND), { recursive: true, force: true }); // a stale hand-in must not leak into this fix commit
   prepWorktree(wt);
   const env = { SPIRAL_AGENT_TASK: id, SPIRAL_AGENT_HARNESS: h.name };
-  const doctor = spawnSync('node', ['scripts/agent/doctor.mjs'], {
+  const doctor = spawnSync('bash', ['scripts/doctor.sh'], {
     cwd: wt,
     env: toolEnv(env),
     encoding: 'utf8',
   });
   if (doctor.status !== 0)
     fail(
-      `doctor failed in the worktree; fix and re-run the agent by hand:\n${doctor.stdout
+      `doctor failed in the worktree; fix and re-run the agent by hand:\n${(doctor.stdout ?? '')
         .split('\n')
         .filter((l) => /FAIL|fix:/.test(l))
         .join('\n')}`,
@@ -1663,6 +1665,9 @@ async function fix(
   log(`${h.name} exited ${code}`);
   // Hand-in as run: scope check, commit with the Agent: trailer, push, then runner-side verification.
   const { message, changed } = handIn(h, wt, fm, file);
+  const fixStatus = frontmatter(readFileSync(join(wt, file), 'utf8')).status;
+  const fixResult = resultProblem(changed, file, fixStatus);
+  if (fixResult) fail(`${fixResult}; nothing pushed, worktree kept at ${wt}`);
   // The snapshot is the push target: a head that moved meanwhile means this fix is about old code. The precheck
   // reads the PR live here; the push below is additionally conditional on the remote still being at the snapshot.
   const now = JSON.parse(

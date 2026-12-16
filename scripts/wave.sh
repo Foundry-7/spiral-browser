@@ -11,7 +11,7 @@
 # SPIRAL_IGNORE_BUDGET=1 passes --ignore-budget to Claude and Antigravity runs (owner approval per use). OpenCode is overridden too only when SPIRAL_OPENCODE_OVERRIDE=1 is also set (owner 2026-12-15, per use).
 #
 # Provenance (ADR-0009): adapted from Last Light scripts/wave.sh (owner's repos) for Spiral.
-# Final line: "<id|#pr>: MERGED|BLOCKED|CAPPED|OWNER|REFUSED|ERROR <detail>". REFUSED = a budget or limit stopped the run before any PR; it is queued in $LOGD/retry.txt and `sweep` retries it. Logs: ../spiral-wt/_logs/wave/.
+# Final line: "<id|#pr>: MERGED|BLOCKED|CAPPED|OWNER|REFUSED|ERROR <detail>". REFUSED = a budget or limit stopped the run before any PR; it is queued in $LOGD/retry.txt; retry manually when quota moves. Logs: ../spiral-wt/_logs/wave/.
 set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 LOGD="$REPO/../spiral-wt/_logs/wave"
@@ -36,6 +36,7 @@ ci_done() { # wait until no required check is pending on the head (max 40 min)
     local p; p=$(gq pr view "$1" --json statusCheckRollup -q '[.statusCheckRollup[]|select((.context//.name)!="review/cross-vendor")|select((.state//.status)=="PENDING" or .status=="IN_PROGRESS" or .status=="QUEUED")]|length')
     [ "${p:-0}" = 0 ] && return 0; sleep 30
   done
+  return 1
 }
 # Reviewer routing: a maker never reviews its own PR. Cheapest first; the next is tried when one yields no verdict
 # (budget refusal, usage limit, crash). One argument string per line.
@@ -121,7 +122,7 @@ case "${1:-}" in
       if [ -z "$pr" ]; then
         if grep -q -i -E 'headroom|budget|usage limit|rate limit|over (its )?cap' "$rl"; then
           grep -q "^$id $h$" "$LOGD/retry.txt" 2>/dev/null || echo "$id $h" >> "$LOGD/retry.txt"
-          echo "$id: REFUSED $h budget or limit; queued in retry.txt, sweep retries it when quota moves"
+          echo "$id: REFUSED $h budget or limit; queued in retry.txt, retry manually when quota moves"
         else echo "$id: ERROR no PR opened; see $rl"; fi
         exit 0
       fi

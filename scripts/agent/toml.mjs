@@ -1,7 +1,7 @@
 // Provenance (ADR-0009): copied from Miton (owner grant — docs/decisions/0009-miton-salvage.md), adapted for Spiral.
 // Minimal TOML reader for agents/toolchain.toml.
 // Supports: [table] and [a.b] headers, key = "string" | 'literal' | true/false | number | [array of those], # comments.
-// Deliberately small: no dependency, so doctor runs before `npm install`.
+// Deliberately small: no dependency, so doctor runs before worktree prep.
 
 function parseValue(src, at) {
   let i = at;
