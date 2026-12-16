@@ -30,7 +30,7 @@ accept:
   - "bash scripts/agent.sh run M1-01 --agent auto --dry-run"
   - "bash scripts/wave.sh review \"$(gh pr view --json number -q .number)\""
   - "just check"
-  - "grep -rq ADR-0009 scripts/agent agents"
+  - "test -n \"$(find scripts/agent agents/prompts agents/skills -type f 2>/dev/null)\" && test -z \"$(find scripts/agent agents/prompts agents/skills agents/agent-tool-manifest.json -type f -exec grep -L ADR-0009 {} + 2>/dev/null)\""
 ---
 
 # M0-05 — Adopt the agent dispatcher and orchestration skills
@@ -79,4 +79,4 @@ runner as the first wave; this task's own PR is reviewed through
 
 Test-port decision (salvage audit): `agent-runner-loop.test.mjs` (50 tests, fix/verifyStep coverage) IS ported — fix must not ship untested. Antigravity tests are NOT ported: the committed `.agents/agy-settings.json` replaces agents-sync; antigravity runs are covered by the dry-run acceptance instead.
 
-Provenance (ADR-0009): every copied or ported file carries an origin notice recording its Miton source and this grant; no file enters the tree without it. The prompt/skill/manifest assets copied under ADR 0009 Decision 2 land in `agents/` and carry the same notice.
+Provenance (ADR-0009): every copied or ported file carries an origin notice recording its Miton source and this grant; no file enters the tree without it. The prompt/skill/manifest assets copied under ADR-0009 Decision 2 land in `agents/` and carry the same notice.

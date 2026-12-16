@@ -20,7 +20,7 @@ accept:
   - "cargo test -p spiral-agent"
   - "cargo deny check"
   - "cargo test -p spiral-agent --test eval_harness"
-  - "grep -rq ADR-0009 crates/spiral-agent"
+  - "test -n \"$(find crates/spiral-agent -type f -name '*.rs' 2>/dev/null)\" && test -z \"$(find crates/spiral-agent -type f -name '*.rs' -exec grep -L ADR-0009 {} + 2>/dev/null)\""
   - "just check"
 ---
 
@@ -83,3 +83,5 @@ of scope here except the snapshot/act primitives it will reuse.
 Programme estimate (audit §11): ~10-19 engineer-weeks for the MVP
 slice — this is a multi-PR programme task, not a single PR.
 Provenance (ADR-0009): every copied or ported file carries an origin notice recording its Miton source and this grant; no file enters the tree without it.
+
+Sequencing note: this task's enforcement integration owns `spiral-network/` and `spiral-core/` paths also owned by todo tasks M2-10/M2-11 — claim after M2-10 and M2-11 land, or expect serialisation on the overlap (AGENTS §4.1).
