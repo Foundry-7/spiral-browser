@@ -80,9 +80,10 @@ No dates are promised. Targets are set from baselines (M1), never
 invented in planning docs — the June 2026 documents contained
 invented targets with no harness capable of measuring them.
 
-- **M0 — Foundation (complete except dispatcher adoption).** Org
+- **M0 — Foundation (complete except live dispatcher proof).** Org
   move, self-hosted CI green on `main`, process consolidated, M0-05
-  agent dispatcher adopted and proved on a real wave.
+  agent dispatcher adopted; end-to-end proof pending owner CLI
+  setup (see `STATE.md`).
   _Exit: dispatcher runs a wave end-to-end (dispatch → cross-vendor
   review → auto-merge) without hand-holding._
 - **M1 — Measurement + vertical slice.** WPT parser baseline,

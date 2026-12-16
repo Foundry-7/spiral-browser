@@ -52,7 +52,7 @@ Last wave: 2026-12-17 (M0-05 dispatcher adopted; M0-06 audit merged)._
 
 - **Dispatcher adopted (M0-05).** Miton's headless runner ported
   (`scripts/agent/` + `scripts/agent.sh` + `scripts/wave.sh`; 118
-  tests pass) and merged via PR #11 (auto-merge 2026-12-16T22:11:40Z
+  tests (116 pass, 2 Windows-only skipped, 0 fail)) and merged via PR #11 (auto-merge 2026-12-16T22:11:40Z
   after cross-vendor round-2 APPROVE; main run 49917797384 green on
   `6fc5180`). Live dispatch is NOT yet proven on this Mac: no
   readable subscription usage (claude/agy CLIs absent; no Go key in
@@ -70,8 +70,8 @@ Last wave: 2026-12-17 (M0-05 dispatcher adopted; M0-06 audit merged)._
 | M0-01 Org runner + CI | done | `spiral-macos` registered repo-scoped, online, service running. PR #7 merged via auto-merge; main run 49803316768 green; classic branch protection active (replaced the initial ruleset — see Verified). |
 | M0-02 Hygiene | done | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. Merged via PR #7. |
 | M0-03 Process consolidation | done | AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). Merged via PR #7. |
+| M0-05 Agent dispatcher adoption | done | Miton dispatcher ported: `scripts/agent/` + `agent.sh` + `wave.sh`, 118 tests (116 pass, 2 Windows-only skipped, 0 fail), skills/prompts/toolchain adapted. PR #11 auto-merged 2026-12-16T22:11:40Z after cross-vendor round-2 APPROVE; main run 49917797384 green on `6fc5180`. Live dispatch unproven on this Mac (see Verified). |
 | M0-06 Differentiator audit | done | Three-pillar plan + packet dispositions + ADRs 0008/0009 + M2 task reissue (M2-02…M2-18). PR #9 auto-merged 2026-12-16T14:36:55Z after cross-vendor round-3 APPROVE; main run 49821790731 green (check + deny) on merge commit `7844bb2`. |
-| M0-05 Agent dispatcher adoption | done | Miton dispatcher ported: `scripts/agent/` + `agent.sh` + `wave.sh`, 118 tests pass, skills/prompts/toolchain adapted. PR #11 auto-merged 2026-12-16T22:11:40Z after cross-vendor round-2 APPROVE; main run 49917797384 green on `6fc5180`. Live dispatch unproven on this Mac (see Verified). |
 | — | none in flight | All M0 rows above are done; next tasks are todo in `tasks/` (M1-01 first). |
 
 ## Next
@@ -82,6 +82,8 @@ Last wave: 2026-12-17 (M0-05 dispatcher adopted; M0-06 audit merged)._
    PNG of actual content from the binary.
 4. M1-04 audit strengthening (`tasks/M1-04-audit-strengthening.md`)
    when convenient.
+5. M0-04 bincode migration (`tasks/M0-04-bincode-migration.md`) when
+   convenient (the deny.toml ignore for RUSTSEC-2025-0141 expires 2027-06-16).
 
 Owner setup item: standalone `opencode` CLI install + OpenCode Go
 login on this Mac (plus claude/agy if wanted) so `--agent auto` has

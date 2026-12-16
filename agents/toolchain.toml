@@ -26,8 +26,8 @@ model_heavy = "claude-opus-5-5"
 model_review = "claude-sonnet-5-5"
 budget_five_hour = 60
 budget_weekly = 90 # standing split with desktop use (subscriptions shared with Last Light/Miton)
-# Bash permissions come from the generated .claude/settings.json allow list, which headless runs only honour once
-# the workspace is trusted (agents/skills/spiral-orchestrate § One-time setup).
+# Bash permissions for headless Claude runs come from the harness trust settings for this
+# workspace (no generated settings file in Spiral; see AGENTS.md ask-first rules).
 # --add-dir {parent}: like codex, headless Claude may read sibling folders of its worktree (../spiral-wt).
 headless = ["claude", "-p", "{prompt}", "--model", "{model}", "--permission-mode", "acceptEdits", "--add-dir", "{parent}"]
 # claude --effort (low|medium|high|xhigh|max): passed only when a tier sets reasoning_<tier> or the run gives
@@ -82,7 +82,7 @@ model_review_critical = "gemini-4-hydrogen-xhigh"
 budget_five_hour = 60
 budget_weekly = 80
 cli = "agy"
-cli_install = "Google's script, manual and owner-approved: https://antigravity.google/cli/install.ps1 --dir ~/.ll-agy/bin --skip-aliases, then agy login once"
+cli_install = "Google's Antigravity CLI installer (see vendor docs for the macOS/Linux one-liner), manual and owner-approved, then agy login once"
 # agy self-updates in the background and has no documented switch to stop it, so the doctor checks the minor line
 # instead of an exact version; each run's spend row records the version.
 cli_version_pattern = '^1\.5\.'
