@@ -3,6 +3,7 @@ name = "spiral-network"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "HTTP client and networking for Spiral Browser"
 
 [dependencies]
@@ -19,13 +20,10 @@ spiral-net.workspace = true
 # `spiral_filter::Filter` is constructed by integration tests
 # (tests/filter_hook.rs) and by future code in `spiral-browser`,
 # not by `spiral-network` itself. The dep arrow stays
-# `filter → core ← network`, which respects the "down-only" rule
-# in `.spiral/rules/architecture.md`.
-hyper.workspace = true
-hyper-util.workspace = true
-http-body-util.workspace = true
-hickory-resolver.workspace = true
-hickory-proto.workspace = true
+# `filter → core ← network`, which respects the down-only dependency
+# rule in AGENTS.md section 6.
+# hyper/hickory are re-added by M1-03 when the client dials for real;
+# unused here today (the Phase 1 stub never connects).
 tokio.workspace = true
 log.workspace = true
 thiserror.workspace = true

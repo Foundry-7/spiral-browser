@@ -10,7 +10,7 @@
 //! and returns [`std::net::IpAddr`] rather than `String`.
 //!
 //! [`DnsResolver`] is the Phase 1 stub implementer; the
-//! Phase 2 [`HickoryResolver`] (M5+) will use
+//! Phase 2 [`HickoryResolver`] (M1-03) will use
 //! `hickory-resolver` for real DNS. The trait is the
 //! contract that both implementers honour.
 //!
@@ -82,7 +82,7 @@ pub trait Resolver: Send + Sync {
 ///
 /// The Phase 1 stub returns a single loopback address
 /// (`127.0.0.1`) for every domain. The Phase 2
-/// `HickoryResolver` (M5+) will use `hickory-resolver`
+/// `HickoryResolver` (M1-03) will use `hickory-resolver`
 /// for real DNS over the network. The trait is the
 /// contract both implementers honour.
 pub struct DnsResolver {

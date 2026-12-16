@@ -58,7 +58,7 @@ impl Vortex {
     /// Execute a JavaScript source string and return console output.
     pub fn execute_with_console(&mut self, source: &str) -> VortexResult<Vec<String>> {
         self.execute(source)?;
-        Ok(self.interpreter.console_out.drain(..).collect())
+        Ok(std::mem::take(&mut self.interpreter.console_out))
     }
 
     /// Get the total number of live GC-managed objects across all origins.

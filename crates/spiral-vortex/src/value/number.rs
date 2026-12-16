@@ -5,8 +5,6 @@
 /// This module provides helpers for the ToUint32, ToInt32, and
 /// ToIntegerOrInfinity abstract operations used by bitwise operators,
 /// array indexing, and other spec algorithms.
-use std::f64;
-
 /// ToInt32 (§7.1.5). Wraps a float into an i32 using the spec algorithm.
 pub fn to_int32(n: f64) -> i32 {
     if !n.is_finite() || n == 0.0 {

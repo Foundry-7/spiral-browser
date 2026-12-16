@@ -61,11 +61,12 @@ impl<'brand> Context<'brand, InProcess> {
 
     /// Run a JavaScript source string in this context.
     ///
-    /// This is a placeholder for Vortex integration. In production,
-    /// this calls into `spiral_vortex::Vortex` with the context's
-    /// isolate and origin.
+    /// Placeholder only: returns a fixed string for one exact input and
+    /// errors for everything else. Planned: call into
+    /// `spiral_vortex::Vortex` with the context's isolate and origin
+    /// when the M1-03 vertical slice binds Vortex.
     pub fn run_script(&self, src: &str) -> Result<String, ContextError> {
-        // Phase 1 stub — will be wired to Vortex in M4–M6.
+        // Phase 1 stub — not yet wired to Vortex (see docs/architecture.md).
         if src.trim() == "console.log('Hello, Spiral!')" {
             Ok("Hello, Spiral!".to_string())
         } else {

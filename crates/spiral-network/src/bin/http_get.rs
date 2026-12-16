@@ -14,7 +14,7 @@
 //!
 //! Phase 1 is a stub: it resolves the host, logs the resolved IP, and
 //! returns a `200 OK` with an empty body. Real HTTP/1.1 I/O lands in
-//! M5 alongside `HickoryResolver` and the TLS hand-off.
+//! M1-03 alongside `HickoryResolver` and the TLS hand-off.
 
 use spiral_net::DnsResolver;
 use spiral_network::Client;

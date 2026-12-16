@@ -3,6 +3,7 @@ name = "spiral-vortex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Vortex — Spiral's from-scratch JavaScript engine"
 
 [features]

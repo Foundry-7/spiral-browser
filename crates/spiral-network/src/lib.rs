@@ -11,14 +11,14 @@
 //! - [`Client`] — the **packet 1.6.3 surface**. Generic over a DNS
 //!   resolver (`R: spiral_net::Resolver`) and exposes `get` and `post`
 //!   against a real `HttpResponse` shape. This is the surface the
-//!   renderer pipeline will call from M5+.
+//!   renderer pipeline will call from M1-03.
 //!
 //! Both are stubs today — they construct a `200 OK` with an empty body
 //! and log the URL. The point of packet 1.6.3 is to lock in the
 //! `Client<R: Resolver>` generic-bound shape (per
 //! `docs/decisions/0004-resolver-trait-async-design.md`) and to wire
 //! the audit's "external consumer" surface (the integration test +
-//! the `http_get` binary). Real `hyper` HTTP/1.1 I/O lands in M5 when
+//! the `http_get` binary). Real `hyper` HTTP/1.1 I/O lands in M1-03 when
 //! the resolver implementer (`HickoryResolver`) and the TLS hand-off
 //! (`TlsConfig` from `spiral-net`) are ready.
 
@@ -134,7 +134,7 @@ impl Default for HttpClient {
 /// # Phase 1 behaviour
 ///
 /// Today the client constructs an empty `200 OK` and logs the resolved
-/// IP. Real `hyper` HTTP/1.1 I/O lands in M5 once:
+/// IP. Real `hyper` HTTP/1.1 I/O lands in M1-03 once:
 /// - `HickoryResolver` (Phase 2 of `spiral-net`) is shipped.
 /// - The TLS hand-off with `TlsConfig` is wired.
 /// - `spiral-network` gets a real connection pool + redirect policy.
@@ -148,7 +148,7 @@ impl Default for HttpClient {
 /// the filter before doing DNS. A `Block` decision surfaces as
 /// `Err(Error::Network(...))`. First/third-party classification is
 /// `Party::Third` for the Phase 1 stub (real first-party detection
-/// from the document origin lands in M5).
+/// from the document origin lands in M1-03).
 pub struct Client<R: Resolver> {
     resolver: R,
     user_agent: String,
@@ -215,7 +215,7 @@ impl<R: Resolver> Client<R> {
     /// returns `Block` as an [`Error::Network`].
     fn check_filter(&self, url: &str) -> Result<()> {
         // Phase 1: real first-party detection from the
-        // document origin is M5+. Default to `Third` so
+        // document origin is M1-03. Default to `Third` so
         // third-party-only rules fire.
         const PARTY: Party = Party::Third;
         if let Some(f) = self.filter.as_deref() {
@@ -243,7 +243,7 @@ impl<R: Resolver> Client<R> {
     /// Perform a `GET` request.
     ///
     /// Phase 1: resolve the host, log the resolved IP + URL, return a
-    /// stub 200. Phase 2 (M5+): dial the resolved IP, send the HTTP/1.1
+    /// stub 200. Phase 2 (M1-03): dial the resolved IP, send the HTTP/1.1
     /// request line + headers over `hyper`, decode the response.
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
         self.check_filter(url)?;
@@ -263,7 +263,7 @@ impl<R: Resolver> Client<R> {
             self.user_agent
         );
         // Phase 1 stub: the resolved IP is logged but not dialled.
-        // The real connect lands in M5.
+        // The real connect lands in M1-03.
         Ok(HttpResponse::ok())
     }
 
@@ -296,7 +296,7 @@ impl<R: Resolver> Client<R> {
 /// Extract the host component of a URL.
 ///
 /// Phase 1: parse the `scheme://host[:port][/path]` form. Anything
-/// more exotic (userinfo, IPv6 brackets, query strings) is the M5+
+/// more exotic (userinfo, IPv6 brackets, query strings) is the M1-03
 /// job. The parser is intentionally minimal — the goal is to give
 /// the resolver a sensible input and to surface a clear error for
 /// malformed URLs.

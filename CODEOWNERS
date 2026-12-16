@@ -1,41 +1,12 @@
-# CODEOWNERS
+# CODEOWNERS — Foundry-7 org
 
-# These owners will be requested for review on every pull request that
-# touches the matching paths. Routing is per-crate to give multi-model
-# review agents a deterministic target.
-
-/crates/spiral-core/         @spiral/core-maintainers
-/crates/spiral-ipc/          @spiral/core-maintainers
-/crates/spiral-dom/          @spiral/dom-maintainers
-/crates/spiral-fmt/          @spiral/dom-maintainers
-/crates/spiral-css/          @spiral/dom-maintainers  (deprecated shim → spiral-fmt)
-/crates/spiral-context/      @spiral/dom-maintainers
-/crates/spiral-filter/       @spiral/dom-maintainers
-/crates/spiral-gyre/         @spiral/gyre-maintainers
-/crates/spiral-paint/        @spiral/render-maintainers
-/crates/spiral-render/       @spiral/render-maintainers
-/crates/spiral-gpu/          @spiral/render-maintainers
-/crates/spiral-vortex/       @spiral/vortex-maintainers
-/crates/spiral-network/      @spiral/net-maintainers
-/crates/spiral-net/          @spiral/net-maintainers
-/crates/spiral-crypto/       @spiral/net-maintainers
-/crates/spiral-imagedecoder/ @spiral/render-maintainers
-/crates/spiral-sandbox/      @spiral/sandbox-maintainers
-/crates/spiral-ui/           @spiral/ui-maintainers
-/crates/spiral-theme/        @spiral/ui-maintainers
-/crates/spiral-browser/      @spiral/browser-maintainers
-
-# Documentation
-/docs/                      @spiral/docs-maintainers
-/AGENTS.md                  @spiral/docs-maintainers
-/CODEX.md                   @spiral/docs-maintainers
-/ARCHITECTURE.md            @spiral/docs-maintainers
-/PLAN.md                    @spiral/docs-maintainers
-/ROADMAP.md                 @spiral/docs-maintainers
-/README.md                  @spiral/docs-maintainers
-/CHANGELOG.md               @spiral/docs-maintainers
-/SECURITY.md                @spiral/security-maintainers
-
-# CI and tooling
-/.github/                   @spiral/devx-maintainers
-/Cargo.toml                 @spiral/devx-maintainers
+The previous per-crate `@spiral/*-maintainers` teams could not exist
+under a personal account and were dead entries. Under the org this file
+routes everything to the org owners team; per-crate teams can be added
+when real maintainers exist. Review automation is the cross-vendor
+status required by branch protection (see AGENTS.md §4), not CODEOWNERS
+review load.
+*                         @Foundry-7/owners
+/.github/                 @Foundry-7/owners
+/Cargo.toml               @Foundry-7/owners
+/rust-toolchain.toml      @Foundry-7/owners

@@ -3,6 +3,7 @@ name = "spiral-gyre"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Gyre — Spiral's custom layout engine (block, flex, grid)"
 
 [dependencies]

@@ -1,7 +1,11 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock is tracked: this is a binary workspace.
+
+# Vendored / generated tool state
+node_modules/
+.miton/
 
 # IDE
 .vscode/

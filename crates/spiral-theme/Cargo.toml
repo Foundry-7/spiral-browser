@@ -3,6 +3,7 @@ name = "spiral-theme"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Theme engine for Spiral Browser"
 
 [dependencies]

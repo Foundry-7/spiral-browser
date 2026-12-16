@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Use this template for new feature proposals. Tie the proposal back to a
-        phase in `ROADMAP.md` and the relevant crate in `ARCHITECTURE.md`.
+        milestone in `PLAN.md` and the relevant crate in `docs/architecture.md`.
 
   - type: textarea
     id: problem
@@ -34,15 +34,14 @@ body:
   - type: dropdown
     id: phase
     attributes:
-      label: Target Phase
+      label: Target Milestone
       multiple: false
       options:
-        - Phase 1: Foundation
-        - Phase 2: Core Engine
-        - Phase 3: Full Engine
-        - Phase 4: UI & Polish
-        - Phase 5: Production
-        - Post v0.1.0
+        - M0: Foundation (process, CI, hygiene)
+        - M1: Measurement + vertical slice
+        - M2: Engine depth
+        - M3: Windowed browser
+        - Beyond M3
     validations:
       required: true
 

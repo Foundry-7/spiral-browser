@@ -8,13 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **M0 consolidation (2026-12-16, PR #7).** Repository transferred to the `Foundry-7` org. Agent process consolidated onto the Last Light task loop (`AGENTS.md` + `STATE.md` + `PLAN.md` + `tasks/`); the June 2026 ledger/tracker/rules/bot apparatus is archived under `archive/2026-06-pre-consolidation/`. CI rewritten for the self-hosted `spiral-macos` runner on `main` (the old workflow targeted a nonexistent `master` branch and never ran). `Cargo.lock` now tracked (and updated); toolchain pinned via `rust-toolchain.toml`; `publish = false` workspace-wide; `cargo-deny` config migrated (advisories/bans/licenses/sources all pass); verified-unused dependencies removed (hickory 0.25 line, hyper stack in the stub client, ravif/webp/zune-jpeg, rustls-pemfile) to return with real code in M1-03. Two clippy fixes for cargo 1.100.
+
 ### Added
 - **Public-facing doc overhaul (2026-06-18).** All eight public-facing root docs — `README.md`, `CODEX.md`, `PLAN.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md` — received full rewrites. The rewrites:
   - Add a unified brand voice (Gyre, Vortex, Fmt, Filter, Context) throughout.
   - Add explicit project vision, goals, non-goals, and core principles.
   - De-duplicate the eight docs: `README.md` is the front door; `CODEX.md` is the LLM cheatsheet; `PLAN.md` is the strategic plan; `ROADMAP.md` is the one-page phase index; `ARCHITECTURE.md` is the design canon.
   - Document the engine brand identity, the 20-crate workspace structure, the IPC protocol, the render pipeline, the capability-typed context, and the security model in one place.
-- **GitHub Actions: 11-job CI pipeline (2026-06-18).** Added `tool-coverage` and `nightly-clippy` jobs to `.github/workflows/ci.yml`. The R5 audit enforcement contract is now uniformly enforced across local (`just verify-rules`) and CI.
+- **GitHub Actions: 11-job CI pipeline (2026-06-18).** Added `tool-coverage` and `nightly-clippy` jobs to `.github/workflows/ci.yml`. The R5 audit enforcement contract is now uniformly enforced across local (`just verify-rules`) and CI. (Claimed at the time; the workflow targeted a nonexistent `master` branch and never ran — see `STATE.md`.)
 - **No-code-agentic workflow refactor (R1–R8, 2026-06-18).** Six-packet refactor of the agent-driven workflow contract:
   - **R1** — Global `~/.config/opencode/AGENTS.md` rewrite (Spiral-specific content stripped into the project tree).
   - **R2** — Project `AGENTS.md` rewrite with the `## Workflow Discipline (Compulsory)` section and `MUST` directive verbs.
@@ -37,7 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The bootstrap release. Documentation-only; no public-API changes. Establishes the SSOT hierarchy that all future releases will follow. **Post-bootstrap follow-on packets** (1.6.1, 1.6.3, 1.6.4) shipped later the same day and will appear in the next tagged release.
 
-Full release notes: [`docs/releases/0.0.0-bootstrap.md`](docs/releases/0.0.0-bootstrap.md).
+Full release notes: [`docs/releases/0.0.0-bootstrap.md`](archive/2026-06-pre-consolidation/docs/releases/0.0.0-bootstrap.md).
 
 ### Added
 - **Phase 1.5 — SSOT Restructure (2026-06-16).** New canonical documents and a Group → Phase → Step → Packet vocabulary. The time-based Month / Sprint / Chunk / Item vocabulary is retired.
@@ -76,7 +79,7 @@ Full release notes: [`docs/releases/0.0.0-bootstrap.md`](docs/releases/0.0.0-boo
 - **Versions are semantic.** Major versions signal a shipped product milestone. Minor versions signal a new user-facing capability. Patch versions signal bug fixes and non-breaking changes.
 - **The `[Unreleased]` section** is the canonical "what just landed" feed. Every PR adds a bullet here; the next tagged release moves the bullet into a dated version section.
 - **ADRs are the canonical "why" record.** A bullet in the changelog that says "we did X" should have a corresponding ADR in `docs/decisions/` that says "we chose X because Y."
-- **The append-only ledger** ([`docs/progress_ledger.md`](docs/progress_ledger.md)) has the per-packet detail that this changelog summarises.
+- **The append-only ledger** ([`docs/progress_ledger.md`](archive/2026-06-pre-consolidation/docs/progress_ledger.md), archived December 2026) has the per-packet detail that this changelog summarises.
 
 ---
 

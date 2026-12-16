@@ -3,6 +3,7 @@ name = "spiral-fmt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Spiral's from-spec HTML5 tokeniser + tree builder, CSS parser (no html5ever, no cssparser)"
 
 [dependencies]

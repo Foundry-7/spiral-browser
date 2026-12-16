@@ -27,7 +27,9 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
-repository = "https://github.com/your-org/spiral-browser"
+# Internal workspace only (also lets cargo-deny treat path deps as such).
+publish = false
+repository = "https://github.com/Foundry-7/spiral-browser"
 description = "A fully independent web browser built from scratch in Rust"
 authors = ["Spiral Contributors"]
 
