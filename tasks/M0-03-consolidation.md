@@ -46,8 +46,8 @@ scripts/audit-orphan-exports.sh` 0 orphans / 20 crates (and
 `--tool-coverage` OK after repointing to the live SSOT); `cargo fmt
 --all -- --check` clean; `cargo test --workspace` 558 passed, 0 failed;
 `cargo clippy --workspace --all-targets -- -D warnings` clean after
-three current-toolchain fixes (vortex `drain_collect`, imagedecoder
-`as_chunks`, vortex deprecated `std::f64` constants);
+two current-toolchain fixes (vortex `drain_collect`, imagedecoder
+`as_chunks`);
 `cargo deny check` clean (advisories/bans/licenses/sources ok) after
 the deny.toml migration described in STATE.md. `just check` =
 ALL GREEN. A same-maker pre-review (spiral-reviewer subagent) flagged

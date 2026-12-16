@@ -34,7 +34,7 @@ We are interested in reports against the following surfaces, ordered by user-imp
 
 6. **Vortex correctness issues** — engine conformance failures that lead to security-relevant behaviour (e.g. prototype pollution that escapes the `Object` model).
 7. **CSS selector parser correctness** — selector injection that bypasses the Filter policy.
-8. **Capability-type unsoundness** — ways for a page with `Mode = NoNetwork` to call `fetch()`. Phase 5+ work; we want reports before integration.
+8. **Capability-type unsoundness** — ways for a page with `Mode = NoNetwork` to call `fetch()`. Later-milestone work (see `PLAN.md`); we want reports before integration.
 9. **Cookie / storage handling** — leak, persistence, or scope error.
 10. **Navigation race conditions** — races that let a renderer read resources it should not.
 

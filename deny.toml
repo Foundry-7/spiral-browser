@@ -56,6 +56,7 @@ skip-tree = []
 # tasks (hyper/hickory/rustls return in M1-03; text stack in M2) that no
 # member inherits yet. Explicit allow keeps this green across
 # cargo-deny versions that might otherwise flip the default.
+# Pruning/wiring the staged entries is owned by task M2-01.
 [bans.workspace-dependencies]
 unused = "allow"
 

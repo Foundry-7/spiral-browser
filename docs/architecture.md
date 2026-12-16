@@ -53,9 +53,14 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 | `spiral-sandbox` | **Placeholder — applies nothing.** `init()` logs the platform name and sets `active = true`. `caps`/`rustix` are declared but unused. Do not describe this crate as sandboxing anything until M2 gives it behaviour. |
 | `spiral-css` | **Deprecated shim.** Forwards to `spiral-fmt::css`; exists so `spiral-gyre` imports needn't churn. Retires in M2-01. |
 
-Workspace dependencies declared but used by no crate's `src/` today:
-`harfrust`, `swash`, `cosmic-text` (text stack — the actual text path is
-the bitmap font), `vello`, `wgpu` (render/gpu). M2-01 prunes or wires them.
+Workspace dependencies declared in the root table but inherited by no
+member crate today (staged on purpose; `deny.toml` allows unused
+workspace deps explicitly and M2-01 owns pruning/wiring):
+`hyper`, `hyper-util`, `http-body-util`, `hickory-resolver`,
+`hickory-proto`, `rustls`, `rustls-pemfile`, `webpki-roots`,
+`harfrust`, `swash`, `cosmic-text`, `zune-jpeg`, `webp`, `ravif`,
+`anyhow`. (`vello`/`wgpu` are inherited by `spiral-render` but unused
+in its `src/`.)
 
 ## Security posture (honest version)
 

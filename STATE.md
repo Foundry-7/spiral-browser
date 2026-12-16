@@ -28,23 +28,25 @@ Last wave: 2026-12-16 (consolidation bootstrap)._
   "11-job pipeline green" claims in archived docs were local runs.
 - **Re-verified locally 2026-12-16** (cargo 1.100.1, in the M0-03
   worktree): `just check` green — fmt, clippy `-D warnings`, **558 tests
-  passed / 0 failed**, build, both audits. Three clippy fixes were needed
+  passed / 0 failed**, build, both audits. Two clippy fixes were needed
   for the current toolchain (`drain_collect` in vortex runtime,
-  `chunks_exact_to_as_chunks` in imagedecoder, deprecated `std::f64`
-  module constants in vortex number tests). `cargo deny check` green
+  `chunks_exact_to_as_chunks` in imagedecoder). `cargo deny check` green
   after migrating `deny.toml` off removed keys, allowing two permissive
   licences (NCSA, CDLA-Permissive-2.0), removing verified-unused deps
   (hickory 0.25 line with 17 advisories, rustls-pemfile, ravif/webp/
   zune-jpeg, hyper stack — all returned when real code uses them),
-  `publish = false` workspace-wide, one time-boxed bincode ignore
+  `publish = false` workspace-wide, an explicit
+  `[bans.workspace-dependencies] unused = "allow"` for the staged
+  workspace deps (pruning owned by M2-01), one time-boxed bincode ignore
   (M0-04), and updating `Cargo.lock` (now tracked). Local green is not
-  CI green: the first `spiral-macos` run is still pending M0-01.
+  CI green: the first `spiral-macos` PR run is in flight (PR #7);
+  a green run on `main` after merge completes M0-01.
 
 ## In flight
 
 | Task | State | Notes |
 |---|---|---|
-| M0-01 Org runner + CI | claimed, **blocked on owner** | `spiral-macos` binaries staged at `~/actions-runner-spiral`; needs an org runner registration token from the owner (GitHub → Foundry-7 → Settings → Actions → Runners → New self-hosted runner, macOS/ARM64). CI file lands in M0-03. |
+| M0-01 Org runner + CI | claimed | `spiral-macos` registered repo-scoped to `Foundry-7/spiral-browser` and running as a service (2026-12-16, labels self-hosted/macOS/ARM64/spiral-macos, online). Remaining: first green CI run on `main` after M0-03 merges, then the ruleset. |
 | M0-02 Hygiene | claimed (this wave) | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. |
 | M0-03 Process consolidation | claimed, `task/M0-03-consolidation` | This PR: AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). |
 
