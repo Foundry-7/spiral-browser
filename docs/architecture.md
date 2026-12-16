@@ -74,7 +74,7 @@ in its `src/`.)
   new transport must cap peer-supplied lengths before reading.
 - `spiral-sandbox` enforces nothing. `spiral-context` capabilities are
   compile-time types with no runtime enforcement. Neither must be
-  presented as a security boundary (see the Bet 1 adjustment in `PLAN.md`).
+  presented as a security boundary (see the hybrid-isolation adjustment in `PLAN.md` / ADR 0008).
 - CI runs on the owner's self-hosted `spiral-macos` runner and **never**
   executes fork-PR code (workflow guard, same-repo events only).
 

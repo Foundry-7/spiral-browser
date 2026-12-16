@@ -1,89 +1,156 @@
 # PLAN — Spiral Browser
 
 Strategy only. Live status is `STATE.md`; work items are `tasks/`;
-current reality is `docs/architecture.md`. Pre-consolidation strategy
-docs are archived under `archive/2026-06-pre-consolidation/`.
+current reality is `docs/architecture.md`; evidence for this plan is
+`docs/research/2026-12-differentiator-audit.md` (ADR 0008 records the
+decision). Pre-consolidation strategy docs are archived under
+`archive/2026-06-pre-consolidation/`.
 
 ## Ethos
 
 Spiral is a principled, independent browser engine in safe Rust, built
 because the web should not depend on three engines owned by three
-companies. The brand promise is *smart and clever*: decisions are judged
-by whether they are better than the incumbent answer, not merely
-different from it.
+companies. The brand promise is *smart and clever*: decisions are
+judged by whether they are better than the incumbent answer, not
+merely different from it — and by measurements, not adjectives.
 
 Values, in order:
 
-1. **Independent and principled.** Own the engine. Mature upstream
-   projects (html5ever, Servo components, Taffy, Boa, V8) are used as
-   test *oracles* — correctness references — never as runtime
-   dependencies in shipped engine code.
-2. **Private by default.** No telemetry, no phone-home, no browsing
-   history leaked to safety services. Partitioned, ephemeral-by-default
-   state where the platform allows it.
-3. **Minimum memory and maximum speed.** Both axes, measured. Budgets
-   become gates only when a harness exists to measure them (M1).
-4. **Web-compliant and useful.** Standards-first, spec section cited in
-   code. "Useful" is staged honestly: a measured parser, then a vertical
-   slice, then a windowed browser. No date is promised for v1.
+1. **Independent and principled.** Own the engine. Mature upstreams
+   (html5ever, Servo components, Taffy, Boa, V8) are test *oracles*,
+   never runtime dependencies in shipped engine code.
+2. **Private by default.** No telemetry, no phone-home. Partitioned,
+   ephemeral-by-default storage. Agent egress is ledgered (Pillar 1).
+3. **Minimum memory and maximum speed — measured.** Budgets become
+   gates only when a harness exists; kill criteria are pre-registered
+   (audit §8) before the work they gate.
+4. **Web-compliant and useful, in that order.** Standards-first,
+   spec section cited in code. Staged honestly: measured parsers,
+   then a vertical slice, then engine depth, then a windowed browser.
 
-## The four bets (with December 2026 adjustments)
+## The three pillars (the differentiators)
 
-1. **Shared-everything contexts.** One renderer, N typed-isolated
-   per-origin contexts sharing the Vortex heap, Gyre, parsers, and font
-   system — memory savings without per-tab duplication. Adjustment:
-   capability types are an internal API discipline, **not** a security
-   boundary. Untrusted web content gets process isolation (the Ladybird
-   alpha direction); shared-everything governs trusted/local rendering
-   and engine internals. Spectre-class risk is accepted only inside
-   that boundary.
-2. **Vortex is bytecode-first, JIT-optional.** Tree-walker (today) →
-   bytecode VM with inline caches → baseline JIT only if real-world
-   profiling demands it. The bytecode format is designed JIT-friendly
-   from the start so a future JIT is a compiler, not a rewrite.
-3. **Filter is a parse-time policy engine.** Worst-offender ads, popups,
-   and autoplay are removed between network and parser so the page the
-   renderer sees never contained them. Default policy stays "worst
-   offenders only", user-tunable, no third-party tracking.
-4. **Persistent renderer / warm caches.** Checkpoint and mmap-restore of
-   renderer state. **Deferred**: a research spike only, after the M1
-   vertical slice works. No design-doc-only progress counts.
+Everything not listed here is table stakes to reach (sandboxed
+isolation, workers/service workers, Wasm, JIT-class JS, media/WebRTC
+eventually, auto-update, fuzzing, CVE process) — necessary, never
+marketed as novel.
 
-## Phases
+1. **Agent-safe browsing.** Browser-enforced capability grants per
+   task (origin × action × data-class × spend/export caps), human
+   approval bound to exact parameters at irreversible commits only,
+   and an append-only, tamper-evident egress ledger enforced in the
+   browser process. Deterministic, not critic-model-based: every
+   probabilistic defense measured to date collapses to 71–99% attack
+   success under adaptive attackers. Claim the bound ("actions
+   outside grant X cannot execute; every egress is ledgered"), never
+   prevention. Gate: adaptive ASR, utility, approval counts, and
+   ledger completeness per audit §5/§8.
+2. **Shared-everything memory engine (hybrid).** One process with N
+   per-origin typed contexts sharing one origin-tagged heap and
+   per-origin GC for trusted/local/agent workspaces; isolated
+   processes remain the default for arbitrary untrusted web content.
+   Page-exact per-origin accounting feeds soft budgets and
+   degradation. This is the one genuinely novel engine combination
+   found (no shipped browser equivalent, Dec 2026) — and it lives or
+   dies by the 1.5× marginal-tab slope gate (audit §8); the proven
+   fallback is Ladybird-style per-site processes.
+3. **Engine policy filtering — default-OFF until gated.** "Worst
+   offenders only" enforced engine-side with no extension API in the
+   way, fail-closed to untransformed fetch for SRI-pinned,
+   CSP-hashed, and Signed-Exchange content. No wired byte transform
+   exists today (network blocking + unwired cosmetic only), so the
+   feature ships default-OFF behind the audit §10 gate (Corpus-A
+   conformance 100% pass-or-fail-closed, breakage panel vs the
+   network-only baseline); a default-on claim is scoped to passing
+   that gate. Known technique (uBlock-on-Firefox, Brave's
+   adblock-rust are prior art).
 
-- **M0 — Foundation (in flight).** Org move (done), self-hosted
-  `spiral-macos` CI actually running, process consolidated to the Last
-  Light task loop. Exit: green `check`/`deny` on `main`, on the runner.
-- **M1 — Measurement + vertical slice.** WPT parser baseline, Test262
-  smoke baseline, bench baselines; then one honest end-to-end path
-  (fetch → filter → parse → style/layout → paint → PNG) exercised by
-  the binary and a fixture test. Exit: numbers in `STATE.md`, slice
-  renders real content.
-- **M2 — Engine depth, ordered by measured failures.** Parser insertion
-  modes and CSS features by WPT failure clusters; Vortex features and
-  bytecode VM by Test262 failures; Gyre flex then grid; crate
-  consolidation (`spiral-net` into `spiral-network`, retire the
-  `spiral-css` shim, fold or freeze sub-200-line crates). Oracles
-  (html5ever, V8) stay dev-only.
-- **M3 — Windowed browser.** `winit` shell on macOS first, screenshot
-  gate on `spiral-macos` (the Last Light GPU-job pattern), then other
-  platforms. Real networking (redirects, cookies, cache) replaces the
-  stub. Media stack (decoders exist; demux/EME later) only after the
-  text web works.
+## Bet status (June 2026 bets, as revised by ADR 0008)
 
-## Measurement gates
+| Bet | Status |
+|---|---|
+| 1 Shared-everything | **Kept, hybridised** (Pillar 2). Capability types are internal discipline, never a security boundary or marketing claim. |
+| 2 JIT-optional bytecode-first | **Demoted to posture.** Bytecode+feedback foundation, then a Cranelift baseline-JIT spike with differential fuzzing. JIT go/no-go is a measured gate (p95 long tasks + profile shape), not ideology. Ladybird's Oct 2026 JIT is the calibration. |
+| 3 Parse-time filter | **Kept, reframed and gated** (Pillar 3): default-OFF until the §10 conformance/breakage gate passes; fail-closed correctness requirements the June plan lacked. |
+| 4 Persistent renderer | **Spike only.** Checkpoint/restore benchmark gate (restore p50 ≤500 ms, write ≤2× heap) before any product commitment; freeze/discard/bfcache-style retention is the baseline lifecycle. |
 
-No compliance or performance claim enters `STATE.md`, `README.md`, or an
-ADR without a harness that produced it. Baselines land with the harness;
-regressions block the task that caused them. Targets are set from
-baselines, not invented in planning docs — the June 2026 documents
-contained invented targets (memory budgets, WPT percentages) with no
-harness capable of measuring them, and they are archived as a warning.
+## Phases and exit metrics
+
+No dates are promised. Targets are set from baselines (M1), never
+invented in planning docs — the June 2026 documents contained
+invented targets with no harness capable of measuring them.
+
+- **M0 — Foundation (complete except dispatcher adoption).** Org
+  move, self-hosted CI green on `main`, process consolidated, M0-05
+  agent dispatcher adopted and proved on a real wave.
+  _Exit: dispatcher runs a wave end-to-end (dispatch → cross-vendor
+  review → auto-merge) without hand-holding._
+- **M1 — Measurement + vertical slice.** WPT parser baseline,
+  Test262 smoke baseline, bench baselines; then one honest
+  end-to-end path (real fetch → filter → parse → layout → paint →
+  PNG) from the binary.
+  _Exit: baselines recorded in `STATE.md`; slice renders a fetched
+  fixture page; measurement corpus for the Pillar 2 gates exists (M2-17); the Pillar 1 evaluation harness is owned by M2-18._
+- **M2 — Engine depth, ordered by measured failures.**
+  URL/IDNA single-owner parser, `<template>`/DOM IDL, JS language
+  completion, bytecode VM, flex/grid/inline layout, cascade
+  completion, storage suite, networking completion, security-policy
+  suite, text/i18n with Dec-2026 crate pins, hybrid sandbox/process
+  isolation, tiled rendering. Spike gates: Cranelift baseline JIT,
+  Wasm embed decision (Wasmtime-behind-trait vs wasmi), Bet-1
+  slope/accounting measurement, Bet-4 checkpoint benchmark — each
+  decided by its pre-registered metric and recorded in an ADR.
+  Includes M2-01 (crate consolidation) as sequencing context. Pillar 1 lands via M2-18 (the `spiral-agent` crate) in the same phase.
+  _Exit: WPT/Test262 trajectories climbing from baseline with no
+  regressions; JS-driven pages render; Speedometer baseline recorded
+  against Ladybird/Chrome references on the same machine._
+- **M3 — Windowed browser.** `winit` shell (macOS first, screenshot
+  gate on `spiral-macos`), real browsing plumbing (history,
+  downloads, find-in-page), workers/service workers, media stack
+  evaluation, WebDriver support.
+  _Exit: a windowed alpha rendering a named corpus of real sites
+  with a published pass rate; sandboxed, auto-updated._
+
+## Decision gates (explicit, dated by phase not calendar)
+
+_This list summarizes audit §8, which is normative._
+
+- **JIT go/no-go** (end of M2-06): profile data decides; baseline
+  Cranelift spike (M2-15) only on a go.
+- **Wasm engine** (M2-16): GC/exceptions required at launch ⇒ embed
+  Wasmtime behind a trait; MVP-only ⇒ wasmi interim. Own engine only
+  after a shared bytecode DSL exists.
+- **Bet 1 slope gate** (M2-17): <1.5× marginal-tab win ⇒ per-site
+  process fallback becomes the architecture; accounting residual
+  >20% ⇒ hard budgets dropped permanently.
+- **Bet 4 spike** (M2-17): restore/write gates ⇒ ship or abandon
+  checkpointing; no third outcome.
+- **Filter pillar gate** (M2): default stays OFF until Corpus-A
+  conformance passes 100% (pass-or-fail-closed) and the breakage
+  panel clears its thresholds (audit §10); failure keeps it opt-in.
+- **Agent pillar thresholds** (M2-18): adaptive ASR, utility,
+  approval-count and ledger-completeness limits in audit §5/§8 are
+  normative; any trigger stops the pillar claim.
+- **Bet 1 speed gate** (M2-17): >5% Speedometer regression from
+  tagging/barriers kills the design (page-header-only tagging at
+  >2% already fails the speed budget).
+- **Media/DRM** (M3): MSE/ClearKey before any Widevine conversation;
+  Widevine requires a legal/trust ADR — default is no.
+
+## Measurement rules
+
+No compliance, performance, memory, or security claim enters
+`STATE.md`, `README.md`, or an ADR without a harness that produced
+it, with method and date attached. Vendor numbers (including ours,
+once we have them) are labelled vendor numbers. Every phase exit
+above is a number recorded in `STATE.md`, not an adjective.
 
 ## Repository shape
 
 Custom engines are the product: Fmt (parsers), Vortex (JS), Gyre
 (layout), Filter (policy), Context (capabilities). Everything else is
-plumbing and should stay boring and small. If a plumbing crate grows,
-it must justify itself against the betrayal test: does this decision
+plumbing and should stay boring and small. New crates are created
+only when a task's acceptance requires them (`spiral-storage` in
+M2-09; `spiral-media` not before M3). If a plumbing crate grows, it
+must justify itself against the betrayal test: does this decision
 make Spiral more Chromium-shaped, or more itself?

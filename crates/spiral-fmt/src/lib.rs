@@ -19,8 +19,8 @@
 //! ## Scope
 //!
 //! The parser is a minimum-viable subset (see the module-level docs
-//! for precise limitations). WPT measurement and the failure-driven
-//! completion work are tasks M1-01/M2 in the repo-root `tasks/`.
+//! for precise limitations). WPT measurement (task M1-01) and the
+//! failure-driven completion work (M2 tasks) live in repo-root `tasks/`.
 
 #![allow(clippy::result_large_err)]
 #![allow(clippy::module_name_repetitions)]
