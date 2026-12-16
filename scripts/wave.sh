@@ -65,7 +65,7 @@ review() { # $1 pr [$2 docs]; prints success|failure|none
   done < <(reviewers_for "${vendor:-unknown}")
   echo none
 }
-ship() { A ship "$1" --wait > "$LOGD/ship-$1-$(ts).log" 2>&1; [ "$(state_of "$1")" = MERGED ]; }" = 1 ] && oa="--owner-approved"; A ship "$1" --wait $oa > "$LOGD/ship-$1-$(ts).log" 2>&1; [ "$(state_of "$1")" = MERGED ]; }
+ship() { A ship "$1" --wait > "$LOGD/ship-$1-$(ts).log" 2>&1; [ "$(state_of "$1")" = MERGED ]; }
 fix() { A fix "$1" --agent "${2:-auto}" --timeout 180 > "$LOGD/fix-$1-$(ts).log" 2>&1; }
 
 # review -> fix (same maker) loop until merged or capped; $1 pr, $2 label, $3 fix harness, $4 fixes already used
