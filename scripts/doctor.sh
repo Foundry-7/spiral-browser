@@ -50,7 +50,10 @@ if command -v gh >/dev/null 2>&1; then ok "gh present (used for claims, PRs, rev
 else warn "gh not found; install from https://cli.github.com"; fi
 if command -v just >/dev/null 2>&1; then ok "just present"
 else warn "just not found; install via cargo install just or brew install just"; fi
-if command -v node >/dev/null 2>&1; then ok "node present ($(node --version)) (M0-05 dispatcher needs Node 18+)"
+if command -v node >/dev/null 2>&1; then
+  nmaj=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+  if [ "${nmaj:-0}" -ge 18 ]; then ok "node $(node --version) >= 18 (M0-05 dispatcher)"
+  else warn "node $(node --version) < 18; M0-05 dispatcher needs Node 18+"; fi
 else warn "node not found; the M0-05 dispatcher (scripts/agent.sh) needs Node 18+"; fi
 if [ -x /usr/bin/python3 ]; then ok "python3 present (audit-doc-drift links check)"
 else warn "python3 not found at /usr/bin/python3; links check will fail closed — fix: xcode-select --install"; fi

@@ -26,7 +26,7 @@ accept:
   - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs"
   - "bash scripts/agent.sh usage"
   - "bash scripts/agent.sh run M1-01 --agent auto --dry-run"
-  - "bash scripts/wave.sh review \"$(gh pr view task/M0-05-orchestrator-adoption --json number -q .number)\""
+  - "bash scripts/wave.sh review \"$(gh pr view --json number -q .number)\""
   - "just check"
 ---
 

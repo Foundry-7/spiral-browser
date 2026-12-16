@@ -57,17 +57,20 @@ Last wave: 2026-12-16 (M0 merge + wave update)._
 | M0-01 Org runner + CI | done | `spiral-macos` registered repo-scoped, online, service running. PR #7 merged via auto-merge; main run 49803316768 green; classic branch protection active (replaced the initial ruleset — see Verified). |
 | M0-02 Hygiene | done | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. Merged via PR #7. |
 | M0-03 Process consolidation | done | AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). Merged via PR #7. |
+| M0-06 Differentiator audit | claimed, `task/M0-06-differentiator-audit` | Three-pillar plan + packet dispositions + ADR 0008 + M2 task reissue, from six research tracks (see `docs/research/2026-12-differentiator-audit.md`). Wave-2 privacy addendum folded in; filter-correctness track pending at write time. |
 
 ## Next
 
-1. M0-05 agent dispatcher + orchestration skills adoption
+1. Merge M0-06 (this audit) — wave update flips it to done and records
+   the main-run evidence.
+2. M0-05 agent dispatcher + orchestration skills adoption
    (`tasks/M0-05-orchestrator-adoption.md`) — port Miton's dispatcher
    adapted to Spiral, prove with dry-runs, then dispatch M1-01/M1-02.
-2. M1-01 WPT parser harness → first measured compliance baseline.
-3. M1-02 Test262 smoke subset → first measured Vortex baseline.
-4. M1-03 Vertical slice: real fetch → filter → parse → layout → paint →
+3. M1-01 WPT parser harness → first measured compliance baseline.
+4. M1-02 Test262 smoke subset → first measured Vortex baseline.
+5. M1-03 Vertical slice: real fetch → filter → parse → layout → paint →
    PNG of actual content from the binary.
-5. M1-04 audit strengthening (`tasks/M1-04-audit-strengthening.md`)
+6. M1-04 audit strengthening (`tasks/M1-04-audit-strengthening.md`)
    when convenient.
 
 ## Not yet decided
