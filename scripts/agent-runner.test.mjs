@@ -20,7 +20,6 @@ import {
   frontmatter,
   resultProblem,
   pickModel,
-  PUSH_GATE,
   promptLine,
   verifySection,
 } from './agent/agent.mjs';

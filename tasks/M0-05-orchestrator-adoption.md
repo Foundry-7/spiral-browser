@@ -90,7 +90,7 @@ Landed on this branch 2026-12-17. Commands run in the worktree
 - `node --test` (6 files): 118 tests, 116 pass, 2 skipped, 0 fail.
   Suites: runner 8, review-tiers 22, ship 11, spend 12, usage 15,
   runner-loop 48 (+2 skipped). Adaptations vs Miton: commit-header
-  rule, resultProblem replaces ledgerProblem, PUSH_GATE reports CI,
+  rule, resultProblem replaces ledgerProblem, PUSH_GATE label retained with no fabricated verification row (round-2),
   Spiral CRITICAL paths/tiers, trusted-rules bootstrap fallback,
   frontmatter block-list unquoting (bug found live: runner-loop
   suite parses the real M1-01 file), needsShell always false,
@@ -101,8 +101,7 @@ Landed on this branch 2026-12-17. Commands run in the worktree
   CLI auth.json; session env key returns 401 from the Go usage
   endpoint; readGo now falls back to env-sourced keys).
 - `bash scripts/agent.sh run M1-01 --agent auto --dry-run` correctly
-  REFUSES (fail-closed: no readable headroom) — accept amended to
-  the named form: `--agent opencode --ignore-budget --dry-run`
+  REFUSES (fail-closed: no readable headroom) — accept carries the named form plus the restored auto assertion (round-2): `--agent opencode --ignore-budget --dry-run`
   exit 0, correct worktree path (/Users/james/spiral-wt/M1-01 after
   the WT_ROOT derivation fix) and prompt assembly.
 - `bash scripts/wave.sh review 11` exercised live end-to-end up to

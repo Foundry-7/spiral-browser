@@ -18,10 +18,10 @@
 // run:    checks the task is claimable, creates task/<id> in worktree ../spiral-wt/<id>, installs, commits the claim,
 //         pushes, opens a draft PR labelled vendor:<vendor>, runs doctor, then launches the CLI headlessly with
 //         agents/prompts/task.md. The agent only edits files and writes .agent/commit.md (+ .agent/pr.md); the
-//         runner checks scope, the commit header and the Result section, commits (no hooks) and pushes (the
-//         pre-push gate suite runs). Then it verifies: every accept command runs in the worktree itself, outside
-//         any sandbox (sandboxes blocked Node or shell approval in Last Light's runs), the outcomes and the gate
-//         suite result are appended to the PR body, a failed round is recorded per
+//         runner checks scope, the commit header and the Result section, commits (no hooks) and
+//         pushes (CI runs just check on the pushed head). Then it verifies: every accept command runs
+//         in the worktree itself, outside any sandbox (sandboxes blocked Node or shell approval in
+//         Last Light's runs), and the outcomes are appended to the PR body; a failed round is recorded per
 //         head under ../spiral-wt/_verify/ (input for the next fix), and the PR goes ready only when the task says
 //         `status: done` and they all pass — and only while the live head is still the verified one.
 //         --no-verify-run skips that.
@@ -86,8 +86,6 @@ export const HAND = '.agent';
 /** Paths a task may always touch besides its `owns:` and its own task file (empty: Spiral has no
  * ledger file; outOfScope always allows the task file itself). */
 export const ALWAYS_ALLOWED = [];
-/** Label for the full gate CI runs on the pushed head. Never reported as run by the runner. */
-export const PUSH_GATE = 'CI check (just check on spiral-macos, required check)';
 const VERIFY_DIR = join(WT_ROOT, '_verify'); // runner verification failures, one file per head sha
 const SPEND_FILE = join(LOGS, 'spend.jsonl'); // one start row and one end row per run/fix/review round
 
@@ -465,8 +463,10 @@ export const trustedFile = (parts) => {
   const ref = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'origin/main'], opts);
   if (ref.status !== 0)
     fail('origin/main ref not found; fetch origin before review (trusted rules cannot be verified)');
-  const exists = spawnSync('git', ['cat-file', '-e', `origin/main:${parts.join('/')}`], opts);
-  if (exists.status === 0) {
+  const listing = spawnSync('git', ['ls-tree', 'origin/main', '--', parts.join('/')], opts);
+  if (listing.status !== 0)
+    fail(`git ls-tree origin/main failed: ${(listing.stderr ?? '').trim()}`);
+  if ((listing.stdout ?? '').trim()) {
     const r = spawnSync('git', ['show', `origin/main:${parts.join('/')}`], opts);
     if (r.status === 0) return r.stdout;
     fail(`git show origin/main:${parts.join('/')} failed: ${(r.stderr ?? '').trim()}`);
@@ -1494,7 +1494,7 @@ async function run(
 }
 
 /** The checks every hand-in passes before the runner commits (run and fix): a .agent/commit.md whose header
- * commitlint accepts, at least one change, and every change inside owns:. Stages everything; returns the message
+ * the commit-header rule accepts, at least one change, and every change inside owns:. Stages everything; returns the message
  * and the changed paths. */
 function handIn(h, wt, fm, file) {
   const msgFile = join(wt, HAND, 'commit.md');
@@ -1693,7 +1693,7 @@ async function fix(
   const pushErr = pushFixHead(wt, branch, sha);
   if (pushErr)
     fail(
-      `push to ${branch} rejected: the pre-push gate suite failed, the remote is no longer at the snapshot ${sha.slice(0, 7)}, or the lease could not check it:\n${pushErr}\nNothing was published and the PR is a draft. Fix a gate failure in ${wt} (the commit is local), or re-run fix on the current head.`,
+      `push to ${branch} rejected: the remote is no longer at the snapshot ${sha.slice(0, 7)}, or the lease could not check it:\n${pushErr}\nNothing was published and the PR is a draft. Fix the rejection in ${wt} (the commit is local), or re-run fix on the current head.`,
     );
   rmSync(recordFile, { force: true }); // the consumed record is about the head this push just replaced
   const head = sh('git', ['rev-parse', 'HEAD'], { cwd: wt }); // the head this round published and verifies below
