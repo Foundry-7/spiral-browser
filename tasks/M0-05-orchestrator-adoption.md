@@ -1,0 +1,69 @@
+---
+id: M0-05
+title: Adopt agent dispatcher and orchestration skills (Miton/Last Light pattern)
+status: todo
+branch:
+agent:
+depends_on:
+  - M0-03
+owns:
+  - scripts/agent/
+  - scripts/agent.sh
+  - scripts/wave.sh
+  - agents/toolchain.toml
+  - agents/skills/
+  - agents/prompts/
+  - .agents/agy-settings.json
+  - CLAUDE.md
+  - GEMINI.md
+  - .gitignore
+accept:
+  - "node --test scripts/agent-runner.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs"
+  - "bash scripts/agent.sh usage"
+  - "bash scripts/agent.sh run M1-01 --agent auto --dry-run"
+  - "bash scripts/wave.sh review <this-task-pr-number>"
+  - "just check"
+---
+
+# M0-05 — Adopt the agent dispatcher and orchestration skills
+
+Port the headless runner the owner already runs in Miton and Last Light
+(`scripts/agent/agent.mjs` + `ship/spend/usage/env/toml` modules,
+`scripts/agent.sh`, Last Light's `scripts/wave.sh`) into Spiral,
+adapted — not copied blind:
+
+- Worktrees under `../spiral-wt/<id>`, reviews under `../spiral-review/`;
+  hand-in folder `.agent/`.
+- Verify = task `accept:` commands only (CI runs `just check` on the
+  head); no pnpm install step (Rust: `cargo fetch` at most).
+- No ledger check: a `done` hand-in must update its own task file's
+  Result section instead. Scope check always allows the task's own
+  file; `owns:`/`accept:` widening on a PR head stays refused
+  (trusted copy on `main` wins).
+- Commit header: `type(scope): summary` with Spiral types
+  (feat|fix|refactor|test|docs|chore), max 100 chars.
+- Ship gates: `review/cross-vendor` success on the head, task file
+  `status: done`, not draft, no conflicts, base `main`. (Classic
+  branch protection counts the posted status; rulesets do not —
+  learned on PR #7.)
+- `agents/toolchain.toml` copied from Miton's (same subscriptions and
+  tiers: Claude, antigravity/Gemini, OpenCode Go with maker-by-model
+  vendor resolution), trimmed to what doctor/runner actually read.
+  `.agents/agy-settings.json` committed so antigravity runs need no
+  sync step; `CLAUDE.md`/`GEMINI.md` are one-line pointers to
+  `AGENTS.md` (no sync machinery in v1).
+- Skills adapted from Last Light's `ll-orchestrate` / `ll-task-loop` /
+  `ll-review` into `agents/skills/spiral-orchestrate|spiral-task-loop|
+  spiral-review`: dispatch waves of 2–3 tasks, route review/fix by
+  `vendor:` label (fix = PR author's maker, review = different maker,
+  cap two fix rounds), orchestrator-only `STATE.md` edits, watcher
+  pattern. Spiral reviewer routing (Anthropic PRs → DeepSeek Flash via
+  OpenCode Go first; DeepSeek PRs → Claude; Gemini PRs → DeepSeek
+  Flash then Claude) lives in `wave.sh`, mirroring Last Light.
+- Tests ported from Miton's `scripts/agent-*.test.mjs` with Spiral
+  replacements (paths, verify strings); Miton's check/doctor CLIs are
+  not ported (`just check` and `scripts/doctor.sh` already serve).
+
+Proof of adoption: dispatch M1-01 and M1-02 in parallel through the
+runner as the first wave; this task's own PR is reviewed through
+`wave.sh review` and merged through `agent.sh ship`.

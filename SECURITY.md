@@ -60,8 +60,7 @@ We are interested in reports against the following surfaces, ordered by user-imp
 
 Report privately via one of the following channels:
 
-1. **GitHub Security Advisories:** open a draft advisory on the upstream repository. This is the preferred channel; it scopes the conversation to the reporter, the maintainers, and any co-ordinated disclosure partners.
-2. **GitHub private vulnerability reporting** (above) is the only channel until a dedicated security address exists.
+1. **GitHub private vulnerability reporting:** open a draft advisory on this repository (Security tab → Report a vulnerability). This is the only channel until a dedicated security address exists; it scopes the conversation to the reporter, the maintainers, and any co-ordinated disclosure partners.
 
 Please include:
 

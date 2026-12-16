@@ -4,8 +4,8 @@
 //! constructs the `BrowserShell`, renders the Phase 1 hello-world frame, and
 //! prints the output path.
 //!
-//! Phase 1 has no real IPC transport and no windowing; the binary is
-//! intentionally headless so it can run in CI. Phase 2 will add a
+//! Today the binary has no windowing and wires no IPC server; it is
+//! intentionally headless so it can run in CI. M3 will add a
 //! `winit`/`softbuffer` window loop and a `unix::UnixListener` IPC server.
 
 use std::path::PathBuf;

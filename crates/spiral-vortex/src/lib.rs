@@ -2,19 +2,18 @@
 //!
 //! Vortex is Spiral's **from-scratch** JavaScript engine, written entirely in
 //! safe Rust. It implements ECMAScript (ES2015+) from the ground up:
-//! lexer, parser, AST, bytecode compiler, interpreter, mark-sweep GC,
-//! and (future) a baseline JIT — no QuickJS, no V8, no Boa.
+//! lexer, parser, AST, and a tree-walking interpreter today (bytecode
+//! VM planned for M2; baseline JIT only if profiling demands it) —
+//! no QuickJS, no V8, no Boa.
 //!
 //! # Architecture
 //!
 //! ```text
 //!   source ──▶ Lexer ──▶ Tokens ──▶ Parser ──▶ AST
 //!                                                 │
-//!                                           BytecodeCompiler
-//!                                                 │
-//!                                              Bytecode
-//!                                                 │
-//!                                           VM (interpreter)
+//!                                           Interpreter
+//!                                       (tree-walking today;
+//!                                        bytecode VM planned, M2)
 //!                                                 │
 //!                                            Builtins / GC
 //!                                                 │

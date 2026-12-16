@@ -1,7 +1,7 @@
 //! Abstract Syntax Tree nodes for ECMAScript.
 //!
 //! The AST is the central data structure produced by the parser and consumed
-//! by the bytecode compiler (or tree-walking interpreter in early phases).
+//! by the tree-walking interpreter (a bytecode compiler is planned for M2).
 //! Node types are intentionally concrete — no `Box<dyn Node>` trait objects.
 //! Every node carries a `Span` for source-mapping.
 

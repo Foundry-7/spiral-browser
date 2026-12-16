@@ -120,7 +120,7 @@ Work follows the Last Light task loop: pick a task in `tasks/`, claim it with a 
 | Command | What it runs | When |
 |---------|-------------|------|
 | `bash scripts/doctor.sh` | Environment checks (toolchain, system git, repo invariants). Fails with fix commands. | **Session start.** |
-| `just check` | `cargo fmt --check` + clippy `-D warnings` + `cargo test --workspace` + `cargo build --workspace` + both audits. | **Before claiming a task done.** |
+| `just check` | `cargo fmt --check` + clippy `-D warnings` + `cargo test --workspace` + `cargo build --workspace` + audits (orphan-exports, tool-coverage, doc-drift). | **Before claiming a task done.** |
 | `just test-fast <crate> [pattern]` | One crate's tests, no full-workspace build. | Mid-task iteration. |
 | `./scripts/audit-orphan-exports.sh` | Confirms every `pub` symbol is named by a consumer outside its home crate. | Part of `just check`. |
 | `./scripts/audit-doc-drift.sh` | Checks the live SSOT invariants (AGENTS size, task frontmatter, org URL, no tracked `node_modules`). | Part of `just check`. |

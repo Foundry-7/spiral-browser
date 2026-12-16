@@ -62,7 +62,7 @@ Full release notes: [`docs/releases/0.0.0-bootstrap.md`](archive/2026-06-pre-con
 - **Phase 0 Step 0.1 — Workspace skeleton (2026-06-08).** Cargo.toml, 20-crate skeleton, CI pipeline.
 - **Foundation documents:** `README.md`, `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`.
 - **Multi-model agent definitions** under `~/.config/opencode/agents/`: architect, implementer, reviewer, tester.
-- **GitHub CI:** 11-job pipeline (fmt, clippy, test, build, audit, deny, secrets, wiring, tool-coverage, doc-drift, nightly-clippy) across Linux, macOS, Windows. Clippy runs with `-D warnings`.
+- **GitHub CI:** 11-job pipeline (fmt, clippy, test, build, audit, deny, secrets, wiring, tool-coverage, doc-drift, nightly-clippy) across Linux, macOS, Windows. Clippy runs with `-D warnings`. (Claimed then; never ran — the workflow targeted a nonexistent `master` branch. See `STATE.md`.)
 
 ### Removed
 - **`spiral-html` retired (2026-06-15).** All HTML parsing is in `spiral-fmt` (Fmt). The pre-rename `spiral-html` crate was removed from the workspace.
@@ -85,4 +85,4 @@ Full release notes: [`docs/releases/0.0.0-bootstrap.md`](archive/2026-06-pre-con
 
 ## Earlier history
 
-Pre-bootstrap development (2026-06-08 through 2026-06-15) is documented in the `docs/progress_ledger.md` entries. The bootstrap release is the first version that is publicly tagged.
+Pre-bootstrap development (2026-06-08 through 2026-06-15) is documented in the archived `docs/progress_ledger.md` entries (`archive/2026-06-pre-consolidation/docs/progress_ledger.md`). The bootstrap release is the first version that is publicly tagged.

@@ -42,33 +42,37 @@ Last wave: 2026-12-16 (consolidation bootstrap)._
   workspace deps (pruning owned by M2-01), one time-boxed bincode ignore
   (M0-04), and updating `Cargo.lock` (now tracked). CI green on
   `spiral-macos` for PR heads `3d5bf11` (run 49782640848) and `5f0f5a7`
-  (run 49784325708) — `check` + `deny` success on both; a green run on
-  `main` after merge completes M0-01.
+  (run 49784325708) — `check` + `deny` success on both, and on `main`
+  after merge (run 49803316768, merge commit `ddaf960`).
+- **M0 merged.** PR #7 auto-merged 2026-12-16T13:04:46Z once classic
+  branch protection replaced the initial ruleset (rulesets do not
+  consume user-posted commit statuses; classic protection does — the
+  Last Light model). `main` now requires PR + `check` + `deny` +
+  `review/cross-vendor`, admins included, no force-push.
 
 ## In flight
 
 | Task | State | Notes |
 |---|---|---|
-| M0-01 Org runner + CI | claimed | `spiral-macos` registered repo-scoped to `Foundry-7/spiral-browser` and running as a service (2026-12-16, labels self-hosted/macOS/ARM64/spiral-macos, online). Remaining: first green CI run on `main` after M0-03 merges, then the ruleset. |
-| M0-02 Hygiene | claimed, `task/M0-03-consolidation` | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. |
-| M0-03 Process consolidation | claimed, `task/M0-03-consolidation` | This PR: AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). |
+| M0-01 Org runner + CI | done | `spiral-macos` registered repo-scoped, online, service running. PR #7 merged via auto-merge; main run 49803316768 green; classic branch protection active (replaced the initial ruleset — see Verified). |
+| M0-02 Hygiene | done | `.gitignore` fixed (`node_modules/`, `.miton/` ignored; `Cargo.lock` tracked), toolchain pinned, org URLs fixed. Merged via PR #7. |
+| M0-03 Process consolidation | done | AGENTS/STATE/PLAN/tasks replace the June apparatus (archived, not deleted); CI rewritten for `spiral-macos` on `main`; bot workflows and Cloudflare worker never land on `main` (preserved on the archived `feature/bot-infra-step-2.13` branch). Merged via PR #7. |
 
 ## Next
 
-1. Merge M0-03 (PR #7; auto-merge armed, needs cross-vendor success on
-   the final head) → first CI run on `main` completes M0-01. The
-   ruleset requiring `check` + `deny` + `review/cross-vendor` on
-   `main` is already active.
-2. Wave update: flip M0-01/M0-02/M0-03 to done, record main-run evidence
-   here (orchestrator, in the wave-update PR).
-3. M0-05 agent dispatcher + orchestration skills adoption (see tasks/).
-4. M1-01 WPT parser harness → first measured compliance baseline.
-5. M1-02 Test262 smoke subset → first measured Vortex baseline.
-6. M1-03 Vertical slice: real fetch → filter → parse → layout → paint →
+1. M0-05 agent dispatcher + orchestration skills adoption
+   (`tasks/M0-05-orchestrator-adoption.md`) — port Miton's dispatcher
+   adapted to Spiral, prove with dry-runs, then dispatch M1-01/M1-02.
+2. M1-01 WPT parser harness → first measured compliance baseline.
+3. M1-02 Test262 smoke subset → first measured Vortex baseline.
+4. M1-03 Vertical slice: real fetch → filter → parse → layout → paint →
    PNG of actual content from the binary.
+5. M1-04 audit strengthening (`tasks/M1-04-audit-strengthening.md`)
+   when convenient.
 
 ## Not yet decided
 
-- Runner group scope at registration (Spiral-only vs shared owner repos).
+- Runner scope is repo-scoped (the ll-macos/miton-macos pattern);
+  revisit org-level runner groups only if the fleet consolidates.
 - Whether `spiral-net` merges into `spiral-network` and the `spiral-css`
   shim retires in M2-01, or earlier if the vertical slice forces it.

@@ -1,7 +1,7 @@
 ---
 id: M0-02
 title: Hygiene — gitignore, lockfile, toolchain pin, org URLs
-status: claimed
+status: done
 agent: opencode (Muse Ember 1.1)
 branch: task/M0-03-consolidation
 depends_on: []

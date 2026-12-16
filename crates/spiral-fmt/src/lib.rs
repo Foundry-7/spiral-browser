@@ -1,4 +1,4 @@
-//! Spiral's vendored parser crate.
+//! Spiral's parser crate (HTML + CSS, from-spec).
 //!
 //! `spiral-fmt` provides the format-parsing surface for the
 //! engine: HTML and CSS. The implementation is from-spec —
@@ -18,10 +18,9 @@
 //!
 //! ## Scope
 //!
-//! M4.4.1 is the minimum-viable parser that unblocks the rest
-//! of the engine. See the module-level docs for the precise
-//! limitations. The 80 additional WPT cases the stretch target
-//! requires land in M4.4.2 (Chunk 4 of the gap-analysis plan).
+//! The parser is a minimum-viable subset (see the module-level docs
+//! for precise limitations). WPT measurement and the failure-driven
+//! completion work are tasks M1-01/M2 in the repo-root `tasks/`.
 
 #![allow(clippy::result_large_err)]
 #![allow(clippy::module_name_repetitions)]

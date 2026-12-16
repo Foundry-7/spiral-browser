@@ -1,9 +1,9 @@
 //! Tree-walking interpreter for the Vortex JavaScript engine.
 //!
-//! This is the Phase 1 execution engine. It walks the AST directly,
+//! This is today's execution engine. It walks the AST directly,
 //! evaluating expressions and executing statements against a stack of
 //! variable environments. It is intentionally simple — the bytecode
-//! VM in Phase 2 will replace it for production use.
+//! VM in M2 will replace it for production use.
 //!
 //! # Design decisions
 //!
@@ -12,7 +12,7 @@
 //!   `ObjectId` references, which are `Copy`).
 //! - **Environment records** are a linked-list chain of `HashMap<String,
 //!   JsValue>` scopes. Closure capture copies the values at the point
-//!   of capture (Phase 1 limitation; Phase 2 will use heap-allocated
+//!   of capture (current limitation; M2 will use heap-allocated
 //!   environment records).
 //! - **Exceptions** are represented as `Err(VortexError::Throw(...))`
 //!   that propagate through `?`. The `try/catch` implementation catches
