@@ -1,0 +1,21 @@
+[package]
+name = "parser-wpt"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only WPT/html5lib parser compliance harness for spiral-fmt (task M1-01); never shipped"
+
+# Standalone dev-only crate: deliberately excluded from the root
+# workspace (it is run via --manifest-path, like a tool) so its
+# serde_json dependency stays out of the shipped workspace graph.
+[workspace]
+
+[[bin]]
+name = "parser-wpt"
+path = "src/main.rs"
+
+[dependencies]
+spiral-fmt = { path = "../../crates/spiral-fmt" }
+spiral-dom = { path = "../../crates/spiral-dom" }
+serde_json = "1"

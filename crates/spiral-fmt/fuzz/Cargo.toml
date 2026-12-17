@@ -1,0 +1,32 @@
+[package]
+name = "spiral-fmt-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "cargo-fuzz targets for spiral-fmt (task M1-01); build with cargo-fuzz on nightly, never shipped"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone package (standard cargo-fuzz layout): excluded from the
+# root workspace so `cargo clippy --workspace` / `cargo test
+# --workspace` never try to build libfuzzer-sys on stable.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+spiral-dom.workspace = true
+spiral-fmt.workspace = true
+
+[[bin]]
+name = "parse_html"
+path = "fuzz_targets/parse_html.rs"
+
+[[bin]]
+name = "parse_fragment"
+path = "fuzz_targets/parse_fragment.rs"
+
+[[bin]]
+name = "parse_css"
+path = "fuzz_targets/parse_css.rs"
