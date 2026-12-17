@@ -10,7 +10,7 @@ built-ins/Number	0	25
 built-ins/Object	0	25
 built-ins/String	0	25
 language/expressions	7	50
-language/global-code	4	10
+language/global-code	3	10
 language/identifiers	5	10
 language/keywords	10	10
 language/literals	7	15

@@ -69,8 +69,11 @@ direction. Cases run in supervised child processes (5s timeout):
 the measured corpus had 0 timeouts and 0 crashes. Fail-closed
 grading (async/module/raw/onlyStrict flags, unknown harness
 includes, resolution-phase negatives, unsupported runtime error
-types) is documented in the crate docs. First measured baseline:
-38/326 = 11.7% overall.
+types including runtime `SyntaxError`/`EvalError`, and lex/parse
+errors under a `runtime` expectation) is documented in the crate
+docs. First genuine measured baseline: 37/326 = 11.3% overall
+(corrected in fix round 1; the originally committed 38/326
+included one non-genuine pass).
 
 | Area | Passed | % |
 |---|---|---|
@@ -83,7 +86,7 @@ types) is documented in the crate docs. First measured baseline:
 | built-ins/Object | 0/25 | 0.0 |
 | built-ins/String | 0/25 | 0.0 |
 | language/expressions | 7/50 | 14.0 |
-| language/global-code | 4/10 | 40.0 |
+| language/global-code | 3/10 | 30.0 |
 | language/identifiers | 5/10 | 50.0 |
 | language/keywords | 10/10 | 100.0 |
 | language/literals | 7/15 | 46.7 |
@@ -91,14 +94,35 @@ types) is documented in the crate docs. First measured baseline:
 | language/statements | 5/35 | 14.3 |
 | language/types | 0/20 | 0.0 |
 
-Failure clusters (288 fails): 212 stub-prelude parse failures
+Failure clusters (289 fails): 212 stub-prelude parse failures
 (`ParseError: unexpected token ... Function` — the parser rejects
 function declarations, so every `assert`-using positive fails at
-the prelude today), 64 fail-closed unsupported (flags/includes/
-phase/type), the rest genuine engine gaps (member access, calls,
+the prelude today), 65 fail-closed unsupported (flags/includes/
+phase/type — including, since fix round 1, the runtime
+`SyntaxError` expectation of `decl-lex-restricted-global`, which
+Vortex cannot honour because it never constructs a runtime
+`SyntaxError`), the rest genuine engine gaps (member access, calls,
 `for` headers, ternary, class/arrow/destructuring). Keywords at
 100% are genuine negative-parse passes. Engine-gap ordering for
 M2 follows these clusters: function declarations/calls first.
+
+Fix round 1 (cross-vendor review of `9e6e356`): runtime negative
+grading no longer lets a lex/parse error satisfy a `runtime`
+expectation. `check_negative` now rejects parse-phase errors
+(`Lex`/`Parse`) under a runtime expectation with a recorded
+reason, treats a runtime `SyntaxError` expectation as unsupported
+(`VortexError::SyntaxError` is never constructed), and drops the
+unreachable `EvalError` mapping (`EvalError` also fails closed as
+unsupported, instead of passing on an unrelated `SyntaxError`).
+Regression tests added: the decl-lex-restricted-global shape
+(runtime `SyntaxError` + parse error) fails closed as unsupported,
+a parse error under a supported runtime type fails as
+parse-phase, `EvalError` fails closed, and a genuine runtime
+`ReferenceError` (undeclared identifier) still passes while the
+same error under `TypeError` fails. `baseline.tsv` regenerated:
+`language/global-code` 4/10 → 3/10, total 38/326 → **37/326
+(11.3%)**, fails 288 → 289 (unsupported 64 → 65; the 212
+prelude-parse failures are unchanged).
 
 Commands run (each as its own call):
 
@@ -114,17 +138,23 @@ Commands run (each as its own call):
   `fixtures/MANIFEST.txt` (scratch clone and script deleted
   before hand-in).
 - `cargo run --manifest-path tests/test262-smoke/Cargo.toml -- --write-baseline`
-  — printed the table above (TOTAL 38/326, 11.7%) and wrote
-  `baseline.tsv`.
+  — printed the table above (TOTAL 37/326, 11.3%, after fix round 1)
+  and wrote `baseline.tsv`.
 - `cargo run --quiet --manifest-path tests/test262-smoke/Cargo.toml -- --verbose`
-  — 288 FAIL lines: 212 `Function at`, 64 `unsupported`, 0 timeouts.
+  — 289 FAIL lines: 212 `Function at`, 65 `unsupported`, 0 timeouts,
+  0 crashes (counted with a throwaway `node .agent/count.mjs` in fix
+  round 1; scratch deleted before hand-in).
+- `cargo run --quiet --manifest-path tests/test262-smoke/Cargo.toml -- --one-case tests/test262-smoke/fixtures/language/global-code/decl-lex-restricted-global.js`
+  (fix round 1) — `RESULT fail` with the unsupported runtime
+  `SyntaxError` reason.
 - `cargo clippy --manifest-path tests/test262-smoke/Cargo.toml --all-targets -- -D warnings`
-  — clean after fixing 3 warnings in the new crate.
+  — clean.
 - `cargo fmt --manifest-path tests/test262-smoke/Cargo.toml` and
   `cargo fmt --manifest-path tests/test262-smoke/Cargo.toml -- --check`
   — clean.
 - `cargo test --manifest-path tests/test262-smoke/Cargo.toml` —
-  **pass** (10 unit + 3 integration tests). Accept command 1.
+  **pass** (12 unit + 3 integration tests, including the two new
+  runtime-negative regression tests). Accept command 1.
 - `just check` — **ALL GREEN**. Accept command 2.
 
 Left open: nothing in scope. Recording the baseline in `STATE.md`

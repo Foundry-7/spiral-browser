@@ -32,8 +32,14 @@
 //!   `compareArray.js` (the surface `fixtures/harness/stub.js`
 //!   provides): fail closed, naming the unsupported includes.
 //! - Negative tests in the `resolution` phase, and runtime
-//!   negatives expecting an error type Vortex has no variant for
-//!   (for example `URIError`): fail closed.
+//!   negatives expecting an error type Vortex cannot produce at
+//!   runtime (for example `URIError` and `EvalError`, which have
+//!   no variant, or `SyntaxError`, whose `VortexError::SyntaxError`
+//!   variant is never constructed): fail closed.
+//! - Runtime negatives whose source fails to lex or parse:
+//!   lex/parse errors never satisfy a `runtime` expectation, even
+//!   though they share the `SyntaxError` name; only genuine
+//!   runtime VM errors of the expected type pass.
 //!
 //! Harness stubbing: positive tests that reference the harness
 //! surface (`assert`, `$DONE`, `Test262Error`, `compareArray`, or a
@@ -335,19 +341,23 @@ fn runtime_matches(expected: &str, kind: &str) -> bool {
         "TypeError" => kind == "TypeError",
         "ReferenceError" => kind == "ReferenceError",
         "RangeError" => kind == "RangeError",
-        "SyntaxError" => kind == "SyntaxError",
-        "EvalError" => kind == "SyntaxError",
         _ => false,
     }
 }
 
-const SUPPORTED_RUNTIME_TYPES: [&str; 5] = [
-    "TypeError",
-    "ReferenceError",
-    "RangeError",
-    "SyntaxError",
-    "EvalError",
-];
+/// Runtime expected types Vortex can genuinely produce today.
+/// `SyntaxError` is excluded: `VortexError::SyntaxError` is never
+/// constructed, so no runtime `SyntaxError` can occur (lex/parse
+/// errors are not runtime errors; see `is_parse_phase_error`).
+/// `EvalError` has no variant at all.
+const SUPPORTED_RUNTIME_TYPES: [&str; 3] = ["TypeError", "ReferenceError", "RangeError"];
+
+/// True for errors raised while lexing/parsing, before any runtime
+/// execution. These must never satisfy a `runtime` negative
+/// expectation, even though they share the `SyntaxError` name.
+fn is_parse_phase_error(err: &VortexError) -> bool {
+    matches!(err, VortexError::Lex { .. } | VortexError::Parse { .. })
+}
 
 const FLAG_LIMITS: [(&str, &str); 4] = [
     (
@@ -436,13 +446,25 @@ fn check_negative(source: &str, meta: &Frontmatter, phase: &str) -> Result<(), S
                 .as_deref()
                 .ok_or_else(|| "negative runtime test without expected type".to_string())?;
             if !SUPPORTED_RUNTIME_TYPES.contains(&expected) {
+                if expected == "SyntaxError" {
+                    return Err(
+                        "unsupported expected error type SyntaxError: Vortex never constructs \
+                         a runtime SyntaxError (VortexError::SyntaxError is unused), so a \
+                         runtime SyntaxError expectation cannot be honoured"
+                            .to_string(),
+                    );
+                }
                 return Err(format!(
-                    "unsupported expected error type {expected}: Vortex has no matching error variant"
+                    "unsupported expected error type {expected}: Vortex has no matching runtime error variant"
                 ));
             }
             match eval_guarded(source) {
                 Ok(value) => Err(format!(
                     "expected runtime {expected}, evaluation completed with {value}"
+                )),
+                Err(Ok(err)) if is_parse_phase_error(&err) => Err(format!(
+                    "expected runtime {expected}, got parse-phase error {}: {err}",
+                    error_kind(&err)
                 )),
                 Err(Ok(err)) if runtime_matches(expected, error_kind(&err)) => Ok(()),
                 Err(Ok(err)) => Err(format!(
@@ -821,6 +843,50 @@ mod tests {
         let err = check_case(good, stub).expect_err("valid syntax must fail the negative");
         assert!(
             err.contains("expected parse SyntaxError"),
+            "unexpected reason: {err}"
+        );
+    }
+
+    #[test]
+    fn check_case_negative_runtime_fails_on_parse_error() {
+        // decl-lex-restricted-global shape: a runtime SyntaxError
+        // expectation whose body `let undefined;` is rejected at
+        // parse time today. Vortex never constructs a runtime
+        // SyntaxError, so this must fail closed as unsupported
+        // rather than pass on the parse error.
+        let decl_lex = "/*---\ndescription: demo\nnegative:\n  phase: runtime\n  type: SyntaxError\n---*/\nlet undefined;\n";
+        let err =
+            check_case(decl_lex, "").expect_err("runtime SyntaxError expectation must fail closed");
+        assert!(err.contains("unsupported"), "unexpected reason: {err}");
+        assert!(err.contains("SyntaxError"), "unexpected reason: {err}");
+
+        // A parse error must not satisfy any runtime expectation,
+        // even a supported one.
+        let parse_as_runtime = "/*---\ndescription: demo\nnegative:\n  phase: runtime\n  type: ReferenceError\n---*/\nvar = 5;\n";
+        let err = check_case(parse_as_runtime, "")
+            .expect_err("parse error must not pass a runtime negative");
+        assert!(err.contains("parse-phase"), "unexpected reason: {err}");
+
+        // EvalError has no variant; it must not pass on an
+        // unrelated SyntaxError.
+        let eval_src = "/*---\ndescription: demo\nnegative:\n  phase: runtime\n  type: EvalError\n---*/\nvar = 5;\n";
+        let err = check_case(eval_src, "").expect_err("EvalError expectation must fail closed");
+        assert!(err.contains("unsupported"), "unexpected reason: {err}");
+    }
+
+    #[test]
+    fn check_case_negative_runtime_genuine_error_passes() {
+        // An undeclared identifier parses, then fails at runtime
+        // with ReferenceError from the interpreter.
+        let src = "/*---\ndescription: demo\nnegative:\n  phase: runtime\n  type: ReferenceError\n---*/\nmissingName;\n";
+        check_case(src, "").expect("genuine runtime ReferenceError must pass");
+
+        // The same runtime error under the wrong expected type
+        // must fail.
+        let wrong = "/*---\ndescription: demo\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nmissingName;\n";
+        let err = check_case(wrong, "").expect_err("mismatched runtime type must fail");
+        assert!(
+            err.contains("expected runtime TypeError"),
             "unexpected reason: {err}"
         );
     }
