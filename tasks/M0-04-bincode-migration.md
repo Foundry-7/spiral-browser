@@ -1,9 +1,9 @@
 ---
 id: M0-04
 title: Migrate IPC serialisation off unmaintained bincode 1.x
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M0-04
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M0-03
 owns:
