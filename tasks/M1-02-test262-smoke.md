@@ -1,9 +1,9 @@
 ---
 id: M1-02
 title: Test262 smoke subset and Vortex baseline
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M1-02
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M0-03
 owns:
