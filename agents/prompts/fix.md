@@ -12,5 +12,4 @@ fixed, then a blank line and a short body. Never claim a check you did not run. 
 status: blocked with the reason and the next action in {file}, still write .agent/commit.md, and stop.
 Run each shell command as its own call: do not chain several commands in one call, because a harness that
 matches permissions per command line rejects a whole chain if any part is not allowed. Read and edit
-files with your file tools rather than shell commands where you can. Do not use inline script execution:
-write any helper script as a file under .agent/ and run it with node.
+files with your file tools rather than shell commands where you can. Do not use inline script execution: write any helper script as a file under .agent/ and run it with node. Keep every file operation inside this worktree: never clone, copy or write scratch files under /tmp, $TMPDIR or any external directory, because headless permissions auto-reject external directories and the run dies before hand-in. Scratch clones and copies go under .agent/ inside the worktree; delete them before hand-in and never commit them.
