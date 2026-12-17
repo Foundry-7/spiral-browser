@@ -1,9 +1,9 @@
 ---
 id: M2-17
 title: "SPIKE: Bet-1/Bet-4 measurement programme — slope, accounting, checkpoint"
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-17
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-03
 owns:
