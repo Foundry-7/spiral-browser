@@ -67,7 +67,7 @@ The full canonical mapping is archived at [`archive/2026-06-pre-consolidation/do
 
 ## Status
 
-**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes; measured WPT baseline 43.2% in M1-01); Vortex is a tree-walking interpreter with a small builtin set; Gyre does box-model/block layout only; networking is a stub that returns an empty 200 without dialling; and the binary still renders a hardcoded hello-world frame. None of this is wired into an end-to-end fetch → parse → layout → paint path yet — that is the M1 work in [`STATE.md`](STATE.md).
+**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes; measured WPT baseline 43.2% in M1-01); Vortex is a tree-walking interpreter with a small builtin set; Gyre does box-model/block layout only; networking performs real hyper HTTP/1.1 exchanges; and the binary's default path is the M1-03 vertical slice. The end-to-end fetch → parse → layout → paint path now exists (loopback-proven) — see [`STATE.md`](STATE.md).
 
 The repository moved to the `Foundry-7` org in December 2026 and CI now runs on the owner's self-hosted `spiral-macos` runner (the same fleet pattern as Last Light and Miton). The previous agent-workflow apparatus (progress ledger, implementation tracker, `.spiral/rules/`, bot workflows) is archived under [`archive/2026-06-pre-consolidation/`](archive/2026-06-pre-consolidation/); the live process is `AGENTS.md` + `STATE.md` + `tasks/`.
 
@@ -105,7 +105,7 @@ Common errors: [`ERRORS.md`](archive/2026-06-pre-consolidation/root/ERRORS.md).
 
 Target shape (PLAN.md): fetch -> Filter policy -> Fmt parse -> DOM/CSSOM -> Gyre layout -> Paint display list -> Render. Per-origin contexts share the Vortex heap and engine state; untrusted content gets process isolation.
 
-Today (docs/architecture.md has the full, honest map): the parsers and a block-only layout engine exist as libraries, networking is a stub that returns an empty 200 without dialling, Vortex is a tree-walking interpreter not yet invoked by the binary, and rendering is a software PNG path with a bitmap font. The binary still renders a hardcoded hello-world frame. M1-03 wires the first real vertical slice.
+Today (docs/architecture.md has the full, honest map): the parsers and a block-only layout engine exist as libraries, networking performs real hyper HTTP/1.1 exchanges (https/DNS pending), Vortex is a tree-walking interpreter not yet invoked by the binary, and rendering is a software PNG path with a bitmap font. The binary's default path is the M1-03 vertical slice (fetch → filter → parse → layout → paint → PNG); `--hello` retains the Phase 1 frame.
 
 Current architecture (what exists today, including known stubs): [`docs/architecture.md`](docs/architecture.md). Strategy and bets: [`PLAN.md`](PLAN.md).
 

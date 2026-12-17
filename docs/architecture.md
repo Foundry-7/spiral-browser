@@ -57,8 +57,8 @@ The M1-03 vertical slice (PR #23) replaced the stub path with this real one: fet
 Workspace dependencies declared in the root table but inherited by no
 member crate today (staged on purpose; `deny.toml` allows unused
 workspace deps explicitly and M2-01 owns pruning/wiring):
-`hyper`, `hyper-util`, `http-body-util`, `hickory-resolver`,
-`hickory-proto`, `rustls`, `rustls-pemfile`, `webpki-roots`,
+`hickory-resolver`, `hickory-proto`, `rustls`, `rustls-pemfile`,
+`webpki-roots`,
 `harfrust`, `swash`, `cosmic-text`, `zune-jpeg`, `webp`, `ravif`,
 `anyhow`. (`vello`/`wgpu` are inherited by `spiral-render` but unused
 in its `src/`.)
