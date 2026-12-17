@@ -2,7 +2,7 @@
 //!
 //! Inter-process communication via Unix domain sockets (Linux/macOS)
 //! or named pipes (Windows). Provides a transport-agnostic `IpcTransport`
-//! trait, length-prefixed bincode framing, and platform-native backends.
+//! trait, length-prefixed postcard framing, and platform-native backends.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -13,13 +13,34 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use spiral_core::{Error, IPCMessage, Result};
 
 // ---------------------------------------------------------------------------
-// Framing: length-prefixed bincode (u32 LE header + payload)
+// Framing: length-prefixed postcard (u32 LE header + payload)
 // ---------------------------------------------------------------------------
+
+/// Serialise `msg` as a postcard payload (serde flavour: varint integers,
+/// little-endian fixed-width floats).
+fn encode_payload(msg: &IPCMessage) -> Result<Vec<u8>> {
+    postcard::to_allocvec(msg).map_err(|e| Error::Serialization(e.to_string()))
+}
+
+/// Deserialise a postcard payload, rejecting trailing bytes inside the
+/// declared frame length so corruption surfaces as an error.
+fn decode_payload(payload: &[u8]) -> Result<IPCMessage> {
+    let (msg, rest) =
+        postcard::take_from_bytes(payload).map_err(|e| Error::Serialization(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(Error::Serialization(format!(
+            "Trailing bytes after IPC payload: {} unconsumed",
+            rest.len()
+        )));
+    }
+    Ok(msg)
+}
 
 /// Encode an `IPCMessage` into a length-prefixed frame.
 pub fn encode_message(msg: &IPCMessage) -> Result<Vec<u8>> {
-    let payload = bincode::serialize(msg).map_err(|e| Error::Serialization(e.to_string()))?;
-    let len = payload.len() as u32;
+    let payload = encode_payload(msg)?;
+    let len = u32::try_from(payload.len())
+        .map_err(|e| Error::Serialization(format!("Payload too large: {e}")))?;
     let mut buf = Vec::with_capacity(4 + payload.len());
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(&payload);
@@ -42,8 +63,7 @@ pub fn decode_message(data: &[u8]) -> Result<(IPCMessage, usize)> {
             data.len() - 4,
         )));
     }
-    let msg =
-        bincode::deserialize(&data[4..4 + len]).map_err(|e| Error::Serialization(e.to_string()))?;
+    let msg = decode_payload(&data[4..4 + len])?;
     Ok((msg, 4 + len))
 }
 
@@ -168,8 +188,7 @@ pub mod unix {
                     )));
                 }
                 let payload = read_exact(&mut self.stream, len).await?;
-                let msg = bincode::deserialize(&payload)
-                    .map_err(|e| Error::Serialization(e.to_string()))?;
+                let msg = decode_payload(&payload)?;
                 Ok(msg)
             })
         }
@@ -267,8 +286,7 @@ pub mod pipe {
                     )));
                 }
                 let payload = read_exact(&mut self.pipe, len).await?;
-                let msg = bincode::deserialize(&payload)
-                    .map_err(|e| Error::Serialization(e.to_string()))?;
+                let msg = decode_payload(&payload)?;
                 Ok(msg)
             })
         }
@@ -426,6 +444,20 @@ mod tests {
     }
 
     #[test]
+    fn decode_trailing_bytes_in_payload_errors() {
+        // Extra byte inside the declared payload length is corruption: the
+        // encoder never produces it, so decoding must fail, not ignore it.
+        let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: TAB });
+        let frame = encode_message(&msg).unwrap();
+        let mut payload = frame[4..].to_vec();
+        payload.push(0xAA);
+        let mut corrupted = (payload.len() as u32).to_le_bytes().to_vec();
+        corrupted.extend_from_slice(&payload);
+        let result = decode_message(&corrupted);
+        assert!(result.is_err(), "trailing payload bytes must be rejected");
+    }
+
+    #[test]
     fn decode_truncated_header() {
         let result = decode_message(&[]);
         assert!(result.is_err());
@@ -519,8 +551,8 @@ mod tests {
         }
         for original in &messages {
             let received = server.recv().await.unwrap();
-            let orig_bytes = bincode::serialize(original).unwrap();
-            let recv_bytes = bincode::serialize(&received).unwrap();
+            let orig_bytes = encode_payload(original).unwrap();
+            let recv_bytes = encode_payload(&received).unwrap();
             assert_eq!(orig_bytes, recv_bytes);
         }
     }
