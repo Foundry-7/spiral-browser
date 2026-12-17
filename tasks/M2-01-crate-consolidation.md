@@ -58,9 +58,12 @@ the real pipeline actually needs.
   the workspace, verifiable in review). Today's strict counts for
   the candidates are: spiral-net 1, spiral-network 2, spiral-css 0,
   spiral-gpu 1, spiral-ui 1, spiral-paint 0 (174 workspace-wide,
-  170 of them in non-candidate crates — that remainder is the
+  169 of them in non-candidate crates). That remainder is the
   documented backlog for those crates' owning M2 tasks, not this
-  task's gate). Achieve the candidate zeros honestly by the ADR's
+  task's gate; this rescoping supersedes M1-04's assignment of the
+  whole strict backlog to M2-01, and AGENTS.md /
+  docs/architecture.md are updated in this glue PR to match.
+  Achieve the candidate zeros honestly by the ADR's
   means — merge, retire, wire to a real consumer, or reduce the
   surface (e.g. `pub(crate)` internals for a frozen crate) — never
   by adding token references, surface-test-only uses, or blanket
