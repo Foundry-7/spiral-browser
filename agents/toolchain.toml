@@ -19,7 +19,7 @@ available = true
 vendor = "anthropic"
 cli = "claude"
 cli_package = "@anthropic-ai/claude-code"
-cli_version = "2.1.330"
+cli_version = "2.1.350"
 model_light = "claude-haiku-5-5"
 model_standard = "claude-sonnet-5-5"
 model_heavy = "claude-opus-5-5"
@@ -134,7 +134,7 @@ pace_monthly = true
 pace_float_days = 14
 cli = "opencode"
 cli_package = "opencode-ai"
-cli_version = "1.18.4"
+cli_version = "1.19.6"
 # Uses the default opencode data folder (~/.local/share/opencode on this Mac), where the owner's
 # OpenCode Go login already lives. Do not point XDG_DATA_HOME at an empty directory.
 # OPENCODE_ENABLE_EXA=1 turns on opencode's built-in websearch tool (Exa's hosted MCP, no key needed).

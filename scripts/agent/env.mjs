@@ -1,7 +1,7 @@
 // Provenance (ADR-0009): copied from Miton (owner grant — docs/decisions/0009-miton-salvage.md), adapted for Spiral.
 // Shared process environment for the headless agent runner: puts the per-user tool folders on PATH so the
 // pinned agent CLIs and cargo resolve the same way from any shell (see agents/skills/spiral-orchestrate).
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,15 +13,31 @@ export function toolEnv(extra = {}) {
   const env = { ...process.env };
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
   const dirs = [
-    join(homedir(), '.opencode', 'bin'), // the opencode CLI lives here on the owner Mac
+    join(homedir(), '.npm-global', 'bin'), // standalone CLIs installed for the runner (opencode, claude) come first
+    join(homedir(), '.opencode', 'bin'), // OpenChamber-managed opencode lives here; fallback only
     join(homedir(), '.cargo', 'bin'),
-    join(homedir(), '.local', 'bin'),
+    join(homedir(), '.local', 'bin'), // agy
     join(homedir(), '.npm-global'), // agent CLIs on Windows (npm -g --prefix ~/.npm-global)
-    join(homedir(), '.npm-global', 'bin'), // same on Linux and macOS
   ].filter(existsSync);
   // /usr/bin first: agent bin/ folders on the owner Mac can shadow git with a broken shim (see scripts/doctor.sh).
   env[pathKey] = ['/usr/bin', '/bin', ...dirs, env[pathKey], ...gitUsrBin(env[pathKey])].join(delimiter);
-  return { ...env, ...extra };
+  const out = { ...env, ...extra };
+  // Persisted API keys for headless runs (chmod 600, owner machine only): values already in the
+  // environment win; the file only fills gaps (see STATE.md owner setup item).
+  const keysFile = join(homedir(), '.config', 'spiral-agent', 'keys.env');
+  if (existsSync(keysFile)) {
+    try {
+      for (const line of readFileSync(keysFile, 'utf8').split(/\r?\n/)) {
+        const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+        if (!m) continue;
+        const val = m[2].trim().replace(/^["']|["']$/g, '');
+        if (!(m[1] in out)) out[m[1]] = val;
+      }
+    } catch {
+      // unreadable keys file: environment values already present stand; usage probes report unknown
+    }
+  }
+  return out;
 }
 
 /**
