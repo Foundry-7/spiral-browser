@@ -1,8 +1,8 @@
 [package]
 name = "spiral-fmt-fuzz"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
 publish = false
 description = "cargo-fuzz targets for spiral-fmt (task M1-01); build with cargo-fuzz on nightly, never shipped"
 
@@ -16,8 +16,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-spiral-dom.workspace = true
-spiral-fmt.workspace = true
+spiral-dom = { path = "../../spiral-dom" }
+spiral-fmt = { path = ".." }
 
 [[bin]]
 name = "parse_html"

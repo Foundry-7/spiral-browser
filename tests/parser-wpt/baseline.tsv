@@ -1,12 +1,12 @@
 # Committed spiral-fmt parser baseline (task M1-01). Columns:
 # subset<TAB>passed<TAB>total. The harness exits non-zero when a
 # subset drops below its row here. Regenerate with: --write-baseline
-tokenizer/contentModelFlags	0	24
+tokenizer/contentModelFlags	0	14
 tokenizer/entities	67	80
 tokenizer/numericEntities	324	336
-tokenizer/test1	41	69
-tokenizer/test2	37	46
-tokenizer/test4	63	85
+tokenizer/test1	33	69
+tokenizer/test2	19	46
+tokenizer/test4	45	85
 tree-construction/tests1	41	112
 tree-construction/tests10	0	54
 tree-construction/tests11	0	13

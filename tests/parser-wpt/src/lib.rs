@@ -8,11 +8,22 @@
 //!
 //! The tokenizer subset drives `spiral_fmt::html::parse` (the tree
 //! builder) because the public tokeniser type is `pub(crate)`; the
-//! comparison extracts expected start/end tags, attributes, text runs
-//! and comments from the JSON `output` and checks the substring-level
-//! consistency that the tree output guarantees. The tree-construction
-//! subset renders the produced DOM in the html5lib `.dat` dump format
-//! and compares line-by-line with the expected `#document` block.
+//! comparison checks expected start tags and their attributes as an
+//! ordered subsequence of the DOM elements (the builder's implied
+//! `html`/`head`/`body` wrappers make exact tag equality impossible
+//! through this entry point), expected text runs in order against
+//! the concatenated DOM text, and expected comments in order. The
+//! tree-construction subset renders the produced DOM in the html5lib
+//! `.dat` dump format and compares line-by-line with the expected
+//! `#document` block.
+//!
+//! Fail-closed adapter limits (tokenizer subset): expected end tags,
+//! doctypes, self-closing flags and processing instructions cannot
+//! be verified from a DOM (`spiral_dom::Dom` records no end tags, no
+//! doctype name and no self-closing flag), and only the Data initial
+//! state is reachable through `parse_html`. Cases expecting any of
+//! those fail explicitly with an "unsupported" reason instead of
+//! passing unchecked; see `check_tokenizer_case`.
 //!
 //! Honesty notes: spiral-fmt is a minimum-viable subset (see
 //! `crates/spiral-fmt/src/lib.rs`), so the tokenizer fixtures that
@@ -346,14 +357,18 @@ fn parse_tokenizer_file(path: &Path) -> Result<Vec<TokenizerCase>, String> {
     Ok(cases)
 }
 
-/// Extract (tags in order, texts in order, comments) from a parsed DOM.
-fn collect_dom_facts(dom: &Dom) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut tags = Vec::new();
+/// Extract (elements in document order with attributes, texts in
+/// order, comments) from a parsed DOM.
+fn collect_dom_facts(
+    dom: &Dom,
+) -> (Vec<(String, Vec<(String, String)>)>, Vec<String>, Vec<String>) {
+    let mut elements = Vec::new();
     let mut texts = Vec::new();
     let mut comments = Vec::new();
     for (id, _) in dom.descendants(dom.root) {
         if let Some(tag) = dom.get_tag(id) {
-            tags.push(tag.to_string());
+            let attrs = dom.get_attributes(id).unwrap_or(&[]).to_vec();
+            elements.push((tag.to_string(), attrs));
         }
         if let Some(t) = dom.get_text(id) {
             texts.push(t.content.clone());
@@ -362,7 +377,7 @@ fn collect_dom_facts(dom: &Dom) -> (Vec<String>, Vec<String>, Vec<String>) {
             comments.push(c.content.clone());
         }
     }
-    (tags, texts, comments)
+    (elements, texts, comments)
 }
 
 /// Run one tokenizer case, converting a parser panic into a recorded
@@ -393,137 +408,151 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 fn check_tokenizer_case(case: &TokenizerCase) -> Result<(), String> {
-    // Only the plain Data state is reachable through the public tree
-    // builder entry point; RCDATA/RAWTEXT/script-data initial states
-    // require the crate-private tokeniser (see the crate docs). The
-    // harness still runs those cases through the full document parse:
-    // the expected token stream was written for a bare tokeniser, so
-    // non-Data cases will (honestly) fail the structural comparison
-    // unless the input happens to parse identically, and they are
-    // counted in the baseline.
+    // Fail closed on initial states the public entry point cannot
+    // reach: `parse_html` always starts in the Data state, so any
+    // other initial state (RCDATA, RAWTEXT, script data, PLAINTEXT,
+    // CDATA, ...) or a case listing several states cannot be
+    // honoured here and must fail explicitly.
+    let mut distinct: Vec<&str> = case.initial_states.iter().map(String::as_str).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct != ["Data state"] {
+        return Err(format!(
+            "unsupported initial state(s) {:?}: only Data state is reachable via parse_html (input {:?})",
+            case.initial_states, case.input
+        ));
+    }
+
+    // Fail closed on expected tokens this adapter cannot verify from
+    // the DOM: the tree builder records no end tags, no doctype name
+    // (`spiral_dom::Dom` stores only quirks mode) and no self-closing
+    // flag, and processing instructions never reach the DOM. A case
+    // expecting any of those must fail explicitly rather than pass
+    // unchecked.
+    for token in &case.expected {
+        match &token.kind {
+            ExpectedKind::StartTag {
+                name,
+                self_closing: true,
+                ..
+            } => {
+                return Err(format!(
+                    "unsupported expected token kind StartTag(self-closing) for <{name}> (input {:?})",
+                    case.input
+                ));
+            }
+            ExpectedKind::EndTag { name } => {
+                return Err(format!(
+                    "unsupported expected token kind EndTag({name}) (input {:?})",
+                    case.input
+                ));
+            }
+            ExpectedKind::Doctype { name } => {
+                return Err(format!(
+                    "unsupported expected token kind DOCTYPE({name:?}) (input {:?})",
+                    case.input
+                ));
+            }
+            ExpectedKind::Other(kind) => {
+                return Err(format!(
+                    "unsupported expected token kind {kind} (input {:?})",
+                    case.input
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let dom = match parse_html(&case.input) {
         Ok(d) => d,
         Err(e) => return Err(format!("parse error: {e}")),
     };
-    let (tags, texts, _comments) = collect_dom_facts(&dom);
+    let (elements, texts, comments) = collect_dom_facts(&dom);
 
-    // Reconstruct the expected tag sequence (start and end tags in
-    // order). The tree builder drops end tags for void elements and
-    // implicit wrappers, so comparison is "expected start tags appear
-    // as a subsequence of the DOM tags" plus "expected text runs
-    // appear verbatim somewhere in the DOM text".
-    let expected_start_tags: Vec<String> = case
-        .expected
-        .iter()
-        .filter_map(|t| match &t.kind {
-            ExpectedKind::StartTag { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    let expected_texts: Vec<String> = case
-        .expected
-        .iter()
-        .filter_map(|t| match &t.kind {
-            ExpectedKind::Character(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect();
-    let expected_comments: Vec<String> = case
-        .expected
-        .iter()
-        .filter_map(|t| match &t.kind {
-            ExpectedKind::Comment(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect();
-
+    // Start tags and their attributes as an ordered subsequence of
+    // the DOM elements. The tree builder drops end tags for void
+    // elements and adds implicit wrappers (`html`/`head`/`body`,
+    // implied table structure), so exact tag equality is impossible
+    // through this entry point; but each expected start tag must
+    // match the next DOM element of that name at or after the
+    // previous match, and that element's attributes must match
+    // exactly (sorted). A same-named element elsewhere in the
+    // document cannot satisfy an expectation out of position.
     let mut cursor = 0usize;
-    for want in &expected_start_tags {
-        let mut found = false;
-        while cursor < tags.len() {
-            if &tags[cursor] == want {
-                found = true;
-                cursor += 1;
-                break;
-            }
-            cursor += 1;
-        }
-        if !found {
-            return Err(format!(
-                "missing start tag <{want}> (input {:?})",
-                case.input
-            ));
-        }
-    }
-
-    for want in &expected_texts {
-        if want.is_empty() {
-            continue;
-        }
-        let joined: String = texts.concat();
-        if !joined.contains(want.as_str()) {
-            return Err(format!(
-                "missing text {want:?} in {joined:?} (input {:?})",
-                case.input
-            ));
-        }
-    }
-
-    let (_, _, comments) = collect_dom_facts(&dom);
-    for want in &expected_comments {
-        if !comments.iter().any(|c| c == want) {
-            return Err(format!(
-                "missing comment {want:?} in {comments:?} (input {:?})",
-                case.input
-            ));
-        }
-        // Upper-Doctype expectations need the tokeniser; a DOM has no
-        // doctype node in spiral-dom, so DOCTYPE cases are checked by
-        // quirks_mode side effects only when the doctype is present.
-    }
-
-    // Attribute spot-check: first StartTag with attributes must match.
     for token in &case.expected {
         if let ExpectedKind::StartTag {
             name, attributes, ..
         } = &token.kind
         {
-            if attributes.is_empty() {
-                continue;
-            }
-            let mut matched = false;
-            for (id, _) in dom.descendants(dom.root) {
-                if dom.get_tag(id) == Some(name.as_str()) {
-                    if let Some(attrs) = dom.get_attributes(id) {
-                        let mut got: Vec<(String, String)> = attrs.to_vec();
-                        got.sort();
-                        if &got == attributes {
-                            matched = true;
-                        }
-                    }
+            let mut matched: Option<usize> = None;
+            while cursor < elements.len() {
+                if &elements[cursor].0 == name {
+                    matched = Some(cursor);
+                    cursor += 1;
+                    break;
                 }
+                cursor += 1;
             }
-            if !matched {
+            let idx = matched.ok_or_else(|| {
+                format!("missing start tag <{name}> (input {:?})", case.input)
+            })?;
+            let mut got = elements[idx].1.clone();
+            got.sort();
+            if &got != attributes {
                 return Err(format!(
-                    "attributes of <{name}> mismatch (input {:?})",
+                    "attributes of <{name}> mismatch: expected {attributes:?}, got {got:?} (input {:?})",
                     case.input
                 ));
             }
         }
     }
 
-    // Non-Data initial states cannot be honoured through the public
-    // entry point; record the mismatch honestly.
-    let data_only = case
-        .initial_states
-        .iter()
-        .all(|s| s == "Data state" || s == "PLAINTEXT state");
-    if !data_only {
-        return Err(format!(
-            "initial state(s) {:?} not reachable via public parse entry point",
-            case.initial_states
-        ));
+    // Text runs in order: each expected run must occur at or after
+    // the end of the previous match in the concatenated DOM text.
+    // Order is enforced (a run appearing only earlier in the
+    // document does not satisfy a later expectation), unlike the
+    // previous anywhere-in-the-document membership check.
+    let joined: String = texts.concat();
+    let mut pos = 0usize;
+    for token in &case.expected {
+        if let ExpectedKind::Character(want) = &token.kind {
+            if want.is_empty() {
+                continue;
+            }
+            match joined.get(pos..).and_then(|rest| rest.find(want.as_str())) {
+                Some(off) => pos += off + want.len(),
+                None => {
+                    return Err(format!(
+                        "missing text {want:?} at or after offset {pos} in {joined:?} (input {:?})",
+                        case.input
+                    ));
+                }
+            }
+        }
     }
+
+    // Comments in order (ordered subsequence of the DOM comments).
+    let mut comment_cursor = 0usize;
+    for token in &case.expected {
+        if let ExpectedKind::Comment(want) = &token.kind {
+            let mut found = false;
+            while comment_cursor < comments.len() {
+                if &comments[comment_cursor] == want {
+                    found = true;
+                    comment_cursor += 1;
+                    break;
+                }
+                comment_cursor += 1;
+            }
+            if !found {
+                return Err(format!(
+                    "missing comment {want:?} in {comments:?} (input {:?})",
+                    case.input
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -555,21 +584,20 @@ fn run_tokenizer_subset(dir: &Path) -> Result<Vec<SubsetResult>, String> {
         let mut passed = 0usize;
         let mut failures = Vec::new();
         for case in &cases {
-            // One run per initial state; each run is a separate case
-            // for pass-rate purposes when multiple states are listed.
-            for _state in &case.initial_states {
-                match run_tokenizer_case_guarded(case) {
-                    Ok(()) => passed += 1,
-                    Err(reason) => {
-                        failures.push(format!("{}: {reason}", case.description));
-                    }
+            // One run per fixture case. Initial-state handling lives
+            // in `check_tokenizer_case` (Data state only, fail-closed
+            // otherwise), so the total counts cases, not state
+            // repetitions: a case listing several states is neither
+            // run repeatedly with the same parse nor counted several
+            // times.
+            match run_tokenizer_case_guarded(case) {
+                Ok(()) => passed += 1,
+                Err(reason) => {
+                    failures.push(format!("{}: {reason}", case.description));
                 }
             }
         }
-        let total = cases
-            .iter()
-            .map(|c| c.initial_states.len())
-            .sum::<usize>();
+        let total = cases.len();
         results.push(SubsetResult {
             subset,
             passed,
@@ -594,7 +622,6 @@ struct DatCase {
 
 fn parse_dat_file(text: &str) -> Vec<DatCase> {
     let mut cases = Vec::new();
-    let mut current: Option<DatCase> = None;
     let mut section: Option<&'static str> = None;
     let mut data_buf = String::new();
     let mut doc_buf = String::new();
@@ -627,12 +654,6 @@ fn parse_dat_file(text: &str) -> Vec<DatCase> {
         match line {
             "#data" => {
                 flush(&mut cases, &mut data_buf, &mut doc_buf, &mut desc_buf, &mut frag_ctx);
-                current = Some(DatCase {
-                    description: None,
-                    data: String::new(),
-                    fragment_context: None,
-                    document: String::new(),
-                });
                 section = Some("data");
                 data_buf.clear();
             }
@@ -680,7 +701,6 @@ fn parse_dat_file(text: &str) -> Vec<DatCase> {
                 _ => {}
             },
         }
-        let _ = &current;
     }
     flush(&mut cases, &mut data_buf, &mut doc_buf, &mut desc_buf, &mut frag_ctx);
     cases
@@ -1088,7 +1108,11 @@ pub fn format_row(r: &SubsetResult) -> String {
 }
 
 /// Compare results with the baseline. Returns a list of regression
-/// messages (empty when every subset is at or above its baseline).
+/// messages (empty only when every subset matches its baseline row:
+/// same total, and passes at or above the baseline). A total that
+/// differs from the baseline row in either direction is a regression
+/// ("baseline out of date"), so deleting failing fixture cases
+/// cannot pass the gate silently by shrinking the total.
 pub fn regressions(
     results: &[SubsetResult],
     baseline: &[BaselineRow],
@@ -1099,6 +1123,12 @@ pub fn regressions(
     for result in results {
         match by_name.get(result.subset.as_str()) {
             Some(row) => {
+                if result.total != row.total {
+                    messages.push(format!(
+                        "{}: total {} differs from baseline total {} (baseline out of date — refresh with --write-baseline)",
+                        result.subset, result.total, row.total
+                    ));
+                }
                 if result.passed < row.passed {
                     messages.push(format!(
                         "{}: {} passed, baseline {} (regression)",
@@ -1174,5 +1204,168 @@ mod tests {
         assert_eq!(loaded[0].passed, 3);
         assert_eq!(loaded[0].total, 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tokenizer_case(
+        input: &str,
+        expected: Vec<ExpectedKind>,
+        initial_states: Vec<String>,
+    ) -> TokenizerCase {
+        TokenizerCase {
+            description: "test case".to_string(),
+            input: input.to_string(),
+            expected: expected
+                .into_iter()
+                .map(|kind| ExpectedToken { kind })
+                .collect(),
+            initial_states,
+        }
+    }
+
+    #[test]
+    fn unsupported_expected_kinds_fail_closed() {
+        // Expected tokens the DOM adapter cannot verify must fail
+        // explicitly, never pass unchecked (including a case whose
+        // only expectation is of such a kind).
+        let cases = [
+            tokenizer_case(
+                "</p>",
+                vec![ExpectedKind::EndTag {
+                    name: "p".to_string(),
+                }],
+                vec!["Data state".to_string()],
+            ),
+            tokenizer_case(
+                "<!DOCTYPE html>",
+                vec![ExpectedKind::Doctype {
+                    name: Some("html".to_string()),
+                }],
+                vec!["Data state".to_string()],
+            ),
+            tokenizer_case(
+                "<?pi data?>",
+                vec![ExpectedKind::Other("ProcessingInstruction".to_string())],
+                vec!["Data state".to_string()],
+            ),
+            tokenizer_case(
+                "<br/>",
+                vec![ExpectedKind::StartTag {
+                    name: "br".to_string(),
+                    attributes: Vec::new(),
+                    self_closing: true,
+                }],
+                vec!["Data state".to_string()],
+            ),
+        ];
+        for case in &cases {
+            let err = check_tokenizer_case(case).expect_err("must fail closed");
+            assert!(
+                err.contains("unsupported expected token kind"),
+                "unexpected reason for {:?}: {err}",
+                case.input
+            );
+        }
+    }
+
+    #[test]
+    fn non_data_initial_state_fails_closed() {
+        let case = tokenizer_case(
+            "<title>x</title>",
+            vec![ExpectedKind::StartTag {
+                name: "title".to_string(),
+                attributes: Vec::new(),
+                self_closing: false,
+            }],
+            vec!["RCDATA state".to_string()],
+        );
+        let err = check_tokenizer_case(&case).expect_err("must fail closed");
+        assert!(
+            err.contains("unsupported initial state"),
+            "unexpected reason: {err}"
+        );
+    }
+
+    #[test]
+    fn text_order_is_enforced() {
+        let in_order = tokenizer_case(
+            "<p>a</p><p>b</p>",
+            vec![
+                ExpectedKind::Character("a".to_string()),
+                ExpectedKind::Character("b".to_string()),
+            ],
+            vec!["Data state".to_string()],
+        );
+        check_tokenizer_case(&in_order).expect("in-order text must pass");
+
+        let reversed = tokenizer_case(
+            "<p>a</p><p>b</p>",
+            vec![
+                ExpectedKind::Character("b".to_string()),
+                ExpectedKind::Character("a".to_string()),
+            ],
+            vec!["Data state".to_string()],
+        );
+        let err = check_tokenizer_case(&reversed).expect_err("reversed text must fail");
+        assert!(err.contains("missing text"), "unexpected reason: {err}");
+    }
+
+    #[test]
+    fn regressions_flags_total_only_change() {
+        let baseline = vec![BaselineRow {
+            subset: "tokenizer/test1".to_string(),
+            passed: 3,
+            total: 10,
+        }];
+        // Same passes, smaller total (failing cases deleted): the
+        // gate must still flag it rather than pass silently.
+        let shrunk = SubsetResult {
+            subset: "tokenizer/test1".to_string(),
+            passed: 3,
+            total: 9,
+            failures: Vec::new(),
+        };
+        let problems = regressions(&[shrunk], &baseline);
+        assert_eq!(problems.len(), 1, "problems: {problems:?}");
+        assert!(problems[0].contains("total"), "problems: {problems:?}");
+
+        // Same passes, larger total: flagged too.
+        let grown = SubsetResult {
+            subset: "tokenizer/test1".to_string(),
+            passed: 3,
+            total: 11,
+            failures: Vec::new(),
+        };
+        let problems = regressions(&[grown], &baseline);
+        assert_eq!(problems.len(), 1, "problems: {problems:?}");
+        assert!(problems[0].contains("total"), "problems: {problems:?}");
+    }
+
+    #[test]
+    fn regressions_clean_when_matching_and_flags_pass_drop() {
+        let baseline = vec![BaselineRow {
+            subset: "tokenizer/test1".to_string(),
+            passed: 3,
+            total: 10,
+        }];
+        let matching = SubsetResult {
+            subset: "tokenizer/test1".to_string(),
+            passed: 3,
+            total: 10,
+            failures: Vec::new(),
+        };
+        assert!(
+            regressions(&[matching], &baseline).is_empty(),
+            "matching result must be clean"
+        );
+
+        let dropped = SubsetResult {
+            subset: "tokenizer/test1".to_string(),
+            passed: 2,
+            total: 10,
+            failures: Vec::new(),
+        };
+        let problems = regressions(&[dropped], &baseline);
+        assert_eq!(problems.len(), 1, "problems: {problems:?}");
+        assert!(problems[0].contains("regression"), "problems: {problems:?}");
     }
 }

@@ -11,8 +11,9 @@
 //! `--write-baseline` regenerates the baseline file from the current
 //! run (use only when recording a new measured baseline, with the
 //! change described in the task Result). `--subset <name>` runs one
-//! subset only (bisecting aid; never combined with a baseline write
-//! in the committed workflow).
+//! subset only (bisecting aid). Combining `--subset` with
+//! `--write-baseline` is refused (exit 2): it would rewrite
+//! `baseline.tsv` with only that subset, truncating every other row.
 
 use std::process::ExitCode;
 
@@ -69,6 +70,13 @@ fn run() -> ExitCode {
         .windows(2)
         .find(|w| w[0] == "--subset")
         .map(|w| w[1].clone());
+
+    if write_baseline && subset_filter.is_some() {
+        eprintln!(
+            "parser-wpt: --write-baseline cannot be combined with --subset (it would truncate baseline.tsv to one subset); rerun without --subset"
+        );
+        return ExitCode::from(2);
+    }
 
     let fixtures = parser_wpt::fixtures_dir();
     let all_results = match parser_wpt::run_all(&fixtures) {
