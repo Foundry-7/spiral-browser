@@ -90,7 +90,12 @@ timing on Apple M5, 2026-12-18):
    harness (`gc/measurement.rs`, `tests/memory-spike/`,
    `benches/memory-bench/`). Byte-metric drift fails
    `tests/memory-spike` until the ADR is amended with new
-   numbers. Gate thresholds (1.5×, 10%/20%, 500 ms, 2×, one
+   numbers. That harness is a standalone manifest-path crate
+   (the parser-wpt precedent): its gate runs via
+   `cargo test --manifest-path tests/memory-spike/Cargo.toml`
+   and sits outside `just check`/CI, so drift surfaces when the
+   harness command is run, not on every workspace check. Gate
+   thresholds (1.5×, 10%/20%, 500 ms, 2×, one
    frame) carry forward unchanged to any re-measurement.
 
 ## Consequences

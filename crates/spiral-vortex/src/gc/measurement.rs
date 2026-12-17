@@ -217,9 +217,10 @@ pub struct FootprintRow {
     pub isolated_traced_bytes: usize,
 }
 
-/// Measure footprint rows at each requested tab count. Counts
-/// must not exceed the corpus length; each row builds fresh
-/// heaps from the corpus prefix, so rows are independent.
+/// Measure footprint rows at each requested tab count. A count
+/// above the corpus length is clamped to the corpus, and the row
+/// reports the clamped count actually measured; each row builds
+/// fresh heaps from the corpus prefix, so rows are independent.
 pub fn footprint_rows(corpus: &[CorpusTab], tab_counts: &[usize]) -> Vec<FootprintRow> {
     tab_counts
         .iter()
@@ -228,7 +229,7 @@ pub fn footprint_rows(corpus: &[CorpusTab], tab_counts: &[usize]) -> Vec<Footpri
             let shared = build_shared_heap(prefix);
             let isolated = build_isolated_heaps(prefix);
             FootprintRow {
-                tabs: count,
+                tabs: prefix.len(),
                 shared_modelled_bytes: shared.modelled_bytes(),
                 isolated_modelled_bytes: isolated.iter().map(VortexHeap::modelled_bytes).sum(),
                 shared_traced_bytes: shared.traced_payload_bytes(),
@@ -298,8 +299,10 @@ pub fn slope_report(rows: &[FootprintRow]) -> SlopeReport {
     } else {
         1.0
     };
-    let last = rows.last();
-    let (shared_at_max, isolated_at_max, tabs_at_max) = match last {
+    // The at-maximum figures come from the row with the largest
+    // tab count, wherever it sits; callers need not sort rows.
+    let at_max_row = rows.iter().max_by_key(|row| row.tabs);
+    let (shared_at_max, isolated_at_max, tabs_at_max) = match at_max_row {
         Some(row) => (
             row.shared_modelled_bytes,
             row.isolated_modelled_bytes,
@@ -680,9 +683,10 @@ pub fn checkpoint_gate(timing: &CheckpointTiming) -> GateVerdict {
 
 /// Pause gate: background collections may add at most one frame
 /// budget of excess p95 gap on the frames they run on (collect-
-/// frame p95 minus control p95).
+/// frame p95 minus control p95). A report with no background
+/// collection measured nothing to judge.
 pub fn pause_gate(report: &PauseReport) -> GateVerdict {
-    if report.foreground_frames == 0 {
+    if report.foreground_frames == 0 || report.background_collects == 0 {
         return GateVerdict::NotMeasurable;
     }
     let collect_excess = report
@@ -837,6 +841,46 @@ mod tests {
             ..pause
         };
         assert_eq!(pause_gate(&stalled), GateVerdict::Fail);
+        // No background collection measured: nothing to judge,
+        // even with a zero excess gap.
+        let idle = PauseReport {
+            background_collects: 0,
+            ..pause
+        };
+        assert_eq!(pause_gate(&idle), GateVerdict::NotMeasurable);
+    }
+
+    #[test]
+    fn footprint_rows_report_clamped_count_and_slope_uses_max_row() {
+        // A requested count above the corpus length measures the
+        // whole corpus and reports that clamped count.
+        let corpus = mixed_corpus(2, 7);
+        let rows = footprint_rows(&corpus, &[99]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tabs, 2);
+
+        // slope_report takes at-maximum figures from the largest
+        // tab count, not from wherever the last row sits.
+        let rows = vec![
+            FootprintRow {
+                tabs: 3,
+                shared_modelled_bytes: 3_000,
+                isolated_modelled_bytes: 6_000,
+                shared_traced_bytes: 2_900,
+                isolated_traced_bytes: 2_900,
+            },
+            FootprintRow {
+                tabs: 1,
+                shared_modelled_bytes: 1_000,
+                isolated_modelled_bytes: 2_000,
+                shared_traced_bytes: 900,
+                isolated_traced_bytes: 900,
+            },
+        ];
+        let report = slope_report(&rows);
+        assert_eq!(report.tabs_at_max, 3);
+        assert_eq!(report.shared_at_max_bytes, 3_000);
+        assert_eq!(report.isolated_at_max_bytes, 6_000);
     }
 
     #[test]

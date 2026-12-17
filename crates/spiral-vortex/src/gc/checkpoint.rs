@@ -88,6 +88,14 @@ pub enum CheckpointError {
 /// properties in key order, so equal heaps serialise to equal
 /// bytes.
 pub fn serialise_heap(heap: &VortexHeap) -> Result<Vec<u8>, CheckpointError> {
+    // A caller that allocated into origin 0 through the map would
+    // otherwise serialise two origin-0 arenas (map plus interned),
+    // which restore rejects; fail here, where the cause is clear.
+    if heap.arena_map().contains_key(&0) {
+        return Err(CheckpointError::Corrupt(
+            "arena map holds an origin 0 arena colliding with the interned arena".to_string(),
+        ));
+    }
     let mut arena_refs: Vec<&OriginArena> = vec![heap.interned_arena()];
     let mut origin_ids: Vec<u16> = heap.arena_map().keys().copied().collect();
     origin_ids.sort_unstable();
@@ -99,7 +107,10 @@ pub fn serialise_heap(heap: &VortexHeap) -> Result<Vec<u8>, CheckpointError> {
 
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(MAGIC);
-    push_u32(&mut out, arena_refs.len() as u32);
+    push_u32(
+        &mut out,
+        checked_u32(arena_refs.len(), "arena count".to_string())?,
+    );
     push_u32(&mut out, u32::from(heap.next_origin_id()));
     for arena in &arena_refs {
         serialise_arena(arena, &mut out)?;
@@ -109,10 +120,26 @@ pub fn serialise_heap(heap: &VortexHeap) -> Result<Vec<u8>, CheckpointError> {
 
 fn serialise_arena(arena: &OriginArena, out: &mut Vec<u8>) -> Result<(), CheckpointError> {
     push_u16(out, arena.origin_id);
-    push_u32(out, arena.live_bytes as u32);
+    // Lengths and counts are written as u32; a value above that
+    // range would serialise truncated and fail restore, so reject
+    // it on write instead ("a snapshot that cannot be written
+    // faithfully must not be written at all").
+    push_u32(
+        out,
+        checked_u32(
+            arena.live_bytes,
+            format!("accounted live bytes at origin {}", arena.origin_id),
+        )?,
+    );
     let slots = arena.slot_cells();
     let versions = arena.slot_versions();
-    push_u32(out, slots.len() as u32);
+    push_u32(
+        out,
+        checked_u32(
+            slots.len(),
+            format!("slot count at origin {}", arena.origin_id),
+        )?,
+    );
     for (index, slot) in slots.iter().enumerate() {
         push_u32(out, versions[index]);
         match slot {
@@ -134,18 +161,45 @@ fn serialise_arena(arena: &OriginArena, out: &mut Vec<u8>) -> Result<(), Checkpo
                             )));
                         }
                         push_u8(out, TAG_STRING);
-                        push_u32(out, text.len() as u32);
+                        push_u32(
+                            out,
+                            checked_u32(
+                                text.len(),
+                                format!(
+                                    "string length at origin {} slot {}",
+                                    arena.origin_id, index
+                                ),
+                            )?,
+                        );
                         out.extend_from_slice(text.as_bytes());
                     }
                     CellPayload::Shape(shape) => {
                         push_u8(out, TAG_SHAPE);
                         push_u16(out, cell.size);
                         push_u16(out, shape.next_slot);
-                        push_u32(out, shape.properties.len() as u32);
+                        push_u32(
+                            out,
+                            checked_u32(
+                                shape.properties.len(),
+                                format!(
+                                    "shape property count at origin {} slot {}",
+                                    arena.origin_id, index
+                                ),
+                            )?,
+                        );
                         let mut entries: Vec<(&String, &u16)> = shape.properties.iter().collect();
                         entries.sort_by(|a, b| a.0.cmp(b.0));
                         for (key, value) in entries {
-                            push_u32(out, key.len() as u32);
+                            push_u32(
+                                out,
+                                checked_u32(
+                                    key.len(),
+                                    format!(
+                                        "shape property key length at origin {} slot {}",
+                                        arena.origin_id, index
+                                    ),
+                                )?,
+                            );
                             out.extend_from_slice(key.as_bytes());
                             push_u16(out, *value);
                         }
@@ -160,12 +214,24 @@ fn serialise_arena(arena: &OriginArena, out: &mut Vec<u8>) -> Result<(), Checkpo
             }
         }
     }
-    push_u32(out, arena.root_keys().len() as u32);
+    push_u32(
+        out,
+        checked_u32(
+            arena.root_keys().len(),
+            format!("root count at origin {}", arena.origin_id),
+        )?,
+    );
     for key in arena.root_keys() {
         push_u32(out, key.slot);
         push_u32(out, key.version);
     }
-    push_u32(out, arena.stack_root_keys().len() as u32);
+    push_u32(
+        out,
+        checked_u32(
+            arena.stack_root_keys().len(),
+            format!("stack root count at origin {}", arena.origin_id),
+        )?,
+    );
     for key in arena.stack_root_keys() {
         push_u32(out, key.slot);
         push_u32(out, key.version);
@@ -187,6 +253,22 @@ pub fn restore_heap(bytes: &[u8]) -> Result<VortexHeap, CheckpointError> {
         return Err(CheckpointError::Corrupt(
             "next origin id is zero".to_string(),
         ));
+    }
+    // The stored next origin id is a u16 in the heap; a value above
+    // that range must be rejected, never truncated (truncation
+    // could hand out origin 0 or collide with a restored arena).
+    let next_origin_u16 = u16::try_from(next_origin).map_err(|_| {
+        CheckpointError::Corrupt(format!("next origin id {next_origin} exceeds u16 range"))
+    })?;
+    // Each arena record is at least 18 bytes (origin id, accounted
+    // bytes, slot count, and the two root counts, with no slots or
+    // roots); refuse a count the remaining input cannot contain
+    // before looping over it.
+    let remaining = reader.bytes.len() - reader.pos;
+    if arena_count as usize > remaining / 18 {
+        return Err(CheckpointError::Corrupt(format!(
+            "arena count {arena_count} exceeds remaining checkpoint bytes"
+        )));
     }
 
     let mut arenas: HashMap<u16, OriginArena> = HashMap::new();
@@ -221,7 +303,7 @@ pub fn restore_heap(bytes: &[u8]) -> Result<VortexHeap, CheckpointError> {
     if reader.pos != bytes.len() {
         return Err(CheckpointError::TrailingBytes);
     }
-    Ok(VortexHeap::from_parts(arenas, interned, next_origin as u16))
+    Ok(VortexHeap::from_parts(arenas, interned, next_origin_u16))
 }
 
 fn restore_arena(reader: &mut Reader<'_>) -> Result<OriginArena, CheckpointError> {
@@ -232,7 +314,7 @@ fn restore_arena(reader: &mut Reader<'_>) -> Result<OriginArena, CheckpointError
     // flag); refuse counts the input cannot possibly contain
     // before allocating for them.
     let remaining = reader.bytes.len() - reader.pos;
-    if slot_count > remaining / 5 + 1 {
+    if slot_count > remaining / 5 {
         return Err(CheckpointError::Corrupt(format!(
             "slot count {slot_count} exceeds remaining checkpoint bytes at origin {origin_id}"
         )));
@@ -248,6 +330,14 @@ fn restore_arena(reader: &mut Reader<'_>) -> Result<OriginArena, CheckpointError
                 let cell = match reader.u8()? {
                     TAG_STRING => {
                         let len = reader.u32()? as usize;
+                        // String cell sizes are u16 (and equal the
+                        // payload length on write); a longer payload
+                        // cannot be restored faithfully.
+                        if len > u16::MAX as usize {
+                            return Err(CheckpointError::Corrupt(format!(
+                                "string length {len} exceeds u16 cell size range at origin {origin_id}"
+                            )));
+                        }
                         let raw = reader.take(len)?;
                         let text = std::str::from_utf8(raw)?;
                         TaggedCell::string(text.to_string(), origin_id)
@@ -256,6 +346,17 @@ fn restore_arena(reader: &mut Reader<'_>) -> Result<OriginArena, CheckpointError
                         let size = reader.u16()?;
                         let next_slot = reader.u16()?;
                         let prop_count = reader.u32()? as usize;
+                        // Each property record is at least 6 bytes
+                        // (u32 key length plus u16 value; the key
+                        // may be empty); refuse counts the remaining
+                        // input cannot contain before allocating the
+                        // property map for them.
+                        let remaining = reader.bytes.len() - reader.pos;
+                        if prop_count > remaining / 6 {
+                            return Err(CheckpointError::Corrupt(format!(
+                                "shape property count {prop_count} exceeds remaining checkpoint bytes at origin {origin_id}"
+                            )));
+                        }
                         let mut properties: HashMap<String, u16> =
                             HashMap::with_capacity(prop_count);
                         for _ in 0..prop_count {
@@ -300,8 +401,8 @@ fn restore_arena(reader: &mut Reader<'_>) -> Result<OriginArena, CheckpointError
         )));
     }
 
-    let roots = restore_roots(reader, &slots, &versions, origin_id)?;
-    let stack_roots = restore_roots(reader, &slots, &versions, origin_id)?;
+    let roots = restore_roots(reader, &slots, &versions, origin_id, "root")?;
+    let stack_roots = restore_roots(reader, &slots, &versions, origin_id, "stack root")?;
     Ok(OriginArena::restore(
         origin_id,
         slots,
@@ -316,8 +417,18 @@ fn restore_roots(
     slots: &[Option<TaggedCell>],
     versions: &[u32],
     origin_id: u16,
+    kind: &str,
 ) -> Result<Vec<GcKey>, CheckpointError> {
     let count = reader.u32()? as usize;
+    // Each root record is 8 bytes (slot plus version); refuse
+    // counts the remaining input cannot contain before allocating
+    // the root vector for them.
+    let remaining = reader.bytes.len() - reader.pos;
+    if count > remaining / 8 {
+        return Err(CheckpointError::Corrupt(format!(
+            "{kind} count {count} exceeds remaining checkpoint bytes at origin {origin_id}"
+        )));
+    }
     let mut roots: Vec<GcKey> = Vec::with_capacity(count);
     for _ in 0..count {
         let slot = reader.u32()?;
@@ -327,7 +438,7 @@ fn restore_roots(
             && versions[slot as usize] == version;
         if !valid {
             return Err(CheckpointError::Corrupt(format!(
-                "root key (slot {slot}, version {version}) does not resolve at origin {origin_id}"
+                "{kind} key (slot {slot}, version {version}) does not resolve at origin {origin_id}"
             )));
         }
         roots.push(GcKey::new(slot, version, origin_id));
@@ -337,6 +448,15 @@ fn restore_roots(
 
 fn push_u8(out: &mut Vec<u8>, value: u8) {
     out.push(value);
+}
+
+/// Convert a length or count to its serialised `u32` form,
+/// rejecting values the format cannot represent rather than
+/// truncating them.
+fn checked_u32(value: usize, what: String) -> Result<u32, CheckpointError> {
+    u32::try_from(value).map_err(|_| {
+        CheckpointError::Corrupt(format!("{what} ({value}) exceeds checkpoint u32 range"))
+    })
 }
 
 fn push_u16(out: &mut Vec<u8>, value: u16) {
@@ -417,6 +537,67 @@ mod tests {
         (heap, key_a, key_b)
     }
 
+    /// Hand-crafted checkpoint header: magic, arena count, and
+    /// next origin id.
+    fn crafted_header(arena_count: u32, next_origin: u32) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(MAGIC);
+        push_u32(&mut out, arena_count);
+        push_u32(&mut out, next_origin);
+        out
+    }
+
+    /// Hand-crafted arena prefix: origin id, stored live bytes,
+    /// and slot count.
+    fn crafted_arena_prefix(out: &mut Vec<u8>, origin_id: u16, live_bytes: u32, slot_count: u32) {
+        push_u16(out, origin_id);
+        push_u32(out, live_bytes);
+        push_u32(out, slot_count);
+    }
+
+    /// Append one `(slot, version)` root list.
+    fn push_roots(out: &mut Vec<u8>, roots: &[(u32, u32)]) {
+        push_u32(out, roots.len() as u32);
+        for &(slot, version) in roots {
+            push_u32(out, slot);
+            push_u32(out, version);
+        }
+    }
+
+    /// A one-arena (interned only) checkpoint holding a single
+    /// "hi" string cell at slot 0, version 1, with the given
+    /// stored live bytes and root lists.
+    fn single_string_checkpoint(
+        stored_live_bytes: u32,
+        roots: &[(u32, u32)],
+        stack_roots: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let mut out = crafted_header(1, 1);
+        crafted_arena_prefix(&mut out, 0, stored_live_bytes, 1);
+        push_u32(&mut out, 1);
+        push_u8(&mut out, 1);
+        push_u8(&mut out, TAG_STRING);
+        push_u32(&mut out, 2);
+        out.extend_from_slice(b"hi");
+        push_roots(&mut out, roots);
+        push_roots(&mut out, stack_roots);
+        out
+    }
+
+    /// Assert restore rejects `bytes` as corrupt with a message
+    /// containing `needle`.
+    fn assert_corrupt(bytes: &[u8], needle: &str) {
+        match restore_heap(bytes) {
+            Err(CheckpointError::Corrupt(message)) => {
+                assert!(
+                    message.contains(needle),
+                    "expected corrupt message containing {needle:?}, got {message:?}"
+                );
+            }
+            other => panic!("expected Corrupt containing {needle:?}, got {other:?}"),
+        }
+    }
+
     #[test]
     fn round_trip_preserves_cells_roots_and_accounting() {
         let (heap, key_a, key_b) = sample_heap();
@@ -493,5 +674,198 @@ mod tests {
             restore_heap(&bytes),
             Err(CheckpointError::TrailingBytes)
         ));
+    }
+
+    #[test]
+    fn huge_prop_count_is_rejected_without_allocating() {
+        // One shape slot claiming u32::MAX properties in a tiny
+        // input: the count must be refused against the remaining
+        // bytes before the property map is sized by it. On the
+        // pre-fix code this attempted the allocation and aborted
+        // the process instead of returning an error.
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, 1);
+        push_u32(&mut bytes, 1);
+        push_u8(&mut bytes, 1);
+        push_u8(&mut bytes, TAG_SHAPE);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u32(&mut bytes, u32::MAX);
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert_corrupt(&bytes, "shape property count");
+    }
+
+    #[test]
+    fn huge_root_counts_are_rejected_without_allocating() {
+        // Root count claiming u32::MAX, then the stack-root twin:
+        // both must be refused before the root vector is sized.
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, 0);
+        push_u32(&mut bytes, u32::MAX);
+        push_u32(&mut bytes, 0);
+        assert_corrupt(&bytes, "root count");
+
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, 0);
+        push_roots(&mut bytes, &[]);
+        push_u32(&mut bytes, u32::MAX);
+        assert_corrupt(&bytes, "stack root count");
+    }
+
+    #[test]
+    fn huge_arena_and_slot_counts_are_rejected_without_allocating() {
+        // Arena count claiming u32::MAX with no arena bytes left.
+        let bytes = crafted_header(u32::MAX, 1);
+        assert_corrupt(&bytes, "arena count");
+
+        // Slot count claiming u32::MAX with no slot bytes left.
+        // The trailing root counts keep the input long enough to
+        // pass the arena-count guard, so the slot-count guard is
+        // the one that fires.
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, u32::MAX);
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert_corrupt(&bytes, "slot count");
+    }
+
+    #[test]
+    fn next_origin_above_u16_max_is_rejected() {
+        // 65_536 truncated to u16 as 0 on the pre-fix code, which
+        // restored a silently corrupt heap; it must now be an
+        // error. The largest valid value still restores.
+        let mut bytes = crafted_header(1, 65_536);
+        crafted_arena_prefix(&mut bytes, 0, 0, 0);
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert_corrupt(&bytes, "exceeds u16 range");
+
+        let mut bytes = crafted_header(1, u32::from(u16::MAX));
+        crafted_arena_prefix(&mut bytes, 0, 0, 0);
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert!(restore_heap(&bytes).is_ok());
+    }
+
+    #[test]
+    fn oversized_string_length_is_rejected() {
+        // A string payload longer than the u16 cell size cannot
+        // be restored faithfully; the length is refused before
+        // any payload bytes are read.
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, 1);
+        push_u32(&mut bytes, 1);
+        push_u8(&mut bytes, 1);
+        push_u8(&mut bytes, TAG_STRING);
+        push_u32(&mut bytes, u32::from(u16::MAX) + 1);
+        assert_corrupt(&bytes, "exceeds u16 cell size range");
+    }
+
+    #[test]
+    fn unknown_cell_type_tag_is_rejected() {
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, 1);
+        push_u32(&mut bytes, 1);
+        push_u8(&mut bytes, 1);
+        push_u8(&mut bytes, 99);
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert_corrupt(&bytes, "unknown cell type tag 99");
+    }
+
+    #[test]
+    fn invalid_present_flag_is_rejected() {
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 0, 1);
+        push_u32(&mut bytes, 1);
+        push_u8(&mut bytes, 2);
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert_corrupt(&bytes, "invalid present flag 2");
+    }
+
+    #[test]
+    fn duplicate_shape_property_is_rejected() {
+        let mut bytes = crafted_header(1, 1);
+        crafted_arena_prefix(&mut bytes, 0, 6, 1);
+        push_u32(&mut bytes, 1);
+        push_u8(&mut bytes, 1);
+        push_u8(&mut bytes, TAG_SHAPE);
+        push_u16(&mut bytes, 6);
+        push_u16(&mut bytes, 0);
+        push_u32(&mut bytes, 2);
+        for value in [0_u16, 1_u16] {
+            push_u32(&mut bytes, 1);
+            bytes.extend_from_slice(b"a");
+            push_u16(&mut bytes, value);
+        }
+        push_roots(&mut bytes, &[]);
+        push_roots(&mut bytes, &[]);
+        assert_corrupt(&bytes, "duplicate shape property a");
+    }
+
+    #[test]
+    fn live_byte_mismatch_is_rejected() {
+        // Stored accounted bytes (999) disagree with the single
+        // 2-byte string cell actually present.
+        let bytes = single_string_checkpoint(999, &[], &[]);
+        assert_corrupt(&bytes, "accounted live bytes mismatch");
+    }
+
+    #[test]
+    fn unresolvable_root_keys_are_rejected() {
+        // Slot out of range, then wrong version, then the same
+        // for a stack root.
+        let bytes = single_string_checkpoint(2, &[(9, 1)], &[]);
+        assert_corrupt(&bytes, "root key (slot 9, version 1) does not resolve");
+
+        let bytes = single_string_checkpoint(2, &[(0, 99)], &[]);
+        assert_corrupt(&bytes, "root key (slot 0, version 99) does not resolve");
+
+        let bytes = single_string_checkpoint(2, &[], &[(9, 1)]);
+        assert_corrupt(
+            &bytes,
+            "stack root key (slot 9, version 1) does not resolve",
+        );
+    }
+
+    #[test]
+    fn free_payload_in_occupied_slot_is_rejected_on_write() {
+        let mut heap = VortexHeap::new();
+        let id = heap.new_origin();
+        let free_cell = TaggedCell {
+            header: CellHeader::new(CellType::Free, id),
+            size: 0,
+            payload: CellPayload::Free,
+        };
+        let _ = heap.alloc_in(id, free_cell);
+        match serialise_heap(&heap) {
+            Err(CheckpointError::Corrupt(message)) => {
+                assert!(
+                    message.contains("free payload in occupied slot"),
+                    "unexpected corrupt message: {message}"
+                );
+            }
+            other => panic!("expected Corrupt for free payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_arena_at_origin_zero_is_rejected_on_write() {
+        // Allocating through the arena map at origin 0 would
+        // serialise two origin-0 arenas; the write must fail
+        // instead of producing a snapshot restore would reject.
+        let mut heap = VortexHeap::new();
+        let _ = heap.alloc_in(0, TaggedCell::string("hi".into(), 0));
+        match serialise_heap(&heap) {
+            Err(CheckpointError::Corrupt(message)) => {
+                assert!(
+                    message.contains("origin 0 arena colliding"),
+                    "unexpected corrupt message: {message}"
+                );
+            }
+            other => panic!("expected Corrupt for origin 0 map arena, got {other:?}"),
+        }
     }
 }

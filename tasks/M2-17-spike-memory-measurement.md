@@ -52,3 +52,21 @@ Commands run and outcomes:
 - `cargo run --release --manifest-path tests/memory-spike/Cargo.toml` and `cargo run --release --manifest-path benches/memory-bench/Cargo.toml` — produced the ADR tables above (two bench runs agreed within ~10% on checkpoint timings).
 
 Left open (recorded in ADR 0011, not silently dropped): process-level `phys_footprint` slope re-measurement once a windowed shell spawns real subprocesses (M2-13/M3); rAF pause attribution once the event loop exists, requiring off-mutator collection design; object-cell and document checkpoint once values are heap-resident (M2-06); Speedometer gate once a harness exists. Per-site process isolation remains the architecture default; hard per-origin budgets are killed.
+
+### Fix round 1 (PR #33 cross-vendor review, REQUEST CHANGES)
+
+Fixed the two blocking checkpoint-deserialiser defects and the review's cheap hardening suggestions; gate outcomes and deterministic byte metrics above are unchanged.
+
+- `crates/spiral-vortex/src/gc/checkpoint.rs`: every count read from the input is now validated against the remaining byte length before it sizes an allocation — shape `prop_count` (minimum 6 bytes per property), root and stack-root counts (8 bytes each), arena count (18 bytes per arena record), and slot count (5 bytes each, guard tightened from `remaining / 5 + 1`) — returning `CheckpointError::Corrupt`, never an allocation attempt. String payload lengths above the `u16` cell size are also rejected before reading. The stored `next_origin` is converted with `u16::try_from` and values above `u16::MAX` are rejected (zero check kept), replacing the truncating `as u16` cast. Write-side hardening: serialised lengths/counts go through a checked `u32` conversion (no truncation at 4 GiB), and `serialise_heap` rejects a map arena at origin 0 colliding with the interned arena. Root/stack-root error messages now name the list kind.
+- `crates/spiral-vortex/src/gc/measurement.rs`: `pause_gate` returns `NotMeasurable` when no background collection was measured; `slope_report` takes at-maximum figures from the largest tab count rather than the last row; `footprint_rows` reports the clamped count actually measured when a request exceeds the corpus.
+- `docs/decisions/0011-bet1-bet4-measurement-programme.md`: decision 5 now states explicitly that the `tests/memory-spike` gate is a standalone manifest-path command outside `just check`/CI (parser-wpt precedent).
+- Tests (colocated, checkpoint corrupt-input coverage that previously had none): huge `prop_count`, huge root/stack-root counts, huge arena/slot counts, `next_origin` above `u16::MAX` (with the `u16::MAX` boundary still restoring), oversized string length, unknown cell type tag, invalid present flag, duplicate shape property, stored/recomputed live-byte mismatch, unresolvable root and stack-root keys, free payload in an occupied slot, and a map arena at origin 0 on write; plus one measurement test for clamped footprint rows/max-row slope and a no-collect case in the existing gate test. By construction the huge-count tests could not pass on the pre-fix code: they fed `u32::MAX` straight to `HashMap::with_capacity`/`Vec::with_capacity`, which aborts on allocation failure (not executed against the pre-fix code for that reason); the `next_origin` test restored a corrupt heap with id 0 on the pre-fix cast.
+
+Commands run and outcomes (fix round):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-vortex gc::` — first run 53 passed, 1 failed (the new slot-count fixture tripped the earlier arena-count guard as designed; fixture padded so the slot guard fires), then 54 passed, 0 failed.
+- `cargo test --manifest-path tests/memory-spike/Cargo.toml` — 2 passed (`baseline_matches_programme`, `malformed_baseline_is_rejected`); deterministic byte metrics unchanged, so every ADR 0011 number above stands.
+- `cargo fmt --check` — two formatting diffs, both in `checkpoint.rs`; `cargo fmt` applied them.
+- `cargo test --workspace` — passed, 603 passed including 1 doctest, 0 failed.
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, tests, build, orphan-exports audit, tool-coverage, doc-drift).
