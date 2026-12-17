@@ -31,7 +31,7 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
-use spiral_core::{Decision, Error, FilterHook, Party, Resolver, Result};
+use spiral_core::{Decision, Error, FilterHook, Host, Party, Resolver, Result, Url};
 
 /// HTTP response value (ADR 0010): the contract lives in
 /// `spiral_core` next to `Resolver`; re-exported here so the
@@ -44,71 +44,71 @@ use tokio::time::timeout;
 /// not complete within this window fails with [`Error::Network`].
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Parsed URL parts for the dialling path.
+/// Parsed URL parts for the dialling path, taken from the
+/// single-owner `spiral_core::Url` parser (ADR 0012). `host` is
+/// the resolver-facing form (an unbracketed IPv6 literal stays
+/// unbracketed; brackets are re-added for the `Host` header).
 struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
 }
 
-/// Parse an `http://host[:port][/path]` URL.
+/// Parse an `http://host[:port][/path]` URL through
+/// `spiral_core::Url`.
 ///
 /// `https://` is rejected explicitly: TLS is not wired yet, and
 /// fabricating a plaintext exchange for an https resource would be
 /// dishonest. Any other scheme is rejected as malformed for this
-/// client.
+/// client. The request target is the parsed path plus query;
+/// fragments never reach the wire.
 fn parse_http_url(url: &str) -> Result<ParsedUrl> {
-    if url.starts_with("https://") {
-        return Err(Error::Network(format!(
-            "https:// is not supported yet (TLS wiring pending): {url:?}"
-        )));
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| Error::Network(format!("URL must be http:// (got {url:?})")))?;
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err(Error::Network(format!("URL has empty host: {url:?}")));
-    }
-    // Strip any userinfo (`user:pass@host`); the filter's host
-    // extraction tolerates it, so the dialling path does too.
-    let hostport = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
-    let (host, port) = match hostport.rfind(':') {
-        Some(colon) => {
-            let port_str = &hostport[colon + 1..];
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| Error::Network(format!("invalid port in URL: {url:?}")))?;
-            (&hostport[..colon], port)
+    let parsed =
+        Url::parse(url).map_err(|e| Error::Network(format!("invalid URL {url:?}: {e}")))?;
+    match parsed.scheme() {
+        "http" => {}
+        "https" => {
+            return Err(Error::Network(format!(
+                "https:// is not supported yet (TLS wiring pending): {url:?}"
+            )));
         }
-        None => (hostport, 80),
+        other => {
+            return Err(Error::Network(format!(
+                "URL must be http:// (got scheme {other:?} in {url:?})"
+            )));
+        }
+    }
+    let host = match parsed.host() {
+        Some(Host::Domain(domain)) => domain.clone(),
+        Some(Host::Ipv4(addr)) => addr.to_string(),
+        Some(Host::Ipv6(addr)) => addr.to_string(),
+        _ => return Err(Error::Network(format!("URL has empty host: {url:?}"))),
     };
     if host.is_empty() {
         return Err(Error::Network(format!("URL has empty host: {url:?}")));
     }
-    let path = if authority_end < rest.len() {
-        rest[authority_end..].to_string()
-    } else {
-        "/".to_string()
-    };
-    Ok(ParsedUrl {
-        host: host.to_string(),
-        port,
-        path,
-    })
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut path = parsed.path();
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    Ok(ParsedUrl { host, port, path })
 }
 
 /// Build the `Host` header value for a dial.
 ///
 /// Includes the port only when it is not the HTTP default (80), per
-/// RFC 9110 §7.2.
+/// RFC 9110 §7.2. IPv6 literals (given unbracketed, as the
+/// resolver wants them) are bracketed here.
 fn host_header(host: &str, port: u16) -> String {
-    if port == 80 {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
         host.to_string()
+    };
+    if port == 80 {
+        host
     } else {
         format!("{host}:{port}")
     }
@@ -437,7 +437,30 @@ mod tests {
 
     #[test]
     fn parse_http_url_rejects_empty_host() {
-        assert!(parse_http_url("http:///foo").is_err());
+        assert!(parse_http_url("http://").is_err());
+        assert!(parse_http_url("http://:8080/").is_err());
+        // Extra slashes are skipped by the WHATWG special
+        // authority ignore-slashes state, so this has a host.
+        assert_eq!(parse_http_url("http:///foo").unwrap().host, "foo");
+    }
+
+    #[test]
+    fn parse_http_url_drops_fragment_and_keeps_query() {
+        let parsed = parse_http_url("http://example.com/p?q=1#frag").unwrap();
+        assert_eq!(parsed.path, "/p?q=1");
+    }
+
+    #[test]
+    fn parse_http_url_idna_host_reaches_resolver_as_punycode() {
+        let parsed = parse_http_url("http://bücher.de/").unwrap();
+        assert_eq!(parsed.host, "xn--bcher-kva.de");
+    }
+
+    #[test]
+    fn parse_http_url_ipv6_host_is_unbracketed_for_resolver() {
+        let parsed = parse_http_url("http://[::1]:8080/x").unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 8080);
     }
 
     #[test]
@@ -464,6 +487,8 @@ mod tests {
     fn host_header_includes_non_default_port() {
         assert_eq!(host_header("example.com", 80), "example.com");
         assert_eq!(host_header("127.0.0.1", 8123), "127.0.0.1:8123");
+        assert_eq!(host_header("::1", 8080), "[::1]:8080");
+        assert_eq!(host_header("::1", 80), "[::1]");
     }
 
     #[test]

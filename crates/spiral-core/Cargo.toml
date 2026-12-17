@@ -9,6 +9,11 @@ description = "Shared types and IPC protocol for Spiral Browser"
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+# M2-02 (ADR 0012): `spiral-core` is the single owner of the WHATWG
+# URL parser; IDNA/UTS#46 host processing goes through these two
+# precisely pinned crates (versions live in the workspace table).
+idna.workspace = true
+idna_adapter.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true

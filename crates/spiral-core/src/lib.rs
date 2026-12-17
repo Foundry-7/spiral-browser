@@ -7,6 +7,12 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+pub mod url;
+pub mod url_search_params;
+
+pub use url::{Host, Url, UrlParseError};
+pub use url_search_params::UrlSearchParams;
+
 /// Unique identifier for a browser tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
