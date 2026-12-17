@@ -132,7 +132,7 @@ Last wave: 2026-12-17 (M0-04 postcard migration merged via PR #28; last M0 item 
 
 ## Next
 
-1. M2-01 crate consolidation (ADR-gated; owns the `--strict` 170-symbol backlog) — next per orchestrator ordering 2026-12-18.
+1. M2-01 crate consolidation (ADR-gated; owns the `--strict` candidate backlog) — next per orchestrator ordering 2026-12-18.
 2. M2-17 spike measurement (Bet-1 slope/accounting, Bet-4 checkpoint) once consolidation settles the crate graph.
 3. M2-02 single-owner URL+IDNA, then M2 foundations in PLAN order.
 

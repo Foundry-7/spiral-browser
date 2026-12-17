@@ -148,7 +148,8 @@ discipline starts at M1.
   entry goes stale. `--strict` additionally requires a consumer
   outside the home crate: naming a symbol only in its own crate's
   surface test does not satisfy `--strict`, and the symbols it
-  reports are the tracked backlog for crate consolidation (M2-01).
+  reports are tracked backlog: the consolidation candidates are
+  cleared by M2-01, the remainder per-crate by their owning tasks.
 - Compliance and performance claims need a harness number (WPT, Test262,
   benches). If no harness produced the number, don't write the claim.
 - Dependency direction is down-only toward `spiral-core` (with
