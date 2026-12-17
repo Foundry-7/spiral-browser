@@ -9,7 +9,10 @@ description = "Main browser process for Spiral Browser"
 [dependencies]
 spiral-core.workspace = true
 spiral-ipc.workspace = true
-spiral-ui.workspace = true
+# ADR 0010 (M2-01): `spiral-ui` is frozen `pub(crate)` with no
+# consumer (the shell's own tab types do the work today), so the
+# browser no longer depends on it; M2-14 re-wires it when the
+# windowed shell lands.
 spiral-theme.workspace = true
 spiral-paint.workspace = true
 spiral-render.workspace = true

@@ -3,9 +3,8 @@
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 use crate::style::ResolvedStyle;
 use spiral_core::{Error, Result};
-use spiral_css::Stylesheet;
-use spiral_css::Value;
 use spiral_dom::{Dom, Node, NodeId};
+use spiral_fmt::{Stylesheet, Value};
 
 /// Absolute resolved geometry values for a layout node.
 #[derive(Debug, Clone, Copy)]

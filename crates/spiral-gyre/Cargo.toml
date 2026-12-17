@@ -8,7 +8,15 @@ description = "Gyre — Spiral's custom layout engine (block, flex, grid)"
 
 [dependencies]
 spiral-core.workspace = true
-spiral-css.workspace = true
+# ADR 0010 (M2-01): CSS types come from `spiral-fmt` directly
+# in production (`src/`). The frozen `spiral-css` shim remains
+# a dev-dependency only, for the integration tests under
+# `tests/` (outside M2-01's `owns:`) that still import
+# `CssParser`/`Stylesheet`; it retires with their migration.
+spiral-fmt.workspace = true
 spiral-dom.workspace = true
 log.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+spiral-css.workspace = true

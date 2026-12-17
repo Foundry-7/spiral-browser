@@ -53,11 +53,11 @@ checkpoint is a spike, deferred until a basic vertical slice exists.
 | `crates/spiral-filter` | Parse-time content policy (Filter) | Real rule engine; default policy wired into the M1-03 slice fetch path |
 | `crates/spiral-context` | Capability-typed context (Context) | Types only; nothing enforces them at runtime |
 | `crates/spiral-dom` | Arena DOM | Working basics |
-| `crates/spiral-network`, `spiral-net` | HTTP client; TLS/DNS | Real hyper HTTP/1.1 dialling (M1-03); https/DNS wiring pending |
-| `crates/spiral-render`, `spiral-paint`, `spiral-gpu` | Rendering | Software PNG renderer + 5×7 bitmap font; Vello/wgpu declared, not yet used |
+| `crates/spiral-network`, `spiral-net` | HTTP client; DNS resolver | Real hyper HTTP/1.1 dialling (M1-03); `Resolver`/`HttpResponse` contracts in `spiral-core` (ADR 0010); https/DNS wiring pending (M2-10) |
+| `crates/spiral-render`, `spiral-paint` | Rendering | Software PNG renderer + 5×7 bitmap font; Vello/wgpu declared, not yet used (`spiral-gpu` stub retired, ADR 0010) |
 | `crates/spiral-browser` | Shell + binary | Slice binary (fetch→PNG by default; `--hello` retained); no window yet |
-| `crates/spiral-core`, `spiral-ipc`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-theme`, `spiral-ui`, `spiral-sandbox` | Plumbing | Small crates; sandbox currently applies nothing |
-| `crates/spiral-css` | Deprecated CSS shim | Forwards to `spiral-fmt::css`; new code uses fmt |
+| `crates/spiral-core`, `spiral-ipc`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-theme`, `spiral-ui`, `spiral-sandbox` | Plumbing | Small crates; sandbox currently applies nothing; `spiral-ui` frozen `pub(crate)` with no public surface until the windowed shell (M2-14; ADR 0010) |
+| `crates/spiral-css` | Frozen CSS shim | Dev-dependency of the Gyre tests only; production code uses `spiral-fmt::css` directly (ADR 0010) |
 
 CI runs on the owner's self-hosted `spiral-macos` runner (org
 `Foundry-7`, same fleet pattern as Last Light and Miton). Required

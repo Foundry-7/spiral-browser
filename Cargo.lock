@@ -1532,7 +1532,6 @@ dependencies = [
  "spiral-paint",
  "spiral-render",
  "spiral-theme",
- "spiral-ui",
  "thiserror",
  "tokio",
 ]
@@ -1608,14 +1607,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spiral-gpu"
-version = "0.1.0"
-dependencies = [
- "log",
- "thiserror",
-]
-
-[[package]]
 name = "spiral-gyre"
 version = "0.1.0"
 dependencies = [
@@ -1623,6 +1614,7 @@ dependencies = [
  "spiral-core",
  "spiral-css",
  "spiral-dom",
+ "spiral-fmt",
  "thiserror",
 ]
 
@@ -1691,7 +1683,6 @@ dependencies = [
  "log",
  "png",
  "spiral-core",
- "spiral-gpu",
  "spiral-paint",
  "thiserror",
  "vello",

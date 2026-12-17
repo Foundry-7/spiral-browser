@@ -1,21 +1,15 @@
-//! Integration tests for the `spiral-css` deprecated shim.
+//! Integration tests for the frozen `spiral-css` shim.
 //!
-//! **Wiring note (M4.4.1 audit, 2026-06-16):** the audit
-//! flagged `CssParser` as orphan. The shim is the
-//! `#[deprecated]` migration boundary for the M4.4.1 Fork
-//! 1-B decision (see `docs/decisions/0001-css-parser-spiral-
-//! fmt.md`). External callers should migrate to
-//! `spiral_fmt::parse_css`; the shim's `CssParser` is kept
-//! pub for the migration period.
-//!
-//! These tests exercise the shim's public surface. They
-//! are the only place `CssParser` is referenced by name
-//! outside the lib, which keeps the audit script from
-//! flagging the shim as an orphan.
+//! ADR 0010 (M2-01) froze the shim to the surface its remaining
+//! consumers use — the `CssParser` adapter and the `Stylesheet`
+//! re-export, both exercised by `crates/spiral-gyre/tests/`.
+//! These tests pin that narrowed surface; when those Gyre
+//! tests migrate to `spiral_fmt::parse_css`, this crate and
+//! this file retire together.
 
 #![allow(deprecated)]
 
-use spiral_css::{parse_css as parse_alias, CssParser, Stylesheet};
+use spiral_css::{CssParser, Stylesheet};
 
 #[test]
 fn css_parser_default_constructs() {
@@ -26,16 +20,9 @@ fn css_parser_default_constructs() {
 }
 
 #[test]
-fn shim_parse_alias_matches_legacy_api() {
-    let result: Result<Stylesheet, _> = parse_alias("a { color: red; }");
-    assert!(result.is_ok());
-}
-
-#[test]
-fn shim_re_exports_stylesheet_type() {
-    // Compile-time check: the deprecated shim's
-    // re-exported `Stylesheet` type is reachable from
-    // outside the lib.
-    fn _accept_stylesheet(_s: Stylesheet) {}
-    let _ = _accept_stylesheet;
+fn css_parser_parse_stores_stylesheet() {
+    let mut parser = CssParser::new();
+    parser.parse("a { color: red; }").expect("parse");
+    let stylesheet: &Stylesheet = parser.stylesheet();
+    assert_eq!(stylesheet.qualified_rules().count(), 1);
 }
