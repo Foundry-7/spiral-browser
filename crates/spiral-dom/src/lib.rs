@@ -853,6 +853,7 @@ impl Dom {
     pub fn descendants_by_tag(&self, id: NodeId, tag: &str) -> Vec<NodeId> {
         self.descendants(id)
             .map(|(nid, _)| nid)
+            .filter(|&nid| nid != id)
             .filter(|&nid| {
                 self.get_tag(nid)
                     .is_some_and(|t| t.eq_ignore_ascii_case(tag))
@@ -1029,21 +1030,32 @@ impl Dom {
         }
     }
 
-    /// `tabIndex` reflection: parse the `tabindex` attribute as
-    /// a base-10 integer. Absent or unparsable values yield the
-    /// focusability default — `0` for elements focusable without
-    /// a `tabindex` (`a` with `href`, `button`, `input`,
-    /// `select`, `textarea`), `-1` otherwise.
+    /// `tabIndex` reflection (HTML Standard tabIndex getter
+    /// steps): a present, parsable `tabindex` attribute in
+    /// `long` range wins; absent/unparsable/out-of-range yields
+    /// `0` for `a`, `area`, `button`, `frame`, `iframe`,
+    /// `input`, `object`, `select`, `textarea`, and a `summary`
+    /// whose parent is a `details` element, else `-1`.
     #[must_use]
     pub fn reflected_tabindex(&self, id: NodeId) -> i64 {
         if let Some(raw) = self.get_attribute(id, "tabindex") {
-            if let Ok(value) = raw.trim().parse::<i64>() {
-                return value;
+            if let Some(value) = parse_html_integer(raw) {
+                if (i32::MIN as i64..=i32::MAX as i64).contains(&value) {
+                    return value;
+                }
             }
         }
         match self.get_tag(id) {
-            Some("button" | "input" | "select" | "textarea") => 0,
-            Some("a") if self.has_attribute(id, "href") => 0,
+            Some(
+                "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select"
+                | "textarea",
+            ) => 0,
+            Some("summary")
+                if self.get_parent(id).and_then(|parent| self.get_tag(parent))
+                    == Some("details") =>
+            {
+                0
+            }
             _ => -1,
         }
     }
@@ -1053,33 +1065,40 @@ impl Dom {
         self.set_attribute(id, "tabindex", &value.to_string())
     }
 
-    /// `contentEditable` reflection (enumerated): `"true"` when
-    /// the attribute is present with value `""` or `"true"`,
-    /// `"false"` for `"false"`, and `"inherit"` when absent or
-    /// any other value.
+    /// `contentEditable` reflection (enumerated, HTML
+    /// Standard): `"true"` for the True state (value `""` or
+    /// `"true"`, case-insensitive), `"plaintext-only"`, and
+    /// `"false"` for their keywords; `"inherit"` when absent or
+    /// any other (invalid) value.
     #[must_use]
     pub fn reflected_content_editable(&self, id: NodeId) -> String {
         match self.get_attribute(id, "contenteditable") {
-            None => "inherit".to_string(),
+            Some(v) if v.eq_ignore_ascii_case("plaintext-only") => "plaintext-only".to_string(),
             Some(v) if v.eq_ignore_ascii_case("false") => "false".to_string(),
             Some(v) if v.is_empty() || v.eq_ignore_ascii_case("true") => "true".to_string(),
-            Some(_) => "inherit".to_string(),
+            _ => "inherit".to_string(),
         }
     }
 
-    /// Set the `contentEditable` reflection: `"true"` writes
-    /// the empty attribute, `"false"` writes `"false"`,
-    /// `"inherit"` removes the attribute, and any other value
-    /// writes the empty attribute (the spec's invalid-value
-    /// default handling for the setter).
+    /// Set the `contentEditable` reflection: case-insensitive
+    /// `"inherit"` removes the attribute; `"true"` /
+    /// `"plaintext-only"` / `"false"` write that exact string;
+    /// anything else is a `SyntaxError` (spec) and errors here
+    /// without mutating the element.
     pub fn set_reflected_content_editable(&mut self, id: NodeId, value: &str) -> Result<()> {
         if value.eq_ignore_ascii_case("inherit") {
             self.remove_attribute(id, "contenteditable");
             Ok(())
+        } else if value.eq_ignore_ascii_case("true") {
+            self.set_attribute(id, "contenteditable", "true")
+        } else if value.eq_ignore_ascii_case("plaintext-only") {
+            self.set_attribute(id, "contenteditable", "plaintext-only")
         } else if value.eq_ignore_ascii_case("false") {
             self.set_attribute(id, "contenteditable", "false")
         } else {
-            self.set_attribute(id, "contenteditable", "")
+            Err(Error::Dom(format!(
+                "SyntaxError: {value:?} is not a valid contentEditable value (expected \"true\", \"plaintext-only\", \"false\", or \"inherit\")"
+            )))
         }
     }
 
@@ -1099,23 +1118,30 @@ impl Dom {
         }
     }
 
-    /// `popover` reflection (enumerated): `""` when absent,
-    /// the lowercased keyword for `auto`/`manual`, and `"auto"`
-    /// (the missing/invalid-value default) for the empty or any
-    /// other value.
+    /// `popover` reflection (enumerated, HTML Standard §6.12,
+    /// limited to known values): `""` when absent (No Popover
+    /// state), `"auto"` for the empty value (empty-value
+    /// default) and `"auto"`, `"manual"` for `"manual"` and for
+    /// any other invalid value (invalid-value default),
+    /// `"hint"` for `"hint"` — all ASCII case-insensitive.
     #[must_use]
     pub fn reflected_popover(&self, id: NodeId) -> String {
         match self.get_attribute(id, "popover") {
             None => String::new(),
             Some(v) if v.eq_ignore_ascii_case("manual") => "manual".to_string(),
-            Some(_) => "auto".to_string(),
+            Some(v) if v.eq_ignore_ascii_case("hint") => "hint".to_string(),
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("auto") => "auto".to_string(),
+            Some(_) => "manual".to_string(),
         }
     }
 
-    /// Set the `popover` reflection (stored lowercased).
+    /// Set the `popover` reflection: generic reflected-IDL
+    /// setter, so the value is stored exactly as given (no
+    /// case normalisation — `el.popover = "aUtO"` leaves the
+    /// content attribute `"aUtO"`, which still reflects as the
+    /// Auto state).
     pub fn set_reflected_popover(&mut self, id: NodeId, value: &str) -> Result<()> {
-        let name = value.to_ascii_lowercase();
-        self.set_attribute(id, "popover", &name)
+        self.set_attribute(id, "popover", value)
     }
 
     /// `(name, public_id, system_id)` of the document's
@@ -1363,10 +1389,13 @@ impl DomTokenList {
         }
     }
 
-    /// Replace `old_token` with `new_token`, preserving position.
-    /// Returns `false` (changing nothing) when `old_token` is
-    /// absent. When `new_token` is already in the list, the old
-    /// token is simply removed (no duplicates are introduced).
+    /// Replace `old_token` with `new_token` (Infra "replace
+    /// within set"): the replacement lands at the earlier of the
+    /// two tokens' positions and the other occurrence is
+    /// removed, so replacing `"a"` with `"c"` in `«a, b, c»`
+    /// gives `«c, b»`. Replacing a token with itself is a no-op
+    /// (still returns `true`). Returns `false` (changing
+    /// nothing) when `old_token` is absent.
     ///
     /// Errors on invalid tokens as in [`DomTokenList::add`].
     pub fn replace(&self, dom: &mut Dom, old_token: &str, new_token: &str) -> Result<bool> {
@@ -1376,11 +1405,23 @@ impl DomTokenList {
         let Some(pos) = current.iter().position(|t| t == old_token) else {
             return Ok(false);
         };
-        if current.iter().any(|t| t == new_token) {
-            current.remove(pos);
-        } else {
-            current[pos] = new_token.to_string();
+        if old_token == new_token {
+            return Ok(true);
         }
+        match current.iter().position(|t| t == new_token) {
+            // Replacement already present earlier: it stays,
+            // the old token is removed.
+            Some(new_pos) if new_pos < pos => {
+                current.remove(pos);
+            }
+            // Replacement present later: old slot becomes the
+            // replacement, later occurrence removed.
+            Some(new_pos) => {
+                current[pos] = new_token.to_string();
+                current.remove(new_pos);
+            }
+            None => current[pos] = new_token.to_string(),
+        };
         dom.set_attribute(self.element, &self.attribute, &current.join(" "))?;
         Ok(true)
     }
@@ -1400,6 +1441,30 @@ impl DomTokenList {
         }
         dom.set_attribute(self.element, &self.attribute, &deduped.join(" "))
     }
+}
+
+/// Parse an HTML integer (WHATWG "rules for parsing integers"):
+/// skip leading ASCII whitespace, optional `+`/`-`, then at
+/// least one ASCII digit; trailing characters are ignored.
+/// Returns `None` on no digits or overflow.
+fn parse_html_integer(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    raw[start..i].parse::<i64>().ok()
 }
 
 /// Validate one token for [`DomTokenList`] mutation: non-empty
@@ -1796,6 +1861,11 @@ mod tests {
         // tag query is case-insensitive and tree-ordered
         assert_eq!(dom.descendants_by_tag(div, "SECTION"), vec![a]);
         assert_eq!(dom.descendants_by_tag(div, "p"), vec![b]);
+        // the start element itself is never included
+        assert_eq!(dom.descendants_by_tag(div, "div"), Vec::<NodeId>::new());
+        let inner = dom.create_element("div");
+        dom.append_child(div, inner).unwrap();
+        assert_eq!(dom.descendants_by_tag(div, "div"), vec![inner]);
     }
 
     #[test]
@@ -1868,14 +1938,24 @@ mod tests {
         assert!(list.replace(&mut dom, "alpha", "omega").unwrap());
         assert_eq!(list.tokens(&dom), vec!["omega", "gamma"]);
         assert!(!list.replace(&mut dom, "absent", "x").unwrap());
-        // replacing with an existing token removes the old one
+        // Infra replace-within-set: replacement takes the
+        // earlier slot, the other occurrence is removed
         assert!(list.replace(&mut dom, "omega", "gamma").unwrap());
         assert_eq!(list.tokens(&dom), vec!["gamma"]);
+        // replacing a token with itself is a no-op, not a removal
+        assert!(list.replace(&mut dom, "gamma", "gamma").unwrap());
+        assert_eq!(list.tokens(&dom), vec!["gamma"]);
+        // spec example: «a, b, c» replace a->c gives «c, b»
+        list.set_tokens(&mut dom, &["a", "b", "c"]).unwrap();
+        assert!(list.replace(&mut dom, "a", "c").unwrap());
+        assert_eq!(list.tokens(&dom), vec!["c", "b"]);
+        assert!(list.replace(&mut dom, "b", "c").unwrap());
+        assert_eq!(list.tokens(&dom), vec!["c"]);
         // validation: empty and whitespace tokens error, no mutation
         assert!(list.add(&mut dom, &[""]).is_err());
         assert!(list.add(&mut dom, &["a b"]).is_err());
         assert!(list.toggle(&mut dom, "a\tb", None).is_err());
-        assert_eq!(list.tokens(&dom), vec!["gamma"]);
+        assert_eq!(list.tokens(&dom), vec!["c"]);
         list.set_tokens(&mut dom, &["x", "x", "y"]).unwrap();
         assert_eq!(list.value(&dom), "x y");
     }
@@ -1938,42 +2018,78 @@ mod tests {
         assert!(dom.reflected_hidden(div));
         dom.set_reflected_hidden(div, false).unwrap();
         assert!(!dom.reflected_hidden(div));
-        // tabindex: default -1, focusable default 0, explicit parses
+        // tabindex: explicit parses; spec default-0 element set
+        // (a any, area, button, frame, iframe, input, object,
+        // select, textarea, summary-in-details); else -1
         assert_eq!(dom.reflected_tabindex(div), -1);
         assert_eq!(dom.reflected_tabindex(btn), 0);
         let link = dom.create_element("a");
-        assert_eq!(dom.reflected_tabindex(link), -1);
+        assert_eq!(dom.reflected_tabindex(link), 0);
         dom.set_attribute(link, "href", "#x").unwrap();
         assert_eq!(dom.reflected_tabindex(link), 0);
+        for tag in [
+            "area", "frame", "iframe", "input", "object", "select", "textarea",
+        ] {
+            let el = dom.create_element(tag);
+            assert_eq!(dom.reflected_tabindex(el), 0, "{tag} default");
+        }
+        let details = dom.create_element("details");
+        let summary = dom.create_element("summary");
+        dom.append_child(details, summary).unwrap();
+        assert_eq!(dom.reflected_tabindex(summary), 0);
+        let loose_summary = dom.create_element("summary");
+        assert_eq!(dom.reflected_tabindex(loose_summary), -1);
         dom.set_reflected_tabindex(div, 3).unwrap();
         assert_eq!(dom.reflected_tabindex(div), 3);
         dom.set_attribute(div, "tabindex", "bogus").unwrap();
         assert_eq!(dom.reflected_tabindex(div), -1);
+        dom.set_attribute(div, "tabindex", " 4junk").unwrap();
+        assert_eq!(dom.reflected_tabindex(div), 4);
+        dom.set_attribute(div, "tabindex", "9999999999").unwrap();
+        assert_eq!(dom.reflected_tabindex(div), -1);
         // contenteditable enumerated reflection
         assert_eq!(dom.reflected_content_editable(div), "inherit");
         dom.set_reflected_content_editable(div, "true").unwrap();
-        assert_eq!(dom.get_attribute(div, "contenteditable"), Some(""));
+        assert_eq!(dom.get_attribute(div, "contenteditable"), Some("true"));
         assert_eq!(dom.reflected_content_editable(div), "true");
+        dom.set_reflected_content_editable(div, "PLAINTEXT-ONLY")
+            .unwrap();
+        assert_eq!(
+            dom.get_attribute(div, "contenteditable"),
+            Some("plaintext-only")
+        );
+        assert_eq!(dom.reflected_content_editable(div), "plaintext-only");
         dom.set_reflected_content_editable(div, "false").unwrap();
         assert_eq!(dom.reflected_content_editable(div), "false");
+        // unrecognised setter values throw (SyntaxError) w/o mutation
+        assert!(dom.set_reflected_content_editable(div, "bogus").is_err());
+        assert_eq!(dom.get_attribute(div, "contenteditable"), Some("false"));
         dom.set_reflected_content_editable(div, "inherit").unwrap();
         assert!(!dom.has_attribute(div, "contenteditable"));
         dom.set_attribute(div, "contenteditable", "plaintext-only")
             .unwrap();
+        assert_eq!(dom.reflected_content_editable(div), "plaintext-only");
+        dom.set_attribute(div, "contenteditable", "").unwrap();
+        assert_eq!(dom.reflected_content_editable(div), "true");
+        dom.set_attribute(div, "contenteditable", "bogus").unwrap();
         assert_eq!(dom.reflected_content_editable(div), "inherit");
         // inert boolean reflection
         assert!(!dom.reflected_inert(div));
         dom.set_reflected_inert(div, true).unwrap();
         assert!(dom.reflected_inert(div));
-        // popover enumerated reflection
+        // popover enumerated reflection: absent "", empty value
+        // defaults to auto, invalid values to manual
         assert_eq!(dom.reflected_popover(div), "");
         dom.set_attribute(div, "popover", "").unwrap();
         assert_eq!(dom.reflected_popover(div), "auto");
         dom.set_reflected_popover(div, "MANUAL").unwrap();
-        assert_eq!(dom.get_attribute(div, "popover"), Some("manual"));
+        // setter propagates the value exactly (no lower-casing)
+        assert_eq!(dom.get_attribute(div, "popover"), Some("MANUAL"));
         assert_eq!(dom.reflected_popover(div), "manual");
         dom.set_attribute(div, "popover", "bogus").unwrap();
-        assert_eq!(dom.reflected_popover(div), "auto");
+        assert_eq!(dom.reflected_popover(div), "manual");
+        dom.set_attribute(div, "popover", "hint").unwrap();
+        assert_eq!(dom.reflected_popover(div), "hint");
     }
 
     #[test]

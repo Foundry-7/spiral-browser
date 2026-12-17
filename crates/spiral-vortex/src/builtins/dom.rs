@@ -161,7 +161,17 @@ pub fn create_element_object(id: NodeId, dom: &Dom) -> Option<JsObject> {
         JsValue::String(dom.reflected_content_editable(id)),
     );
     obj.set("inert", JsValue::Bool(dom.reflected_inert(id)));
-    obj.set("popover", JsValue::String(dom.reflected_popover(id)));
+    // `popover` reflects as null in the No Popover state
+    // (attribute absent), else the limited-to-known-values
+    // keyword string.
+    obj.set(
+        "popover",
+        if dom.has_attribute(id, "popover") {
+            JsValue::String(dom.reflected_popover(id))
+        } else {
+            JsValue::Null
+        },
+    );
     let class_list = dom.class_token_list(id);
     obj.set(
         "classList",
@@ -254,7 +264,7 @@ mod tests {
             &JsValue::String("inherit".into())
         );
         assert_eq!(prop(&el, "inert"), &JsValue::Bool(false));
-        assert_eq!(prop(&el, "popover"), &JsValue::String(String::new()));
+        assert_eq!(prop(&el, "popover"), &JsValue::Null);
         // classList snapshot
         let JsValue::Object(class_list) = prop(&el, "classList") else {
             panic!("classList must be an object");

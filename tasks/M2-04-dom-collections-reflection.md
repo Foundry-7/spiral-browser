@@ -92,3 +92,18 @@ Left open: live JS visibility of collections (M2-05 member
 dispatch), style reflection (M2-07/M2-08), lang/dir reflection
 (M2-12), `hidden=until-found` enumerated value (rendering
 work).
+
+Cross-vendor review round 1 (DeepSeek) requested changes on
+five spec-correctness points; all verified against the living
+standards and fixed before round 2: `DomTokenList::replace`
+now follows Infra replace-within-set (earlier slot wins;
+replace-with-self is a no-op, not a removal); `popover`
+invalid-value default is Manual (empty value still Auto;
+`hint` keyword included) and its setter stores the value
+verbatim; `descendants_by_tag` excludes the start node;
+`tabIndex` defaults cover the full spec element set (`a` any,
+`area`, `frame`, `iframe`, `object`, `summary` in `details`)
+with HTML integer parsing and `long` range; `contentEditable`
+gains the `plaintext-only` state, writes `"true"` verbatim,
+and rejects unrecognised values. The Vortex element builder
+also reflects absent `popover` as `null`.
