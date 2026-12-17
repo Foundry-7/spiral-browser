@@ -586,3 +586,64 @@ fn test262_harness_stub_runs() {
     );
     assert!(eval_bool(&script));
 }
+
+#[test]
+fn block_function_without_return_yields_undefined() {
+    // Review round 1 regression: a block body falling off the
+    // end must return undefined, not its last statement's
+    // completion value.
+    assert!(eval_bool("function f() { 42; } typeof f() === 'undefined'"));
+    assert!(eval_bool("function h() { 5 + 5; } h() === undefined"));
+    assert!(eval_bool("function g() { ({a: 1}); } g() === undefined"));
+    // Explicit returns and arrow expression bodies unaffected.
+    assert_eq!(eval_number("function r() { return 7; } r()"), 7.0);
+    assert_eq!(eval_number("var a = () => 3; a()"), 3.0);
+}
+
+#[test]
+fn constructors_ignore_implicit_completion_objects() {
+    // A constructor whose last statement evaluates to an object
+    // must still yield `this`, never that object.
+    assert!(eval_bool(
+        "function Stack() { this.items = []; } \
+         var s = new Stack(); s instanceof Stack && Array.isArray(s.items)"
+    ));
+    assert!(eval_bool(
+        "function Counter() { this.n = 0; this.inc = function () { return 1; }; } \
+         var c = new Counter(); typeof c.inc === 'function' && c.inc() === 1"
+    ));
+    assert!(eval_bool(
+        "class C { constructor() { this.items = []; } } \
+         var inst = new C(); inst instanceof C && Array.isArray(inst.items)"
+    ));
+    // An explicitly returned object still replaces `this`.
+    assert!(eval_bool(
+        "function W() { this.x = 1; return {y: 2}; } \
+         new W().y === 2"
+    ));
+}
+
+#[test]
+fn frozen_array_length_is_not_writable() {
+    let src = "var a = [1, 2]; Object.freeze(a); a.length = 5; a.length";
+    assert_eq!(eval_number(src), 2.0);
+    let src = "var b = [1]; Object.freeze(b); b.push(9); b.length";
+    assert_eq!(eval_number(src), 1.0);
+}
+
+#[test]
+fn switch_stops_evaluating_case_tests_at_match() {
+    // Case tests after the matching case must not run.
+    let src = "var log = ''; \
+               function t(tag, v) { log += tag; return v; } \
+               switch (2) { \
+                 case t('one', 1): log += 'ONE'; break; \
+                 case t('two', 2): log += 'TWO'; break; \
+                 case t('three', 3): log += 'THREE'; break; \
+               } \
+               log";
+    assert_eq!(
+        crate::vortex_eval(src).expect("switch script"),
+        spiral_vortex::JsValue::String("onetwoTWO".to_string())
+    );
+}

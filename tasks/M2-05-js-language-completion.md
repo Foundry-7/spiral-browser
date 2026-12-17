@@ -158,3 +158,25 @@ Worked in `crates/spiral-vortex/` only.
   timers (`setTimeout` is not registered).
 - Microtasks drain once at the end of each top-level `run()`
   (script-end checkpoint), not between statements.
+
+## Cross-vendor review round 1 fixes
+
+DeepSeek round 1 (REQUEST CHANGES) found one blocker by
+probing the interpreter directly: block-bodied functions
+returned their last statement's completion value instead of
+`undefined`, so constructors whose last statement was an
+object assignment returned that object instead of `this`
+(`new Stack() instanceof Stack` was `false`). Fixed at the
+root in `run_user_function_full` (only `Flow::Return` yields a
+value) with regression tests for the probe scenarios. Two
+non-blocking nits fixed in the same round: frozen-array
+`length` writes now honour writability, and `switch` stops
+evaluating case tests at the first match. Left as a recorded
+follow-up: array-like `length` fast paths are unbounded
+(`{length: 4294967295}` joined/sliced would loop), matching
+the existing 1e6 cap used by other paths only partially.
+
+The orchestrator independently reproduced the Test262 scratch
+run (148/326 = 45.4%, per-area identical) on both the original
+and fix heads; `tests/test262-smoke/baseline.tsv` is refreshed
+in the M2-05 wave update.

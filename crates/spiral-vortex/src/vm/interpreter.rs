@@ -1174,6 +1174,14 @@ impl Interpreter {
                         .filter(|r| r.same_object(&obj))
                         .cloned()
                         .unwrap_or_else(|| obj.clone());
+                    // A non-writable `length` (e.g. frozen array)
+                    // rejects the write instead of being silently
+                    // redefined.
+                    if let Some(desc) = target_obj.own_descriptor("length") {
+                        if !desc.is_writable() {
+                            return Ok(false);
+                        }
+                    }
                     let old_len = match target_obj.get_own("length") {
                         Some(JsValue::Number(n)) => n as usize,
                         _ => 0,
@@ -2315,7 +2323,13 @@ impl Interpreter {
         let super_called = frame.super_called;
         self.restore_exec(snapshot);
         match result {
-            Ok(flow) => Ok((flow.value(), super_called)),
+            // Only an explicit `return` (or an arrow expression
+            // body, mapped to `Flow::Return` above) produces a
+            // function result. A block body that falls off the
+            // end returns `undefined`, never the completion
+            // value of its last statement.
+            Ok(Flow::Return(value)) => Ok((value, super_called)),
+            Ok(_) => Ok((JsValue::Undefined, super_called)),
             Err(error) => Err(error),
         }
     }
@@ -3361,8 +3375,11 @@ impl Interpreter {
             match &case.test {
                 Some(test) => {
                     let case_value = self.eval_expr(test)?;
-                    if start.is_none() && case_value.strict_eq(discriminant) {
+                    if case_value.strict_eq(discriminant) {
                         start = Some(index);
+                        // Later case tests are never evaluated
+                        // once a case matches.
+                        break;
                     }
                 }
                 None => {
