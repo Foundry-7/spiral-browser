@@ -53,41 +53,62 @@ Delivered, all inside `owns:` (`tests/parser-wpt/`,
   entities,numericEntities,contentModelFlags}.test` from
   html5lib/html5lib-tests @ `c5495c5`) and html5lib tree-construction
   `.dat` files (`tests1`–`tests22` subset, from
-  w3c/web-platform-tests `html/syntax/parsing/resources/` @
+  w3c/web-platform-tests `html/syntax/parsing/resources/` @ short
   `01803d4` — the standalone html5lib-tests repo no longer carries
   `.dat` files at HEAD; `git ls-tree -r HEAD` confirms; the task
   text's `tokenizer.dat`/`tree-construction/*.dat` paths do not
-  exist upstream, so the real layout was used). Total 1,523 cases.
+  exist upstream, so the real layout was used). Total 1,513 cases.
 - Tokenizer subset drives the public tree-builder entry point
   (`spiral_fmt::parse_html`) since the tokeniser type is
   `pub(crate)`; checks expected start tags as an ordered subsequence,
-  expected text runs verbatim, comments, and attributes. Honest
-  limits are documented in the crate docs: non-Data initial states
-  (RCDATA/RAWTEXT/script-data/content-model flags) cannot pass
-  through that entry point — `contentModelFlags` measures 0/24.
+  expected text runs in order against the concatenated DOM text,
+  comments in order, and attributes exactly. Fail-closed adapter
+  limits (fix round): expected end tags, DOCTYPEs, self-closing
+  start tags and ProcessingInstruction/`Other` tokens fail
+  explicitly with an "unsupported" reason instead of passing
+  unchecked, and only the Data initial state is accepted — any
+  other initial state (RCDATA/RAWTEXT/script-data/content-model
+  flags) also fails explicitly. Only one run per fixture case, so
+  totals count cases, not state repetitions. `contentModelFlags`
+  therefore measures 0/14. Five unit tests pin this behaviour
+  (`unsupported_expected_kinds_fail_closed`,
+  `non_data_initial_state_fails_closed`, `text_order_is_enforced`,
+  `regressions_flags_total_only_change`,
+  `regressions_clean_when_matching_and_flags_pass_drop`).
 - Tree subset renders the DOM in canonical html5lib `.dat` dump
   format (`| <tag>`, `"text"`, `<!-- -->`) and compares exactly;
   fragment cases run through `parse_html_fragment` with a synthetic
   context element.
 - Baseline: `tests/parser-wpt/baseline.tsv`, regenerated with
   `parser-wpt --write-baseline`; the binary exits non-zero on any
-  subset regression; `tests/harness.rs` asserts the same via
-  `regressions()`.
+  subset regression, and a total that differs from the baseline row
+  in either direction is a regression ("baseline out of date"),
+  so deleting failing cases cannot pass silently by shrinking the
+  total; `tests/harness.rs` asserts the same via `regressions()`.
+  `--subset` combined with `--write-baseline` is refused (exit 2)
+  because it would truncate `baseline.tsv` to one subset.
 - `crates/spiral-fmt/fuzz/` — cargo-fuzz targets `parse_html`,
-  `parse_fragment`, `parse_css` (standalone workspace package,
-  excluded from `just check`); `crates/spiral-fmt/tests/fuzz_smoke.rs`
-  drives the same entry points without cargo-fuzz.
+  `parse_fragment`, `parse_css` (standalone workspace package with
+  explicit version and `publish = false`, path deps
+  `spiral-fmt = { path = ".." }` and
+  `spiral-dom = { path = "../../spiral-dom" }`, excluded from
+  `just check`); `cargo metadata` on the fuzz manifest passes.
+  `crates/spiral-fmt/tests/fuzz_smoke.rs` drives the same entry
+  points without cargo-fuzz.
 
-Measured baseline (2026-12-17, this parser): **693/1523 = 45.5%**
-overall. Tokenizer: numericEntities 324/336 (96.4%), entities
-67/80 (83.8%, named table largely absent by design), test2 37/46,
-test4 63/85, test1 41/69, contentModelFlags 0/24. Tree-construction:
-tests4 6/9 (66.7%), tests5 8/17, tests22 2/5, tests1 41/112 (36.6%),
-tests16 66/197 (33.5%), tests6 17/52, tests2 14/63; zero on the
-foreign-content-heavy files (tests10/11/12/17/18/19/21, SVG/MathML
-unsupported) and tests7/tests9. Failure clusters for M2 ordering:
-(1) attribute-name `=` handling, (2) nested-table foster parenting,
-(3) foreign content, (4) named character references,
+Measured baseline (2026-12-17, this parser): **649/1513 = 42.9%**
+overall (the previous 45.5% figure superseded by the fail-closed
+tokenizer grading above). Tokenizer: numericEntities 324/336
+(96.4%), entities 67/80 (83.8%, named table largely absent by
+design), test4 45/85 (52.9%), test1 33/69 (47.8%), test2 19/46
+(41.3%), contentModelFlags 0/14. Tree-construction: tests4 6/9
+(66.7%), tests5 8/17 (47.1%), tests22 2/5 (40.0%), tests1 41/112
+(36.6%), tests16 66/197 (33.5%), tests6 17/52 (32.7%), tests2
+14/63 (22.2%), tests8 2/10, tests3 3/24, tests15 1/14, tests20 1/64;
+zero on the foreign-content-heavy files (tests10/11/12/17/18/19/21,
+SVG/MathML unsupported) and tests7/tests9. Failure clusters for M2
+ordering: (1) attribute-name `=` handling, (2) nested-table foster
+parenting, (3) foreign content, (4) named character references,
 (5) content-model initial states.
 
 Substrate defects found by the harness (outside `owns:`, not fixed
@@ -115,16 +136,17 @@ Exact commands run and outcomes:
   .agent/wpt-upstream-wpt` (+ sparse `html/syntax/parsing`);
   fixtures copied into `tests/parser-wpt/fixtures/`, both clones
   deleted afterwards (`.agent/` is gitignored).
-- `cargo test --manifest-path tests/parser-wpt/Cargo.toml` — pass
-  (4 unit + 3 integration tests + doc-tests; accept command 1).
+- `cargo metadata --manifest-path crates/spiral-fmt/fuzz/Cargo.toml
+  --format-version 1` — exit 0 (fuzz manifest resolves).
+- `node .agent/sum-baseline.mjs` — sums committed `baseline.tsv` to
+  649/1513 = 42.9% (helper deleted before hand-in).
+- `cargo test --manifest-path tests/parser-wpt/Cargo.toml` — pass,
+  9 unit + 3 integration tests + doc-tests (accept command 1).
 - `cargo test -p spiral-fmt --test fuzz_smoke` — pass, 4/4
   (accept command 2).
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`, workspace
   tests, build, both audits; accept command 3). One `cargo fmt
   --all` applied mid-run for the new test file's line wrapping.
-- Harness binary `parser-wpt --write-baseline` — exit 0, wrote
-  `baseline.tsv` with the rates above; a plain
-  `parser-wpt` run exits 0 at baseline.
 
 Leftovers: STATE.md baseline recording is the orchestrator's
 post-merge wave update (per task text). The two substrate defects
