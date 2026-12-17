@@ -85,9 +85,11 @@ Last wave: 2026-12-17 (M0-05 dispatcher adopted; M0-06 audit merged)._
 5. M0-04 bincode migration (`tasks/M0-04-bincode-migration.md`) when
    convenient (the deny.toml ignore for RUSTSEC-2025-0141 expires 2027-06-16).
 
-Owner setup item: standalone `opencode` CLI install + OpenCode Go
-login on this Mac (plus claude/agy if wanted) so `--agent auto` has
-readable headroom and live dispatch can be proven — see Verified.
+Owner setup item: standalone `opencode` CLI install is done and
+OpenRouter-scoped keys are wired (2026-12-17); an OpenCode Go
+subscription key in CLI auth is still needed for readable
+`--agent auto` headroom during Go pacing windows, plus
+`claude auth login` if the Claude harness is wanted — see Verified.
 
 ## Not yet decided
 

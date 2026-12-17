@@ -37,8 +37,8 @@ one applies:
 
 | Tier | When | Reviewer (`--agent auto`) | Local `just check` |
 |---|---|---|---|
-| `review_docs` | only docs and records (`*.md`, `docs/`, `tasks/`) | DeepSeek Flash on OpenCode Go | no: CI's required `check` covers it |
-| `review` | code | the cheapest other maker with headroom (DeepSeek, Gemini via agy, Sonnet) | no: read CI's status; run accept commands and focused tests only |
+| `review_docs` | only docs and records (`*.md`, `docs/`, `tasks/`) | DeepSeek Flash via OpenRouter | no: CI's required `check` covers it |
+| `review` | code | Ember 1.1 via OpenRouter first, then the cheapest other maker with headroom (DeepSeek, Gemini via agy, Sonnet; Claude never reviews Anthropic PRs) | no: read CI's status; run accept commands and focused tests only |
 | `review_critical` | `crates/spiral-sandbox/`, `spiral-ipc/`, `spiral-net/`, `spiral-network/`, `spiral-crypto/`, `spiral-context/`, `.github/`, `scripts/`, `agents/prompts/`, `agents/toolchain.toml`, `Cargo.toml`/`Cargo.lock`, `deny.toml`, paths naming secrets/auth/egress/policy/sandbox | Claude or Gemini via agy (a non-Anthropic reviewer for Anthropic PRs) | no: read CI's `check` status (`.agent/pr.json` `statusCheckRollup`); run it locally only if CI has not reported |
 
 Block only on real defects (a bug, a broken AGENTS.md rule, a

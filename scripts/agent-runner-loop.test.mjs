@@ -157,9 +157,10 @@ describe('agent runner helpers', () => {
   it('takes a multi-model harness vendor from the model maker, so opencode can review Claude or GPT work', () => {
     const toml = parseToml(readFileSync(join(ROOT, 'agents', 'toolchain.toml'), 'utf8'));
     const makers = toml.model_makers;
-    assert.equal(makerOf(toml.harnesses.opencode.model_standard, makers), 'deepseek');
+    assert.equal(makerOf(toml.harnesses.opencode.model_standard, makers), 'meta'); // Ember 1.1 via OpenRouter
     assert.equal(makerOf('opencode-go/kimi-k3.1-pro', makers), 'moonshot');
     assert.equal(makerOf('opencode-go/glm-5.4', makers), 'zhipu');
+    assert.equal(makerOf('openrouter/z-ai/glm-5.3-flash', makers), 'zhipu');
     assert.equal(makerOf('opencode-go/gpt-6-luna', makers), 'openai');
     assert.equal(makerOf('opencode-go/claude-haiku-5-5', makers), 'anthropic');
     assert.equal(makerOf('opencode-go/gemini-4-argon', makers), 'google');
@@ -176,7 +177,7 @@ describe('agent runner helpers', () => {
       reasoning: 'high',
       explicit: true,
     });
-    assert.equal(pickModel(h.opencode, 'light').model, 'opencode-go/deepseek-v4.1-flash');
+    assert.equal(pickModel(h.opencode, 'light').model, 'openrouter/deepseek/deepseek-v4.1-flash');
     assert.equal(
       pickModel(h.opencode, 'standard', 'opencode-go/kimi-k3').model,
       'opencode-go/kimi-k3',
@@ -185,9 +186,12 @@ describe('agent runner helpers', () => {
     for (const name of ['claude-code', 'codex-cli', 'opencode'])
       for (const tier of ['light', 'standard', 'heavy', 'review'])
         if (!(name === 'opencode' && tier === 'heavy')) assert.ok(h[name][`model_${tier}`]);
-    // Last Light owner 2026-12-06: no Kimi; a named heavy OpenCode run falls back to the default model (Flash).
+    // Spiral owner 2026-12-17: no heavy alias on opencode (heavy falls back to `model` = Ember),
+    // so heavyReviewRefusal never trips on normal Ember reviews.
     assert.equal(h.opencode.model_heavy, undefined);
-    assert.equal(pickModel(h.opencode, 'heavy').model, 'opencode-go/deepseek-v4.1-flash');
+    assert.equal(heavyReviewRefusal({ ...h.opencode, ...pickModel(h.opencode, 'review') }), null);
+    assert.equal(heavyReviewRefusal({ ...h.opencode, ...pickModel(h.opencode, 'standard') }), null);
+    assert.equal(pickModel(h.opencode, 'heavy').model, 'openrouter/meta/muse-ember-1.1');
   });
 });
 

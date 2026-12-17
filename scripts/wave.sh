@@ -41,17 +41,21 @@ ci_done() { # wait until no required check is pending on the head (max 40 min)
 # Reviewer routing: a maker never reviews its own PR. Cheapest first; the next is tried when one yields no verdict
 # (budget refusal, usage limit, crash). One argument string per line.
 reviewers_for() {
-  local ds="--agent opencode --model opencode-go/deepseek-v4.1-flash --timeout 40"
+  local em="--agent opencode --model openrouter/meta/muse-ember-1.1 --timeout 40"
+  local ds="--agent opencode --model openrouter/deepseek/deepseek-v4.1-flash --timeout 40"
+  local glm="--agent opencode --model openrouter/z-ai/glm-5.3-flash --timeout 40"
   local ag="--agent antigravity --ignore-budget --timeout 40"
   local cl="--agent claude --ignore-budget --timeout 40"
   local cx="--agent codex --ignore-budget --timeout 40"
   local agy=""; available antigravity-cli && agy="$ag"
   local cdx=""; available codex-cli && cdx="$cx"
   case "$1" in
-    anthropic) printf '%s\n' "$ds" "$agy" ;;
-    deepseek)  printf '%s\n' "$cdx" "$agy" "$cl" ;;
-    google)    printf '%s\n' "$ds" "$cl" ;;
-    *)         printf '%s\n' "$ds" "$agy" "$cl" ;;
+    anthropic) printf '%s\n' "$em" "$ds" "$glm" "$agy" ;;
+    deepseek)  printf '%s\n' "$em" "$cdx" "$agy" "$cl" ;;
+    google)    printf '%s\n' "$em" "$ds" "$cl" ;;
+    meta)      printf '%s\n' "$ds" "$glm" "$agy" "$cl" ;;
+    zhipu)     printf '%s\n' "$em" "$ds" "$agy" "$cl" ;;
+    *)         printf '%s\n' "$em" "$ds" "$glm" "$agy" "$cl" ;;
   esac
 }
 review() { # $1 pr [$2 docs]; prints success|failure|none
