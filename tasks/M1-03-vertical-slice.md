@@ -1,9 +1,9 @@
 ---
 id: M1-03
 title: Vertical slice — real fetch to rendered PNG
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M1-03
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-01
 owns:
