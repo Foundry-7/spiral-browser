@@ -59,7 +59,7 @@ Two more are in design and partial shipping:
 | **Filter** | `spiral-filter` | Planned compile-time HTML/CSS policy: decide at parse time whether a request or selector is allowed. Today a rule engine not yet in the document path. |
 | **Context** | `spiral-context` | Planned capability-typed page context (`Context<'brand, Mode>`, `CapabilitySet<'brand>`) — the "Bet 1" runtime-to-be. Today: branded types only, nothing enforces them. |
 
-Everything else (`spiral-core`, `spiral-ipc`, `spiral-dom`, `spiral-render`, `spiral-paint`, `spiral-gpu`, `spiral-network`, `spiral-net`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-sandbox`, `spiral-ui`, `spiral-theme`, `spiral-browser`, the deprecated `spiral-css` shim) is plumbing. It wires the engines together. The brand belongs to the engine, not the wire.
+Everything else (`spiral-core`, `spiral-ipc`, `spiral-dom`, `spiral-render`, `spiral-paint`, `spiral-network`, `spiral-net`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-sandbox`, `spiral-ui`, `spiral-theme`, `spiral-browser`, the deprecated `spiral-css` shim) is plumbing. It wires the engines together. The brand belongs to the engine, not the wire.
 
 The full canonical mapping is archived at [`archive/2026-06-pre-consolidation/docs/glossary.md`](archive/2026-06-pre-consolidation/docs/glossary.md); live status is [`STATE.md`](STATE.md).
 
