@@ -25,7 +25,7 @@ owns:
   - AGENTS.md
 accept:
   - "cargo test --workspace"
-  - "bash scripts/audit-orphan-exports.sh --strict"
+  - "for c in spiral-net spiral-network spiral-css spiral-gpu spiral-ui spiral-paint; do if [ -d crates/$c ]; then bash scripts/audit-orphan-exports.sh --strict $c || exit 1; fi; done; true"
   - "just check"
 ---
 
@@ -51,13 +51,20 @@ the real pipeline actually needs.
   audit first; cite its per-crate orphan counts in the ADR). The
   implementation in this PR then follows the ADR exactly; any
   deviation is recorded in the ADR or the Result, not silently.
-- **Strict gate green at hand-in.** `audit-orphan-exports.sh --strict`
-  exits 0 workspace-wide: no crate retains public API that nothing
-  outside its own directory consumes. Achieve it honestly by the
-  ADR's means — merge, retire, wire to a real consumer, or reduce
-  the surface (e.g. `pub(crate)` internals for a frozen crate) —
-  never by adding token references, surface-test-only uses, or
-  blanket baseline entries. "Freeze" therefore means: the crate
+- **Strict gate green for the candidate crates at hand-in.** The
+  accept loop runs `audit-orphan-exports.sh --strict <crate>` for
+  each of the six candidates that still exists (a retired crate's
+  directory is gone, so its check is discharged by absence from
+  the workspace, verifiable in review). Today's strict counts for
+  the candidates are: spiral-net 1, spiral-network 2, spiral-css 0,
+  spiral-gpu 1, spiral-ui 1, spiral-paint 0 (174 workspace-wide,
+  170 of them in non-candidate crates — that remainder is the
+  documented backlog for those crates' owning M2 tasks, not this
+  task's gate). Achieve the candidate zeros honestly by the ADR's
+  means — merge, retire, wire to a real consumer, or reduce the
+  surface (e.g. `pub(crate)` internals for a frozen crate) — never
+  by adding token references, surface-test-only uses, or blanket
+  baseline entries. "Freeze" therefore means: the crate
   directory/types stay for Phase M3 behind an explicit note, but
   it exposes no unconsumed public surface. Default-gate baseline
   entries that become stale (symbol wired/merged/retired) are
