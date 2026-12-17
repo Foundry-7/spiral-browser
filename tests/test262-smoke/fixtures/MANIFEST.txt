@@ -1,0 +1,397 @@
+# Vendored Test262 smoke fixtures (task M1-02)
+#
+# Upstream: https://github.com/tc39/test262
+# Commit: 01b74227ad4a8b7d6c691b301eab3e575095c7b9 (HEAD at vendoring time, 2026-12-17)
+# Upstream paths: test/language/* and test/built-ins/* (mirrored here
+# under fixtures/). Licence: BSD 3-Clause (Ecma International) — full
+# licence text at the bottom of this manifest, as the licence requires.
+#
+# Subset rationale: task M1-02 asks for a curated smoke subset of a
+# few hundred Test262 tests across the language and built-ins areas,
+# committed in-repo (never fetched at run time). Per area, the
+# recursive *.js file list under test/<area>/ was sorted
+# lexicographically and stride-sampled evenly to the area quota
+# (index floor(i * n / quota) for i in 0..quota), which spreads the
+# selection across the area instead of cherry-picking passing tests.
+# No test was excluded by content: module/async/raw/negative tests
+# in the sample stay in, and the runner grades them fail-closed with
+# a recorded reason (see the crate docs in src/lib.rs). Areas are the
+# first two path components (language/<subdir>, built-ins/<name>).
+#
+# Area quotas and results (picked/available upstream):
+# language/expressions  50  11303
+# language/statements  35  9455
+# language/types  20  113
+# language/literals  15  536
+# language/global-code  10  42
+# language/source-text  1  1
+# language/keywords  10  25
+# language/identifiers  10  268
+# built-ins/Array  35  3090
+# built-ins/Number  25  340
+# built-ins/String  25  1223
+# built-ins/Boolean  15  51
+# built-ins/Math  25  327
+# built-ins/Object  25  3415
+# built-ins/Error  15  93
+# built-ins/JSON  10  166
+#
+# Vendored files (upstream test/ relative paths):
+# language/expressions/addition/S11.6.1_A1.js
+# language/expressions/arrow-function/dstr/dflt-ary-ptrn-rest-id-direct.js
+# language/expressions/assignment/11.13.1-4-1.js
+# language/expressions/assignment/dstr/ident-name-prop-name-literal-private-escaped.js
+# language/expressions/assignment/member-expr-ident-name-switch-escaped.js
+# language/expressions/assignmenttargettype/parenthesized-equalityexpression-abstract-equal-relationalexpression-1.js
+# language/expressions/async-function/named-await-as-label-identifier.js
+# language/expressions/async-generator/dstr/dflt-obj-ptrn-prop-id-init-unresolvable.js
+# language/expressions/async-generator/dstr/obj-ptrn-prop-obj.js
+# language/expressions/async-generator/yield-star-next-not-callable-number-throw.js
+# language/expressions/call/spread-sngl-empty.js
+# language/expressions/class/async-gen-method/yield-star-getiter-async-returns-undefined-throw.js
+# language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-condition-expression-true.js
+# language/expressions/class/dstr/async-gen-meth-static-ary-ptrn-elem-ary-rest-iter.js
+# language/expressions/class/dstr/async-private-gen-meth-dflt-ary-ptrn-elem-ary-elision-init.js
+# language/expressions/class/dstr/gen-meth-ary-ptrn-elem-ary-empty-iter.js
+# language/expressions/class/dstr/gen-meth-static-ary-ptrn-rest-id-iter-val-err.js
+# language/expressions/class/dstr/meth-dflt-ary-ptrn-elem-obj-id-init.js
+# language/expressions/class/dstr/meth-static-dflt-obj-ptrn-id-init-unresolvable.js
+# language/expressions/class/dstr/private-gen-meth-static-ary-ptrn-rest-id-exhausted.js
+# language/expressions/class/dstr/private-meth-obj-ptrn-prop-obj-init.js
+# language/expressions/class/elements/after-same-line-static-async-gen-private-method-usage.js
+# language/expressions/class/elements/async-gen-private-method-static/yield-star-getiter-sync-not-callable-object-throw.js
+# language/expressions/class/elements/fields-computed-name-static-propname-prototype.js
+# language/expressions/class/elements/new-sc-line-gen-private-method-usage.js
+# language/expressions/class/elements/same-line-async-gen-literal-names-asi.js
+# language/expressions/class/elements/syntax/early-errors/delete/field-delete-err-delete-member-expression-privatename.js
+# language/expressions/class/elements/wrapped-in-sc-private-field-usage.js
+# language/expressions/class/private-method-brand-check-multiple-evaluations-of-class-realm.js
+# language/expressions/compound-assignment/S11.13.2_A4.10_T1.3.js
+# language/expressions/compound-assignment/btws-or-non-simple.js
+# language/expressions/division/S11.5.2_A3_T1.3.js
+# language/expressions/dynamic-import/catch/nested-do-while-eval-script-code-target.js
+# language/expressions/dynamic-import/reuse-namespace-object-from-script.js
+# language/expressions/dynamic-import/syntax/invalid/nested-else-import-defer-no-new-call-expression.js
+# language/expressions/dynamic-import/syntax/valid/nested-block-import-attributes-trailing-comma-second.js
+# language/expressions/dynamic-import/usage/top-level-import-then-eval-gtbndng-indirect-update-dflt.js
+# language/expressions/function/dstr/dflt-ary-ptrn-rest-not-final-ary.js
+# language/expressions/generators/dstr/dflt-ary-ptrn-elem-ary-rest-iter.js
+# language/expressions/greater-than-or-equal/S11.8.4_A3.1_T2.6.js
+# language/expressions/left-shift/bigint-toprimitive.js
+# language/expressions/logical-or/S11.11.2_A4_T1.js
+# language/expressions/object/covered-ident-name-prop-name-literal-continue-escaped.js
+# language/expressions/object/dstr/async-gen-meth-obj-ptrn-empty.js
+# language/expressions/object/dstr/meth-ary-ptrn-elem-ary-empty-init.js
+# language/expressions/object/ident-name-method-def-static-escaped.js
+# language/expressions/object/method-definition/escaped-get.js
+# language/expressions/optional-chaining/early-errors-tail-position-optchain-template-string.js
+# language/expressions/right-shift/bigint-toprimitive.js
+# language/expressions/template-literal/evaluation-order.js
+# language/statements/async-function/array-destructuring-param-strict-body.js
+# language/statements/async-generator/dstr/obj-ptrn-prop-id-init-unresolvable.js
+# language/statements/class/accessor-name-inst/literal-string-double-quote.js
+# language/statements/class/async-method-static/returns-async-arrow.js
+# language/statements/class/dstr/async-gen-meth-ary-ptrn-elem-id-init-fn-name-cover.js
+# language/statements/class/dstr/async-gen-meth-static-dflt-ary-ptrn-rest-ary-elem.js
+# language/statements/class/dstr/async-private-gen-meth-static-dflt-ary-ptrn-elem-ary-elem-iter.js
+# language/statements/class/dstr/gen-meth-static-ary-init-iter-get-err.js
+# language/statements/class/dstr/meth-dflt-ary-ptrn-elem-id-iter-done.js
+# language/statements/class/dstr/meth-static-obj-ptrn-prop-ary.js
+# language/statements/class/dstr/private-gen-meth-static-obj-ptrn-id-init-skipped.js
+# language/statements/class/dstr/private-meth-static-obj-ptrn-prop-ary-init.js
+# language/statements/class/elements/arrow-body-private-derived-cls-direct-eval-err-contains-supercall-2.js
+# language/statements/class/elements/evaluation-error/computed-name-tostring-err.js
+# language/statements/class/elements/new-sc-line-gen-rs-static-privatename-identifier-initializer-alt.js
+# language/statements/class/elements/regular-definitions-rs-static-generator-method-privatename-identifier.js
+# language/statements/class/elements/syntax/early-errors/delete/method-delete-covered-err-delete-call-expression-private-method-accessor-get.js
+# language/statements/class/gen-method-static/rest-params-duplicates.js
+# language/statements/class/subclass/builtin-objects/Function/instance-length.js
+# language/statements/continue/no-label-continue.js
+# language/statements/for-await-of/async-func-dstr-const-async-ary-ptrn-rest-id-elision.js
+# language/statements/for-await-of/async-func-dstr-var-ary-ptrn-rest-id.js
+# language/statements/for-await-of/async-gen-dstr-const-ary-ptrn-elem-id-iter-complete.js
+# language/statements/for-await-of/async-gen-dstr-let-obj-ptrn-id-init-throws.js
+# language/statements/for-in/head-decl-expr.js
+# language/statements/for-of/dstr/const-ary-ptrn-elem-id-init-fn-name-arrow.js
+# language/statements/for-of/dstr/obj-prop-put-unresolvable-no-strict.js
+# language/statements/for/12.6.3_2-3-a-ii-18.js
+# language/statements/for/dstr/var-ary-ptrn-elem-id-init-fn-name-gen.js
+# language/statements/function/S13_A3_T1.js
+# language/statements/function/param-eval-strict.js
+# language/statements/generators/yield-as-generator-declaration-binding-identifier.js
+# language/statements/return/S12.9_A1_T8.js
+# language/statements/try/dstr/ary-ptrn-rest-id-iter-step-err.js
+# language/statements/variable/dstr/obj-ptrn-elem-id-static-init-await-invalid.js
+# language/types/boolean/S8.3_A1_T1.js
+# language/types/list/S8.8_A2_T1.js
+# language/types/null/S8.2_A3.js
+# language/types/number/S8.5_A11_T1.js
+# language/types/number/S8.5_A14_T2.js
+# language/types/number/S8.5_A5.js
+# language/types/object/S8.6.1_A1.js
+# language/types/object/S8.6.2_A4.js
+# language/types/object/S8.6.2_A7.js
+# language/types/object/S8.6_A3_T2.js
+# language/types/reference/8.7.2-3-a-2gs.js
+# language/types/reference/8.7.2-8-s.js
+# language/types/reference/S8.7.2_A2.js
+# language/types/reference/S8.7_A5_T1.js
+# language/types/reference/put-value-prop-base-primitive-realm.js
+# language/types/string/S8.4_A12.js
+# language/types/string/S8.4_A14_T3.js
+# language/types/string/S8.4_A6.2.js
+# language/types/string/S8.4_A8.js
+# language/types/undefined/S8.1_A2_T1.js
+# language/literals/bigint/binary-invalid-digit.js
+# language/literals/bigint/numeric-separators/numeric-separator-literal-lol-07-err.js
+# language/literals/numeric/S7.8.3_A1.2_T1.js
+# language/literals/numeric/S7.8.3_A3.4_T5.js
+# language/literals/numeric/binary-invalid-unicode.js
+# language/literals/numeric/numeric-separators/numeric-separator-literal-dot-dd-nsl-dds-ep.js
+# language/literals/numeric/numeric-separators/numeric-separator-literal-oil-ods-nsl-ods.js
+# language/literals/regexp/S7.8.5_A2.3_T1.js
+# language/literals/regexp/early-err-arithmetic-modifiers-other-code-point-combining-m.js
+# language/literals/regexp/early-err-arithmetic-modifiers-reverse-should-not-case-fold-m.js
+# language/literals/regexp/early-err-modifiers-should-not-unicode-escape-s.js
+# language/literals/regexp/named-groups/invalid-incomplete-groupname-4.js
+# language/literals/regexp/regexp-first-char-no-paragraph-separator.js
+# language/literals/string/S7.8.4_A1.1_T2.js
+# language/literals/string/S7.8.4_A7.2_T1.js
+# language/global-code/S10.1.7_A1_T1.js
+# language/global-code/decl-func-dup.js
+# language/global-code/decl-lex-restricted-global.js
+# language/global-code/import.js
+# language/global-code/invalid-private-names-member-expression-this.js
+# language/global-code/script-decl-func-err-non-configurable.js
+# language/global-code/script-decl-lex-lex.js
+# language/global-code/script-decl-lex.js
+# language/global-code/super-call-arrow.js
+# language/global-code/switch-case-decl-strict.js
+# language/source-text/6.1.js
+# language/keywords/ident-ref-break.js
+# language/keywords/ident-ref-catch.js
+# language/keywords/ident-ref-delete.js
+# language/keywords/ident-ref-else.js
+# language/keywords/ident-ref-function.js
+# language/keywords/ident-ref-in.js
+# language/keywords/ident-ref-return.js
+# language/keywords/ident-ref-this.js
+# language/keywords/ident-ref-typeof.js
+# language/keywords/ident-ref-void.js
+# language/identifiers/other_id_continue-escaped.js
+# language/identifiers/part-unicode-14.0.0.js
+# language/identifiers/part-unicode-6.1.0-escaped.js
+# language/identifiers/start-unicode-12.0.0-class.js
+# language/identifiers/start-unicode-5.2.0-class-escaped.js
+# language/identifiers/unicode-escape-nls-err.js
+# language/identifiers/val-delete-via-escape-hex4.js
+# language/identifiers/val-for-via-escape-hex4.js
+# language/identifiers/val-super-via-escape-hex4.js
+# language/identifiers/val-void-via-escape-hex4.js
+# built-ins/Array/15.4.5-1.js
+# built-ins/Array/from/source-object-without.js
+# built-ins/Array/fromAsync/this-constructor-with-unsettable-element-closes-sync-iterator.js
+# built-ins/Array/of/return-abrupt-from-data-property.js
+# built-ins/Array/prototype/concat/is-concat-spreadable-get-order.js
+# built-ins/Array/prototype/every/15.4.4.16-2-2.js
+# built-ins/Array/prototype/every/15.4.4.16-7-b-4.js
+# built-ins/Array/prototype/every/15.4.4.16-8-2.js
+# built-ins/Array/prototype/filter/15.4.4.20-3-21.js
+# built-ins/Array/prototype/filter/15.4.4.20-9-c-i-13.js
+# built-ins/Array/prototype/filter/create-revoked-proxy.js
+# built-ins/Array/prototype/findLastIndex/callbackfn-resize-arraybuffer.js
+# built-ins/Array/prototype/forEach/15.4.4.18-2-19.js
+# built-ins/Array/prototype/forEach/15.4.4.18-7-b-4.js
+# built-ins/Array/prototype/includes/no-arg.js
+# built-ins/Array/prototype/indexOf/15.4.4.14-4-6.js
+# built-ins/Array/prototype/indexOf/15.4.4.14-9-b-i-19.js
+# built-ins/Array/prototype/lastIndexOf/15.4.4.15-1-2.js
+# built-ins/Array/prototype/lastIndexOf/15.4.4.15-5-5.js
+# built-ins/Array/prototype/lastIndexOf/15.4.4.15-9-1.js
+# built-ins/Array/prototype/map/15.4.4.19-5-1.js
+# built-ins/Array/prototype/map/15.4.4.19-8-c-ii-21.js
+# built-ins/Array/prototype/push/S15.4.4.7_A4_T3.js
+# built-ins/Array/prototype/reduce/15.4.4.21-4-4.js
+# built-ins/Array/prototype/reduce/15.4.4.21-9-b-13.js
+# built-ins/Array/prototype/reduce/15.4.4.21-9-c-ii-7.js
+# built-ins/Array/prototype/reduceRight/15.4.4.22-4-9.js
+# built-ins/Array/prototype/reduceRight/15.4.4.22-9-b-19.js
+# built-ins/Array/prototype/reduceRight/length.js
+# built-ins/Array/prototype/slice/coerced-start-end-grow.js
+# built-ins/Array/prototype/some/15.4.4.17-4-10.js
+# built-ins/Array/prototype/some/15.4.4.17-7-c-i-9.js
+# built-ins/Array/prototype/sort/S15.4.4.11_A8.js
+# built-ins/Array/prototype/splice/clamps-length-to-integer-limit.js
+# built-ins/Array/prototype/toSpliced/ignores-species.js
+# built-ins/Number/15.7.3-1.js
+# built-ins/Number/MIN_VALUE/value.js
+# built-ins/Number/S15.7.2.1_A3.js
+# built-ins/Number/S15.7.5_A1_T04.js
+# built-ins/Number/S9.3.1_A16.js
+# built-ins/Number/S9.3.1_A29.js
+# built-ins/Number/S9.3.1_A5_T3.js
+# built-ins/Number/isFinite/arg-is-not-number.js
+# built-ins/Number/isInteger/nan.js
+# built-ins/Number/isSafeInteger/name.js
+# built-ins/Number/prototype/S15.7.3.1_A2_T1.js
+# built-ins/Number/prototype/prop-desc.js
+# built-ins/Number/prototype/toExponential/tointeger-fractiondigits.js
+# built-ins/Number/prototype/toFixed/range.js
+# built-ins/Number/prototype/toPrecision/not-a-constructor.js
+# built-ins/Number/prototype/toString/S15.7.4.2_A1_T03.js
+# built-ins/Number/prototype/toString/S15.7.4.2_A2_T13.js
+# built-ins/Number/prototype/toString/S15.7.4.2_A2_T27.js
+# built-ins/Number/prototype/toString/S15.7.4.2_A4_T02.js
+# built-ins/Number/prototype/toString/numeric-literal-tostring-radix-14.js
+# built-ins/Number/prototype/toString/numeric-literal-tostring-radix-27.js
+# built-ins/Number/prototype/toString/numeric-literal-tostring-radix-5.js
+# built-ins/Number/prototype/valueOf/length.js
+# built-ins/Number/string-numeric-separator-literal-dd-dot-dd-ep-sign-minus-dd-nsl-dd.js
+# built-ins/Number/string-numeric-separator-literal-hil-hds-nsl-hds.js
+# built-ins/String/15.5.5.5.2-1-1.js
+# built-ins/String/S15.5.2.1_A1_T7.js
+# built-ins/String/fromCharCode/S9.7_A3.2_T1.js
+# built-ins/String/prototype/charAt/S15.5.4.4_A1_T10.js
+# built-ins/String/prototype/charCodeAt/pos-rounding.js
+# built-ins/String/prototype/endsWith/endsWith.js
+# built-ins/String/prototype/indexOf/S15.5.4.7_A1_T1.js
+# built-ins/String/prototype/isWellFormed/return-abrupt-from-this.js
+# built-ins/String/prototype/match/S15.5.4.10_A1_T5.js
+# built-ins/String/prototype/matchAll/flags-undefined-throws.js
+# built-ins/String/prototype/padStart/exception-symbol.js
+# built-ins/String/prototype/replace/S15.5.4.11_A2_T4.js
+# built-ins/String/prototype/replaceAll/replaceValue-call-abrupt.js
+# built-ins/String/prototype/search/S15.5.4.12_A2_T4.js
+# built-ins/String/prototype/slice/S15.5.4.13_A3_T1.js
+# built-ins/String/prototype/split/call-split-1-instance-is-number.js
+# built-ins/String/prototype/split/instance-is-function.js
+# built-ins/String/prototype/startsWith/searchstring-found-without-position.js
+# built-ins/String/prototype/substring/not-a-constructor.js
+# built-ins/String/prototype/toLocaleUpperCase/S15.5.4.19_A6.js
+# built-ins/String/prototype/toUpperCase/S15.5.4.18_A1_T10.js
+# built-ins/String/prototype/trim/15.5.4.20-2-16.js
+# built-ins/String/prototype/trim/15.5.4.20-3-2.js
+# built-ins/String/prototype/trim/15.5.4.20-4-53.js
+# built-ins/String/prototype/trimStart/this-value-object-tostring-call-err.js
+# built-ins/Boolean/S15.6.1.1_A1_T1.js
+# built-ins/Boolean/S15.6.1.1_A1_T4.js
+# built-ins/Boolean/S15.6.2.1_A1.js
+# built-ins/Boolean/S15.6.3_A1.js
+# built-ins/Boolean/S9.2_A1_T1.js
+# built-ins/Boolean/S9.2_A4_T3.js
+# built-ins/Boolean/S9.2_A6_T1.js
+# built-ins/Boolean/proto-from-ctor-realm.js
+# built-ins/Boolean/prototype/S15.6.3.1_A4.js
+# built-ins/Boolean/prototype/toString/S15.6.4.2_A1_T1.js
+# built-ins/Boolean/prototype/toString/S15.6.4.2_A2_T3.js
+# built-ins/Boolean/prototype/toString/length.js
+# built-ins/Boolean/prototype/valueOf/S15.6.4.3_A1_T1.js
+# built-ins/Boolean/prototype/valueOf/S15.6.4.3_A2_T3.js
+# built-ins/Boolean/prototype/valueOf/length.js
+# built-ins/Math/E/prop-desc.js
+# built-ins/Math/SQRT1_2/value.js
+# built-ins/Math/acos/S15.8.2.2_A2.js
+# built-ins/Math/acosh/prop-desc.js
+# built-ins/Math/asinh/not-a-constructor.js
+# built-ins/Math/atan2/S15.8.2.5_A5.js
+# built-ins/Math/cbrt/length.js
+# built-ins/Math/ceil/not-a-constructor.js
+# built-ins/Math/cos/S15.8.2.7_A2.js
+# built-ins/Math/exp/S15.8.2.8_A1.js
+# built-ins/Math/expm1/prop-desc.js
+# built-ins/Math/floor/length.js
+# built-ins/Math/hypot/Math.hypot_Infinity.js
+# built-ins/Math/imul/not-a-constructor.js
+# built-ins/Math/log10/length.js
+# built-ins/Math/log2/prop-desc.js
+# built-ins/Math/min/S15.8.2.12_A1.js
+# built-ins/Math/pow/applying-the-exp-operator_A14.js
+# built-ins/Math/pow/applying-the-exp-operator_A5.js
+# built-ins/Math/random/length.js
+# built-ins/Math/round/not-a-constructor.js
+# built-ins/Math/sin/prop-desc.js
+# built-ins/Math/sqrt/name.js
+# built-ins/Math/sumPrecise/throws-on-non-number.js
+# built-ins/Math/tanh/prop-desc.js
+# built-ins/Object/S15.2.1.1_A1_T1.js
+# built-ins/Object/create/15.2.3.5-4-13.js
+# built-ins/Object/create/15.2.3.5-4-258.js
+# built-ins/Object/create/properties-arg-to-object-bigint.js
+# built-ins/Object/defineProperties/15.2.3.7-5-b-178.js
+# built-ins/Object/defineProperties/15.2.3.7-5-b-72.js
+# built-ins/Object/defineProperties/15.2.3.7-6-a-196.js
+# built-ins/Object/defineProperties/15.2.3.7-6-a-37.js
+# built-ins/Object/defineProperty/15.2.3.6-2-45.js
+# built-ins/Object/defineProperty/15.2.3.6-3-199.js
+# built-ins/Object/defineProperty/15.2.3.6-3-61.js
+# built-ins/Object/defineProperty/15.2.3.6-4-177.js
+# built-ins/Object/defineProperty/15.2.3.6-4-293-2.js
+# built-ins/Object/defineProperty/15.2.3.6-4-367.js
+# built-ins/Object/defineProperty/15.2.3.6-4-493.js
+# built-ins/Object/defineProperty/15.2.3.6-4-591.js
+# built-ins/Object/entries/not-a-constructor.js
+# built-ins/Object/getOwnPropertyDescriptor/15.2.3.3-2-47.js
+# built-ins/Object/getOwnPropertyDescriptor/15.2.3.3-4-210.js
+# built-ins/Object/getOwnPropertyDescriptors/primitive-numbers.js
+# built-ins/Object/hasOwn/hasown_inherited_nonwritable_nonconfigurable_enumerable.js
+# built-ins/Object/isFrozen/15.2.3.12-2-a-8.js
+# built-ins/Object/preventExtensions/15.2.3.10-3-1.js
+# built-ins/Object/prototype/hasOwnProperty/8.12.1-1_29.js
+# built-ins/Object/prototype/valueOf/S15.2.4.4_A1_T4.js
+# built-ins/Error/cause_abrupt.js
+# built-ins/Error/internal-prototype.js
+# built-ins/Error/isError/fake-errors.js
+# built-ins/Error/isError/prop-desc.js
+# built-ins/Error/proto-from-ctor-realm.js
+# built-ins/Error/prototype/S15.11.4_A3.js
+# built-ins/Error/prototype/no-error-data.js
+# built-ins/Error/prototype/stack/getter-foreign-new-target.js
+# built-ins/Error/prototype/stack/instance-no-own-stack.js
+# built-ins/Error/prototype/stack/setter-empty-string.js
+# built-ins/Error/prototype/stack/setter-not-a-constructor.js
+# built-ins/Error/prototype/stack/setter-receiver-is-other-prototype.js
+# built-ins/Error/prototype/toString/15.11.4.4-6-1.js
+# built-ins/Error/prototype/toString/called-as-function.js
+# built-ins/Error/prototype/toString/tostring-get-throws.js
+# built-ins/JSON/15.12-0-1.js
+# built-ins/JSON/parse/15.12.1.1-0-6.js
+# built-ins/JSON/parse/15.12.1.1-g5-2.js
+# built-ins/JSON/parse/15.12.2-2-7.js
+# built-ins/JSON/parse/reviver-array-length-get-err.js
+# built-ins/JSON/parse/reviver-wrapper.js
+# built-ins/JSON/stringify/builtin.js
+# built-ins/JSON/stringify/replacer-array-wrong-type.js
+# built-ins/JSON/stringify/space-string-range.js
+# built-ins/JSON/stringify/value-number-object.js
+#
+# --- Upstream licence (LICENSE, verbatim) ---
+#
+# Test262: ECMAScript Test Suite ("Software") is protected by copyright and is being 
+# made available under the  "BSD License", included below. This Software may be subject to third party rights (rights 
+# from parties other than Ecma International), including patent rights, and no licenses under such third party rights 
+# are granted under this license even if the third party concerned is a member of Ecma International.  SEE THE ECMA 
+# CODE OF CONDUCT IN PATENT MATTERS AVAILABLE AT https://www.ecma-international.org/ipr FOR 
+# INFORMATION REGARDING THE LICENSING OF PATENT CLAIMS THAT ARE REQUIRED TO IMPLEMENT ECMA INTERNATIONAL STANDARDS*.
+# 
+# Copyright (C) 2012 Ecma International
+# All rights reserved.
+# 
+# Redistribution and use in source and binary forms, with or without modification, are permitted provided that the 
+# following conditions are met:
+# 1.   Redistributions of source code must retain the above copyright notice, this list of conditions and the following 
+#      disclaimer.
+# 2.   Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the 
+#      following disclaimer in the documentation and/or other materials provided with the distribution.
+# 3.   Neither the name of the authors nor Ecma International may be used to endorse or promote products derived from 
+#      this software without specific prior written permission.
+# 
+# THIS SOFTWARE IS PROVIDED BY THE ECMA INTERNATIONAL "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT 
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT 
+# SHALL ECMA INTERNATIONAL BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES 
+# (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS 
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING 
+# NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
+# DAMAGE.
+# 
+# * Ecma International Standards hereafter means Ecma International Standards as well as Ecma Technical Reports
+# 
