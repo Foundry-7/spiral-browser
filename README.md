@@ -80,7 +80,7 @@ The repository moved to the `Foundry-7` org in December 2026 and CI now runs on 
 git clone https://github.com/Foundry-7/spiral-browser.git
 cd spiral-browser
 
-# Build all 20 crates
+# Build all 19 crates
 cargo build
 
 # Run the full test suite
@@ -109,7 +109,7 @@ Today (docs/architecture.md has the full, honest map): the parsers and a block-o
 
 Current architecture (what exists today, including known stubs): [`docs/architecture.md`](docs/architecture.md). Strategy and bets: [`PLAN.md`](PLAN.md).
 
-The 20-crate workspace is described in [`docs/architecture.md`](docs/architecture.md) and [`PLAN.md`](PLAN.md).
+The 19-crate workspace is described in [`docs/architecture.md`](docs/architecture.md) and [`PLAN.md`](PLAN.md).
 
 ---
 
