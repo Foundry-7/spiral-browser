@@ -22,10 +22,9 @@ spiral-paint ── display list types
 spiral-render ── software rasteriser + 5×7 bitmap font (ASCII only)
 
 spiral-vortex ── JS tree-walker; not invoked by the binary
-spiral-browser binary ── renders a hardcoded hello-world PNG;
-                        directly depends on/invokes none of
-                        fmt/vortex/network/filter (Gyre linked only
-                        transitively via spiral-paint types, never invoked)
+spiral-browser binary ── M1-03 slice by default: fetch → filter →
+                        parse → layout → paint → PNG (`--hello`
+                        retains the Phase 1 hello-world frame)
 ```
 
 The M1-03 vertical slice (PR #23) replaced the stub path with this real one: fetch → filter → parse → layout → paint → PNG.
@@ -45,7 +44,7 @@ The M1-03 vertical slice (PR #23) replaced the stub path with this real one: fet
 | `spiral-render` | **Works, software only.** `SoftwareRenderer` draws the `DisplayList` to RGBA8, PNG-encodes. Text is a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are workspace deps but unused in `src/` today. |
 | `spiral-paint` | **Types.** `DisplayList`/`RenderOp` shared by browser and render. |
 | `spiral-gpu` | **Skeleton.** 49-line device wrapper; only `log`/`thiserror` declared (both unused — its `wgpu`/`spiral-core` deps were removed as unused in the consolidation PR). |
-| `spiral-browser` | **Hello-world only.** Shell/tab registry/theme + IPC event loop over mock/unix transports; `main` renders the hardcoded display list to `target/hello-world.png`. No windowing (`winit` is not a dependency). |
+| `spiral-browser` | **Slice-wired.** Binary defaults to the M1-03 slice (fetch → filter → parse → layout → paint → PNG via the `slice` module); `--hello` retains the Phase 1 hardcoded frame as a non-default mode. Shell/tab registry/theme + IPC event loop over mock/unix transports. No windowing (`winit` is not a dependency). |
 | `spiral-ui` | **Skeleton.** Tab/chrome state types. No rendering or windowing. |
 | `spiral-theme` | **Works, small.** Colour tokens, light/dark modes. |
 | `spiral-core` | **Works, small.** Shared types (`BrowserConfig`, `TabId`, colours), the `IPCMessage` enum, `FilterHook`/`Decision`/`Party`, error types. |
