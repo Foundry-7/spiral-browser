@@ -268,11 +268,11 @@ describe('toolchain routes reviews by tier', () => {
     assert.ok(t.budget.need_review_critical > t.budget.need_review);
   });
 
-  it('keeps GLM-5.3 and LongCat out of the default OpenCode picks (owner 2026-12-10)', () => {
+  it('keeps GLM-5.3 and LongCat out of the toolchain tier defaults (GLM is wave fallback only; owner 2026-12-17)', () => {
     const oc = toolchain().harnesses.opencode;
     for (const k of ['model', 'model_light', 'model_standard', 'model_review', 'model_review_docs'])
       assert.doesNotMatch(oc[k], /glm-5\.3$|longcat/, k);
-    assert.equal(oc.model_heavy, 'openrouter/meta/muse-ember-1.1');
+    assert.equal(oc.model_heavy, undefined); // heavy falls back to `model` (Ember); a heavy alias would trip heavyReviewRefusal on every Ember review
   });
 
   it('paces OpenCode monthly with the 14-day float and the 90% weekly cap', () => {

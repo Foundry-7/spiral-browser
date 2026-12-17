@@ -53,6 +53,8 @@ reviewers_for() {
     anthropic) printf '%s\n' "$em" "$ds" "$glm" "$agy" ;;
     deepseek)  printf '%s\n' "$em" "$cdx" "$agy" "$cl" ;;
     google)    printf '%s\n' "$em" "$ds" "$cl" ;;
+    meta)      printf '%s\n' "$ds" "$glm" "$agy" "$cl" ;;
+    zhipu)     printf '%s\n' "$em" "$ds" "$agy" "$cl" ;;
     *)         printf '%s\n' "$em" "$ds" "$glm" "$agy" "$cl" ;;
   esac
 }

@@ -112,18 +112,17 @@ vendor = "by-model"
 # Tier picks and their rationale are kept in step with the Last Light toolchain (agents/toolchain.toml there).
 model_light = "openrouter/deepseek/deepseek-v4.1-flash"
 # Owner 2026-12-17: OpenRouter is the provider of record for opencode dispatch, preferred order
-# Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash. Standard/review/heavy run Ember 1.1; light/docs
+# Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash. Standard/review run Ember 1.1 (heavy falls back to `model`; no heavy alias, so heavyReviewRefusal never trips on normal reviews); light/docs
 # run DeepSeek Flash; GLM 5.3 Flash is the wave.sh fallback only, never a toolchain tier default.
 # OpenRouter is pay-as-you-go: the Go subscription usage reader no longer gates this harness
 # (unknown headroom fails closed for --agent auto; named runs warn and proceed), so the budget
 # caps below document the Go subscription this Mac also carries, not OpenRouter spend.
 model_standard = "openrouter/meta/muse-ember-1.1"
-model_heavy = "openrouter/meta/muse-ember-1.1"
 model = "openrouter/meta/muse-ember-1.1"
 model_review = "openrouter/meta/muse-ember-1.1"
 # Doc and record reviews go to DeepSeek Flash via OpenRouter (cheapest strong model).
 model_review_docs = "openrouter/deepseek/deepseek-v4.1-flash"
-# A DeepSeek-written PR cannot be reviewed by Flash (same maker): review it with --agent claude or --agent codex.
+# A DeepSeek-written PR cannot be reviewed by Flash (same maker): use Ember via opencode, Claude, or agy (Codex is retired).
 budget_five_hour = 80
 budget_weekly = 90 # Last Light owner 2026-12-06: same weekly limit as Claude and Codex (was 80)
 budget_monthly = 85

@@ -269,7 +269,13 @@ async function readGo(h) {
 export async function readUsage(h, { env, isWin } = {}, { fresh = false } = {}) {
   if (h.name === 'codex-cli') return readCodex();
   if (h.name === 'claude-code') return readClaude({ ...env, ...(h.env ?? {}) }, isWin, fresh);
-  if (h.name === 'opencode') return readGo(h);
+  if (h.name === 'opencode') {
+    // OpenRouter tiers are pay-as-you-go: no subscription windows exist to read, so Go headroom
+    // must not gate them. Unknown headroom fails closed for --agent auto; named runs warn.
+    const models = [h.model_light, h.model_standard, h.model, h.model_review, h.model_heavy].filter(Boolean);
+    if (models.length && models.every((m) => String(m).startsWith('openrouter/'))) return undefined;
+    return readGo(h);
+  }
   if (h.name === 'antigravity-cli') return readAgy(h, env, isWin);
   return undefined;
 }

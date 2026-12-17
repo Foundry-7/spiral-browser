@@ -26,11 +26,11 @@ no `effort:` field today — the runner defaults to `standard`; treat
 effort as the dispatcher's `--effort` choice for the wave, not a
 frontmatter field.
 
-| Tier | Claude | Antigravity (`agy`, effort in the slug) | OpenCode Go |
+| Tier | Claude | Antigravity (`agy`, effort in the slug) | OpenCode (OpenRouter) |
 |---|---|---|---|
 | light (docs, small tests, constants) | Haiku 5.5 | gemini-4-hydrogen-low | DeepSeek V4.1 Flash (OpenRouter) |
 | standard (most tasks) | Sonnet 5.5 | gemini-4-hydrogen-medium | Ember 1.1 (OpenRouter) |
-| heavy (contracts, hard bugs) | Opus 5.5 | gemini-4-hydrogen-high (escalate to gemini-4-neon-high by --model) | none: heavy work goes to Claude or Antigravity |
+| heavy (contracts, hard bugs) | Opus 5.5 | gemini-4-hydrogen-high (escalate to gemini-4-neon-high by --model) | Ember 1.1 (named heavy only; auto excludes heavy) |
 | review | Sonnet 5.5 | gemini-4-hydrogen-medium (docs: -low; critical: -xhigh) | Ember 1.1 (OpenRouter) |
 
 Codex is retired (ChatGPT lapsed, December 2026); its entry stays in
@@ -42,8 +42,7 @@ say so in Result.
 **Which subscription:** spread work so no subscription runs dry.
 `bash scripts/agent.sh usage` shows each one's 5-hour/weekly(/monthly)
 use against its headless cap in toolchain `[budget]` (the rest is
-kept for the owner's desktop-app use). OpenCode Go's monthly window
-is paced (`pace_monthly`), so `usage` shows the allowed share.
+kept for the owner's desktop-app use). OpenRouter models are pay-as-you-go (no subscription windows): `usage` still reports Go headroom for the subscription this Mac also carries, but it no longer gates OpenRouter runs (auto fails closed on unknown; named runs warn and proceed).
 `--agent auto` picks the one with the most headroom (cheapest first
 among near ties); a named agent over its cap is refused unless
 `--ignore-budget`. `bash scripts/agent.sh spend` reports measured
@@ -139,10 +138,11 @@ Ask a reviewer whose model has a different maker to review with
 spiral-review skill"), or headless with
 `bash scripts/agent.sh review <pr> --agent <claude|antigravity|opencode>`,
 which refuses a same-maker reviewer. Reviewer choice
-(`scripts/wave.sh`): Anthropic PRs get DeepSeek Flash on OpenCode Go
-first, then Gemini via agy (Claude never reviews Anthropic PRs); DeepSeek PRs get Claude,
-then agy; Gemini PRs get DeepSeek Flash, then Claude. No LongCat or
-GLM. Green CI plus an approving cross-vendor review on the current
+(`scripts/wave.sh`): Anthropic PRs get Ember 1.1 via OpenRouter
+first, then DeepSeek Flash, GLM 5.3 Flash, then Gemini via agy
+(Claude never reviews Anthropic PRs); DeepSeek PRs get Ember 1.1,
+then Claude, then agy; Gemini PRs get Ember 1.1, then DeepSeek
+Flash, then Claude. No LongCat; GLM 5.3 Flash is fallback only. Green CI plus an approving cross-vendor review on the current
 head means the orchestrator merges with
 `bash scripts/agent.sh ship <pr>` (or GitHub auto-merge, same
 gates); every new head, including an update from main, needs a fresh
