@@ -1,20 +1,4 @@
 //! `spiral-network` HTTP/1.1 client smoke binary.
-//!
-//! **Packet 1.6.3 (M4.5 Item 11).** Demonstrates the full pipeline:
-//!
-//! ```text
-//!   DnsResolver  ──▶  Client<R: Resolver>  ──▶  get(url)  ──▶  HttpResponse
-//! ```
-//!
-//! Run with:
-//!
-//! ```bash
-//! cargo run -p spiral-network --bin http_get -- https://example.com/
-//! ```
-//!
-//! Phase 1 is a stub: it resolves the host, logs the resolved IP, and
-//! returns a `200 OK` with an empty body. Real HTTP/1.1 I/O lands in
-//! M1-03 alongside `HickoryResolver` and the TLS hand-off.
 
 use spiral_net::DnsResolver;
 use spiral_network::Client;

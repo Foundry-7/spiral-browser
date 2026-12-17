@@ -14,6 +14,18 @@ spiral-theme.workspace = true
 spiral-paint.workspace = true
 spiral-render.workspace = true
 spiral-imagedecoder.workspace = true
+# M1-03 vertical slice: fetch -> filter -> parse -> layout -> paint ->
+# PNG. The binary fetches a fixture page over http://127.0.0.1 through
+# the default filter policy, parses with spiral-fmt, lays out with
+# Gyre, paints with spiral-paint and renders with the software
+# renderer. `spiral-net` provides the concrete resolver; direct
+# consumers of the slice do not need it again.
+spiral-network.workspace = true
+spiral-net.workspace = true
+spiral-dom.workspace = true
+spiral-filter.workspace = true
+spiral-fmt.workspace = true
+spiral-gyre.workspace = true
 tokio.workspace = true
 log.workspace = true
 env_logger.workspace = true

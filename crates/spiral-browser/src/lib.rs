@@ -1,17 +1,24 @@
 //! Spiral Browser — Main Process
 //!
-//! Library entry point exposing the `BrowserShell` and the Phase 1 hello-world
-//! display list. The binary in `main.rs` is a thin wrapper that initialises
-//! logging, parses CLI args, and runs the shell.
+//! Library entry point exposing the `BrowserShell` and the M1-03
+//! vertical slice. The binary in `main.rs` is a thin wrapper that
+//! initialises logging and runs the slice against a fixture URL.
 
 pub mod display_list;
 pub mod event_loop;
 pub mod shell;
+pub mod slice;
 pub mod tab;
 pub mod theme;
 
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
-pub use shell::{BrowserShell, RenderError, RenderResult, DEFAULT_RENDER_PATH};
+pub use shell::DEFAULT_RENDER_PATH;
+pub use shell::{BrowserShell, RenderError, RenderResult};
+pub use slice::DEFAULT_SLICE_RENDER_PATH;
+pub use slice::{
+    fetch_and_render, fetch_render_and_write, render_html, slice_config, SliceError, SliceOutput,
+    SliceResult,
+};
 pub use tab::{TabRegistry, TabState};
 pub use theme::BrowserTheme;

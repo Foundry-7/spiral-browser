@@ -1,7 +1,7 @@
 ---
 id: M1-03
 title: Vertical slice — real fetch to rendered PNG
-status: claimed
+status: done
 branch: task/M1-03
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -69,3 +69,61 @@ fetch/parse/layout/paint/render with real bytes.
   work, no STATE.md edits (orchestrator wave update records the
   slice). All scratch stays inside the worktree under `.agent/`;
   test servers bind loopback only.
+
+## Result
+
+Done. Real fetch → filter → parse → layout → paint → PNG, proven by
+hermetic loopback tests and the committed fixture renders.
+
+### What changed
+
+- `spiral-network`: `Client<R>` and `HttpClient` now perform a real
+  HTTP/1.1 exchange (hyper over TCP, origin-form request target,
+  `Host`/`User-Agent`/`Connection: close`). Responses come from the
+  wire (real status/headers/body, non-200 passed through faithfully);
+  connect/DNS/timeout failures surface as `Error::Network`. `https://`
+  is rejected explicitly (TLS pending). Stub tests migrated to
+  loopback-server tests (`tests/http_client.rs`,
+  `tests/filter_hook.rs`), preserving status/body/error intent.
+- `spiral-browser`: new `slice` module (`fetch_and_render`,
+  `render_html`, `fetch_render_and_write`) — filter (default policy)
+  → `spiral_fmt::parse_html` → Gyre block layout → `PaintEngine` plus
+  text ops at layout positions → `SoftwareRenderer` PNG. Binary
+  defaults to the slice (`--url`, `--out`); `--hello` keeps the
+  Phase 1 frame as an explicit non-default mode. Fixtures in
+  `tests/fixtures/` (alpha/beta HTML + rendered PNGs) and
+  `tests/slice_integration.rs` (signature, non-empty, differs,
+  byte-identical re-runs, typed failure).
+- `Cargo.lock` updated for hyper/hyper-util/http-body-util.
+
+### PNG evidence
+
+- `crates/spiral-browser/tests/fixtures/alpha-slice.png` — 5662 bytes,
+  sha256 `f72ff8dbb3da391e47fa4398ad87892ee611858ab917e981b08c73fadf0d404c`
+- `crates/spiral-browser/tests/fixtures/beta-slice.png` — 6416 bytes,
+  sha256 `e76038b448173657e25402d76476635232fc57051c5530b540e59c4609fd6a2d`
+
+### Commands run (all outcomes observed)
+
+- `cargo test -p spiral-network` — PASS (38 tests: 13 unit + 9 filter
+  + 16 http_client, 0 failed).
+- `cargo test -p spiral-browser` — PASS (33 tests: 25 unit + 1 surface
+  + 7 slice integration, 0 failed).
+- `just check` — PASS (`=== just check: ALL GREEN ===`; fmt, clippy
+  `-D warnings`, full workspace tests, build, orphan audit,
+  tool-coverage, doc-drift).
+- Binary end-to-end (loopback server + `cargo run -p spiral-browser`):
+  alpha and beta fixtures rendered distinct deterministic PNGs
+  matching the sizes/hashes above.
+- `bash scripts/doctor.sh` — healthy.
+
+### Left open
+
+- HTTPS/rustls hand-off (client rejects `https://` explicitly until
+  then); HickoryResolver still resolves loopback stubs (the slice
+  uses URLs by IP-literal/host via the fixed test resolver pattern);
+  paint text is a slice bridge (PaintEngine emits backgrounds;
+  `build_text_ops` adds runs) until spiral-paint grows text painting;
+  `spiral-ui`/`spiral-imagedecoder` deps in `spiral-browser` are
+  pre-existing and unused by the slice (manifest warnings, not
+  introduced here).
