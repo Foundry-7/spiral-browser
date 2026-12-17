@@ -176,9 +176,14 @@ impl UrlSearchParams {
     }
 
     /// Sort the pairs by name, stably, so pairs with equal names
-    /// keep their relative order. This is the IDL `sort()`.
+    /// keep their relative order. This is the IDL `sort()`, which
+    /// orders names by UTF-16 code units (§6.2) — not by Unicode
+    /// scalar values: a non-BMP name (whose first surrogate is
+    /// in U+D800..U+DBFF) sorts before a name starting in
+    /// U+E000..U+FFFF.
     pub fn sort(&mut self) {
-        self.pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        self.pairs
+            .sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     }
 
     /// Iterate over the `(name, value)` pairs in list order. This
@@ -321,6 +326,19 @@ mod tests {
         params.sort();
         let entries: Vec<(&str, &str)> = params.entries().collect();
         assert_eq!(entries, vec![("a", "2"), ("b", "1"), ("b", "3")]);
+    }
+
+    #[test]
+    fn sort_orders_names_by_utf16_code_units() {
+        // §6.2 compares UTF-16 code units: U+10000 encodes as
+        // D800 DC00 and so sorts before U+E000, where Unicode
+        // scalar order would place it after.
+        let mut params = UrlSearchParams::new();
+        params.append("\u{E000}", "bmp");
+        params.append("\u{10000}", "non-bmp");
+        params.sort();
+        let entries: Vec<(&str, &str)> = params.entries().collect();
+        assert_eq!(entries, vec![("\u{10000}", "non-bmp"), ("\u{E000}", "bmp")]);
     }
 
     #[test]

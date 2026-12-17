@@ -134,17 +134,20 @@ impl Host {
 
 /// Serialise an IPv6 address per the WHATWG IPv6 serializer
 /// (§3.6): shortest lowercase hex pieces with the compressed
-/// zero run chosen by the spec's index-finding algorithm (the
-/// first run that beats every completed run wins; runs of one
-/// piece are never compressed). No dotted-quad tail is emitted.
+/// zero run chosen by the spec's compressed-piece-index
+/// algorithm (the first *longest* run of zero pieces wins; runs
+/// of one piece are never compressed). No dotted-quad tail is
+/// emitted.
 fn serialise_ipv6(addr: &Ipv6Addr) -> String {
     let pieces = addr.segments();
-    // Find the compressed piece index, verbatim per spec.
+    // Find the compressed piece index, verbatim per spec: scan
+    // every run, keeping the longest completed one (the first
+    // longest wins, hence the strict `>` comparisons), and
+    // finally compare against a run still open at the end.
     let mut longest_index: Option<usize> = None;
     let mut longest_size = 1usize;
     let mut found_index: Option<usize> = None;
     let mut found_size = 0usize;
-    let mut compress: Option<usize> = None;
     for (index, &piece) in pieces.iter().enumerate() {
         if piece != 0 {
             if found_size > longest_size {
@@ -158,13 +161,13 @@ fn serialise_ipv6(addr: &Ipv6Addr) -> String {
                 found_index = Some(index);
             }
             found_size += 1;
-            if found_size > longest_size {
-                compress = found_index;
-                break;
-            }
         }
     }
-    let compress = compress.or(longest_index);
+    let compress = if found_size > longest_size {
+        found_index
+    } else {
+        longest_index
+    };
 
     let mut out = String::new();
     let mut ignore_zero = false;
@@ -367,16 +370,24 @@ impl Url {
         UrlSearchParams::parse(self.query.as_deref().unwrap_or(""))
     }
 
-    /// The serialised origin (WHATWG URL §4.7):
-    /// `scheme://host[:port]` with the default port elided, or
-    /// `"null"` for `file:` URLs and URLs without a host.
+    /// The serialised origin (WHATWG URL §4.7): a tuple origin
+    /// `scheme://host[:port]` with the default port elided, but
+    /// only for the tuple schemes `ftp`, `http`, `https`, `ws`,
+    /// and `wss`. Every other scheme — including non-special
+    /// schemes that carry a host (`foo://h/`) and `file:` — has
+    /// an opaque origin and serialises as `"null"`, as do URLs
+    /// without a host.
     #[must_use]
     pub fn serialised_origin(&self) -> String {
-        if self.scheme == "file" {
+        if !matches!(
+            self.scheme.as_str(),
+            "ftp" | "http" | "https" | "ws" | "wss"
+        ) {
             return "null".to_string();
         }
         match &self.host {
             None => "null".to_string(),
+            Some(host) if host.is_empty() => "null".to_string(),
             Some(host) => {
                 let mut out = format!("{}://{}", self.scheme, host.serialise());
                 if let Some(port) = self.port {
@@ -454,7 +465,17 @@ impl Url {
                 if scheme == "file" {
                     parse_file_url(&scheme, rest, base, input)
                 } else if is_special_scheme(&scheme) {
-                    parse_special_url(&scheme, rest, input)
+                    // Scheme state rule 6 (WHATWG URL §4.4): a
+                    // special scheme equal to the base's scheme
+                    // goes through the special-relative-or-
+                    // authority state, so `https:foo` against an
+                    // https base resolves relatively instead of
+                    // naming a new host `foo`.
+                    if let Some(base) = base.filter(|b| b.scheme == scheme) {
+                        parse_special_relative_or_authority(&scheme, rest, base, input)
+                    } else {
+                        parse_special_url(&scheme, rest, input)
+                    }
                 } else if let Some(after_slashes) = rest.strip_prefix("//") {
                     parse_authority_url(&scheme, after_slashes, false, input)
                 } else if rest.starts_with('/') {
@@ -879,6 +900,28 @@ fn parse_special_url(scheme: &str, rest: &str, original_input: &str) -> Result<U
     parse_authority_url(scheme, rest, true, original_input)
 }
 
+/// The special-relative-or-authority state (§4.4), entered when
+/// a special scheme equals the base scheme: two leading
+/// delimiters (`/`, or `\` for special schemes, in any mix)
+/// open an authority with slashes ignored; anything else
+/// (a single delimiter, a relative path, `?`/`#`-only, or the
+/// empty rest) resolves through the relative states against
+/// the base, keeping its authority.
+fn parse_special_relative_or_authority(
+    scheme: &str,
+    rest: &str,
+    base: &Url,
+    original_input: &str,
+) -> Result<Url, UrlParseError> {
+    let bytes = rest.as_bytes();
+    let is_delimiter = |b: u8| b == b'/' || b == b'\\';
+    if bytes.len() >= 2 && is_delimiter(bytes[0]) && is_delimiter(bytes[1]) {
+        let trimmed = rest.trim_start_matches(['/', '\\']);
+        return parse_authority_url(scheme, trimmed, true, original_input);
+    }
+    parse_relative(rest, base, original_input)
+}
+
 /// Non-special scheme with a path starting `/` but no authority
 /// (`foo:/x`): no host, segment path.
 fn parse_path_absolute(
@@ -899,21 +942,55 @@ fn parse_path_absolute(
     })
 }
 
+/// Encode an opaque path per the opaque path state (§4.4):
+/// UTF-8 percent-encode with the C0 control set (so `"`, `<`,
+/// `>`, and `` ` `` pass through literally), except that a
+/// space becomes `%20` exactly when the following code point
+/// is `?` or `#`. Since `?`/`#` split the path from the query
+/// and fragment before this runs, the only space that can be
+/// so followed is the path's last code point when a query or
+/// fragment follows it; `delimiter_follows` carries that.
+fn encode_opaque_path(raw_path: &str, delimiter_follows: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw_path.len());
+    let mut buf = [0u8; 4];
+    let char_count = raw_path.chars().count();
+    for (index, c) in raw_path.chars().enumerate() {
+        if c == ' ' {
+            if index + 1 == char_count && delimiter_follows {
+                out.push_str("%20");
+            } else {
+                out.push(' ');
+            }
+        } else if in_c0_set(c) {
+            for &byte in c.encode_utf8(&mut buf).as_bytes() {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Cannot-be-a-base URLs (`mailto:user@example`, `data:,x`): the
-/// path is one opaque string encoded with the fragment set.
+/// path is one opaque string encoded per the opaque path state.
 fn parse_opaque_path_url(
     scheme: &str,
     rest: &str,
     _original_input: &str,
 ) -> Result<Url, UrlParseError> {
     let (raw_path, raw_query, raw_fragment) = split_query_fragment(rest);
+    let delimiter_follows = raw_query.is_some() || raw_fragment.is_some();
     Ok(Url {
         scheme: scheme.to_string(),
         username: String::new(),
         password: String::new(),
         host: None,
         port: None,
-        path: PathData::Opaque(utf8_percent_encode(raw_path, in_fragment_set)),
+        path: PathData::Opaque(encode_opaque_path(raw_path, delimiter_follows)),
         query: raw_query.map(|q| encode_query(q, false)),
         fragment: raw_fragment.map(encode_fragment),
     })
@@ -932,6 +1009,13 @@ fn normalise_drive_letter_segment(segments: &mut [String]) {
             first.replace_range(1..2, ":");
         }
     }
+}
+
+/// True for a normalised Windows drive letter segment: an
+/// ASCII alpha followed by `:` (the serialised form).
+fn is_normalised_windows_drive_letter(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn parse_file_url(
@@ -965,10 +1049,15 @@ fn parse_file_url(
             synthetic.push_str(remainder);
             (Host::Empty, synthetic)
         } else {
-            (
-                parse_host(authority_text, false, original_input)?,
-                remainder.to_string(),
-            )
+            // File host state (§4.4): a `localhost` host (after
+            // host parsing, so case-folded) becomes the empty
+            // host — `file://localhost/x` is `file:///x`.
+            let parsed_host = parse_host(authority_text, false, original_input)?;
+            let host = match parsed_host {
+                Host::Domain(domain) if domain == "localhost" => Host::Empty,
+                other => other,
+            };
+            (host, remainder.to_string())
         };
         let (raw_path, raw_query, raw_fragment) = split_query_fragment(&raw_path_owned);
         let mut segments = segments_from_raw_path(raw_path, scheme, true);
@@ -986,15 +1075,38 @@ fn parse_file_url(
     }
 
     if leading_slashes == 1 {
-        // `file:/path`: empty host, absolute path.
+        // `file:/path` (file slash state, §4.4): against a
+        // `file:` base the base's host is kept, and the base's
+        // leading Windows drive letter segment is prepended
+        // unless the input itself starts with a drive letter
+        // (`file:/foo` against `file:///c:/a/b` is
+        // `file:///c:/foo`). Without a file base the host is
+        // empty and the path is absolute.
         let (raw_path, raw_query, raw_fragment) = split_query_fragment(rest);
-        let mut segments = segments_from_raw_path(raw_path, scheme, true);
+        let mut segments: Vec<String> = Vec::new();
+        let host = match base.filter(|b| b.scheme == "file") {
+            Some(base) => {
+                let after_slash = &rest[1..];
+                if !starts_with_windows_drive_letter(after_slash) {
+                    if let PathData::Segments(base_segments) = &base.path {
+                        if let Some(first) = base_segments.first() {
+                            if is_normalised_windows_drive_letter(first) {
+                                segments.push(first.clone());
+                            }
+                        }
+                    }
+                }
+                base.host.clone().unwrap_or(Host::Empty)
+            }
+            None => Host::Empty,
+        };
+        process_path_segments(raw_path, &mut segments, scheme, true);
         normalise_drive_letter_segment(&mut segments);
         return Ok(Url {
             scheme: scheme.to_string(),
             username: String::new(),
             password: String::new(),
-            host: Some(Host::Empty),
+            host: Some(host),
             port: None,
             path: PathData::Segments(segments),
             query: raw_query.map(|q| encode_query(q, true)),
@@ -1003,17 +1115,22 @@ fn parse_file_url(
     }
 
     // No leading slash: `file:path`, `file:c:/path`, or — against
-    // a `file:` base — a relative reference.
+    // a `file:` base — the file state (§4.4), where the base's
+    // host is kept even for a drive-letter path.
     if starts_with_windows_drive_letter(rest) {
         let synthetic = format!("/{rest}");
         let (raw_path, raw_query, raw_fragment) = split_query_fragment(&synthetic);
         let mut segments = segments_from_raw_path(raw_path, scheme, true);
         normalise_drive_letter_segment(&mut segments);
+        let host = match base.filter(|b| b.scheme == "file") {
+            Some(base) => base.host.clone().unwrap_or(Host::Empty),
+            None => Host::Empty,
+        };
         return Ok(Url {
             scheme: scheme.to_string(),
             username: String::new(),
             password: String::new(),
-            host: Some(Host::Empty),
+            host: Some(host),
             port: None,
             path: PathData::Segments(segments),
             query: raw_query.map(|q| encode_query(q, true)),
@@ -1022,14 +1139,38 @@ fn parse_file_url(
     }
 
     if let Some(base) = base.filter(|b| b.scheme == "file") {
-        // Relative against a file base: merged path in the
-        // base's host.
+        // File state against a `file:` base (§4.4): start from
+        // the base's host, path, and query. The empty rest
+        // keeps path and query (fragment dropped); `?` replaces
+        // only the query; `#` only the fragment; anything else
+        // drops the query, shortens the path, and resolves as a
+        // merged relative path (`file:foo`, `file:../foo`).
         let mut result = base.clone();
+        if rest.is_empty() {
+            result.fragment = None;
+            return Ok(result);
+        }
+        if let Some(query_and_fragment) = rest.strip_prefix('?') {
+            let (raw_query, raw_fragment) = match query_and_fragment.find('#') {
+                Some(hash) => (
+                    &query_and_fragment[..hash],
+                    Some(&query_and_fragment[hash + 1..]),
+                ),
+                None => (query_and_fragment, None),
+            };
+            result.query = Some(encode_query(raw_query, true));
+            result.fragment = raw_fragment.map(encode_fragment);
+            return Ok(result);
+        }
+        if let Some(fragment) = rest.strip_prefix('#') {
+            result.fragment = Some(encode_fragment(fragment));
+            return Ok(result);
+        }
         let (raw_path, raw_query, raw_fragment) = split_query_fragment(rest);
         let mut segments = match &base.path {
             PathData::Segments(base_segments) => {
                 let mut kept = base_segments.clone();
-                kept.pop();
+                shorten_path(&mut kept, scheme);
                 kept
             }
             PathData::Opaque(_) => Vec::new(),
@@ -1074,6 +1215,14 @@ fn parse_relative(cleaned: &str, base: &Url, original_input: &str) -> Result<Url
         return Err(UrlParseError::MissingScheme {
             input: original_input.to_string(),
         });
+    }
+
+    // No-scheme state (§4.4): a reference against a `file:`
+    // base goes through the file state, not the relative
+    // states — `//host/foo` opens the file host state and
+    // `/foo` keeps the base host (and drive letter).
+    if base.scheme == "file" {
+        return parse_file_url("file", cleaned, Some(base), original_input);
     }
 
     let bytes = cleaned.as_bytes();
@@ -1713,6 +1862,20 @@ mod tests {
             "https://[::ffff:7f00:1]/"
         );
         assert_eq!(href("http://[::1]:8080/"), "http://[::1]:8080/");
+        // The compressed run is the first *longest* zero run,
+        // not the first run longer than one piece (§3.6).
+        assert_eq!(href("https://[1:0:0:2:0:0:0:3]/"), "https://[1:0:0:2::3]/");
+        assert_eq!(href("https://[0:0:1:0:0:0:1:0]/"), "https://[0:0:1::1:0]/");
+        // Equal-length runs: the first wins; a single zero
+        // piece is never compressed.
+        assert_eq!(
+            href("https://[1:0:0:1:1:0:0:1]/"),
+            "https://[1::1:1:0:0:1]/"
+        );
+        assert_eq!(
+            href("https://[1:0:1:1:1:1:1:1]/"),
+            "https://[1:0:1:1:1:1:1:1]/"
+        );
         assert!(Url::parse("https://[::1/").is_err());
         assert!(Url::parse("https://[1::1::1]/").is_err());
         assert!(Url::parse("https://[1:2:3]/").is_err());
@@ -1754,7 +1917,27 @@ mod tests {
         assert_eq!(url.path(), "user@example.org");
         assert_eq!(url.path_segments(), None);
         assert_eq!(url.to_string(), "mailto:user@example.org");
-        assert_eq!(href("data:,a b?x=1"), "data:,a%20b?x=1");
+        // A space inside an opaque path stays literal (§4.4
+        // opaque path state): only a space immediately before
+        // `?` or `#` becomes `%20`.
+        assert_eq!(href("data:,a b?x=1"), "data:,a b?x=1");
+    }
+
+    #[test]
+    fn opaque_path_encoding_uses_c0_set() {
+        // Space, `"`, `<`, `>`, and backtick are not in the C0
+        // control set and stay literal in an opaque path.
+        assert_eq!(href("data:,a b"), "data:,a b");
+        assert_eq!(href("data:,a\"b"), "data:,a\"b");
+        assert_eq!(href("data:,a<b>"), "data:,a<b>");
+        assert_eq!(href("data:,a`b"), "data:,a`b");
+        assert_eq!(href("mailto:a b@x"), "mailto:a b@x");
+        // A space immediately before `?` or `#` becomes `%20`.
+        assert_eq!(href("data:,a ?x=1"), "data:,a%20?x=1");
+        assert_eq!(href("data:,a #f"), "data:,a%20#f");
+        // C0 controls and non-ASCII are encoded.
+        assert_eq!(href("data:,é"), "data:,%C3%A9");
+        assert_eq!(href("data:,\u{1}x"), "data:,%01x");
     }
 
     #[test]
@@ -1798,6 +1981,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn file_state_against_file_base() {
+        let base = parse("file:///a/b");
+        let resolve = |input: &str| {
+            Url::parse_with_base(input, &base)
+                .expect("resolve")
+                .to_string()
+        };
+        // `?`/`#`/empty keep the base path (file state, §4.4).
+        assert_eq!(resolve("file:?q"), "file:///a/b?q");
+        assert_eq!(resolve("file:#f"), "file:///a/b#f");
+        assert_eq!(resolve("file:"), "file:///a/b");
+        assert_eq!(resolve("file:foo"), "file:///a/foo");
+        assert_eq!(resolve("file:/foo"), "file:///foo");
+        assert_eq!(resolve("file://other/foo"), "file://other/foo");
+        assert_eq!(resolve("file:c:/x"), "file:///c:/x");
+        // The base query survives `#`-only and empty references.
+        let queried = parse("file:///a/b?old#oldf");
+        assert_eq!(
+            Url::parse_with_base("file:#f", &queried)
+                .expect("resolve")
+                .to_string(),
+            "file:///a/b?old#f"
+        );
+        assert_eq!(
+            Url::parse_with_base("file:", &queried)
+                .expect("resolve")
+                .to_string(),
+            "file:///a/b?old"
+        );
+    }
+
+    #[test]
+    fn file_state_keeps_base_host_and_drive_letter() {
+        let hosted = parse("file://host/a/b");
+        assert_eq!(
+            Url::parse_with_base("file:foo", &hosted)
+                .expect("resolve")
+                .to_string(),
+            "file://host/a/foo"
+        );
+        assert_eq!(
+            Url::parse_with_base("file:/foo", &hosted)
+                .expect("resolve")
+                .to_string(),
+            "file://host/foo"
+        );
+        assert_eq!(
+            Url::parse_with_base("file:c:/x", &hosted)
+                .expect("resolve")
+                .to_string(),
+            "file://host/c:/x"
+        );
+        // A leading drive letter on the base path is prepended
+        // to a single-slash file path that has none of its own.
+        let driven = parse("file:///c:/a/b");
+        assert_eq!(
+            Url::parse_with_base("file:/foo", &driven)
+                .expect("resolve")
+                .to_string(),
+            "file:///c:/foo"
+        );
+        assert_eq!(
+            Url::parse_with_base("/foo", &driven)
+                .expect("resolve")
+                .to_string(),
+            "file:///c:/foo"
+        );
+        assert_eq!(
+            Url::parse_with_base("file:/c:/x", &driven)
+                .expect("resolve")
+                .to_string(),
+            "file:///c:/x"
+        );
+    }
+
+    #[test]
+    fn file_localhost_host_is_empty() {
+        assert_eq!(href("file://localhost/x"), "file:///x");
+        assert_eq!(href("file://LOCALHOST/x"), "file:///x");
+        assert_eq!(href("file://localhost./x"), "file://localhost./x");
+        let base = parse("file:///a/b");
+        assert_eq!(
+            Url::parse_with_base("//localhost/foo", &base)
+                .expect("resolve")
+                .to_string(),
+            "file:///foo"
+        );
+        assert_eq!(
+            Url::parse_with_base("//other/foo", &base)
+                .expect("resolve")
+                .to_string(),
+            "file://other/foo"
+        );
+    }
+
     // -- relative resolution ----------------------------------------
 
     #[test]
@@ -1819,6 +2098,46 @@ mod tests {
         assert_eq!(resolve(".."), "https://example.org/a/");
         assert_eq!(resolve("."), "https://example.org/a/b/");
         assert_eq!(resolve("/../x"), "https://example.org/x");
+    }
+
+    #[test]
+    fn same_scheme_special_resolves_against_base() {
+        // Scheme state rule 6 (§4.4): a special scheme equal to
+        // the base scheme goes through the special-relative-or-
+        // authority state instead of naming a new host.
+        let base = parse("https://example.org/a/b");
+        let resolve = |input: &str| {
+            Url::parse_with_base(input, &base)
+                .expect("resolve")
+                .to_string()
+        };
+        assert_eq!(resolve("https:foo"), "https://example.org/a/foo");
+        assert_eq!(resolve("https:/foo"), "https://example.org/foo");
+        assert_eq!(resolve("https://other.org/x"), "https://other.org/x");
+        assert_eq!(resolve("https:./foo"), "https://example.org/a/foo");
+        assert_eq!(resolve("https:../foo"), "https://example.org/foo");
+        assert_eq!(resolve("https:?q=1"), "https://example.org/a/b?q=1");
+        assert_eq!(resolve("https:#f"), "https://example.org/a/b#f");
+        assert_eq!(resolve("https:"), "https://example.org/a/b");
+        assert_eq!(resolve("https:/"), "https://example.org/");
+        assert_eq!(resolve("https:\\foo"), "https://example.org/foo");
+        assert_eq!(resolve("https:\\\\foo"), "https://foo/");
+        assert_eq!(resolve("https:/\\foo"), "https://foo/");
+        assert!(Url::parse_with_base("https://", &base).is_err());
+        // Authority (credentials, port) is kept for relative
+        // same-scheme references against a credentialed base.
+        let credentialed = parse("https://user:pass@example.org:8443/a/b?old#oldf");
+        assert_eq!(
+            Url::parse_with_base("https:foo", &credentialed)
+                .expect("resolve")
+                .to_string(),
+            "https://user:pass@example.org:8443/a/foo"
+        );
+        // A different special scheme still names a new host.
+        assert_eq!(resolve("http:foo"), "http://foo/");
+        // Without a base the ignore-slashes behaviour is kept.
+        assert_eq!(href("https:foo"), "https://foo/");
+        assert_eq!(href("https:/foo"), "https://foo/");
     }
 
     #[test]
@@ -1867,7 +2186,13 @@ mod tests {
         );
         assert_eq!(parse("file:///etc/passwd").serialised_origin(), "null");
         assert_eq!(parse("mailto:user@example.org").serialised_origin(), "null");
-        assert_eq!(parse("foo://h/x").serialised_origin(), "foo://h");
+        // Tuple origins only for ftp/http/https/ws/wss (§4.7):
+        // a non-special scheme with a host is opaque.
+        assert_eq!(parse("foo://h/x").serialised_origin(), "null");
+        assert_eq!(parse("file://host/x").serialised_origin(), "null");
+        assert_eq!(parse("ftp://h/x").serialised_origin(), "ftp://h");
+        assert_eq!(parse("ws://h/x").serialised_origin(), "ws://h");
+        assert_eq!(parse("wss://h/x").serialised_origin(), "wss://h");
     }
 
     #[test]

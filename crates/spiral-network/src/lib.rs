@@ -48,10 +48,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// single-owner `spiral_core::Url` parser (ADR 0012). `host` is
 /// the resolver-facing form (an unbracketed IPv6 literal stays
 /// unbracketed; brackets are re-added for the `Host` header).
+/// `canonical` is the parsed URL's serialisation, from which
+/// the filter-consultation string is derived (see
+/// `filter_consultation_url`): the filter never sees the raw
+/// input, so its host decision is made on the canonical host
+/// that will be dialled, whatever spelling (percent-encoded,
+/// backslash, tab-stripped, decimal-IP, IDNA) the caller used.
 struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
+    canonical: String,
 }
 
 /// Parse an `http://host[:port][/path]` URL through
@@ -65,6 +72,13 @@ struct ParsedUrl {
 fn parse_http_url(url: &str) -> Result<ParsedUrl> {
     let parsed =
         Url::parse(url).map_err(|e| Error::Network(format!("invalid URL {url:?}: {e}")))?;
+    parsed_url_from_url(&parsed, url)
+}
+
+/// The dialling parts of an already-parsed `Url`, rejecting
+/// non-`http` schemes. `url` is the caller's original input,
+/// kept only for error messages.
+fn parsed_url_from_url(parsed: &Url, url: &str) -> Result<ParsedUrl> {
     match parsed.scheme() {
         "http" => {}
         "https" => {
@@ -93,7 +107,47 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl> {
         path.push('?');
         path.push_str(query);
     }
-    Ok(ParsedUrl { host, port, path })
+    Ok(ParsedUrl {
+        host,
+        port,
+        path,
+        canonical: parsed.to_string(),
+    })
+}
+
+/// The string handed to the filter hook for a dial.
+///
+/// This is the parsed URL's canonical serialisation with one
+/// adjustment: every `@` after the authority is percent-encoded.
+/// Filter implementations extract the host with a plain
+/// splitter that searches for the last `@` in the whole string
+/// (`spiral-filter`'s `extract_host` today), so a literal `@`
+/// in the path — as in the canonical form of
+/// `http://doubleclick.net\@example.com/`, whose path is
+/// `/@example.com/` — would make the splitter read the path
+/// segment as the host while the dial goes to the authority.
+/// Encoding post-authority `@`s keeps the parsed authority the
+/// one host the splitter can find, without changing the
+/// dialled URL.
+fn filter_consultation_url(canonical: &str) -> String {
+    let Some(authority_start) = canonical.find("://") else {
+        return canonical.to_string();
+    };
+    let authority_start = authority_start + 3;
+    let tail_start = canonical[authority_start..]
+        .find('/')
+        .map(|offset| authority_start + offset)
+        .unwrap_or(canonical.len());
+    let mut out = String::with_capacity(canonical.len());
+    out.push_str(&canonical[..tail_start]);
+    for c in canonical[tail_start..].chars() {
+        if c == '@' {
+            out.push_str("%40");
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Build the `Host` header value for a dial.
@@ -341,8 +395,15 @@ impl<R: Resolver> Client<R> {
     /// statuses are returned faithfully; connect/DNS/timeout failures
     /// surface as errors.
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
-        self.check_filter(url)?;
+        // Parse first, filter second, dial third: the filter
+        // hook is consulted on a string derived from the
+        // parsed URL (see `filter_consultation_url`), so it
+        // decides on the same host that will be dialled (the
+        // raw input may spell that host with backslashes,
+        // percent-escapes, or stripped tabs that the filter's
+        // own splitter cannot see through).
         let parsed = parse_http_url(url)?;
+        self.check_filter(&filter_consultation_url(&parsed.canonical))?;
         let addr = self.resolve_first(&parsed, url).await?;
         log::trace!(
             "Client<R>::get url={} host={} addr={} ua={}",
@@ -371,8 +432,9 @@ impl<R: Resolver> Client<R> {
     ///
     /// Same wire path as [`get`](Self::get) with the given body bytes.
     pub async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
-        self.check_filter(url)?;
+        // Parse first, filter second, dial third — see `get`.
         let parsed = parse_http_url(url)?;
+        self.check_filter(&filter_consultation_url(&parsed.canonical))?;
         let addr = self.resolve_first(&parsed, url).await?;
         log::trace!(
             "Client<R>::post url={} host={} addr={} body_len={} ua={}",
@@ -454,6 +516,45 @@ mod tests {
     fn parse_http_url_idna_host_reaches_resolver_as_punycode() {
         let parsed = parse_http_url("http://bücher.de/").unwrap();
         assert_eq!(parsed.host, "xn--bcher-kva.de");
+    }
+
+    #[test]
+    fn parse_http_url_canonical_names_the_dialled_host() {
+        // The canonical serialisation the filter string is
+        // derived from: host spellings the filter's own
+        // splitter cannot see through are already
+        // canonicalised by `Url::parse`.
+        let parsed = parse_http_url("http://doubleclick.net\\@example.com/").unwrap();
+        assert_eq!(parsed.host, "doubleclick.net");
+        assert_eq!(parsed.canonical, "http://doubleclick.net/@example.com/");
+        let parsed = parse_http_url("http://doubleclick%2Enet/").unwrap();
+        assert_eq!(parsed.host, "doubleclick.net");
+        assert_eq!(parsed.canonical, "http://doubleclick.net/");
+        let parsed = parse_http_url("http://doubleclick.net\t/").unwrap();
+        assert_eq!(parsed.host, "doubleclick.net");
+        assert_eq!(parsed.canonical, "http://doubleclick.net/");
+        let parsed = parse_http_url("http://2130706433/").unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.canonical, "http://127.0.0.1/");
+    }
+
+    #[test]
+    fn filter_consultation_url_encodes_only_post_authority_at_signs() {
+        // The authority `@` (userinfo delimiter) is untouched;
+        // `@`s in path/query are encoded so a last-`@` host
+        // splitter cannot mistake them for the authority.
+        assert_eq!(
+            filter_consultation_url("http://user:pass@doubleclick.net/@example.com/?x=a@b"),
+            "http://user:pass@doubleclick.net/%40example.com/?x=a%40b"
+        );
+        assert_eq!(
+            filter_consultation_url("http://doubleclick.net/"),
+            "http://doubleclick.net/"
+        );
+        assert_eq!(
+            filter_consultation_url("http://[::1]:8080/@x"),
+            "http://[::1]:8080/%40x"
+        );
     }
 
     #[test]

@@ -44,8 +44,9 @@ one `Url` type, `spiral-core` as owner, WHATWG URL §4 parsing,
    the §1.3 percent-encode sets, and §4.5 serialisation. It is
    a structured equivalent of the spec state machine for these
    cases, not a transliteration of every state.
-3. **Hosts per §3.5.** Bracketed IPv6 (spec parser, RFC 5952
-   serializer with the spec's compression-index algorithm),
+3. **Hosts per §3.5.** Bracketed IPv6 (spec parser, serializer
+   using the spec's compressed-piece-index algorithm — the
+   first longest run of zero pieces is compressed),
    spec IPv4 parsing gated by the ends-in-a-number checker
    (radices 8/10/16, 1–4 parts), opaque hosts for non-special
    schemes (C0-set encoding), and domains via the domain
@@ -63,8 +64,9 @@ one `Url` type, `spiral-core` as owner, WHATWG URL §4 parsing,
    domain processing from drifting on a lockfile refresh.
 5. **`URLSearchParams` in `spiral-core`** (`url_search_params.rs`):
    the §5 urlencoded parser/serializer and the §6.2 IDL surface
-   (`append`, `delete`/`delete_pair`, `get`, `get_all`, `has`/
-   `has_value`, `set`, stable `sort`, iteration, `Display`).
+   (   `append`, `delete`/`delete_pair`, `get`, `get_all`, `has`/
+   `has_value`, `set`, stable `sort` (by UTF-16 code units,
+   §6.2), iteration, `Display`).
    `Url::search_params()` bridges the two types.
 
 ## Consequences
@@ -76,16 +78,30 @@ one `Url` type, `spiral-core` as owner, WHATWG URL §4 parsing,
   the `Host` header brackets IPv6), and `Origin` equality is
   now default-port-insensitive (`http://h:80` equals
   `http://h`). `Origin` still returns `Option` and cannot
-  represent opaque origins (`file:`, `about:`, `mailto:`),
-  which return `None` as before.
-- **Recorded leftover:** `spiral-filter`'s `extract_host` is
-  the third copy and still exists. It is outside this task's
-  `owns:`; migrating it onto `spiral_core::Url` (keeping the
-  `FilterHook` string interface) is the follow-up for the
-  next task that owns `crates/spiral-filter/`. Until then the
-  filter remains the one consumer not yet on the single
-  parser — it cannot diverge on dialling, because the
-  network path now parses with `Url` before dialling.
+  represent opaque origins (§4.7: `file:` including
+  `file://host/…`, `about:`, `mailto:`, and every non-tuple
+  scheme such as `foo://h/…`), which return `None`.
+- **Recorded leftover, with residual risk:** `spiral-filter`'s
+  `extract_host` is the third copy and still exists. It is
+  outside this task's `owns:`; migrating it onto
+  `spiral_core::Url` (keeping the `FilterHook` string
+  interface) is the follow-up for the next task that owns
+  `crates/spiral-filter/`. The network path mitigates the
+  divergence at its own boundary: `Client::get`/`post` parse
+  with `Url` first and consult the filter on a string derived
+  from the parsed URL's canonical serialisation (with
+  post-authority `@`s percent-encoded, so the filter's
+  last-`@` host splitter cannot read a path segment as the
+  host), never on the raw input, so for fetches
+  through `Client` the filtered host and the dialled host
+  are the same host (a known tracker spelled with a
+  backslash, a percent-encoded dot, or an embedded tab is
+  still blocked before dialling). The residual risk is any
+  other caller that hands a raw string to
+  `FilterHook::should_block`: until `extract_host` itself
+  migrates, the filter in isolation can still read a
+  different host from such a string than `Url` would
+  canonicalise to.
 - The IPC `url: String` fields in `spiral-core` are unchanged
   (typed `Url` over IPC is a separate, wider change);
   `Url::parse` is the validation point at each boundary.
@@ -94,7 +110,7 @@ one `Url` type, `spiral-core` as owner, WHATWG URL §4 parsing,
   (capability grants, M2-18) needs proof-carrying URLs, rather
   than built speculatively on a parser that has just landed.
 - No WPT `url/` harness exists yet, so compliance is claimed
-  only to the colocated tests (75 lib tests in `spiral-core`,
+  only to the colocated tests (81 lib tests in `spiral-core`,
   including spec-example cases: dot-segment resolution,
   ends-in-a-number IPv4, IPv6 compression, IDNA examples from
   §3.3/§3.5). A WPT url harness is the natural M2 follow-up.

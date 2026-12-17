@@ -30,11 +30,18 @@ impl Origin {
     /// Parse an origin from a URL string via `spiral_core::Url`.
     ///
     /// Returns `None` on malformed input, and also for URLs
-    /// without a tuple origin (no host, or an empty host such as
-    /// `file:///…`), which this type cannot represent.
+    /// without a tuple origin (WHATWG URL §4.7): every scheme
+    /// other than `ftp`, `http`, `https`, `ws`, and `wss` has an
+    /// opaque origin — including `file:` URLs and non-special
+    /// schemes carrying a host (`foo://h/…`) — as do URLs with
+    /// no host or an empty host, none of which this type can
+    /// represent.
     #[must_use]
     pub fn parse(url: &str) -> Option<Self> {
         let parsed = Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "ftp" | "http" | "https" | "ws" | "wss") {
+            return None;
+        }
         let host = parsed.host_str()?;
         if host.is_empty() {
             return None;
@@ -179,5 +186,22 @@ mod tests {
         assert!(Origin::parse("about:blank").is_none());
         assert!(Origin::parse("file:///etc/passwd").is_none());
         assert!(Origin::parse("mailto:user@example.org").is_none());
+        // Opaque origins (§4.7) even though a host is present:
+        // `file:` and non-special schemes have no tuple origin.
+        assert!(Origin::parse("file://host/etc/passwd").is_none());
+        assert!(Origin::parse("foo://h/x").is_none());
+    }
+
+    #[test]
+    fn tuple_schemes_parse_as_origins() {
+        for (url, scheme) in [
+            ("ftp://h/x", "ftp"),
+            ("ws://h/x", "ws"),
+            ("wss://h/x", "wss"),
+        ] {
+            let origin = Origin::parse(url).unwrap();
+            assert_eq!(origin.scheme(), scheme);
+            assert_eq!(origin.host(), "h");
+        }
     }
 }

@@ -130,6 +130,49 @@ async fn setting_filter_to_none_restores_no_op_path() {
 }
 
 #[tokio::test]
+async fn filter_blocks_canonicalised_host_spellings() {
+    // Regression (PR #35 review): the filter used to see the
+    // raw input, whose host its splitter read differently
+    // from the host `Url` canonicalised and dialled. The
+    // client now filters on the canonical serialisation, so
+    // the default worst-offenders policy still blocks a known
+    // tracker host however it is spelled.
+    let mut client = client();
+    client.set_filter(Some(Box::new(Filter::with_default_policy())));
+
+    for url in [
+        // Backslash ends the authority for `Url`; the raw
+        // splitter took `example.com` (after the `@`) as host.
+        "http://doubleclick.net\\@example.com/",
+        // Percent-encoded dot: raw host `doubleclick%2enet`.
+        "http://doubleclick%2Enet/",
+        // Tab inside the host: stripped by URL preprocessing.
+        "http://doubleclick.net\t/",
+    ] {
+        let result = client.get(url).await;
+        let msg = match result {
+            Ok(_) => panic!("tracker spelling must be blocked: {url:?}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("blocked by filter"),
+            "spelling {url:?} must be blocked by the filter, got: {msg}"
+        );
+    }
+
+    // POST takes the same parse-then-filter path.
+    let result = client.post("http://doubleclick%2Enet/x", b"{}").await;
+    let msg = match result {
+        Ok(_) => panic!("POST spelling must be blocked"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        msg.contains("blocked by filter"),
+        "POST must be blocked by the filter, got: {msg}"
+    );
+}
+
+#[tokio::test]
 async fn filter_consulted_before_dns() {
     let mut client = client();
     client.set_filter(Some(Box::new(Filter::with_default_policy())));
