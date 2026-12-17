@@ -13,9 +13,9 @@ owns:
   - crates/spiral-ipc/
   - deny.toml
 accept:
-  - "bincode workspace dep is 2.x (or postcard) with the v1 API fully removed from spiral-core/spiral-ipc"
-  - "cargo deny check passes with no RUSTSEC-2025-0141 ignore entry"
-  - "IPC round-trip and truncation tests green"
+  - "cargo deny check"
+  - "cargo test -p spiral-ipc -p spiral-core"
+  - "just check"
 ---
 
 # M0-04 — Migrate IPC serialisation off bincode 1.x
@@ -29,3 +29,29 @@ patch. Call sites: `bincode::serialize`/`deserialize` in
 2 (`bincode::encode_to_vec`/`decode_from_slice` with a config) against
 postcard; either way, remove the time-boxed ignore in `deny.toml`
 (expiry 2027-06-16) in the same PR.
+
+## Deliverable shape (binding)
+
+- **Codec choice.** Migrate to bincode 2 (preferred: closest
+  semantics to v1, serde derives already in place) or postcard,
+  recording the choice and rationale in the Result. Either way the
+  workspace no longer selects bincode 1.x, no crate pulls it
+  transitively (`cargo tree` shows none), and no v1 call sites
+  (`bincode::serialize` / `bincode::deserialize`) remain anywhere
+  in `crates/spiral-core/src` or `crates/spiral-ipc/src`
+  (grep-verifiable).
+- **Deny ignore removed.** The `RUSTSEC-2025-0141` entry in
+  `deny.toml` is deleted in the same PR and `cargo deny check`
+  passes without it. No other deny entries are touched.
+- **Framing invariants preserved.** The u32 length-prefixed
+  framing, bounds-checking the length before deserialising, the
+  64 MiB transport cap, and truncation/corruption surfacing as
+  errors (never panics) all survive the codec swap; existing
+  round-trip and truncation tests stay green under the new codec.
+  Byte-level wire-format changes are acceptable: IPC is internal
+  to a single build with no shipped interop.
+- **`spiral-core` dep hygiene.** Core's bincode use is test-only
+  today: migrate those tests to the new codec, and if the library
+  itself needs no codec, drop the dependency from `spiral-core`
+  (or demote to dev-dependency) rather than carrying it unused.
+- All scratch stays inside the worktree under `.agent/`; never /tmp.
