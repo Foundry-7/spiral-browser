@@ -111,3 +111,40 @@ Left open:
 - Whole-word matching remains a heuristic (shared names and doc
   comments can overstate wiring); documented in the script header.
 
+Fix round 1 (cross-vendor review of `bad175b`): the stale-baseline
+gate never fired in the default all-crates run, because the crate
+membership test required a space on both sides of the crate name
+while `$crates` is newline-separated (`scripts/audit-orphan-exports.sh`,
+stale-baseline check). Fixed by iteration and string comparison
+over `$crates` (and over `$baseline_seen` for the seen test), which
+works for both the newline-separated all-crates list and a
+single-crate run. Extended `--self-test` with a third fixture
+crate, `spiral-fmt`, whose wired `MAX_NESTING_DEPTH` (referenced by
+the consumer crate) is still named in `BASELINE`; the self-test now
+asserts the default all-crates run reports
+`spiral-fmt:MAX_NESTING_DEPTH` as stale.
+
+Commands run in this round and outcomes:
+
+- `bash scripts/doctor.sh` — healthy (all checks ok).
+- Extended `--self-test` first, before the membership fix:
+  `bash scripts/audit-orphan-exports.sh --self-test` printed the
+  two existing OK lines, then
+  `FAIL: --self-test: default gate did not report the stale baseline entry`
+  — confirming the new assertion fails without the fix.
+- After the fix,
+  `bash scripts/audit-orphan-exports.sh --self-test` — pass: all
+  three OK lines, including the stale-baseline assertion.
+- `bash scripts/audit-orphan-exports.sh` — pass, exit 0: the 4
+  baselined-known items listed, no false stale positives.
+- `bash scripts/audit-orphan-exports.sh spiral-fmt` — pass, exit
+  0 with `MAX_NESTING_DEPTH` as KNOWN (single-crate behaviour
+  unchanged).
+- `bash scripts/audit-orphan-exports.sh --strict spiral-gpu` —
+  exits 1 flagging `GpuDevice`, as expected.
+- `bash -n scripts/audit-orphan-exports.sh` — clean (no output);
+  `--tool-coverage` — OK.
+- `just check` — ALL GREEN. The test run left an untracked
+  generated PNG under `crates/spiral-browser/tests/fixtures/out/`;
+  removed afterwards.
+

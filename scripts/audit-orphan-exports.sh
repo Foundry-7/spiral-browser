@@ -97,10 +97,13 @@
 #     the repo root (removed on exit; nothing is compiled —
 #     the audit is textual) with a known lowercase orphan, a
 #     known unwired private-module item, a surface-test-only
-#     symbol, and a symbol wired by a second fixture crate,
-#     then asserts the default and strict gates flag exactly
-#     the expected sets. It re-invokes this script with
-#     SPIRAL_AUDIT_ROOT pointed at the fixture.
+#     symbol, a symbol wired by a second fixture crate, and a
+#     third fixture crate (`spiral-fmt`) whose wired
+#     `MAX_NESTING_DEPTH` is still named in `BASELINE`, then
+#     asserts the default and strict gates flag exactly the
+#     expected sets and that the default all-crates run reports
+#     that baseline entry as stale. It re-invokes this script
+#     with SPIRAL_AUDIT_ROOT pointed at the fixture.
 #   - SPIRAL_AUDIT_ROOT overrides the audited tree root; it
 #     exists for --self-test and is not a public interface.
 
@@ -218,14 +221,17 @@ run_self_test() {
 
     mkdir -p "$fixture/crates/fixture-lib/src" \
              "$fixture/crates/fixture-lib/tests" \
-             "$fixture/crates/fixture-consumer/src"
+             "$fixture/crates/fixture-consumer/src" \
+             "$fixture/crates/spiral-fmt/src"
 
-    printf '[workspace]\nmembers = ["crates/fixture-lib", "crates/fixture-consumer"]\n' \
+    printf '[workspace]\nmembers = ["crates/fixture-lib", "crates/fixture-consumer", "crates/spiral-fmt"]\n' \
         > "$fixture/Cargo.toml"
     printf '[package]\nname = "fixture-lib"\nversion = "0.0.0"\nedition = "2021"\n' \
         > "$fixture/crates/fixture-lib/Cargo.toml"
     printf '[package]\nname = "fixture-consumer"\nversion = "0.0.0"\nedition = "2021"\n' \
         > "$fixture/crates/fixture-consumer/Cargo.toml"
+    printf '[package]\nname = "spiral-fmt"\nversion = "0.0.0"\nedition = "2021"\n' \
+        > "$fixture/crates/spiral-fmt/Cargo.toml"
 
     cat > "$fixture/crates/fixture-lib/src/lib.rs" <<'EOF'
 mod private;
@@ -252,6 +258,16 @@ use fixture_lib::WiredType;
 fn make() -> Option<WiredType> {
     None
 }
+
+fn depth_cap() -> usize {
+    spiral_fmt::MAX_NESTING_DEPTH
+}
+EOF
+    # `MAX_NESTING_DEPTH` is wired (referenced by the consumer
+    # crate) but still named in `BASELINE`, so its entry must be
+    # reported stale by the default all-crates run.
+    cat > "$fixture/crates/spiral-fmt/src/lib.rs" <<'EOF'
+pub const MAX_NESTING_DEPTH: usize = 128;
 EOF
 
     out=$(SPIRAL_AUDIT_ROOT="$fixture" bash "$repo_root/scripts/audit-orphan-exports.sh" 2>&1) && default_rc=0 || default_rc=$?
@@ -292,6 +308,20 @@ unreexported_dead_fn" ]]; then
         failures=1
     else
         echo "OK: --self-test: --strict flags the surface-test-only symbol too"
+    fi
+    # Expected: the wired `MAX_NESTING_DEPTH` still sits in
+    # `BASELINE`, so the default all-crates run must report
+    # `spiral-fmt:MAX_NESTING_DEPTH` as a stale baseline entry.
+    # This is the run `just check` and CI perform; without a
+    # membership test that handles the newline-separated crate
+    # list, the entry is skipped silently and this fails.
+    if ! printf '%s\n' "$default_out" | grep -Fq '  - spiral-fmt:MAX_NESTING_DEPTH'; then
+        echo "FAIL: --self-test: default gate did not report the stale baseline entry:"
+        printf '  expected line:   - spiral-fmt:MAX_NESTING_DEPTH\n'
+        printf '%s\n' "$default_out" | sed 's/^/  | /'
+        failures=1
+    else
+        echo "OK: --self-test: stale baseline entry reported in the all-crates run"
     fi
     return $failures
 }
@@ -537,15 +567,28 @@ if [[ "$mode" != "strict" ]]; then
         [[ -z "$entry" ]] && continue
         entry_crate="${entry%%:*}"
         # Only crates actually audited can make an entry stale.
-        case " $crates " in
-            *" $entry_crate "*) ;;
-            *) continue ;;
-        esac
-        case " $baseline_seen " in
-            *" $entry "*) ;;
-            *) stale_baseline="$stale_baseline
-$entry" ;;
-        esac
+        # `$crates` is newline-separated in the all-crates run,
+        # so membership must be tested by iteration and string
+        # comparison, not by a space-delimited pattern.
+        audited=0
+        for audited_crate in $crates; do
+            if [[ "$audited_crate" == "$entry_crate" ]]; then
+                audited=1
+                break
+            fi
+        done
+        [[ $audited -eq 1 ]] || continue
+        seen=0
+        for seen_entry in $baseline_seen; do
+            if [[ "$seen_entry" == "$entry" ]]; then
+                seen=1
+                break
+            fi
+        done
+        if [[ $seen -eq 0 ]]; then
+            stale_baseline="$stale_baseline
+$entry"
+        fi
     done <<< "$BASELINE"
 fi
 
