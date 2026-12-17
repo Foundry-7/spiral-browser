@@ -87,6 +87,14 @@ http-body-util = "0.1"
 hickory-resolver = "0.25"
 hickory-proto = "0.25"
 
+# Internationalised domain names (M2-02, ADR 0012): the WHATWG URL
+# host parser runs UTS #46 through `idna`; `idna_adapter` supplies
+# its ICU4X Unicode backend. Both are pinned exactly (no caret) so
+# the Unicode version backing domain processing cannot drift with
+# a lockfile refresh.
+idna = { version = "=1.1.0", default-features = false, features = ["std", "compiled_data"] }
+idna_adapter = { version = "=1.2.2", default-features = false, features = ["compiled_data"] }
+
 # TLS
 rustls = "0.23"
 rustls-pemfile = "2"

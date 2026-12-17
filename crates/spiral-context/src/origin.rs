@@ -3,8 +3,17 @@
 //! Origins are the isolation boundary for Spiral's shared-everything
 //! renderer. Each origin gets its own context, its own capability
 //! set, and its own DOM.
+//!
+//! Parsing goes through the single-owner `spiral_core::Url`
+//! parser (ADR 0012): there is no second minimal URL parser
+//! here. The stored `port` is the URL's explicit non-default
+//! port (`None` when absent or elided as the scheme default),
+//! and `host` is the serialised host form (bracketed for IPv6,
+//! punycode for internationalised domains).
 
 use std::fmt;
+
+use spiral_core::Url;
 
 /// A web origin: scheme + host + port.
 ///
@@ -18,37 +27,30 @@ pub struct Origin {
 }
 
 impl Origin {
-    /// Parse an origin from a URL string.
+    /// Parse an origin from a URL string via `spiral_core::Url`.
     ///
-    /// Accepts `scheme://host[:port]`. Returns `None` on malformed input.
+    /// Returns `None` on malformed input, and also for URLs
+    /// without a tuple origin (WHATWG URL §4.7): every scheme
+    /// other than `ftp`, `http`, `https`, `ws`, and `wss` has an
+    /// opaque origin — including `file:` URLs and non-special
+    /// schemes carrying a host (`foo://h/…`) — as do URLs with
+    /// no host or an empty host, none of which this type can
+    /// represent.
     #[must_use]
     pub fn parse(url: &str) -> Option<Self> {
-        let scheme_end = url.find("://")?;
-        if scheme_end == 0 {
+        let parsed = Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "ftp" | "http" | "https" | "ws" | "wss") {
             return None;
         }
-        let scheme = url[..scheme_end].to_ascii_lowercase();
-        let rest = &url[scheme_end + 3..];
-
-        if rest.is_empty() {
-            return None;
-        }
-
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        let host_port = &rest[..host_end];
-
-        let (host, port) = if let Some(colon) = host_port.rfind(':') {
-            let port = host_port[colon + 1..].parse::<u16>().ok()?;
-            (host_port[..colon].to_ascii_lowercase(), Some(port))
-        } else {
-            (host_port.to_ascii_lowercase(), None)
-        };
-
+        let host = parsed.host_str()?;
         if host.is_empty() {
             return None;
         }
-
-        Some(Self { scheme, host, port })
+        Some(Self {
+            scheme: parsed.scheme().to_string(),
+            host,
+            port: parsed.port(),
+        })
     }
 
     /// The scheme (e.g. `"https"`).
@@ -63,7 +65,8 @@ impl Origin {
         &self.host
     }
 
-    /// The port, if explicitly specified.
+    /// The port, when explicitly specified and not the scheme
+    /// default.
     #[must_use]
     pub fn port(&self) -> Option<u16> {
         self.port
@@ -145,5 +148,60 @@ mod tests {
     fn display_format() {
         let origin = Origin::parse("https://example.com").unwrap();
         assert_eq!(format!("{origin}"), "https://example.com");
+    }
+
+    #[test]
+    fn default_port_is_elided() {
+        let with_default = Origin::parse("http://example.com:80/").unwrap();
+        let without = Origin::parse("http://example.com/").unwrap();
+        assert_eq!(with_default, without);
+        assert_eq!(with_default.port(), None);
+        let explicit = Origin::parse("http://example.com:8080/").unwrap();
+        assert_eq!(explicit.port(), Some(8080));
+        assert_ne!(with_default, explicit);
+    }
+
+    #[test]
+    fn userinfo_is_not_part_of_the_origin() {
+        let origin = Origin::parse("https://user:pass@example.com/x").unwrap();
+        assert_eq!(origin.host(), "example.com");
+    }
+
+    #[test]
+    fn idna_host_is_stored_as_punycode() {
+        let origin = Origin::parse("https://bücher.de/").unwrap();
+        assert_eq!(origin.host(), "xn--bcher-kva.de");
+    }
+
+    #[test]
+    fn ipv6_origin_round_trips() {
+        let origin = Origin::parse("http://[::1]:8080/x").unwrap();
+        assert_eq!(origin.host(), "[::1]");
+        assert_eq!(origin.serialise(), "http://[::1]:8080");
+        assert_eq!(Origin::parse(&origin.serialise()).unwrap(), origin);
+    }
+
+    #[test]
+    fn urls_without_tuple_origin_return_none() {
+        assert!(Origin::parse("about:blank").is_none());
+        assert!(Origin::parse("file:///etc/passwd").is_none());
+        assert!(Origin::parse("mailto:user@example.org").is_none());
+        // Opaque origins (§4.7) even though a host is present:
+        // `file:` and non-special schemes have no tuple origin.
+        assert!(Origin::parse("file://host/etc/passwd").is_none());
+        assert!(Origin::parse("foo://h/x").is_none());
+    }
+
+    #[test]
+    fn tuple_schemes_parse_as_origins() {
+        for (url, scheme) in [
+            ("ftp://h/x", "ftp"),
+            ("ws://h/x", "ws"),
+            ("wss://h/x", "wss"),
+        ] {
+            let origin = Origin::parse(url).unwrap();
+            assert_eq!(origin.scheme(), scheme);
+            assert_eq!(origin.host(), "h");
+        }
     }
 }

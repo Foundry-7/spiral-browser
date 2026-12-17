@@ -31,7 +31,7 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
-use spiral_core::{Decision, Error, FilterHook, Party, Resolver, Result};
+use spiral_core::{Decision, Error, FilterHook, Host, Party, Resolver, Result, Url};
 
 /// HTTP response value (ADR 0010): the contract lives in
 /// `spiral_core` next to `Resolver`; re-exported here so the
@@ -44,71 +44,125 @@ use tokio::time::timeout;
 /// not complete within this window fails with [`Error::Network`].
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Parsed URL parts for the dialling path.
+/// Parsed URL parts for the dialling path, taken from the
+/// single-owner `spiral_core::Url` parser (ADR 0012). `host` is
+/// the resolver-facing form (an unbracketed IPv6 literal stays
+/// unbracketed; brackets are re-added for the `Host` header).
+/// `canonical` is the parsed URL's serialisation, from which
+/// the filter-consultation string is derived (see
+/// `filter_consultation_url`): the filter never sees the raw
+/// input, so its host decision is made on the canonical host
+/// that will be dialled, whatever spelling (percent-encoded,
+/// backslash, tab-stripped, decimal-IP, IDNA) the caller used.
 struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
+    canonical: String,
 }
 
-/// Parse an `http://host[:port][/path]` URL.
+/// Parse an `http://host[:port][/path]` URL through
+/// `spiral_core::Url`.
 ///
 /// `https://` is rejected explicitly: TLS is not wired yet, and
 /// fabricating a plaintext exchange for an https resource would be
 /// dishonest. Any other scheme is rejected as malformed for this
-/// client.
+/// client. The request target is the parsed path plus query;
+/// fragments never reach the wire.
 fn parse_http_url(url: &str) -> Result<ParsedUrl> {
-    if url.starts_with("https://") {
-        return Err(Error::Network(format!(
-            "https:// is not supported yet (TLS wiring pending): {url:?}"
-        )));
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| Error::Network(format!("URL must be http:// (got {url:?})")))?;
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err(Error::Network(format!("URL has empty host: {url:?}")));
-    }
-    // Strip any userinfo (`user:pass@host`); the filter's host
-    // extraction tolerates it, so the dialling path does too.
-    let hostport = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
-    let (host, port) = match hostport.rfind(':') {
-        Some(colon) => {
-            let port_str = &hostport[colon + 1..];
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| Error::Network(format!("invalid port in URL: {url:?}")))?;
-            (&hostport[..colon], port)
+    let parsed =
+        Url::parse(url).map_err(|e| Error::Network(format!("invalid URL {url:?}: {e}")))?;
+    parsed_url_from_url(&parsed, url)
+}
+
+/// The dialling parts of an already-parsed `Url`, rejecting
+/// non-`http` schemes. `url` is the caller's original input,
+/// kept only for error messages.
+fn parsed_url_from_url(parsed: &Url, url: &str) -> Result<ParsedUrl> {
+    match parsed.scheme() {
+        "http" => {}
+        "https" => {
+            return Err(Error::Network(format!(
+                "https:// is not supported yet (TLS wiring pending): {url:?}"
+            )));
         }
-        None => (hostport, 80),
+        other => {
+            return Err(Error::Network(format!(
+                "URL must be http:// (got scheme {other:?} in {url:?})"
+            )));
+        }
+    }
+    let host = match parsed.host() {
+        Some(Host::Domain(domain)) => domain.clone(),
+        Some(Host::Ipv4(addr)) => addr.to_string(),
+        Some(Host::Ipv6(addr)) => addr.to_string(),
+        _ => return Err(Error::Network(format!("URL has empty host: {url:?}"))),
     };
     if host.is_empty() {
         return Err(Error::Network(format!("URL has empty host: {url:?}")));
     }
-    let path = if authority_end < rest.len() {
-        rest[authority_end..].to_string()
-    } else {
-        "/".to_string()
-    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut path = parsed.path();
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
     Ok(ParsedUrl {
-        host: host.to_string(),
+        host,
         port,
         path,
+        canonical: parsed.to_string(),
     })
+}
+
+/// The string handed to the filter hook for a dial.
+///
+/// This is the parsed URL's canonical serialisation with one
+/// adjustment: every `@` after the authority is percent-encoded.
+/// Filter implementations extract the host with a plain
+/// splitter that searches for the last `@` in the whole string
+/// (`spiral-filter`'s `extract_host` today), so a literal `@`
+/// in the path — as in the canonical form of
+/// `http://doubleclick.net\@example.com/`, whose path is
+/// `/@example.com/` — would make the splitter read the path
+/// segment as the host while the dial goes to the authority.
+/// Encoding post-authority `@`s keeps the parsed authority the
+/// one host the splitter can find, without changing the
+/// dialled URL.
+fn filter_consultation_url(canonical: &str) -> String {
+    let Some(authority_start) = canonical.find("://") else {
+        return canonical.to_string();
+    };
+    let authority_start = authority_start + 3;
+    let tail_start = canonical[authority_start..]
+        .find('/')
+        .map(|offset| authority_start + offset)
+        .unwrap_or(canonical.len());
+    let mut out = String::with_capacity(canonical.len());
+    out.push_str(&canonical[..tail_start]);
+    for c in canonical[tail_start..].chars() {
+        if c == '@' {
+            out.push_str("%40");
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Build the `Host` header value for a dial.
 ///
 /// Includes the port only when it is not the HTTP default (80), per
-/// RFC 9110 §7.2.
+/// RFC 9110 §7.2. IPv6 literals (given unbracketed, as the
+/// resolver wants them) are bracketed here.
 fn host_header(host: &str, port: u16) -> String {
-    if port == 80 {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
         host.to_string()
+    };
+    if port == 80 {
+        host
     } else {
         format!("{host}:{port}")
     }
@@ -341,8 +395,15 @@ impl<R: Resolver> Client<R> {
     /// statuses are returned faithfully; connect/DNS/timeout failures
     /// surface as errors.
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
-        self.check_filter(url)?;
+        // Parse first, filter second, dial third: the filter
+        // hook is consulted on a string derived from the
+        // parsed URL (see `filter_consultation_url`), so it
+        // decides on the same host that will be dialled (the
+        // raw input may spell that host with backslashes,
+        // percent-escapes, or stripped tabs that the filter's
+        // own splitter cannot see through).
         let parsed = parse_http_url(url)?;
+        self.check_filter(&filter_consultation_url(&parsed.canonical))?;
         let addr = self.resolve_first(&parsed, url).await?;
         log::trace!(
             "Client<R>::get url={} host={} addr={} ua={}",
@@ -371,8 +432,9 @@ impl<R: Resolver> Client<R> {
     ///
     /// Same wire path as [`get`](Self::get) with the given body bytes.
     pub async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
-        self.check_filter(url)?;
+        // Parse first, filter second, dial third — see `get`.
         let parsed = parse_http_url(url)?;
+        self.check_filter(&filter_consultation_url(&parsed.canonical))?;
         let addr = self.resolve_first(&parsed, url).await?;
         log::trace!(
             "Client<R>::post url={} host={} addr={} body_len={} ua={}",
@@ -437,7 +499,69 @@ mod tests {
 
     #[test]
     fn parse_http_url_rejects_empty_host() {
-        assert!(parse_http_url("http:///foo").is_err());
+        assert!(parse_http_url("http://").is_err());
+        assert!(parse_http_url("http://:8080/").is_err());
+        // Extra slashes are skipped by the WHATWG special
+        // authority ignore-slashes state, so this has a host.
+        assert_eq!(parse_http_url("http:///foo").unwrap().host, "foo");
+    }
+
+    #[test]
+    fn parse_http_url_drops_fragment_and_keeps_query() {
+        let parsed = parse_http_url("http://example.com/p?q=1#frag").unwrap();
+        assert_eq!(parsed.path, "/p?q=1");
+    }
+
+    #[test]
+    fn parse_http_url_idna_host_reaches_resolver_as_punycode() {
+        let parsed = parse_http_url("http://bücher.de/").unwrap();
+        assert_eq!(parsed.host, "xn--bcher-kva.de");
+    }
+
+    #[test]
+    fn parse_http_url_canonical_names_the_dialled_host() {
+        // The canonical serialisation the filter string is
+        // derived from: host spellings the filter's own
+        // splitter cannot see through are already
+        // canonicalised by `Url::parse`.
+        let parsed = parse_http_url("http://doubleclick.net\\@example.com/").unwrap();
+        assert_eq!(parsed.host, "doubleclick.net");
+        assert_eq!(parsed.canonical, "http://doubleclick.net/@example.com/");
+        let parsed = parse_http_url("http://doubleclick%2Enet/").unwrap();
+        assert_eq!(parsed.host, "doubleclick.net");
+        assert_eq!(parsed.canonical, "http://doubleclick.net/");
+        let parsed = parse_http_url("http://doubleclick.net\t/").unwrap();
+        assert_eq!(parsed.host, "doubleclick.net");
+        assert_eq!(parsed.canonical, "http://doubleclick.net/");
+        let parsed = parse_http_url("http://2130706433/").unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.canonical, "http://127.0.0.1/");
+    }
+
+    #[test]
+    fn filter_consultation_url_encodes_only_post_authority_at_signs() {
+        // The authority `@` (userinfo delimiter) is untouched;
+        // `@`s in path/query are encoded so a last-`@` host
+        // splitter cannot mistake them for the authority.
+        assert_eq!(
+            filter_consultation_url("http://user:pass@doubleclick.net/@example.com/?x=a@b"),
+            "http://user:pass@doubleclick.net/%40example.com/?x=a%40b"
+        );
+        assert_eq!(
+            filter_consultation_url("http://doubleclick.net/"),
+            "http://doubleclick.net/"
+        );
+        assert_eq!(
+            filter_consultation_url("http://[::1]:8080/@x"),
+            "http://[::1]:8080/%40x"
+        );
+    }
+
+    #[test]
+    fn parse_http_url_ipv6_host_is_unbracketed_for_resolver() {
+        let parsed = parse_http_url("http://[::1]:8080/x").unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 8080);
     }
 
     #[test]
@@ -464,6 +588,8 @@ mod tests {
     fn host_header_includes_non_default_port() {
         assert_eq!(host_header("example.com", 80), "example.com");
         assert_eq!(host_header("127.0.0.1", 8123), "127.0.0.1:8123");
+        assert_eq!(host_header("::1", 8080), "[::1]:8080");
+        assert_eq!(host_header("::1", 80), "[::1]");
     }
 
     #[test]
