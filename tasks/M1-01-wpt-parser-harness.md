@@ -11,10 +11,9 @@ owns:
   - crates/spiral-fmt/tests/
   - crates/spiral-fmt/fuzz/
 accept:
-  - "Harness runs html5lib-tests tokenizer + tree-construction fixtures against spiral_fmt::parse_html"
-  - "Harness prints pass percentages per subset and exits non-zero on regression vs the committed baseline"
-  - "Baseline percentages recorded in STATE.md by the orchestrator"
+  - "cargo test --manifest-path tests/parser-wpt/Cargo.toml"
   - "cargo test -p spiral-fmt --test fuzz_smoke"
+  - "just check"
 ---
 
 # M1-01 — WPT parser harness and baseline
@@ -32,3 +31,11 @@ Also add parser fuzz targets under `crates/spiral-fmt/fuzz/` (cargo-fuzz-compati
 
 The deliverable is the baseline number and the failure clusters it
 reveals — M2 parser work is ordered by those clusters, not by intuition.
+The harness prints pass percentages per subset and exits non-zero on
+regression vs its committed baseline file. Recording the baseline
+percentages in `STATE.md` is the orchestrator's post-merge wave-update
+job, not part of this task's hand-in (task PRs never edit STATE.md).
+
+Glue note (2026-12-17): the original prose accept items were replaced
+with the executable commands above before dispatch, because the runner
+re-runs every accept command at hand-in verification.
