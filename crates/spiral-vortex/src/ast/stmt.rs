@@ -87,6 +87,7 @@ pub enum StmtKind {
         name: String,
         super_class: Option<Expr>,
         methods: Vec<super::expr::ClassMethod>,
+        fields: Vec<super::expr::ClassField>,
     },
     /// `import ... from "...";`
     Import {
