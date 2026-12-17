@@ -1,0 +1,19 @@
+[package]
+name = "memory-spike"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only Bet-1/Bet-4 memory measurement programme harness (task M2-17); never shipped"
+
+# Standalone dev-only crate: deliberately excluded from the root
+# workspace (it is run via --manifest-path, like a tool), following
+# the tests/parser-wpt precedent, so its lockfile stays local.
+[workspace]
+
+[[bin]]
+name = "memory-spike"
+path = "src/main.rs"
+
+[dependencies]
+spiral-vortex = { path = "../../crates/spiral-vortex" }

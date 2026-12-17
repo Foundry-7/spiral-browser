@@ -1,0 +1,15 @@
+# memory-spike baseline: deterministic byte metrics only (timing excluded)
+# columns: tabs, shared_modelled_bytes, isolated_modelled_bytes, shared_traced_bytes, isolated_traced_bytes
+1	1609933	1609933	1171975	1171975
+5	7237914	7239290	4904584	4904584
+10	14355313	14358409	10038725	10038725
+15	21230554	21235370	14941126	14941126
+20	27810039	27816575	19752595	19752595
+25	34675510	34683766	24668992	24668992
+30	41555998	41565974	29577690	29577690
+# slope: shared_slope_bytes_per_tab, isolated_slope_bytes_per_tab, slope_ratio, ratio_at_max
+slope	1373227.901405	1373571.901405	1.000251	1.000240
+# accounting: total_accounted_bytes, total_modelled_bytes, total_traced_bytes, residual_bytes, residual_fraction
+accounting	29577690	41555998	29577690	11978308	0.288245
+# checkpoint: snapshot_bytes, heap_modelled_bytes, heap_traced_bytes
+checkpoint	30845104	41555998	29577690
