@@ -67,7 +67,7 @@ The full canonical mapping is archived at [`archive/2026-06-pre-consolidation/do
 
 ## Status
 
-**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes, no WPT score yet); Vortex is a tree-walking interpreter with a small builtin set; Gyre does box-model/block layout only; networking is a stub that returns an empty 200 without dialling; and the binary still renders a hardcoded hello-world frame. None of this is wired into an end-to-end fetch → parse → layout → paint path yet — that is the M1 work in [`STATE.md`](STATE.md).
+**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes; measured WPT baseline 43.2% in M1-01); Vortex is a tree-walking interpreter with a small builtin set; Gyre does box-model/block layout only; networking is a stub that returns an empty 200 without dialling; and the binary still renders a hardcoded hello-world frame. None of this is wired into an end-to-end fetch → parse → layout → paint path yet — that is the M1 work in [`STATE.md`](STATE.md).
 
 The repository moved to the `Foundry-7` org in December 2026 and CI now runs on the owner's self-hosted `spiral-macos` runner (the same fleet pattern as Last Light and Miton). The previous agent-workflow apparatus (progress ledger, implementation tracker, `.spiral/rules/`, bot workflows) is archived under [`archive/2026-06-pre-consolidation/`](archive/2026-06-pre-consolidation/); the live process is `AGENTS.md` + `STATE.md` + `tasks/`.
 

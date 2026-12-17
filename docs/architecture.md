@@ -11,7 +11,7 @@ network ──✂ stub (empty 200, never dials)
   │
 filter ── rule engine works; nothing feeds it real documents yet
   │
-spiral-fmt ── HTML/CSS parsers (subset, unmeasured vs WPT)
+spiral-fmt ── HTML/CSS parsers (subset; WPT baseline 43.2%)
   │
 spiral-dom ── arena DOM (basics)
   │
@@ -34,7 +34,7 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 
 | Crate | Status |
 |---|---|
-| `spiral-fmt` | **Works, subset.** Tokeniser + tree builder over a strict subset of WHATWG insertion modes (Initial…AfterAfterBody plus table modes from foster parenting); CSS Syntax 3 tokenizer/parser/selectors/specificity. No `var()`/`calc()` resolution. No WPT score (M1-01 builds the harness). |
+| `spiral-fmt` | **Works, subset.** Tokeniser + tree builder over a strict subset of WHATWG insertion modes (Initial…AfterAfterBody plus table modes from foster parenting); CSS Syntax 3 tokenizer/parser/selectors/specificity. No `var()`/`calc()` resolution. Measured WPT baseline: 43.2% (M1-01). |
 | `spiral-vortex` | **Partial.** Lexer, Pratt parser, AST, tree-walking interpreter (HashMap environment chains; closures capture by copy — a known semantic deviation), mark-sweep GC types not on the execution path, four small builtin modules (array/console/math/object). No bytecode VM, no Promise/async/classes surface yet. No Test262 score (M1-02). |
 | `spiral-gyre` | **Partial.** Box model, margin collapsing, block flow, selector matching + a small style resolver. No flex, grid, inline formatting, floats, or positioning algorithms. |
 | `spiral-filter` | **Works, unwired.** Rule model, network-rule matching, cosmetic rules, default "worst offenders" policy, runtime. Consumed only via a `FilterHook` trait in `spiral-core`; the network stub classifies everything as third-party. |
