@@ -1,23 +1,34 @@
 //! Spiral Browser — UI Chrome
 //!
 //! Browser chrome UI for the Spiral Browser.
+//!
+//! **Frozen (ADR 0010, M2-01).** These tab/chrome state types
+//! are kept for the windowed-shell work (M2-14 owns this crate),
+//! but the crate currently has no consumer: `spiral-browser`'s
+//! own shell types do the tab work today and no window exists.
+//! The surface is therefore `pub(crate)` — no unconsumed public
+//! API — until that consumer lands. The `dead_code` allows below
+//! are the freeze mechanism, not debt to hide: remove them when
+//! M2-14 wires the chrome to a real consumer.
 
 use spiral_core::TabId;
 
-/// Tab information.
-pub struct Tab {
+/// Tab information (frozen, ADR 0010 — see crate docs).
+#[allow(dead_code)]
+pub(crate) struct Tab {
     /// Unique tab ID.
-    pub id: TabId,
+    pub(crate) id: TabId,
     /// Tab title.
-    pub title: String,
+    pub(crate) title: String,
     /// Tab URL.
-    pub url: String,
+    pub(crate) url: String,
     /// Tab is loading.
-    pub loading: bool,
+    pub(crate) loading: bool,
 }
 
-/// Browser UI state.
-pub struct BrowserUi {
+/// Browser UI state (frozen, ADR 0010 — see crate docs).
+#[allow(dead_code)]
+pub(crate) struct BrowserUi {
     /// All tabs.
     tabs: Vec<Tab>,
     /// Active tab ID.
@@ -29,9 +40,10 @@ pub struct BrowserUi {
     url_bar_focused: bool,
 }
 
+#[allow(dead_code)]
 impl BrowserUi {
     /// Create a new browser UI.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             tabs: Vec::new(),
             active_tab: None,
@@ -41,7 +53,7 @@ impl BrowserUi {
     }
 
     /// Add a new tab.
-    pub fn add_tab(&mut self, url: &str) -> TabId {
+    pub(crate) fn add_tab(&mut self, url: &str) -> TabId {
         let id = TabId(self.tabs.len() as u64);
         let tab = Tab {
             id,
@@ -55,7 +67,7 @@ impl BrowserUi {
     }
 
     /// Close a tab.
-    pub fn close_tab(&mut self, id: TabId) {
+    pub(crate) fn close_tab(&mut self, id: TabId) {
         self.tabs.retain(|t| t.id != id);
         if self.active_tab == Some(id) {
             self.active_tab = self.tabs.first().map(|t| t.id);
@@ -63,23 +75,23 @@ impl BrowserUi {
     }
 
     /// Get the active tab.
-    pub fn active_tab(&self) -> Option<&Tab> {
+    pub(crate) fn active_tab(&self) -> Option<&Tab> {
         self.active_tab
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
     }
 
     /// Get all tabs.
-    pub fn tabs(&self) -> &[Tab] {
+    pub(crate) fn tabs(&self) -> &[Tab] {
         &self.tabs
     }
 
     /// Set URL bar text.
-    pub fn set_url_bar(&mut self, url: &str) {
+    pub(crate) fn set_url_bar(&mut self, url: &str) {
         self.url_bar = url.to_string();
     }
 
     /// Get URL bar text.
-    pub fn url_bar(&self) -> &str {
+    pub(crate) fn url_bar(&self) -> &str {
         &self.url_bar
     }
 }

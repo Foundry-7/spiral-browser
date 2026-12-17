@@ -4,14 +4,16 @@
 //!
 //! # Surfaces
 //!
-//! - [`HttpClient`] — the Phase 1 hello-world client. Stateful
-//!   (`init()`-then-use). Kept for backward compat with the M4.4 call
-//!   sites; its GET/POST now perform a real HTTP/1.1 exchange over TCP
-//!   (see [`Client`]).
-//! - [`Client`] — the **packet 1.6.3 surface**. Generic over a DNS
-//!   resolver (`R: spiral_net::Resolver`) and exposes `get` and `post`
-//!   against a real `HttpResponse` shape. This is the surface the
-//!   renderer pipeline calls from M1-03.
+//! - [`Client`] — the HTTP client surface. Generic over a DNS
+//!   resolver (`R: spiral_core::Resolver`, ADR 0010) and exposes
+//!   `get` and `post` against a real `HttpResponse` shape. This
+//!   is the surface the renderer pipeline calls from M1-03.
+//!
+//! ADR 0010 (M2-01) retired the legacy `HttpClient` duplicate
+//! surface (init-then-use; no consumer outside its own tests)
+//! and moved the `HttpResponse` value contract to
+//! `spiral_core`, re-exported below as
+//! `spiral_network::HttpResponse`.
 //!
 //! M1-03 wires a real `hyper` HTTP/1.1 exchange over TCP: every
 //! response comes from the wire (real status, headers and body —
@@ -29,51 +31,18 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
-use spiral_core::{Decision, Error, FilterHook, Party, Result};
-use spiral_net::Resolver;
+use spiral_core::{Decision, Error, FilterHook, Party, Resolver, Result};
+
+/// HTTP response value (ADR 0010): the contract lives in
+/// `spiral_core` next to `Resolver`; re-exported here so the
+/// `spiral_network::HttpResponse` path keeps working.
+pub use spiral_core::HttpResponse;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 /// Per-request deadline for connect + exchange. A request that does
 /// not complete within this window fails with [`Error::Network`].
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// HTTP response.
-///
-/// The body is `Vec<u8>` rather than `String` so binary responses
-/// (images, fonts, gzipped HTML) round-trip without a lossy decode.
-/// Decoding to `String` / structured types is the caller's job.
-pub struct HttpResponse {
-    /// HTTP status code (e.g. 200, 404, 500).
-    pub status: u16,
-    /// Response headers (lowercased key → value).
-    pub headers: HashMap<String, String>,
-    /// Response body bytes.
-    pub body: Vec<u8>,
-}
-
-impl HttpResponse {
-    /// Construct an empty 200 OK response.
-    ///
-    /// Retained as a value constructor for tests and callers that
-    /// synthesise responses; the dialling path never fabricates one.
-    pub fn ok() -> Self {
-        Self {
-            status: 200,
-            headers: HashMap::new(),
-            body: Vec::new(),
-        }
-    }
-
-    /// Construct a response with the given status and an empty body.
-    pub fn with_status(status: u16) -> Self {
-        Self {
-            status,
-            headers: HashMap::new(),
-            body: Vec::new(),
-        }
-    }
-}
 
 /// Parsed URL parts for the dialling path.
 struct ParsedUrl {
@@ -239,91 +208,6 @@ async fn exchange(
         headers,
         body: body_bytes.to_vec(),
     })
-}
-
-/// HTTP client (Phase 1 hello-world surface).
-///
-/// Kept for backward compat with the M4.4 call sites. `init()` marks
-/// the client ready; `get`/`post` then perform a real HTTP/1.1
-/// exchange (the same wire path as [`Client`], with the system
-/// resolver standing in for an explicit `Resolver`).
-pub struct HttpClient {
-    /// Client is initialized.
-    initialized: bool,
-    user_agent: String,
-}
-
-impl HttpClient {
-    /// Create a new HTTP client.
-    pub fn new() -> Self {
-        Self {
-            initialized: false,
-            user_agent: format!("SpiralBrowser/{}", env!("CARGO_PKG_VERSION")),
-        }
-    }
-
-    /// Initialize the client.
-    pub fn init(&mut self) -> Result<()> {
-        self.initialized = true;
-        log::info!("HTTP client initialized");
-        Ok(())
-    }
-
-    /// Perform a GET request.
-    pub async fn get(&self, url: &str) -> Result<HttpResponse> {
-        if !self.initialized {
-            return Err(Error::Network("Client not initialized".to_string()));
-        }
-        self.exchange(Method::GET, url, &[]).await
-    }
-
-    /// Perform a POST request.
-    pub async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
-        if !self.initialized {
-            return Err(Error::Network("Client not initialized".to_string()));
-        }
-        self.exchange(Method::POST, url, body).await
-    }
-
-    /// Check if client is initialized.
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    /// Resolve `url`'s host with the system resolver and run the
-    /// exchange. Unlike [`Client`], this surface holds no resolver —
-    /// it uses `tokio`'s DNS lookup directly.
-    async fn exchange(&self, method: Method, url: &str, body: &[u8]) -> Result<HttpResponse> {
-        let parsed = parse_http_url(url)?;
-        let addrs = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-            .await
-            .map_err(|e| Error::Network(format!("DNS lookup for {} failed: {e}", parsed.host)))?;
-        let addr = addrs
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Network(format!("no addresses for {}", parsed.host)))?;
-        log::trace!("{} {} -> {}", method.as_str(), url, addr);
-        timeout(
-            REQUEST_TIMEOUT,
-            exchange(
-                addr,
-                &parsed.host,
-                parsed.port,
-                &parsed.path,
-                method,
-                &self.user_agent,
-                body,
-            ),
-        )
-        .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
-    }
-}
-
-impl Default for HttpClient {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Generic-bound HTTP client (packet 1.6.3 surface).
@@ -594,24 +478,5 @@ mod tests {
     fn http_response_with_status() {
         let r = HttpResponse::with_status(404);
         assert_eq!(r.status, 404);
-    }
-
-    #[tokio::test]
-    async fn test_create_http_client() {
-        let client = HttpClient::new();
-        assert!(!client.is_initialized());
-    }
-
-    #[tokio::test]
-    async fn test_init_http_client() {
-        let mut client = HttpClient::new();
-        client.init().unwrap();
-        assert!(client.is_initialized());
-    }
-
-    #[tokio::test]
-    async fn test_http_client_get_before_init() {
-        let client = HttpClient::new();
-        assert!(client.get("http://127.0.0.1/").await.is_err());
     }
 }

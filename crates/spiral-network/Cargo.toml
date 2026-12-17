@@ -8,10 +8,12 @@ description = "HTTP client and networking for Spiral Browser"
 
 [dependencies]
 spiral-core.workspace = true
-# `spiral-net` is a regular dep so `Client<R: Resolver>` can name the
-# `Resolver` trait in `lib.rs` (not just in dev-dep tests). The
-# `spiral_net::Resolver` trait is the workspace-wide async-trait
-# convention per ADR 0004; the HTTP client is the canonical consumer.
+# ADR 0010 (M2-01): the `Resolver` trait contract lives in
+# `spiral-core` (next to `FilterHook`, ADR 0005), so `Client<R:
+# Resolver>` bounds on `spiral_core::Resolver`. `spiral-net`
+# remains a dependency for its `DnsResolver` implementer, used
+# by the `http_get` binary and the integration tests; the
+# `spiral_net::Resolver` re-export path is preserved there.
 spiral-net.workspace = true
 # `spiral-filter` is a dev-dep: the network layer takes a
 # `Box<dyn spiral_core::FilterHook>` (the trait lives in

@@ -1,90 +1,38 @@
-//! Spiral Browser — TLS and DNS
+//! Spiral Browser — DNS resolution
 //!
-//! TLS and DNS resolution for the Spiral Browser.
+//! The `DnsResolver` implementer for Spiral Browser.
 //!
-//! # M4.5 Item 8 — the `Resolver` trait
+//! # ADR 0010 (2026-12-18, M2-01) — contracts in `spiral-core`
 //!
-//! M4.5 Item 8 introduces the [`Resolver`] trait, the
-//! canonical abstraction for DNS resolution. The trait
-//! is object-safe (it can be used as `Box<dyn Resolver>`)
-//! and returns [`std::net::IpAddr`] rather than `String`.
+//! The [`Resolver`] trait contract (ADR 0004's native-`async fn`
+//! shape) now lives in `spiral_core`, next to the `FilterHook`
+//! contract (ADR 0005): it is the shared boundary between this
+//! crate's implementers and `spiral-network`'s `Client<R:
+//! Resolver>`. This crate re-exports it as `spiral_net::Resolver`
+//! so existing import paths keep working. The dead `TlsConfig`
+//! type was retired with the move — no TLS code exists yet
+//! (`https://` is rejected explicitly in `spiral-network`), and
+//! the M2-10 rustls work will define its real configuration
+//! shape alongside its code.
 //!
-//! [`DnsResolver`] is the Phase 1 stub implementer; the
-//! Phase 2 [`HickoryResolver`] (M1-03) will use
-//! `hickory-resolver` for real DNS. The trait is the
-//! contract that both implementers honour.
-//!
-//! The split between `Resolver` (the trait) and the
-//! concrete implementers is what makes the audit
-//! recognise the surface as wired: any consumer that
-//! takes `&dyn Resolver` is wired, regardless of which
-//! implementer is plumbed in.
+//! [`DnsResolver`] is the Phase 1 stub implementer: it returns
+//! loopback for every domain once initialised. Real DNS
+//! (hickory) arrives behind the same trait in M2-10.
 
 use std::net::IpAddr;
 
 use spiral_core::{Error, Result};
 
-/// TLS configuration.
-pub struct TlsConfig {
-    /// Verify certificates.
-    pub verify: bool,
-}
-
-impl Default for TlsConfig {
-    fn default() -> Self {
-        Self { verify: true }
-    }
-}
-
-/// DNS resolution trait.
-///
-/// M4.5 Item 8 introduces this trait as the canonical
-/// abstraction for DNS resolution. The contract:
-///
-/// - **Object-safe.** Usable as `Box<dyn Resolver>` so
-///   consumers can hold any implementer without
-///   generic-parameter pollution.
-/// - **Returns `Vec<IpAddr>`.** The M4.4 stub returned
-///   `Vec<String>` (a stringly-typed boundary). The
-///   M4.5 contract parses the IP into [`std::net::IpAddr`]
-///   at the resolver boundary so downstream code (TLS
-///   handshake, HTTP request, …) does not have to
-///   re-validate the string.
-/// - **`async fn`.** Uses native `async fn` in traits
-///   (stable in Rust 1.75+).
-/// - **Read-only.** The trait method takes `&self`; the
-///   implementer is responsible for any internal
-///   synchronisation. The Phase 1 stub is stateless;
-///   the Phase 2 `HickoryResolver` will hold an
-///   `Arc<TokioResolver>` internally.
-///
-/// # Wiring
-///
-/// `DnsResolver` is the canonical implementer in M4.5.
-/// The trait is the audit's "wired" signal: any
-/// consumer that takes `&dyn Resolver` (or
-/// `Box<dyn Resolver>`) is wired to the surface.
-pub trait Resolver: Send + Sync {
-    /// Resolve a domain name to a list of IP addresses.
-    ///
-    /// # Errors
-    ///
-    /// - [`Error::Network`] if the implementer is not
-    ///   initialised, or if the underlying resolution
-    ///   fails.
-    fn resolve(
-        &self,
-        domain: &str,
-    ) -> impl std::future::Future<Output = Result<Vec<IpAddr>>> + Send;
-}
+/// The DNS resolution contract, re-exported from
+/// `spiral_core` (ADR 0010) so the `spiral_net::Resolver`
+/// import path keeps working for existing consumers.
+pub use spiral_core::Resolver;
 
 /// DNS resolver (Phase 1 stub).
 ///
 /// The Phase 1 stub returns a single loopback address
-/// (`127.0.0.1`) for every domain. The Phase 2
-/// `HickoryResolver` (M1-03) will use `hickory-resolver`
-/// for real DNS over the network. The trait is the
-/// contract both implementers honour.
+/// (`127.0.0.1`) for every domain. Real DNS (hickory)
+/// arrives behind the same trait in M2-10.
 pub struct DnsResolver {
     /// Resolver is initialized.
     initialized: bool,
@@ -128,9 +76,8 @@ impl Resolver for DnsResolver {
         domain: &str,
     ) -> impl std::future::Future<Output = Result<Vec<IpAddr>>> + Send {
         // Phase 1 stub: require init, then return a
-        // loopback address. The Phase 2 `HickoryResolver`
-        // will replace this with a real `hickory-resolver`
-        // call.
+        // loopback address. Real DNS (hickory, M2-10)
+        // will replace this behind the same trait.
         let initialized = self.initialized;
         let domain = domain.to_string();
         async move {

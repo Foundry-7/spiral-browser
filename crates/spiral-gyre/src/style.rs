@@ -1,10 +1,10 @@
 //! Style resolution and selector matching for the Gyre layout engine.
 
-use spiral_css::{
+use spiral_dom::{Dom, NodeId};
+use spiral_fmt::{
     AttributeCase, AttributeMatcher, Combinator, ComplexSelector, ComplexSelectorStep,
     CompoundSelector, Declaration, Rule, Specificity, Stylesheet, TypeSelector, Value,
 };
-use spiral_dom::{Dom, NodeId};
 use std::collections::HashMap;
 
 /// Resolved CSS properties for a layout node.

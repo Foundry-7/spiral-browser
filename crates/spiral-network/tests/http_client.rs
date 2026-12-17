@@ -168,42 +168,6 @@ async fn client_takes_resolver_by_value() {
     let _client: Client<FixedResolver> = Client::new(resolver);
 }
 
-// ---------------------------------------------------------------------------
-// `HttpClient` (Phase 1 hello-world surface) — now dialling for real
-// over the system resolver. Loopback-only, like the rest of the suite.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn http_client_get_after_init_returns_wire_response() {
-    use spiral_network::HttpClient;
-    let port = spawn_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
-    let url = format!("http://127.0.0.1:{port}/");
-    let mut client = HttpClient::new();
-    client.init().expect("init");
-    let response = client.get(&url).await.expect("GET returns 200");
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body, b"hi");
-}
-
-#[tokio::test]
-async fn http_client_post_after_init_returns_wire_response() {
-    use spiral_network::HttpClient;
-    let port = spawn_server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    let url = format!("http://127.0.0.1:{port}/api");
-    let mut client = HttpClient::new();
-    client.init().expect("init");
-    let response = client.post(&url, b"{}").await.expect("POST returns 200");
-    assert_eq!(response.status, 200);
-    assert!(response.body.is_empty());
-}
-
-#[tokio::test]
-async fn http_client_get_before_init_errors() {
-    use spiral_network::HttpClient;
-    let client = HttpClient::new();
-    assert!(client.get("http://127.0.0.1/").await.is_err());
-}
-
 #[tokio::test]
 async fn http_response_with_status_sets_status() {
     use spiral_network::HttpResponse;

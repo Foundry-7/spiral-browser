@@ -1,10 +1,13 @@
 //! Integration tests for the `spiral-net` `Resolver` trait.
 //!
-//! **Wiring note (M4.5 Item 8, 2026-06-16):** the audit
-//! flagged `DnsResolver` and `TlsConfig` as orphan. Item 8
-//! introduces the `Resolver` trait; `DnsResolver` implements
-//! it. This test file exercises the trait through generic
-//! bounds (`R: Resolver`) so the audit recognises the trait
+//! **Wiring note (M4.5 Item 8, 2026-06-16; ADR 0010,
+//! 2026-12-18):** the audit flagged `DnsResolver` as orphan;
+//! Item 8 introduced the `Resolver` trait and `DnsResolver`
+//! implements it. ADR 0010 moved the trait contract to
+//! `spiral_core` (re-exported here as `spiral_net::Resolver`)
+//! and retired the dead `TlsConfig` type. This test file
+//! exercises the trait through generic bounds
+//! (`R: Resolver`) so the audit recognises the trait
 //! surface as wired.
 //!
 //! These tests live in `tests/` (not `src/`) so they
@@ -31,7 +34,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use spiral_core::Result;
-use spiral_net::{DnsResolver, Resolver, TlsConfig};
+use spiral_net::{DnsResolver, Resolver};
 
 #[test]
 fn resolver_trait_is_importable_from_outside() {
@@ -52,14 +55,6 @@ fn dns_resolver_implements_resolver_trait() {
     // "consumer" signal.
     fn _check<R: Resolver>() {}
     _check::<DnsResolver>();
-}
-
-#[test]
-fn tls_config_is_constructable() {
-    // The TlsConfig type is part of the public
-    // surface; this test exercises it so the audit
-    // recognises the symbol as wired.
-    let _cfg = TlsConfig::default();
 }
 
 #[tokio::test]

@@ -9,8 +9,8 @@ pub mod box_model;
 pub mod style;
 
 use spiral_core::Result;
-use spiral_css::Stylesheet;
 use spiral_dom::{Dom, NodeId};
+use spiral_fmt::Stylesheet;
 
 pub use box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 

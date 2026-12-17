@@ -9,7 +9,9 @@ description = "2D GPU renderer for Spiral Browser"
 [dependencies]
 spiral-core.workspace = true
 spiral-paint.workspace = true
-spiral-gpu.workspace = true
+# ADR 0010 (M2-01): the consumerless `spiral-gpu` stub crate is
+# retired; a future GPU backend designs its device types here
+# with the real `wgpu` code.
 png.workspace = true
 vello.workspace = true
 wgpu.workspace = true

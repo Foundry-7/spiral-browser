@@ -2,6 +2,9 @@
 //!
 //! Shared types and IPC protocol for the Spiral Browser.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 /// Unique identifier for a browser tab.
@@ -21,7 +24,7 @@ pub struct RenderNodeId(pub u64);
 /// RGBA colour with 8-bit sRGB channels and a linear `[0.0, 1.0]` alpha.
 ///
 /// This is the canonical colour type used across all Spiral crates.
-/// `spiral-css`, `spiral-paint`, and `spiral-render` re-export it.
+/// `spiral-paint` re-exports it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {
     /// Red channel.
@@ -451,6 +454,82 @@ pub trait FilterHook: Send + Sync {
     fn policy_name(&self) -> &str;
 }
 
+// ---------------------------------------------------------------------------
+// Network contracts — the resolver trait and the HTTP response value.
+//
+// **ADR 0010 (2026-12-18, M2-01).** These contracts live in
+// `spiral-core` for the same reason `FilterHook` does (ADR 0005):
+// they are the shared boundary between the network layer's crates
+// rather than one crate's implementation. `spiral-net`'s
+// `DnsResolver` implements `Resolver`; `spiral-network`'s
+// `Client<R: Resolver>` consumes any implementer and returns
+// `HttpResponse` to its callers (the browser slice reads its
+// `status`/`body` fields). The trait keeps ADR 0004's shape
+// (native `async fn`, generic-bound consumers, `Vec<IpAddr>` at
+// the boundary); only its home moved, from `spiral-net` to here.
+// ---------------------------------------------------------------------------
+
+/// DNS resolution contract between resolver implementers and the
+/// HTTP client.
+///
+/// Object-safety note (ADR 0004): the native `async fn` form
+/// returns `impl Future + Send` and is **not dyn-compatible**, so
+/// consumers take the resolver by generic bound
+/// (`Client<R: Resolver>`) rather than `Box<dyn Resolver>`. That
+/// keeps the workspace off the `async-trait` crate.
+pub trait Resolver: Send + Sync {
+    /// Resolve a domain name to a list of IP addresses.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Network`] if the implementer is not
+    ///   initialised, or if the underlying resolution
+    ///   fails.
+    fn resolve(
+        &self,
+        domain: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<IpAddr>>> + Send;
+}
+
+/// HTTP response value returned by the network client.
+///
+/// The body is `Vec<u8>` rather than `String` so binary responses
+/// (images, fonts, gzipped HTML) round-trip without a lossy decode.
+/// Decoding to `String` / structured types is the caller's job.
+pub struct HttpResponse {
+    /// HTTP status code (e.g. 200, 404, 500).
+    pub status: u16,
+    /// Response headers (lowercased key → value).
+    pub headers: HashMap<String, String>,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Construct an empty 200 OK response.
+    ///
+    /// Retained as a value constructor for tests and callers that
+    /// synthesise responses; the dialling path never fabricates one.
+    #[must_use]
+    pub fn ok() -> Self {
+        Self {
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Construct a response with the given status and an empty body.
+    #[must_use]
+    pub fn with_status(status: u16) -> Self {
+        Self {
+            status,
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +881,70 @@ mod tests {
             Err(Error::Config(msg)) => assert_eq!(msg, "bad field"),
             other => panic!("expected Error::Config, got {other:?}"),
         }
+    }
+
+    // ---------- ADR 0010: network contracts ----------
+
+    #[test]
+    fn http_response_ok_has_status_200() {
+        let r = HttpResponse::ok();
+        assert_eq!(r.status, 200);
+        assert!(r.headers.is_empty());
+        assert!(r.body.is_empty());
+    }
+
+    #[test]
+    fn http_response_with_status_sets_status() {
+        let r = HttpResponse::with_status(404);
+        assert_eq!(r.status, 404);
+        assert!(r.headers.is_empty());
+        assert!(r.body.is_empty());
+    }
+
+    #[test]
+    fn resolver_trait_is_usable_by_generic_bound() {
+        // A minimal in-test implementer proves the trait is
+        // reachable and usable through the generic-bound pattern
+        // `Client<R: Resolver>` consumers use; the real
+        // implementer (`spiral-net`'s `DnsResolver`) is covered by
+        // that crate's tests. `spiral-core` carries no tokio dep,
+        // so the future is driven by a tiny local block-on
+        // (the fixed resolver is ready on first poll).
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        struct FixedResolver(IpAddr);
+
+        impl Resolver for FixedResolver {
+            fn resolve(
+                &self,
+                _domain: &str,
+            ) -> impl std::future::Future<Output = Result<Vec<IpAddr>>> + Send {
+                let ip = self.0;
+                async move { Ok(vec![ip]) }
+            }
+        }
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut: Pin<Box<F>> = Box::pin(fut);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => value,
+                Poll::Pending => panic!("fixed resolver future must be ready immediately"),
+            }
+        }
+
+        async fn call<R: Resolver>(r: &R, domain: &str) -> Result<Vec<IpAddr>> {
+            r.resolve(domain).await
+        }
+
+        let ips = block_on(call(
+            &FixedResolver(IpAddr::from([127, 0, 0, 1])),
+            "example.com",
+        ))
+        .expect("fixed resolver resolves");
+        assert_eq!(ips, vec![IpAddr::from([127, 0, 0, 1])]);
     }
 }
