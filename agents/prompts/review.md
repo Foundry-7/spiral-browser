@@ -21,7 +21,7 @@ read, such as installed tools, are accepted on the evidence in the PR body: say 
 do not block on that alone. If a command you ran fails only because of your sandbox (a timeout, a hang
 or an OS or permission block, not an assertion failure), report it as unverified and do not block on it.
 The runner posts it as the PR review comment and sets the review/cross-vendor status as {reviewer}. Do
-not use gh, do not edit, commit or push anything, and never approve something you did not check. Run
+not use gh, do not edit, commit or push anything, and never approve something you did not check. Keep every file operation inside this worktree: never use /tmp, $TMPDIR or any external directory for scratch copies, temp workspaces or helper scripts, because headless permissions auto-reject external directories and the run ends with no verdict. For scratch work (for example mutating a copy of a baseline file to test a regression gate), copy under .agent/ inside the worktree, restore or remove the copy before finishing, and never commit scratch files. Run
 each shell command as its own call: do not chain several commands in one call, because a harness that
 matches permissions per command line rejects a whole chain if any part is not allowed. Read and edit
 files with your file tools rather than shell commands where you can.
