@@ -84,6 +84,11 @@ with `owns:`/`accept:`, one branch/worktree/agent per task, draft-PR
 claims, cross-vendor review status, orchestrator-owned `STATE.md`.
 Gates: `scripts/doctor.sh` (environment), `just check` (fmt/clippy/
 test/build/audits — identical to CI), `scripts/audit-orphan-exports.sh`
-(pub-symbol consumers), `scripts/audit-doc-drift.sh` (live-SSOT
-invariants). The June 2026 process lives in
+(orphan `pub` items across all module files, any letter case: the
+default gate fails on items referenced nowhere outside their
+declaration, with a small stale-checked baseline naming the known
+dead stubs; `--strict` additionally requires a consumer outside the
+home crate and reports the surface-test-only backlog tracked by
+M2-01; `--self-test` exercises both gates on a fixture workspace),
+`scripts/audit-doc-drift.sh` (live-SSOT invariants). The June 2026 process lives in
 `archive/2026-06-pre-consolidation/` and the archived bot branch.

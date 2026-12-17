@@ -114,7 +114,7 @@ discipline starts at M1.
 | `just check` | fmt + clippy + test + build + audits (the CI gate) |
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
-| `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit (part of `just check`) |
+| `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit: default gate fails on dead `pub` surface (all module files, any case); `--strict` requires a consumer outside the home crate; `--self-test` runs the fixture self-test (default gate is part of `just check`) |
 | `bash scripts/audit-doc-drift.sh` | Live-SSOT invariant audit (part of `just check`) |
 | `cargo test --workspace` | Full suite |
 | `bash scripts/agent.sh usage` | Dispatcher subscription headroom by harness |
@@ -140,9 +140,15 @@ discipline starts at M1.
   types. Prefer `?` over `.unwrap()` in library code (tests exempt).
 - No `unsafe` in engine crates (currently zero — keep it that way). Never
   hand-roll cryptographic primitives; wrap vetted crates only.
-- A `pub` symbol is not done when it compiles; it needs a real consumer
-  outside its home crate. Naming it in a surface test counts only until
-  the M1 audit-strengthening task lands (see `tasks/`).
+- A `pub` symbol is not done when it compiles. The default
+  orphan-exports gate fails when a `pub` item — lowercase `pub fn`s
+  in module files included — is referenced nowhere outside its
+  declaration (dead surface). A short explicit baseline in the
+  script names the current known-dead exceptions and fails when an
+  entry goes stale. `--strict` additionally requires a consumer
+  outside the home crate: naming a symbol only in its own crate's
+  surface test does not satisfy `--strict`, and the symbols it
+  reports are the tracked backlog for crate consolidation (M2-01).
 - Compliance and performance claims need a harness number (WPT, Test262,
   benches). If no harness produced the number, don't write the claim.
 - Dependency direction is down-only toward `spiral-core` (with
