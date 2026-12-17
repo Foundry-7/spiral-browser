@@ -103,7 +103,7 @@ cd ../spiral-wt/<id>        # dependencies fetch on first cargo build
 ```
 - Touch only paths in `owns:`. Needing more? Write why in the task file before doing it.
 - Serialised contracts: `crates/spiral-core` public types and the
-  `IPCMessage` enum are one-task-at-a-time (bincode framing breaks
+  `IPCMessage` enum are one-task-at-a-time (postcard framing breaks
   silently otherwise).
 - Owner-gated actions (installs, spending, accounts, publishing,
   deleting data): stop, set `status: blocked`, write the request

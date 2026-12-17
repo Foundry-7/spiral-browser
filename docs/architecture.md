@@ -48,7 +48,7 @@ The M1-03 vertical slice (PR #23) replaced the stub path with this real one: fet
 | `spiral-ui` | **Skeleton.** Tab/chrome state types. No rendering or windowing. |
 | `spiral-theme` | **Works, small.** Colour tokens, light/dark modes. |
 | `spiral-core` | **Works, small.** Shared types (`BrowserConfig`, `TabId`, colours), the `IPCMessage` enum, `FilterHook`/`Decision`/`Party`, error types. |
-| `spiral-ipc` | **Works.** Length-prefixed bincode framing over Unix sockets/named pipes + mock transport. Decode bounds-checks frame length before deserialising. |
+| `spiral-ipc` | **Works.** Length-prefixed postcard framing over Unix sockets/named pipes + mock transport. Decode bounds-checks frame length before deserialising. |
 | `spiral-crypto` | **Works.** Thin wrappers over `sha2` + `getrandom`. No hand-rolled primitives. |
 | `spiral-imagedecoder` | **Partial.** PNG decode implemented via the `png` crate; JPEG/WebP/AVIF arms are Phase-2 stubs (their crates were removed as unused in the consolidation PR). |
 | `spiral-sandbox` | **Placeholder — applies nothing.** `init()` logs the platform name and sets `active = true`. `caps`/`rustix` are declared but unused. Planned design: Landlock + seccomp-bpf on Linux, Seatbelt on macOS, restricted tokens on Windows. Do not describe this crate as sandboxing anything until M2 gives it behaviour. |
@@ -67,7 +67,7 @@ in its `src/`.)
 
 - Zero `unsafe` in `crates/*/src` (verified by grep, 2026-12-16 audit).
 - No custom cryptography.
-- IPC framing length-checks before `bincode` deserialisation, and both
+- IPC framing length-checks before `postcard` deserialisation, and both
   socket and pipe recv paths reject frames over 64 MiB. `decode_message`
   itself takes a pre-sliced buffer and defers bounds to callers, so any
   new transport must cap peer-supplied lengths before reading.
