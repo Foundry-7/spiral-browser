@@ -1,9 +1,9 @@
 ---
 id: M2-05
 title: JS language completion — globals, Promise, classes, Proxy/Reflect, structuredClone
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-05
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-02
 owns:
