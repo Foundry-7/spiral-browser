@@ -1,9 +1,9 @@
 ---
 id: M1-01
 title: WPT parser harness and compliance baseline (spiral-fmt)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M1-01
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M0-03
 owns:
