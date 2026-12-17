@@ -1,9 +1,9 @@
 ---
 id: M2-04
 title: DOM collections and attribute reflection IDL
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-04
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-03
   - M1-01
