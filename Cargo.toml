@@ -61,7 +61,7 @@ tokio = { version = "1", features = ["full"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-bincode = "1"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 # HTML + CSS parsing
 # (spiral-html retired 2026-06-15; spiral-fmt is the from-spec implementation.

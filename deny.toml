@@ -8,12 +8,6 @@ all-features = false
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = [
-    # bincode 1.x is unmaintained (upstream declared 1.3.3 complete after a
-    # doxxing incident). IPC still uses its serde API; migration to
-    # bincode 2 / postcard is task M0-04. Expires 2027-06-16.
-    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 upstream-complete; migration tracked in tasks/M0-04-bincode-migration.md", expiry = "2027-06-16" },
-]
 # cargo-deny >= 0.16 removed severity-threshold (all advisories deny by
 # default; PR#681). Unmaintained only fails for direct workspace deps.
 unmaintained = "workspace"

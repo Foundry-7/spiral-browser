@@ -472,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_config_bincode_round_trip() {
+    fn browser_config_postcard_round_trip() {
         let config = BrowserConfig {
             homepage: "https://spiral-browser.example".to_string(),
             proxy: Some("socks5://127.0.0.1:9050".to_string()),
@@ -484,8 +484,8 @@ mod tests {
             sandbox_renderer: false,
         };
 
-        let bytes = bincode::serialize(&config).expect("serialise");
-        let decoded: BrowserConfig = bincode::deserialize(&bytes).expect("deserialise");
+        let bytes = postcard::to_allocvec(&config).expect("serialise");
+        let decoded: BrowserConfig = postcard::from_bytes(&bytes).expect("deserialise");
 
         assert_eq!(decoded.homepage, config.homepage);
         assert_eq!(decoded.proxy, config.proxy);
@@ -501,8 +501,8 @@ mod tests {
     fn browser_config_clone_preserves_equality() {
         let original = BrowserConfig::default();
         let cloned = original.clone();
-        let lhs = bincode::serialize(&original).unwrap();
-        let rhs = bincode::serialize(&cloned).unwrap();
+        let lhs = postcard::to_allocvec(&original).unwrap();
+        let rhs = postcard::to_allocvec(&cloned).unwrap();
         assert_eq!(lhs, rhs);
     }
 
@@ -545,8 +545,8 @@ mod tests {
     // ---------- Task 1.4: IPCMessage ----------
 
     fn round_trip(msg: &IPCMessage) -> IPCMessage {
-        let bytes = bincode::serialize(msg).expect("serialise");
-        bincode::deserialize(&bytes).expect("deserialise")
+        let bytes = postcard::to_allocvec(msg).expect("serialise");
+        postcard::from_bytes(&bytes).expect("deserialise")
     }
 
     #[test]
@@ -728,8 +728,8 @@ mod tests {
 
         for original in messages {
             let decoded = round_trip(&original);
-            let original_bytes = bincode::serialize(&original).unwrap();
-            let decoded_bytes = bincode::serialize(&decoded).unwrap();
+            let original_bytes = postcard::to_allocvec(&original).unwrap();
+            let decoded_bytes = postcard::to_allocvec(&decoded).unwrap();
             assert_eq!(
                 original_bytes, decoded_bytes,
                 "bytes diverged for {original:?}"
@@ -739,12 +739,13 @@ mod tests {
 
     #[test]
     fn ipc_message_corrupt_payload_errors() {
-        let bytes = bincode::serialize(&IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload {
-            tab_id: TabId(1),
-        }))
-        .unwrap();
+        let bytes =
+            postcard::to_allocvec(&IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload {
+                tab_id: TabId(1),
+            }))
+            .unwrap();
         let truncated = &bytes[..bytes.len() - 1];
-        let result: std::result::Result<IPCMessage, _> = bincode::deserialize(truncated);
+        let result: std::result::Result<IPCMessage, _> = postcard::from_bytes(truncated);
         assert!(
             result.is_err(),
             "truncated payload must fail to deserialise"

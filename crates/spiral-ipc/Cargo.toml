@@ -10,6 +10,6 @@ description = "IPC transport layer for Spiral Browser"
 spiral-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
-bincode.workspace = true
+postcard.workspace = true
 log.workspace = true
 thiserror.workspace = true
