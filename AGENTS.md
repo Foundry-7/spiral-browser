@@ -45,7 +45,7 @@ checkpoint is a spike, deferred until a basic vertical slice exists.
 
 | Path | What | Reality today |
 |---|---|---|
-| `crates/spiral-fmt` | From-spec HTML/CSS parsers (Fmt) | Substantial subset; no WPT score yet |
+| `crates/spiral-fmt` | From-spec HTML/CSS parsers (Fmt) | Substantial subset; measured WPT baseline 43.2% (M1-01) |
 | `crates/spiral-vortex` | JavaScript engine (Vortex) | Tree-walking interpreter; bytecode VM planned |
 | `crates/spiral-gyre` | Layout (Gyre) | Box model + block layout; flex/grid planned |
 | `crates/spiral-filter` | Parse-time content policy (Filter) | Real rule engine; not yet in the document path |
