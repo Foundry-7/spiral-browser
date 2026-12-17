@@ -8,8 +8,10 @@ depends_on:
   - M1-01
 owns:
   - crates/spiral-network/src/
+  - crates/spiral-network/tests/
   - crates/spiral-network/Cargo.toml
   - crates/spiral-browser/src/
+  - crates/spiral-browser/tests/
   - crates/spiral-browser/Cargo.toml
   - crates/spiral-filter/src/
   - Cargo.lock
@@ -61,7 +63,7 @@ fetch/parse/layout/paint/render with real bytes.
   across re-runs of the same fixture (or the Result documents the
   nondeterminism source). The Result records both PNGs' sizes and
   sha256, and the rendered PNG is included in the hand-in evidence
-  (committed artifact or PR attachment — the Result gives the path
+  (committed artefact or PR attachment — the Result gives the path
   either way).
 - **Scope fences.** No JavaScript execution, no windowed shell
   work, no STATE.md edits (orchestrator wave update records the
