@@ -27,8 +27,10 @@ independent and principled (own the engine; mature upstreams are test
 *oracles*, not runtime deps); private by default (no telemetry, no
 phone-home); minimum memory *and* maximum speed; web-compliant and
 useful. Honest status: Spiral is a pre-alpha research engine. The parsers
-are real but subset; networking is still a stub; nothing yet forms an
-end-to-end fetch → parse → layout → paint path. See `STATE.md` and
+are real but subset; the M1-03 vertical slice forms an end-to-end
+fetch → parse → layout → paint path (loopback-proven), though
+networking is HTTP-only so far and Vortex is not yet invoked by
+the binary. See `STATE.md` and
 `docs/architecture.md` for what is actually true today. Full strategy in
 `PLAN.md`.
 
@@ -46,14 +48,14 @@ checkpoint is a spike, deferred until a basic vertical slice exists.
 | Path | What | Reality today |
 |---|---|---|
 | `crates/spiral-fmt` | From-spec HTML/CSS parsers (Fmt) | Substantial subset; measured WPT baseline 43.2% (M1-01) |
-| `crates/spiral-vortex` | JavaScript engine (Vortex) | Tree-walking interpreter; bytecode VM planned |
+| `crates/spiral-vortex` | JavaScript engine (Vortex) | Tree-walking interpreter; measured Test262 smoke baseline 11.3% (M1-02); bytecode VM planned |
 | `crates/spiral-gyre` | Layout (Gyre) | Box model + block layout; flex/grid planned |
-| `crates/spiral-filter` | Parse-time content policy (Filter) | Real rule engine; not yet in the document path |
+| `crates/spiral-filter` | Parse-time content policy (Filter) | Real rule engine; default policy wired into the M1-03 slice fetch path |
 | `crates/spiral-context` | Capability-typed context (Context) | Types only; nothing enforces them at runtime |
 | `crates/spiral-dom` | Arena DOM | Working basics |
-| `crates/spiral-network`, `spiral-net` | HTTP client; TLS/DNS | **Stub: returns empty 200, never dials** |
+| `crates/spiral-network`, `spiral-net` | HTTP client; TLS/DNS | Real hyper HTTP/1.1 dialling (M1-03); https/DNS wiring pending |
 | `crates/spiral-render`, `spiral-paint`, `spiral-gpu` | Rendering | Software PNG renderer + 5×7 bitmap font; Vello/wgpu declared, not yet used |
-| `crates/spiral-browser` | Shell + binary | Hardcoded hello-world frame; no window yet |
+| `crates/spiral-browser` | Shell + binary | Slice binary (fetch→PNG by default; `--hello` retained); no window yet |
 | `crates/spiral-core`, `spiral-ipc`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-theme`, `spiral-ui`, `spiral-sandbox` | Plumbing | Small crates; sandbox currently applies nothing |
 | `crates/spiral-css` | Deprecated CSS shim | Forwards to `spiral-fmt::css`; new code uses fmt |
 

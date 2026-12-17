@@ -7,9 +7,9 @@ such. Strategy lives in `PLAN.md`; live status in `STATE.md`._
 ## Pipeline reality
 
 ```text
-network ──✂ stub (empty 200, never dials)
+network ── hyper HTTP/1.1 (real dialling; https pending)
   │
-filter ── rule engine works; nothing feeds it real documents yet
+filter ── rule engine works; default policy on the slice fetch path
   │
 spiral-fmt ── HTML/CSS parsers (subset; WPT baseline 43.2%)
   │
@@ -22,13 +22,12 @@ spiral-paint ── display list types
 spiral-render ── software rasteriser + 5×7 bitmap font (ASCII only)
 
 spiral-vortex ── JS tree-walker; not invoked by the binary
-spiral-browser binary ── renders a hardcoded hello-world PNG;
-                        directly depends on/invokes none of
-                        fmt/vortex/network/filter (Gyre linked only
-                        transitively via spiral-paint types, never invoked)
+spiral-browser binary ── M1-03 slice by default: fetch → filter →
+                        parse → layout → paint → PNG (`--hello`
+                        retains the Phase 1 hello-world frame)
 ```
 
-The M1-03 vertical-slice task replaces this diagram with a real path.
+The M1-03 vertical slice (PR #23) replaced the stub path with this real one: fetch → filter → parse → layout → paint → PNG.
 
 ## Crate status
 
@@ -37,15 +36,15 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 | `spiral-fmt` | **Works, subset.** Tokeniser + tree builder over a strict subset of WHATWG insertion modes (Initial…AfterAfterBody plus table modes from foster parenting); CSS Syntax 3 tokenizer/parser/selectors/specificity. No `var()`/`calc()` resolution. Measured WPT baseline: 43.2% (M1-01). |
 | `spiral-vortex` | **Partial.** Lexer, Pratt parser, AST, tree-walking interpreter (HashMap environment chains; closures capture by copy — a known semantic deviation), mark-sweep GC types not on the execution path, four small builtin modules (array/console/math/object). No bytecode VM, no Promise/async/classes surface yet. Measured Test262 smoke baseline: 11.3% (M1-02). |
 | `spiral-gyre` | **Partial.** Box model, margin collapsing, block flow, selector matching + a small style resolver. No flex, grid, inline formatting, floats, or positioning algorithms. |
-| `spiral-filter` | **Works, unwired.** Rule model, network-rule matching, cosmetic rules, default "worst offenders" policy, runtime. Consumed only via a `FilterHook` trait in `spiral-core`; the network stub classifies everything as third-party. |
+| `spiral-filter` | **Works, slice-wired.** Rule model, network-rule matching, cosmetic rules, default "worst offenders" policy, runtime. Consumed via a `FilterHook` trait in `spiral-core`; the default policy is installed on the M1-03 slice fetch path. |
 | `spiral-context` | **Types only.** Branded capability tokens (`FsCap`, `NetCap`, …) and per-origin `Context`. Nothing enforces capabilities at runtime; `run_script` is a hardcoded placeholder (fixed string for one exact input, error otherwise) — the crate does not depend on `spiral-vortex`, and no pipeline calls it. |
 | `spiral-dom` | **Works, basic.** Arena `Vec<Node>` + indices, iterators, fragment transplant helpers. IDL surface (NodeList, collections, dataset, URL) largely absent. |
-| `spiral-network` | **Stub.** `Client::get/post` resolve DNS, consult the filter hook, log, and return an empty `200 OK`. No HTTP client dependency is even linked today (`hyper` returns in M1-03). |
-| `spiral-net` | **Types + stub resolver.** `Resolver` trait and a `DnsResolver` stub. The rustls/hickory/webpki deps were removed in the consolidation PR — nothing in `src/` ever used them, and the 0.25 hickory line carries 17 open advisories. Real DNS arrives with M1-03. Overlaps `spiral-network` (M2-01 decides merges). |
+| `spiral-network` | **Partial.** Real hyper HTTP/1.1 dialling since M1-03 (wire status/headers/body, faithful non-200 passthrough, loopback-proven); `https://` rejected explicitly pending rustls wiring. Filter hook consulted before dialling. |
+| `spiral-net` | **Types + stub resolver.** `Resolver` trait and a `DnsResolver` stub. The rustls/hickory/webpki deps were removed in the consolidation PR — nothing in `src/` ever used them, and the 0.25 hickory line carries 17 open advisories. Real DNS still pending (the M1-03 slice used IP-literal/loopback test resolvers). Overlaps `spiral-network` (M2-01 decides merges). |
 | `spiral-render` | **Works, software only.** `SoftwareRenderer` draws the `DisplayList` to RGBA8, PNG-encodes. Text is a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are workspace deps but unused in `src/` today. |
 | `spiral-paint` | **Types.** `DisplayList`/`RenderOp` shared by browser and render. |
 | `spiral-gpu` | **Skeleton.** 49-line device wrapper; only `log`/`thiserror` declared (both unused — its `wgpu`/`spiral-core` deps were removed as unused in the consolidation PR). |
-| `spiral-browser` | **Hello-world only.** Shell/tab registry/theme + IPC event loop over mock/unix transports; `main` renders the hardcoded display list to `target/hello-world.png`. No windowing (`winit` is not a dependency). |
+| `spiral-browser` | **Slice-wired.** Binary defaults to the M1-03 slice (fetch → filter → parse → layout → paint → PNG via the `slice` module); `--hello` retains the Phase 1 hardcoded frame as a non-default mode. Shell/tab registry/theme + IPC event loop over mock/unix transports. No windowing (`winit` is not a dependency). |
 | `spiral-ui` | **Skeleton.** Tab/chrome state types. No rendering or windowing. |
 | `spiral-theme` | **Works, small.** Colour tokens, light/dark modes. |
 | `spiral-core` | **Works, small.** Shared types (`BrowserConfig`, `TabId`, colours), the `IPCMessage` enum, `FilterHook`/`Decision`/`Party`, error types. |
@@ -58,8 +57,8 @@ The M1-03 vertical-slice task replaces this diagram with a real path.
 Workspace dependencies declared in the root table but inherited by no
 member crate today (staged on purpose; `deny.toml` allows unused
 workspace deps explicitly and M2-01 owns pruning/wiring):
-`hyper`, `hyper-util`, `http-body-util`, `hickory-resolver`,
-`hickory-proto`, `rustls`, `rustls-pemfile`, `webpki-roots`,
+`hickory-resolver`, `hickory-proto`, `rustls`, `rustls-pemfile`,
+`webpki-roots`,
 `harfrust`, `swash`, `cosmic-text`, `zune-jpeg`, `webp`, `ravif`,
 `anyhow`. (`vello`/`wgpu` are inherited by `spiral-render` but unused
 in its `src/`.)
