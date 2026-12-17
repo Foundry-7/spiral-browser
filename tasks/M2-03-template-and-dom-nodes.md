@@ -1,9 +1,9 @@
 ---
 id: M2-03
 title: Template content fragments and DOM node kinds
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-03
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M0-03
   - M1-01
