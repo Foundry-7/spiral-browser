@@ -1,0 +1,19 @@
+# Committed spiral-vortex Test262 smoke baseline (task M1-02). Columns:
+# area<TAB>passed<TAB>total. The harness exits non-zero when an area
+# drops below its row here or its total changes. Regenerate: --write-baseline
+built-ins/Array	0	35
+built-ins/Boolean	0	15
+built-ins/Error	0	15
+built-ins/JSON	0	10
+built-ins/Math	0	25
+built-ins/Number	0	25
+built-ins/Object	0	25
+built-ins/String	0	25
+language/expressions	7	50
+language/global-code	4	10
+language/identifiers	5	10
+language/keywords	10	10
+language/literals	7	15
+language/source-text	0	1
+language/statements	5	35
+language/types	0	20
