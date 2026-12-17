@@ -76,6 +76,17 @@ pub(crate) enum InsertionMode {
     /// reverse — non-`<option>`/`<optgroup>` content is kicked
     /// out of the select).
     InSelect,
+    /// Inside a `<template>` element, before a start tag has
+    /// delegated the content to another insertion mode. Per
+    /// WHATWG HTML §13.2.6.4 ("in template" insertion mode):
+    /// table-context start tags switch the mode to the matching
+    /// table mode and are reprocessed, a nested `<template>`
+    /// opens a nested contents fragment, and any other start
+    /// tag is reprocessed in `InBody`. Content nodes are
+    /// appended to the template's contents `DocumentFragment`,
+    /// never to the template element itself (WHATWG HTML
+    /// §4.12.3).
+    InTemplate,
 }
 
 /// Represents an entry in the list of active formatting elements.
@@ -217,9 +228,24 @@ impl TreeBuilder {
                     .expect("append context element");
             }
             builder.stack.push(ctx_id);
-            builder.fragment_context_id = Some(ctx_id);
-
-            builder.mode = context_to_mode(context_tag);
+            if context_tag == "template" {
+                // Template context (§12.4 with a template context
+                // element): the synthetic template owns a contents
+                // DocumentFragment, and the fragment algorithm's
+                // result nodes are that fragment's children. The
+                // marker mirrors a parsed `<template>` start tag so
+                // a stray `</template>` in the source clears the
+                // same formatting state.
+                let frag_id = builder.dom.create_document_fragment_with_host(ctx_id);
+                builder.fragment_context_id = Some(frag_id);
+                builder
+                    .active_formatting_elements
+                    .push(ActiveElement::Marker);
+                builder.mode = InsertionMode::InTemplate;
+            } else {
+                builder.fragment_context_id = Some(ctx_id);
+                builder.mode = context_to_mode(context_tag);
+            }
 
             // Step 8 / 9: rawtext-style context elements bump the
             // rawtext depth so the parser keeps appending text to
@@ -271,10 +297,17 @@ impl TreeBuilder {
             }
             Token::Doctype {
                 name,
+                public_id,
+                system_id,
                 mode,
                 position,
-                ..
-            } => self.handle_doctype(name.as_deref(), *mode, *position),
+            } => self.handle_doctype(
+                name.as_deref(),
+                public_id.as_deref(),
+                system_id.as_deref(),
+                *mode,
+                *position,
+            ),
             Token::StartTag {
                 name,
                 attributes,
@@ -317,6 +350,8 @@ impl TreeBuilder {
     fn handle_doctype(
         &mut self,
         name: Option<&str>,
+        public_id: Option<&str>,
+        system_id: Option<&str>,
         mode: DoctypeMode,
         _position: Position,
     ) -> Result<(), FormatError> {
@@ -342,11 +377,23 @@ impl TreeBuilder {
             // (e.g. 2.1.4 template content) that need it.
             self.doctype_mode = mode;
             self.dom.set_quirks_mode(mode.is_quirks());
+            // Record the DOCTYPE as a DocumentType node linked to
+            // the document. Only the first DOCTYPE in a valid
+            // position becomes the document's DOCTYPE node.
+            if self.dom.doctype_id().is_none() {
+                let doctype_id = self.dom.create_document_type(
+                    name.unwrap_or(""),
+                    public_id.unwrap_or(""),
+                    system_id.unwrap_or(""),
+                );
+                self.dom
+                    .append_child(self.dom.root, doctype_id)
+                    .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
+            }
             // Per §13.2.2.6.0 step 4: "Switch to the before html
             // insertion mode" after consuming the DOCTYPE.
             self.mode = InsertionMode::BeforeHtml;
         }
-        let _ = name; // Recorded for completeness in a future audit pass.
         Ok(())
     }
 
@@ -398,6 +445,9 @@ impl TreeBuilder {
                 match lower.as_str() {
                     "head" => return Ok(()),
                     "html" => return Ok(()),
+                    "template" => {
+                        return self.create_template_element(attributes, position, tokeniser);
+                    }
                     "title" | "base" | "meta" | "link" | "style" | "script" | "noscript" => {
                         self.create_element(&lower)?;
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
@@ -514,6 +564,15 @@ impl TreeBuilder {
                     return Ok(());
                 }
 
+                // `<template>` (WHATWG HTML §4.12.3 and the
+                // "in body" template rule): the element is
+                // inserted, a contents DocumentFragment becomes
+                // its content owner, and parsing continues in
+                // the "in template" insertion mode.
+                if lower == "template" {
+                    return self.create_template_element(attributes, position, tokeniser);
+                }
+
                 // Block-level elements: close any open `<p>` first.
                 if is_block_level(&lower) && self.stack_contains("p") {
                     self.pop_until(|tag| tag == "p");
@@ -596,9 +655,12 @@ impl TreeBuilder {
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
                         self.mode = InsertionMode::InCell;
                     }
-                    "script" | "style" | "template" => {
+                    "script" | "style" => {
                         let _id = self.create_element(&lower)?;
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    }
+                    "template" => {
+                        self.create_template_element(attributes, position, tokeniser)?;
                     }
                     "table" => {
                         // A second <table> while in InTable: close
@@ -619,6 +681,9 @@ impl TreeBuilder {
             }
             InsertionMode::InTableBody => {
                 match lower.as_str() {
+                    "template" => {
+                        self.create_template_element(attributes, position, tokeniser)?;
+                    }
                     "tr" => {
                         let _id = self.create_element("tr")?;
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
@@ -657,6 +722,9 @@ impl TreeBuilder {
             }
             InsertionMode::InRow => {
                 match lower.as_str() {
+                    "template" => {
+                        self.create_template_element(attributes, position, tokeniser)?;
+                    }
                     "td" | "th" => {
                         let _id = self.create_element(&lower)?;
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
@@ -683,6 +751,9 @@ impl TreeBuilder {
             }
             InsertionMode::InCell => {
                 match lower.as_str() {
+                    "template" => {
+                        self.create_template_element(attributes, position, tokeniser)?;
+                    }
                     "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup"
                     | "col" | "table" => {
                         self.pop_until(|tag| tag == "td" || tag == "th");
@@ -696,6 +767,9 @@ impl TreeBuilder {
             }
             InsertionMode::InSelect => {
                 match lower.as_str() {
+                    "template" => {
+                        self.create_template_element(attributes, position, tokeniser)?;
+                    }
                     "option" | "optgroup" => {
                         let _id = self.create_element(&lower)?;
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
@@ -722,6 +796,41 @@ impl TreeBuilder {
                 }
                 Ok(())
             }
+            InsertionMode::InTemplate => {
+                // "In template" insertion mode (WHATWG HTML
+                // §13.2.6.4): table-context start tags switch to
+                // the matching table mode and are reprocessed
+                // there (their elements land in the template's
+                // contents fragment via the adjusted insertion
+                // location); a nested `<template>` opens a nested
+                // contents fragment; every other start tag is
+                // reprocessed in `InBody`. Switching the mode is
+                // permanent for this template, as in the spec's
+                // template insertion mode stack: `</template>`
+                // resets the mode from the remaining stack.
+                match lower.as_str() {
+                    "template" => {
+                        self.create_template_element(attributes, position, tokeniser)?;
+                    }
+                    "caption" | "colgroup" | "thead" | "tbody" | "tfoot" | "col" => {
+                        self.mode = InsertionMode::InTable;
+                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                    }
+                    "tr" => {
+                        self.mode = InsertionMode::InTableBody;
+                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                    }
+                    "td" | "th" => {
+                        self.mode = InsertionMode::InRow;
+                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                    }
+                    _ => {
+                        self.mode = InsertionMode::InBody;
+                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -732,6 +841,29 @@ impl TreeBuilder {
         tokeniser: &mut super::tokeniser::Tokeniser<'_>,
     ) -> Result<(), FormatError> {
         let lower = name.to_ascii_lowercase();
+        // `</template>` is handled identically in every insertion
+        // mode (WHATWG HTML "in template" end-tag rule): pop
+        // elements until a template element has been popped,
+        // clear the active formatting elements up to the last
+        // marker (the marker a `<template>` start tag inserted),
+        // and reset the insertion mode from the remaining stack.
+        // A stray `</template>` with no open template is ignored.
+        if lower == "template" {
+            if self.stack_contains("template") {
+                self.pop_until(|tag| tag == "template");
+                if self
+                    .stack
+                    .last()
+                    .map(|&id| self.dom.get_tag(id) == Some("template"))
+                    .unwrap_or(false)
+                {
+                    self.stack.pop();
+                }
+                self.clear_up_to_last_marker();
+                self.reset_insertion_mode();
+            }
+            return Ok(());
+        }
         match self.mode {
             InsertionMode::Initial => Ok(()),
             InsertionMode::BeforeHtml => {
@@ -984,6 +1116,16 @@ impl TreeBuilder {
                 }
                 Ok(())
             }
+            InsertionMode::InTemplate => {
+                // `</template>` is handled before this match. Any
+                // other end tag seen while still in the initial
+                // "in template" mode (no start tag has delegated
+                // the content yet) is a parse error and is
+                // ignored, per the spec's "in template" mode.
+                let _ = _position;
+                let _ = tokeniser;
+                Ok(())
+            }
         }
     }
 
@@ -1098,6 +1240,12 @@ impl TreeBuilder {
                 self.append_text_to_current(text, tokeniser)
             }
             InsertionMode::InSelect => self.append_text_to_current(text, tokeniser),
+            InsertionMode::InTemplate => {
+                // Text with no preceding start tag in a template
+                // is template content: it lands in the contents
+                // fragment via the adjusted insertion location.
+                self.append_text_to_current(text, tokeniser)
+            }
         }
     }
 
@@ -1112,7 +1260,13 @@ impl TreeBuilder {
         if !self.head_created {
             self.create_head()?;
         }
+        // While a template is open, never auto-create <body>:
+        // template content delegated to InBody (or a table mode)
+        // must land in the contents fragment, and creating the
+        // body here would push it above the template on the
+        // stack and hijack the insertion parent.
         if !self.body_created
+            && !self.stack_contains("template")
             && matches!(
                 self.mode,
                 InsertionMode::InBody
@@ -1192,9 +1346,92 @@ impl TreeBuilder {
         Ok(())
     }
 
+    /// The adjusted insertion location's parent for `parent`:
+    /// when the current open element is a `<template>`, new
+    /// nodes are appended to its contents `DocumentFragment`
+    /// instead of to the element (WHATWG HTML §4.12.3 — template
+    /// contents are fragment children, never element children).
+    /// Every other parent is used as-is.
+    fn adjusted_parent(&self, parent: spiral_dom::NodeId) -> spiral_dom::NodeId {
+        if self.dom.node_kind(parent) == Some(spiral_dom::NodeKind::Element)
+            && self.dom.get_tag(parent) == Some("template")
+        {
+            if let Some(content) = self.dom.template_content(parent) {
+                return content;
+            }
+        }
+        parent
+    }
+
+    /// Insert a `<template>` element with its contents fragment
+    /// and switch to the "in template" insertion mode. Shared by
+    /// every insertion-mode arm that recognises a template start
+    /// tag. A marker is pushed on the active formatting elements
+    /// so `</template>` can clear back to it.
+    fn create_template_element(
+        &mut self,
+        attributes: &[crate::token::Attribute],
+        position: Position,
+        tokeniser: &mut super::tokeniser::Tokeniser<'_>,
+    ) -> Result<(), FormatError> {
+        let template_id = self.create_element("template")?;
+        self.apply_attributes_to_current(attributes, position, tokeniser)?;
+        self.dom.create_document_fragment_with_host(template_id);
+        self.active_formatting_elements.push(ActiveElement::Marker);
+        self.mode = InsertionMode::InTemplate;
+        Ok(())
+    }
+
+    /// Reset the insertion mode from the stack of open elements
+    /// (the spec's "reset the insertion mode appropriately"),
+    /// used after a `</template>` end tag pops its element. The
+    /// scan runs from the top of the stack: the first element
+    /// that determines a mode wins, with a still-open outer
+    /// `<template>` restoring `InTemplate`.
+    fn reset_insertion_mode(&mut self) {
+        for &id in self.stack.iter().rev() {
+            match self.dom.get_tag(id) {
+                Some("select") => {
+                    self.mode = InsertionMode::InSelect;
+                    return;
+                }
+                Some("td") | Some("th") => {
+                    self.mode = InsertionMode::InCell;
+                    return;
+                }
+                Some("tr") => {
+                    self.mode = InsertionMode::InRow;
+                    return;
+                }
+                Some("tbody") | Some("thead") | Some("tfoot") => {
+                    self.mode = InsertionMode::InTableBody;
+                    return;
+                }
+                Some("table") => {
+                    self.mode = InsertionMode::InTable;
+                    return;
+                }
+                Some("template") => {
+                    self.mode = InsertionMode::InTemplate;
+                    return;
+                }
+                Some("head") => {
+                    self.mode = InsertionMode::InHead;
+                    return;
+                }
+                Some("body") => {
+                    self.mode = InsertionMode::InBody;
+                    return;
+                }
+                _ => continue,
+            }
+        }
+        self.mode = InsertionMode::InBody;
+    }
+
     fn create_element(&mut self, tag: &str) -> Result<spiral_dom::NodeId, FormatError> {
         self.flush_implicit()?;
-        let parent = *self.stack.last().unwrap_or(&self.dom.root);
+        let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
         let id = self.dom.create_element(tag);
         self.dom
             .append_child(parent, id)
@@ -1231,7 +1468,7 @@ impl TreeBuilder {
         _tokeniser: &super::tokeniser::Tokeniser<'_>,
     ) -> Result<(), FormatError> {
         self.flush_implicit()?;
-        let parent = *self.stack.last().unwrap_or(&self.dom.root);
+        let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
         self.dom
             .append_child(parent, child)
             .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))
@@ -1243,7 +1480,7 @@ impl TreeBuilder {
         _tokeniser: &super::tokeniser::Tokeniser<'_>,
     ) -> Result<(), FormatError> {
         self.flush_implicit()?;
-        let parent = *self.stack.last().unwrap_or(&self.dom.root);
+        let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
         if let Some(children) = self.dom.get_children(parent) {
             if let Some(&last) = children.last() {
                 if let Some(existing) = self.dom.get_text_mut(last) {
@@ -1412,7 +1649,7 @@ impl TreeBuilder {
                         .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
                 }
 
-                let parent = *self.stack.last().unwrap_or(&self.dom.root);
+                let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
                 self.dom
                     .append_child(parent, clone_id)
                     .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
@@ -1574,8 +1811,9 @@ impl TreeBuilder {
                     .remove_child(parent, last_node)
                     .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
             }
+            let adjusted_ancestor = self.adjusted_parent(common_ancestor);
             self.dom
-                .append_child(common_ancestor, last_node)
+                .append_child(adjusted_ancestor, last_node)
                 .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
 
             let clone_id = {
@@ -1680,6 +1918,9 @@ impl TreeBuilder {
             } else {
                 self.stack[idx - 1]
             };
+            // A table inside a template fosters into the
+            // template's contents fragment, not the element.
+            let foster_target = self.adjusted_parent(foster_target);
             // Insert just BEFORE the table in the foster target's
             // children list, if the table is actually a child of
             // the foster target. Otherwise, fall back to plain
@@ -1703,7 +1944,7 @@ impl TreeBuilder {
         } else {
             // No table in stack (e.g. in InSelect). Foster to
             // current top of stack.
-            let parent = *self.stack.last().unwrap_or(&self.dom.root);
+            let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
             self.dom
                 .append_child(parent, id)
                 .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
@@ -1762,6 +2003,7 @@ impl TreeBuilder {
             } else {
                 self.stack[idx - 1]
             };
+            let foster_target = self.adjusted_parent(foster_target);
             let table_id = self.stack[idx];
             if let Some(children) = self.dom.get_children(foster_target) {
                 if let Some(pos) = children.iter().position(|&c| c == table_id) {
@@ -1779,7 +2021,7 @@ impl TreeBuilder {
                     .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
             }
         } else {
-            let parent = *self.stack.last().unwrap_or(&self.dom.root);
+            let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
             self.dom
                 .append_child(parent, id)
                 .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;

@@ -34,6 +34,7 @@
 //! | `select` | `InSelect` |
 //! | `table`, `tbody`, `tfoot`, `thead` | `InTable` |
 //! | `tr`, `td`, `th`, `caption`, `col`, `colgroup` | `InTable` (these are all "table descendants" per the spec) |
+//! | `template` | `InTemplate`; the result nodes are the children of the synthetic template's contents `DocumentFragment` (WHATWG HTML §4.12.3), not of the template element |
 //! | everything else | `InBody` |
 //!
 //! The M4.4.1+ subset unifies RCDATA and RAWTEXT into one
@@ -130,7 +131,11 @@ fn context_to_tokeniser_mode(tag: &str) -> Option<(Mode, &'static str)> {
 /// context element — the fragment nodes are direct children of
 /// `<body>`. For any other context, the parser creates a synthetic
 /// copy of the context element inside `<body>` and pushes it onto
-/// the stack so fragment content lands as its children.
+/// the stack so fragment content lands as its children. For a
+/// `<template>` context the synthetic template's contents
+/// `DocumentFragment` is tracked instead of the element, so the
+/// returned nodes are the fragment's children (the template
+/// element itself never gains children).
 ///
 /// Per the spec, the returned nodes are the children of the
 /// synthetic context element (or, for body context, the children
