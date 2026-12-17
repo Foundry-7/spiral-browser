@@ -11,22 +11,27 @@ spiral-core.workspace = true
 # `spiral-net` is a regular dep so `Client<R: Resolver>` can name the
 # `Resolver` trait in `lib.rs` (not just in dev-dep tests). The
 # `spiral_net::Resolver` trait is the workspace-wide async-trait
-# convention per ADR 0004; the HTTP client is the canonical first
-# consumer.
+# convention per ADR 0004; the HTTP client is the canonical consumer.
 spiral-net.workspace = true
 # `spiral-filter` is a dev-dep: the network layer takes a
 # `Box<dyn spiral_core::FilterHook>` (the trait lives in
 # `spiral-core` per ADR 0005, 2026-06-16). The default implementer
 # `spiral_filter::Filter` is constructed by integration tests
-# (tests/filter_hook.rs) and by future code in `spiral-browser`,
+# (tests/filter_hook.rs) and by the `spiral-browser` vertical slice,
 # not by `spiral-network` itself. The dep arrow stays
-# `filter → core ← network`, which respects the down-only dependency
+# `filter -> core <- network`, which respects the down-only dependency
 # rule in AGENTS.md section 6.
-# hyper/hickory are re-added by M1-03 when the client dials for real;
-# unused here today (the Phase 1 stub never connects).
+#
+# M1-03: the client performs a real HTTP/1.1 exchange (hyper over TCP)
+# against the workspace dependency entries. Plain http is the slice
+# requirement; https is rejected explicitly (TLS arrives with the
+# rustls wiring) rather than fabricated.
 tokio.workspace = true
 log.workspace = true
 thiserror.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 
 [dev-dependencies]
 spiral-filter.workspace = true
