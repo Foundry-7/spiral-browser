@@ -707,13 +707,12 @@ fn parse_dat_file(text: &str) -> Vec<DatCase> {
 }
 
 /// Render a DOM subtree in the html5lib `.dat` dump format used by the
-/// `#document` sections: `| <tag attr="value">` and `| "text"` lines.
+/// `#document` sections: `| <tag>` lines, one `name="value"` line per
+/// attribute at child indentation, and `| "text"` lines.
 fn render_dump(dom: &Dom, start: NodeId, indent: usize, out: &mut String) {
-    let pad = "  ".repeat(indent);
     let children = dom.get_children(start).unwrap_or_default();
     for child in children {
         render_node(dom, child, indent, out);
-        let _ = pad;
     }
 }
 
@@ -723,18 +722,19 @@ fn render_node(dom: &Dom, id: NodeId, indent: usize, out: &mut String) {
     let pad = format!("| {}{}", "  ".repeat(indent), "");
     match dom.get_node(id) {
         Some(Node::Element(el)) => {
-            let mut line = format!("{}<{}>", pad, el.tag);
-            if !el.attributes.is_empty() {
-                let mut parts: Vec<String> = Vec::new();
-                let mut attrs: Vec<(String, String)> = el.attributes.clone();
-                attrs.sort();
-                for (k, v) in &attrs {
-                    parts.push(format!("{k}=\"{v}\""));
-                }
-                line = format!("{}<{} {}>", pad, el.tag, parts.join(" "));
+            // Canonical html5lib `.dat` format: the element line carries
+            // no attributes; each attribute goes on its own line one
+            // indent deeper (child indentation), before child nodes.
+            // Attributes are emitted sorted by name, matching the
+            // vendored fixtures (every multi-attribute expected block
+            // in the tree-construction files is in sorted order).
+            out.push_str(&format!("{}<{}>\n", pad, el.tag));
+            let attr_pad = format!("| {}", "  ".repeat(indent + 1));
+            let mut attrs: Vec<(String, String)> = el.attributes.clone();
+            attrs.sort();
+            for (k, v) in &attrs {
+                out.push_str(&format!("{attr_pad}{k}=\"{v}\"\n"));
             }
-            out.push_str(&line);
-            out.push('\n');
             for child in &el.children {
                 render_node(dom, *child, indent + 1, out);
             }
@@ -807,11 +807,10 @@ fn check_tree_case(case: &DatCase) -> Result<(), String> {
     if actual_lines == expected {
         return Ok(());
     }
-    // The expected dump uses attributes sorted in source order in
-    // some files and alphabetical in others; spiral-dom preserves
-    // insertion order through set_attribute. Accept an exact match
-    // only — a near-miss is a failure the baseline records, not
-    // something to paper over by reordering.
+    // The renderer emits attributes sorted by name, one per line at
+    // child indentation, matching the vendored `.dat` format. Accept
+    // an exact match only — a near-miss is a failure the baseline
+    // records, not something to paper over by reordering lines.
     Err(format!(
         "dump mismatch\nexpected:\n{}\nactual:\n{}",
         expected.join("\n"),
@@ -1367,5 +1366,44 @@ mod tests {
         let problems = regressions(&[dropped], &baseline);
         assert_eq!(problems.len(), 1, "problems: {problems:?}");
         assert!(problems[0].contains("regression"), "problems: {problems:?}");
+    }
+
+    #[test]
+    fn attributed_element_renders_canonical_multiline_attributes() {
+        // The vendored `.dat` format puts each attribute on its own
+        // line one indent deeper than its element, never inline
+        // (`| <div id="a">` can never match a fixture). Pin the
+        // canonical form, including sorted order for several
+        // attributes set out of order.
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.set_attribute(div, "id", "a").expect("set id");
+        dom.set_attribute(div, "class", "x").expect("set class");
+        let text = dom.create_text("hi");
+        dom.append_child(div, text).expect("append text");
+        let mut buf = String::new();
+        render_node(&dom, div, 2, &mut buf);
+        assert_eq!(
+            buf,
+            "|     <div>\n|       class=\"x\"\n|       id=\"a\"\n|       \"hi\"\n"
+        );
+    }
+
+    #[test]
+    fn attributed_tree_case_passes_end_to_end() {
+        // Wiring check through the real parser: a well-formed
+        // attributed element must pass against an expected block in
+        // canonical multi-line form (the reviewer probe scenario).
+        let case = DatCase {
+            description: Some("attributed div".to_string()),
+            data: "<div id=\"a\">hi</div>".to_string(),
+            fragment_context: None,
+            document: concat!(
+                "| <html>\n|   <head>\n|   <body>\n",
+                "|     <div>\n|       id=\"a\"\n|       \"hi\"\n",
+            )
+            .to_string(),
+        };
+        check_tree_case(&case).expect("attributed case must pass in canonical format");
     }
 }

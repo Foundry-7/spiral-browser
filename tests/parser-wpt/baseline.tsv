@@ -7,7 +7,7 @@ tokenizer/numericEntities	324	336
 tokenizer/test1	33	69
 tokenizer/test2	19	46
 tokenizer/test4	45	85
-tree-construction/tests1	41	112
+tree-construction/tests1	43	112
 tree-construction/tests10	0	54
 tree-construction/tests11	0	13
 tree-construction/tests12	0	2
@@ -20,7 +20,7 @@ tree-construction/tests19	0	107
 tree-construction/tests2	14	63
 tree-construction/tests20	1	64
 tree-construction/tests21	0	23
-tree-construction/tests22	2	5
+tree-construction/tests22	5	5
 tree-construction/tests3	3	24
 tree-construction/tests4	6	9
 tree-construction/tests5	8	17

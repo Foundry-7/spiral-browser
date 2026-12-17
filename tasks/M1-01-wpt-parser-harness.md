@@ -76,9 +76,19 @@ Delivered, all inside `owns:` (`tests/parser-wpt/`,
   `regressions_flags_total_only_change`,
   `regressions_clean_when_matching_and_flags_pass_drop`).
 - Tree subset renders the DOM in canonical html5lib `.dat` dump
-  format (`| <tag>`, `"text"`, `<!-- -->`) and compares exactly;
-  fragment cases run through `parse_html_fragment` with a synthetic
-  context element.
+  format (`| <tag>`, one `name="value"` line per attribute at child
+  indentation sorted by name, `"text"`, `<!-- -->`) and compares
+  exactly; fragment cases run through `parse_html_fragment` with a
+  synthetic context element. Fix round 2 corrected the attribute
+  rendering: it previously emitted attributes inline
+  (`| <div id="a">`), which could never match the vendored format
+  (`| <div>` / `|       id="a"`), so every attribute-bearing case
+  was a forced failure regardless of parser correctness. Two unit
+  tests pin the canonical form
+  (`attributed_element_renders_canonical_multiline_attributes`,
+  `attributed_tree_case_passes_end_to_end`; the second drives
+  `<div id="a">hi</div>` through the real parser against a
+  canonical expected block).
 - Baseline: `tests/parser-wpt/baseline.tsv`, regenerated with
   `parser-wpt --write-baseline`; the binary exits non-zero on any
   subset regression, and a total that differs from the baseline row
@@ -96,14 +106,19 @@ Delivered, all inside `owns:` (`tests/parser-wpt/`,
   `crates/spiral-fmt/tests/fuzz_smoke.rs` drives the same entry
   points without cargo-fuzz.
 
-Measured baseline (2026-12-17, this parser): **649/1513 = 42.9%**
-overall (the previous 45.5% figure superseded by the fail-closed
-tokenizer grading above). Tokenizer: numericEntities 324/336
+Measured baseline (2026-12-17, this parser): **654/1513 = 43.2%**
+overall (the previous 649/1513 = 42.9% figure superseded by the
+fix-round-2 attribute-format correction above: tests1 rises
+41 → 43 and tests22 2 → 5, all other subsets unchanged; the
+remaining attribute-bearing cases still fail for parser reasons
+recorded in the clusters below, not for dump format).
+Tokenizer: numericEntities 324/336
 (96.4%), entities 67/80 (83.8%, named table largely absent by
 design), test4 45/85 (52.9%), test1 33/69 (47.8%), test2 19/46
-(41.3%), contentModelFlags 0/14. Tree-construction: tests4 6/9
-(66.7%), tests5 8/17 (47.1%), tests22 2/5 (40.0%), tests1 41/112
-(36.6%), tests16 66/197 (33.5%), tests6 17/52 (32.7%), tests2
+(41.3%), contentModelFlags 0/14. Tree-construction: tests22 5/5
+(100%), tests4 6/9
+(66.7%), tests5 8/17 (47.1%), tests1 43/112
+(38.4%), tests16 66/197 (33.5%), tests6 17/52 (32.7%), tests2
 14/63 (22.2%), tests8 2/10, tests3 3/24, tests15 1/14, tests20 1/64;
 zero on the foreign-content-heavy files (tests10/11/12/17/18/19/21,
 SVG/MathML unsupported) and tests7/tests9. Failure clusters for M2
@@ -138,15 +153,32 @@ Exact commands run and outcomes:
   deleted afterwards (`.agent/` is gitignored).
 - `cargo metadata --manifest-path crates/spiral-fmt/fuzz/Cargo.toml
   --format-version 1` — exit 0 (fuzz manifest resolves).
-- `node .agent/sum-baseline.mjs` — sums committed `baseline.tsv` to
-  649/1513 = 42.9% (helper deleted before hand-in).
+- Fix round 2 commands (an earlier `node .agent/sum-baseline.mjs`
+  run is superseded by these):
+- `node .agent/scan-attrs.mjs` — scanned the vendored
+  tree-construction fixtures: every multi-attribute expected group
+  is in sorted-by-name order, confirming the renderer's sorted
+  multi-line output matches the fixture format (helper deleted
+  before hand-in).
+- `cargo test --manifest-path tests/parser-wpt/Cargo.toml --lib
+  attributed_` — pass, 2/2 new canonical-format tests.
+- `cargo run --manifest-path tests/parser-wpt/Cargo.toml --
+  --write-baseline` — TOTAL 654/1513 43.2%; tests1 43/112,
+  tests22 5/5; wrote regenerated `baseline.tsv`.
+- `cargo run --manifest-path tests/parser-wpt/Cargo.toml` — same
+  totals (654/1513), exit 0 against the regenerated baseline
+  (tokeniser panic lines on stderr are the known recorded
+  substrate defect, not a harness failure).
+- `cargo fmt --manifest-path tests/parser-wpt/Cargo.toml` — run
+  once; its reformatting of untouched code was reverted to keep
+  the diff to this fix, and the accept commands below were
+  re-run afterwards on the final tree.
 - `cargo test --manifest-path tests/parser-wpt/Cargo.toml` — pass,
-  9 unit + 3 integration tests + doc-tests (accept command 1).
+  11 unit + 3 integration tests + doc-tests (accept command 1).
 - `cargo test -p spiral-fmt --test fuzz_smoke` — pass, 4/4
   (accept command 2).
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`, workspace
-  tests, build, both audits; accept command 3). One `cargo fmt
-  --all` applied mid-run for the new test file's line wrapping.
+  tests, build, both audits; accept command 3).
 
 Leftovers: STATE.md baseline recording is the orchestrator's
 post-merge wave update (per task text). The two substrate defects
