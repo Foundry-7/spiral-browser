@@ -1,5 +1,4 @@
 {
-  "_provenance": "Miton salvage under ADR-0009 (owner grant, 2026-12-17), adapted for Spiral; see docs/decisions/0009-miton-salvage.md",
   "permissions": {
     "allow": [
       "read_file(regex:.*)",
