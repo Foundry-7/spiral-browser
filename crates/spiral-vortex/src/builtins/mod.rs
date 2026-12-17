@@ -30,5 +30,7 @@ pub mod array;
 /// via `Interpreter::register_builtin()`. The design is intentionally
 /// modular so each builtin can be developed and tested independently.
 pub mod console;
+/// DOM collection/reflection object builders (M2-04).
+pub mod dom;
 pub mod math;
 pub mod object;

@@ -133,6 +133,239 @@ pub struct DocumentType {
     pub parent: Option<NodeId>,
 }
 
+/// One named attribute: the `Attr` node of WHATWG DOM §4.2.
+/// In this arena attributes are stored inline on the element;
+/// `Attr` is the owned snapshot handed out by the
+/// [`NamedNodeMap`] surface and accepted by
+/// [`Dom::set_named_item`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attr {
+    /// Attribute name (exactly as stored on the element).
+    pub name: String,
+    /// Attribute value.
+    pub value: String,
+}
+
+/// Live-or-static list of child nodes (WHATWG DOM `NodeList`).
+///
+/// A *static* list freezes its [`NodeId`]s at creation (the
+/// result of a query such as `querySelectorAll`). A *live* list
+/// re-reads the parent's children from the [`Dom`] on every
+/// resolution, so tree mutations are visible without rebuilding
+/// the list (the result of `childNodes`). Resolution takes the
+/// `Dom` explicitly because this arena has no borrowed views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeList {
+    /// Frozen snapshot of node ids, in tree order.
+    Static(Vec<NodeId>),
+    /// Live view: children of this node, re-read per resolution.
+    LiveChildren(NodeId),
+}
+
+impl NodeList {
+    /// Number of nodes this list currently resolves to.
+    #[must_use]
+    pub fn len(&self, dom: &Dom) -> usize {
+        self.resolve(dom).len()
+    }
+
+    /// Whether this list currently resolves to nothing.
+    #[must_use]
+    pub fn is_empty(&self, dom: &Dom) -> bool {
+        self.len(dom) == 0
+    }
+
+    /// The `index`-th node (0-based), if any.
+    #[must_use]
+    pub fn item(&self, dom: &Dom, index: usize) -> Option<NodeId> {
+        self.resolve(dom).into_iter().nth(index)
+    }
+
+    /// Resolve to the current node ids, in tree order. Live
+    /// lists re-read the tree; static lists return their frozen
+    /// snapshot. A live parent that no longer resolves yields
+    /// an empty list.
+    #[must_use]
+    pub fn resolve(&self, dom: &Dom) -> Vec<NodeId> {
+        match self {
+            NodeList::Static(nodes) => nodes.clone(),
+            NodeList::LiveChildren(parent) => dom.get_children(*parent).unwrap_or_default(),
+        }
+    }
+}
+
+/// Live-or-static collection of element children (WHATWG DOM
+/// `HTMLCollection`). Like [`NodeList`], but only element nodes
+/// resolve, and lookup by `id` attribute is supported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HTMLCollection {
+    /// Frozen snapshot of element ids, in tree order.
+    Static(Vec<NodeId>),
+    /// Live view: element children of this node.
+    LiveElementChildren(NodeId),
+}
+
+impl HTMLCollection {
+    /// Number of elements this collection currently resolves to.
+    #[must_use]
+    pub fn len(&self, dom: &Dom) -> usize {
+        self.resolve(dom).len()
+    }
+
+    /// Whether this collection currently resolves to nothing.
+    #[must_use]
+    pub fn is_empty(&self, dom: &Dom) -> bool {
+        self.len(dom) == 0
+    }
+
+    /// The `index`-th element (0-based), if any.
+    #[must_use]
+    pub fn item(&self, dom: &Dom, index: usize) -> Option<NodeId> {
+        self.resolve(dom).into_iter().nth(index)
+    }
+
+    /// The first resolved element whose `id` attribute equals
+    /// `name` (`HTMLCollection.namedItem`).
+    #[must_use]
+    pub fn named_item(&self, dom: &Dom, name: &str) -> Option<NodeId> {
+        self.resolve(dom)
+            .into_iter()
+            .find(|&id| dom.get_attribute(id, "id") == Some(name))
+    }
+
+    /// Resolve to the current element ids, in tree order.
+    #[must_use]
+    pub fn resolve(&self, dom: &Dom) -> Vec<NodeId> {
+        let ids = match self {
+            HTMLCollection::Static(nodes) => nodes.clone(),
+            HTMLCollection::LiveElementChildren(parent) => {
+                dom.get_children(*parent).unwrap_or_default()
+            }
+        };
+        ids.into_iter()
+            .filter(|&id| dom.node_kind(id) == Some(NodeKind::Element))
+            .collect()
+    }
+}
+
+/// Snapshot of an element's attributes (WHATWG DOM
+/// `NamedNodeMap`). Attribute order is document order (the order
+/// the parser stored them in). The map is a snapshot: mutate the
+/// element through [`Dom::set_named_item`] /
+/// [`Dom::remove_named_item`] and rebuild the map to re-read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NamedNodeMap {
+    attrs: Vec<Attr>,
+}
+
+impl NamedNodeMap {
+    /// Number of attributes in the map.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.attrs.len()
+    }
+
+    /// Whether the map is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.attrs.is_empty()
+    }
+
+    /// The `index`-th attribute (0-based), if any.
+    #[must_use]
+    pub fn item(&self, index: usize) -> Option<&Attr> {
+        self.attrs.get(index)
+    }
+
+    /// The attribute named `name`, if present.
+    #[must_use]
+    pub fn get_named_item(&self, name: &str) -> Option<&Attr> {
+        self.attrs.iter().find(|a| a.name == name)
+    }
+
+    /// All attributes in document order.
+    #[must_use]
+    pub fn attrs(&self) -> &[Attr] {
+        &self.attrs
+    }
+}
+
+/// A token-list view over one attribute of one element (WHATWG
+/// DOM `DOMTokenList`, e.g. `classList` over the `class`
+/// attribute). The view holds no state of its own: every
+/// operation re-reads and rewrites the backing attribute, so
+/// `class` attribute changes and token-list mutations stay in
+/// sync by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomTokenList {
+    /// Element whose attribute backs this list.
+    pub element: NodeId,
+    /// Backing attribute name (stored exactly; callers pass the
+    /// lower-case HTML spelling).
+    pub attribute: String,
+}
+
+/// Convert a `dataset` property name to its `data-*` attribute
+/// name (WHATWG HTML "DOMStringMap" conversion): each uppercase
+/// ASCII letter becomes `-` plus its lowercase form. Returns
+/// `None` for names that have no valid attribute form: the empty
+/// name, and names containing `-` followed by a lowercase ASCII
+/// letter (setting those through `dataset` throws a
+/// `SyntaxError` in the spec, because the round trip would be
+/// lossy).
+#[must_use]
+pub fn dataset_attribute_name(property: &str) -> Option<String> {
+    if property.is_empty() {
+        return None;
+    }
+    let bytes = property.as_bytes();
+    if bytes
+        .windows(2)
+        .any(|w| w[0] == b'-' && w[1].is_ascii_lowercase())
+    {
+        return None;
+    }
+    let mut out = String::from("data-");
+    for ch in property.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+/// Convert a `data-*` attribute name to its `dataset` property
+/// name: strip the `data-` prefix, then drop each `-` that is
+/// followed by a lowercase ASCII letter and uppercase that
+/// letter. Returns `None` when `attribute` is not a `data-*`
+/// name, or the remainder is empty or begins with `-` (the spec
+/// excludes those from the supported property names).
+#[must_use]
+pub fn dataset_property_name(attribute: &str) -> Option<String> {
+    let rest = attribute.strip_prefix("data-")?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-' {
+            match chars.peek() {
+                Some(&next) if next.is_ascii_lowercase() => {
+                    out.push(chars.next().unwrap().to_ascii_uppercase());
+                }
+                _ => out.push('-'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 /// Internal arena record. Element/text/comment/document payloads
 /// keep the public [`Node`] representation; fragment and
 /// document-type payloads are held alongside it so that every
@@ -516,6 +749,383 @@ impl Dom {
         }
     }
 
+    /// Value of attribute `name` on element `id`, if present.
+    ///
+    /// Spec: WHATWG DOM §4.3. Attribute names are
+    /// matched exactly as stored; the HTML parser lower-cases
+    /// attribute names, and `set_attribute` keeps the caller's
+    /// spelling. Callers wanting HTML semantics pass lower-case
+    /// names (see `dataset_attribute_name` for the `data-*` half).
+    #[must_use]
+    pub fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        self.get_attributes(id)?
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Whether element `id` has attribute `name`.
+    #[must_use]
+    pub fn has_attribute(&self, id: NodeId, name: &str) -> bool {
+        self.get_attribute(id, name).is_some()
+    }
+
+    /// Remove attribute `name` from element `id`, returning its old
+    /// value. `None` when the attribute was absent or `id` is not an
+    /// element. Spec: WHATWG DOM `removeAttribute` §4.3.
+    pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> Option<String> {
+        let Some(NodeRecord::Node(Node::Element(el))) =
+            self.nodes.get_mut(id).and_then(|n| n.as_mut())
+        else {
+            return None;
+        };
+        let pos = el.attributes.iter().position(|(k, _)| k == name)?;
+        Some(el.attributes.remove(pos).1)
+    }
+
+    /// Toggle attribute `name` on element `id` (WHATWG DOM
+    /// `toggleAttribute` §4.3): remove it when present, otherwise set
+    /// it to `force.unwrap_or("")`. When `force` is given it wins
+    /// both ways. Returns the resulting presence. `false` when `id`
+    /// is not an element.
+    pub fn toggle_attribute(&mut self, id: NodeId, name: &str, force: Option<bool>) -> bool {
+        let present = self.has_attribute(id, name);
+        let want = force.unwrap_or(!present);
+        if want {
+            if present {
+                // Already present: force-true keeps the existing
+                // value untouched.
+                return true;
+            }
+            // `set_attribute` errors only for non-elements; the
+            // presence probe above already established this node is
+            // one, and there is no fallible step in between.
+            self.set_attribute(id, name, "").is_ok()
+        } else {
+            self.remove_attribute(id, name);
+            false
+        }
+    }
+
+    /// Lower-case an attribute name the way DOM `setAttribute`
+    /// does for HTML elements (WHATWG DOM §4.3: in an HTML
+    /// document the name is converted to ASCII lowercase). The
+    /// arena itself stores names exactly as given; IDL-layer
+    /// callers normalise through here.
+    #[must_use]
+    pub fn html_attribute_name(name: &str) -> String {
+        name.to_ascii_lowercase()
+    }
+
+    /// Live `childNodes` list for `id` (re-reads the tree).
+    #[must_use]
+    pub fn child_node_list(&self, id: NodeId) -> NodeList {
+        NodeList::LiveChildren(id)
+    }
+
+    /// Static `NodeList` snapshot of `ids` (query results).
+    #[must_use]
+    pub fn static_node_list(&self, ids: Vec<NodeId>) -> NodeList {
+        let _ = self;
+        NodeList::Static(ids)
+    }
+
+    /// Live `children` HTMLCollection for `id` (element
+    /// children only, re-reads the tree).
+    #[must_use]
+    pub fn element_children(&self, id: NodeId) -> HTMLCollection {
+        HTMLCollection::LiveElementChildren(id)
+    }
+
+    /// Static `HTMLCollection` snapshot of `ids`; non-element
+    /// ids are filtered out on resolution.
+    #[must_use]
+    pub fn static_html_collection(&self, ids: Vec<NodeId>) -> HTMLCollection {
+        let _ = self;
+        HTMLCollection::Static(ids)
+    }
+
+    /// Descendant elements (not including `id` itself) whose
+    /// tag equals `tag` (ASCII case-insensitive), in tree order.
+    /// The static snapshot behind `getElementsByTagName`-style
+    /// queries.
+    #[must_use]
+    pub fn descendants_by_tag(&self, id: NodeId, tag: &str) -> Vec<NodeId> {
+        self.descendants(id)
+            .map(|(nid, _)| nid)
+            .filter(|&nid| {
+                self.get_tag(nid)
+                    .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+            })
+            .collect()
+    }
+
+    /// Snapshot [`NamedNodeMap`] of element `id`'s attributes,
+    /// or `None` when `id` is not an element.
+    #[must_use]
+    pub fn named_node_map(&self, id: NodeId) -> Option<NamedNodeMap> {
+        let attrs = self
+            .get_attributes(id)?
+            .iter()
+            .map(|(name, value)| Attr {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        Some(NamedNodeMap { attrs })
+    }
+
+    /// The [`Attr`] named `name` on element `id`, if present.
+    #[must_use]
+    pub fn get_named_item(&self, id: NodeId, name: &str) -> Option<Attr> {
+        self.get_attribute(id, name).map(|value| Attr {
+            name: name.to_string(),
+            value: value.to_string(),
+        })
+    }
+
+    /// Set attribute `attr` on element `id`, returning the
+    /// replaced attribute if one was present (`setNamedItem`).
+    pub fn set_named_item(&mut self, id: NodeId, attr: Attr) -> Result<Option<Attr>> {
+        let old = self.get_named_item(id, &attr.name);
+        self.set_attribute(id, &attr.name, &attr.value)?;
+        Ok(old)
+    }
+
+    /// Remove and return the attribute named `name` from
+    /// element `id` (`removeNamedItem`); `None` when absent.
+    pub fn remove_named_item(&mut self, id: NodeId, name: &str) -> Option<Attr> {
+        let value = self.remove_attribute(id, name)?;
+        Some(Attr {
+            name: name.to_string(),
+            value,
+        })
+    }
+
+    /// Bind a [`DomTokenList`] view to `attribute` of element
+    /// `id` (no state is copied; the view reads through).
+    #[must_use]
+    pub fn token_list(&self, id: NodeId, attribute: &str) -> DomTokenList {
+        let _ = self;
+        DomTokenList {
+            element: id,
+            attribute: attribute.to_string(),
+        }
+    }
+
+    /// The `classList` view of element `id`.
+    #[must_use]
+    pub fn class_token_list(&self, id: NodeId) -> DomTokenList {
+        self.token_list(id, "class")
+    }
+
+    /// Value of the `dataset` property on element `id`.
+    #[must_use]
+    pub fn dataset_get(&self, id: NodeId, property: &str) -> Option<String> {
+        let attribute = dataset_attribute_name(property)?;
+        self.get_attribute(id, &attribute).map(ToString::to_string)
+    }
+
+    /// Set the `dataset` property on element `id`.
+    ///
+    /// Errors when `property` has no valid attribute form (see
+    /// [`dataset_attribute_name`]) or `id` is not an element.
+    pub fn dataset_set(&mut self, id: NodeId, property: &str, value: &str) -> Result<()> {
+        let attribute = dataset_attribute_name(property).ok_or_else(|| {
+            Error::Dom(format!(
+                "Invalid dataset property name {property:?}: contains '-' followed by a lowercase letter, or is empty"
+            ))
+        })?;
+        self.set_attribute(id, &attribute, value)
+    }
+
+    /// Delete the `dataset` property from element `id`;
+    /// returns whether it was present.
+    pub fn dataset_delete(&mut self, id: NodeId, property: &str) -> bool {
+        let Some(attribute) = dataset_attribute_name(property) else {
+            return false;
+        };
+        self.remove_attribute(id, &attribute).is_some()
+    }
+
+    /// Supported `dataset` property names on element `id`, in
+    /// attribute order.
+    #[must_use]
+    pub fn dataset_names(&self, id: NodeId) -> Vec<String> {
+        let Some(attrs) = self.get_attributes(id) else {
+            return Vec::new();
+        };
+        attrs
+            .iter()
+            .filter_map(|(name, _)| dataset_property_name(name))
+            .collect()
+    }
+
+    /// Reflected string attribute: the value of `attribute`, or
+    /// the empty string when absent (WHATWG HTML reflected
+    /// reflected-string IDL attributes such as `id`/`title`).
+    #[must_use]
+    pub fn reflected_string(&self, id: NodeId, attribute: &str) -> String {
+        self.get_attribute(id, attribute).unwrap_or("").to_string()
+    }
+
+    /// Set reflected string attribute `attribute` (the name is
+    /// HTML-lowercased): setting always writes the content
+    /// attribute, per reflected-IDL semantics.
+    pub fn set_reflected_string(&mut self, id: NodeId, attribute: &str, value: &str) -> Result<()> {
+        let name = Self::html_attribute_name(attribute);
+        self.set_attribute(id, &name, value)
+    }
+
+    /// `id` reflection (WHATWG HTML §3.2.3).
+    #[must_use]
+    pub fn reflected_id(&self, id: NodeId) -> String {
+        self.reflected_string(id, "id")
+    }
+
+    /// Set the `id` reflection.
+    pub fn set_reflected_id(&mut self, id: NodeId, value: &str) -> Result<()> {
+        self.set_reflected_string(id, "id", value)
+    }
+
+    /// `className` reflection over the `class` attribute.
+    #[must_use]
+    pub fn reflected_class_name(&self, id: NodeId) -> String {
+        self.reflected_string(id, "class")
+    }
+
+    /// Set the `className` reflection.
+    pub fn set_reflected_class_name(&mut self, id: NodeId, value: &str) -> Result<()> {
+        self.set_reflected_string(id, "class", value)
+    }
+
+    /// `title` reflection.
+    #[must_use]
+    pub fn reflected_title(&self, id: NodeId) -> String {
+        self.reflected_string(id, "title")
+    }
+
+    /// Set the `title` reflection.
+    pub fn set_reflected_title(&mut self, id: NodeId, value: &str) -> Result<()> {
+        self.set_reflected_string(id, "title", value)
+    }
+
+    /// `hidden` reflection: presence of the `hidden` attribute.
+    /// (The enumerated `hidden=until-found` keyword arrives
+    /// with the rendering work; presence is the boolean half.)
+    #[must_use]
+    pub fn reflected_hidden(&self, id: NodeId) -> bool {
+        self.has_attribute(id, "hidden")
+    }
+
+    /// Set the `hidden` reflection: `true` writes the empty
+    /// attribute, `false` removes it.
+    pub fn set_reflected_hidden(&mut self, id: NodeId, hidden: bool) -> Result<()> {
+        if hidden {
+            self.set_attribute(id, "hidden", "")
+        } else {
+            self.remove_attribute(id, "hidden");
+            Ok(())
+        }
+    }
+
+    /// `tabIndex` reflection: parse the `tabindex` attribute as
+    /// a base-10 integer. Absent or unparsable values yield the
+    /// focusability default — `0` for elements focusable without
+    /// a `tabindex` (`a` with `href`, `button`, `input`,
+    /// `select`, `textarea`), `-1` otherwise.
+    #[must_use]
+    pub fn reflected_tabindex(&self, id: NodeId) -> i64 {
+        if let Some(raw) = self.get_attribute(id, "tabindex") {
+            if let Ok(value) = raw.trim().parse::<i64>() {
+                return value;
+            }
+        }
+        match self.get_tag(id) {
+            Some("button" | "input" | "select" | "textarea") => 0,
+            Some("a") if self.has_attribute(id, "href") => 0,
+            _ => -1,
+        }
+    }
+
+    /// Set the `tabIndex` reflection.
+    pub fn set_reflected_tabindex(&mut self, id: NodeId, value: i64) -> Result<()> {
+        self.set_attribute(id, "tabindex", &value.to_string())
+    }
+
+    /// `contentEditable` reflection (enumerated): `"true"` when
+    /// the attribute is present with value `""` or `"true"`,
+    /// `"false"` for `"false"`, and `"inherit"` when absent or
+    /// any other value.
+    #[must_use]
+    pub fn reflected_content_editable(&self, id: NodeId) -> String {
+        match self.get_attribute(id, "contenteditable") {
+            None => "inherit".to_string(),
+            Some(v) if v.eq_ignore_ascii_case("false") => "false".to_string(),
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("true") => "true".to_string(),
+            Some(_) => "inherit".to_string(),
+        }
+    }
+
+    /// Set the `contentEditable` reflection: `"true"` writes
+    /// the empty attribute, `"false"` writes `"false"`,
+    /// `"inherit"` removes the attribute, and any other value
+    /// writes the empty attribute (the spec's invalid-value
+    /// default handling for the setter).
+    pub fn set_reflected_content_editable(&mut self, id: NodeId, value: &str) -> Result<()> {
+        if value.eq_ignore_ascii_case("inherit") {
+            self.remove_attribute(id, "contenteditable");
+            Ok(())
+        } else if value.eq_ignore_ascii_case("false") {
+            self.set_attribute(id, "contenteditable", "false")
+        } else {
+            self.set_attribute(id, "contenteditable", "")
+        }
+    }
+
+    /// `inert` reflection: presence of the `inert` attribute.
+    #[must_use]
+    pub fn reflected_inert(&self, id: NodeId) -> bool {
+        self.has_attribute(id, "inert")
+    }
+
+    /// Set the `inert` reflection.
+    pub fn set_reflected_inert(&mut self, id: NodeId, inert: bool) -> Result<()> {
+        if inert {
+            self.set_attribute(id, "inert", "")
+        } else {
+            self.remove_attribute(id, "inert");
+            Ok(())
+        }
+    }
+
+    /// `popover` reflection (enumerated): `""` when absent,
+    /// the lowercased keyword for `auto`/`manual`, and `"auto"`
+    /// (the missing/invalid-value default) for the empty or any
+    /// other value.
+    #[must_use]
+    pub fn reflected_popover(&self, id: NodeId) -> String {
+        match self.get_attribute(id, "popover") {
+            None => String::new(),
+            Some(v) if v.eq_ignore_ascii_case("manual") => "manual".to_string(),
+            Some(_) => "auto".to_string(),
+        }
+    }
+
+    /// Set the `popover` reflection (stored lowercased).
+    pub fn set_reflected_popover(&mut self, id: NodeId, value: &str) -> Result<()> {
+        let name = value.to_ascii_lowercase();
+        self.set_attribute(id, "popover", &name)
+    }
+
+    /// `(name, public_id, system_id)` of the document's
+    /// DOCTYPE node, if the document has one.
+    #[must_use]
+    pub fn document_type(&self) -> Option<(String, String, String)> {
+        let dt = self.get_document_type(self.doctype_id()?)?;
+        Some((dt.name.clone(), dt.public_id.clone(), dt.system_id.clone()))
+    }
+
     /// Get children of a node. Document fragments return their
     /// contents; the document returns its `children` (the DOCTYPE
     /// node is linked separately, see [`Dom::doctype_id`]), and a
@@ -557,6 +1167,12 @@ impl Dom {
     }
 
     /// Set or overwrite an attribute on an element node.
+    ///
+    /// The attribute name is stored exactly as given. DOM
+    /// `setAttribute` on an HTML element lower-cases the name
+    /// (WHATWG DOM §4.3); that normalisation belongs to the IDL
+    /// layer above this arena — see
+    /// [`Dom::html_attribute_name`] usages in the JS bindings.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<()> {
         match self.nodes.get_mut(id).and_then(|n| n.as_mut()) {
             Some(NodeRecord::Node(Node::Element(el))) => {
@@ -642,6 +1258,165 @@ impl Dom {
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
+}
+
+impl DomTokenList {
+    /// Tokens currently in the backing attribute, split on
+    /// ASCII whitespace with duplicates collapsed (first
+    /// occurrence wins), per `DOMTokenList` sync semantics.
+    #[must_use]
+    pub fn tokens(&self, dom: &Dom) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(value) = dom.get_attribute(self.element, &self.attribute) {
+            for token in value.split_ascii_whitespace() {
+                if !out.iter().any(|t| t == token) {
+                    out.push(token.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Number of tokens currently in the list.
+    #[must_use]
+    pub fn len(&self, dom: &Dom) -> usize {
+        self.tokens(dom).len()
+    }
+
+    /// Whether the list is currently empty.
+    #[must_use]
+    pub fn is_empty(&self, dom: &Dom) -> bool {
+        self.tokens(dom).is_empty()
+    }
+
+    /// The `index`-th token (0-based), if any.
+    #[must_use]
+    pub fn item(&self, dom: &Dom, index: usize) -> Option<String> {
+        self.tokens(dom).into_iter().nth(index)
+    }
+
+    /// The backing attribute value: tokens joined by single
+    /// spaces.
+    #[must_use]
+    pub fn value(&self, dom: &Dom) -> String {
+        self.tokens(dom).join(" ")
+    }
+
+    /// Whether `token` is in the list.
+    #[must_use]
+    pub fn contains(&self, dom: &Dom, token: &str) -> bool {
+        self.tokens(dom).iter().any(|t| t == token)
+    }
+
+    /// Add tokens (duplicates ignored, order preserved).
+    ///
+    /// Errors when any token is empty (spec `SyntaxError`) or
+    /// contains ASCII whitespace (`InvalidCharacterError`), or
+    /// when the element is not an element node.
+    pub fn add(&self, dom: &mut Dom, tokens: &[&str]) -> Result<()> {
+        for token in tokens {
+            validate_token(token)?;
+        }
+        let mut current = self.tokens(dom);
+        for token in tokens {
+            if !current.iter().any(|t| t == token) {
+                current.push((*token).to_string());
+            }
+        }
+        dom.set_attribute(self.element, &self.attribute, &current.join(" "))
+    }
+
+    /// Remove tokens (absent tokens are ignored).
+    ///
+    /// Errors on invalid tokens as in [`DomTokenList::add`].
+    pub fn remove(&self, dom: &mut Dom, tokens: &[&str]) -> Result<()> {
+        for token in tokens {
+            validate_token(token)?;
+        }
+        let current: Vec<String> = self
+            .tokens(dom)
+            .into_iter()
+            .filter(|t| !tokens.iter().any(|rm| rm == t))
+            .collect();
+        dom.set_attribute(self.element, &self.attribute, &current.join(" "))
+    }
+
+    /// Toggle `token`: remove it when present, add it when
+    /// absent. `force` overrides both directions. Returns the
+    /// resulting presence.
+    ///
+    /// Errors on an invalid token as in [`DomTokenList::add`].
+    pub fn toggle(&self, dom: &mut Dom, token: &str, force: Option<bool>) -> Result<bool> {
+        validate_token(token)?;
+        let present = self.contains(dom, token);
+        let want = force.unwrap_or(!present);
+        if want {
+            if !present {
+                self.add(dom, &[token])?;
+            }
+            Ok(true)
+        } else {
+            if present {
+                self.remove(dom, &[token])?;
+            }
+            Ok(false)
+        }
+    }
+
+    /// Replace `old_token` with `new_token`, preserving position.
+    /// Returns `false` (changing nothing) when `old_token` is
+    /// absent. When `new_token` is already in the list, the old
+    /// token is simply removed (no duplicates are introduced).
+    ///
+    /// Errors on invalid tokens as in [`DomTokenList::add`].
+    pub fn replace(&self, dom: &mut Dom, old_token: &str, new_token: &str) -> Result<bool> {
+        validate_token(old_token)?;
+        validate_token(new_token)?;
+        let mut current = self.tokens(dom);
+        let Some(pos) = current.iter().position(|t| t == old_token) else {
+            return Ok(false);
+        };
+        if current.iter().any(|t| t == new_token) {
+            current.remove(pos);
+        } else {
+            current[pos] = new_token.to_string();
+        }
+        dom.set_attribute(self.element, &self.attribute, &current.join(" "))?;
+        Ok(true)
+    }
+
+    /// Set the backing attribute from an explicit token slice
+    /// (`DOMTokenList.value` setter): split/validate each token,
+    /// deduplicate preserving order.
+    pub fn set_tokens(&self, dom: &mut Dom, tokens: &[&str]) -> Result<()> {
+        for token in tokens {
+            validate_token(token)?;
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for token in tokens {
+            if !deduped.iter().any(|t| t == token) {
+                deduped.push((*token).to_string());
+            }
+        }
+        dom.set_attribute(self.element, &self.attribute, &deduped.join(" "))
+    }
+}
+
+/// Validate one token for [`DomTokenList`] mutation: non-empty
+/// and free of ASCII whitespace (spec `SyntaxError` /
+/// `InvalidCharacterError`).
+fn validate_token(token: &str) -> Result<()> {
+    if token.is_empty() {
+        return Err(Error::Dom(
+            "DOMTokenList token must not be empty".to_string(),
+        ));
+    }
+    if token.chars().any(|c| c.is_ascii_whitespace()) {
+        return Err(Error::Dom(format!(
+            "DOMTokenList token {token:?} contains whitespace"
+        )));
+    }
+    Ok(())
 }
 
 /// A `(NodeId, depth)` pair used by the tree-walker iterators.
@@ -938,5 +1713,282 @@ mod tests {
         assert_eq!(dom.node_kind(text), Some(NodeKind::Text));
         assert_eq!(dom.node_kind(comment), Some(NodeKind::Comment));
         assert_eq!(dom.node_kind(9999), None);
+    }
+
+    #[test]
+    fn test_attribute_get_has_remove_toggle() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        assert_eq!(dom.get_attribute(div, "id"), None);
+        assert!(!dom.has_attribute(div, "id"));
+        dom.set_attribute(div, "id", "main").unwrap();
+        assert_eq!(dom.get_attribute(div, "id"), Some("main"));
+        assert!(dom.has_attribute(div, "id"));
+        // toggle: absent -> present (empty), present -> absent
+        assert!(dom.toggle_attribute(div, "hidden", None));
+        assert_eq!(dom.get_attribute(div, "hidden"), Some(""));
+        assert!(!dom.toggle_attribute(div, "hidden", None));
+        assert!(!dom.has_attribute(div, "hidden"));
+        // force wins both ways
+        assert!(dom.toggle_attribute(div, "hidden", Some(true)));
+        assert!(dom.toggle_attribute(div, "hidden", Some(true)));
+        assert!(dom.has_attribute(div, "hidden"));
+        // force-true on a present attribute keeps its value
+        dom.set_attribute(div, "hidden", "until-found").unwrap();
+        assert!(dom.toggle_attribute(div, "hidden", Some(true)));
+        assert_eq!(dom.get_attribute(div, "hidden"), Some("until-found"));
+        assert!(!dom.toggle_attribute(div, "hidden", Some(false)));
+        assert!(!dom.has_attribute(div, "hidden"));
+        // remove returns the old value once
+        dom.set_attribute(div, "title", "t").unwrap();
+        assert_eq!(dom.remove_attribute(div, "title"), Some("t".to_string()));
+        assert_eq!(dom.remove_attribute(div, "title"), None);
+        // non-element: no attribute surface
+        let text = dom.create_text("x");
+        assert_eq!(dom.get_attribute(text, "id"), None);
+        assert!(!dom.has_attribute(text, "id"));
+        assert_eq!(Dom::html_attribute_name("DATA-FOO"), "data-foo");
+    }
+
+    #[test]
+    fn test_child_node_list_live_vs_static() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        let a = dom.create_element("a");
+        let t = dom.create_text("hi");
+        dom.append_child(div, a).unwrap();
+        dom.append_child(div, t).unwrap();
+        let live = dom.child_node_list(div);
+        let frozen = dom.static_node_list(vec![a]);
+        assert_eq!(live.len(&dom), 2);
+        assert_eq!(live.item(&dom, 1), Some(t));
+        assert_eq!(frozen.len(&dom), 1);
+        let b = dom.create_element("b");
+        dom.append_child(div, b).unwrap();
+        // live re-reads; static stays frozen
+        assert_eq!(live.len(&dom), 3);
+        assert_eq!(live.item(&dom, 2), Some(b));
+        assert_eq!(frozen.len(&dom), 1);
+        assert_eq!(frozen.item(&dom, 0), Some(a));
+        assert_eq!(live.item(&dom, 99), None);
+    }
+
+    #[test]
+    fn test_html_collection_elements_only_and_named_item() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        let a = dom.create_element("section");
+        dom.set_attribute(a, "id", "first").unwrap();
+        let t = dom.create_text("hi");
+        let b = dom.create_element("p");
+        dom.append_child(div, a).unwrap();
+        dom.append_child(div, t).unwrap();
+        dom.append_child(div, b).unwrap();
+        let coll = dom.element_children(div);
+        assert_eq!(coll.len(&dom), 2);
+        assert_eq!(coll.item(&dom, 0), Some(a));
+        assert_eq!(coll.item(&dom, 1), Some(b));
+        assert_eq!(coll.named_item(&dom, "first"), Some(a));
+        assert_eq!(coll.named_item(&dom, "nope"), None);
+        // static snapshot filters non-elements on resolution
+        let frozen = dom.static_html_collection(vec![a, t, b]);
+        assert_eq!(frozen.len(&dom), 2);
+        // tag query is case-insensitive and tree-ordered
+        assert_eq!(dom.descendants_by_tag(div, "SECTION"), vec![a]);
+        assert_eq!(dom.descendants_by_tag(div, "p"), vec![b]);
+    }
+
+    #[test]
+    fn test_named_node_map_surface() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.set_attribute(div, "id", "main").unwrap();
+        dom.set_attribute(div, "class", "box").unwrap();
+        let map = dom.named_node_map(div).expect("element map");
+        assert_eq!(map.len(), 2);
+        assert!(!map.is_empty());
+        assert_eq!(map.item(0).map(|a| a.name.as_str()), Some("id"));
+        assert_eq!(map.item(1).map(|a| a.value.as_str()), Some("box"));
+        assert_eq!(map.item(9), None);
+        assert_eq!(
+            map.get_named_item("id"),
+            Some(&Attr {
+                name: "id".to_string(),
+                value: "main".to_string()
+            })
+        );
+        assert_eq!(
+            dom.get_named_item(div, "class").map(|a| a.value),
+            Some("box".to_string())
+        );
+        let old = dom
+            .set_named_item(
+                div,
+                Attr {
+                    name: "id".to_string(),
+                    value: "renamed".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(old.map(|a| a.value), Some("main".to_string()));
+        assert_eq!(dom.get_attribute(div, "id"), Some("renamed"));
+        let removed = dom.remove_named_item(div, "class").expect("removed");
+        assert_eq!(removed.value, "box");
+        assert_eq!(dom.remove_named_item(div, "class"), None);
+        assert_eq!(dom.named_node_map(div).map(|m| m.len()), Some(1));
+        // non-element has no map
+        let text = dom.create_text("x");
+        assert!(dom.named_node_map(text).is_none());
+    }
+
+    #[test]
+    fn test_dom_token_list_class() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.set_attribute(div, "class", "alpha  beta alpha")
+            .unwrap();
+        let list = dom.class_token_list(div);
+        // split on whitespace, dedupe first-wins
+        assert_eq!(list.tokens(&dom), vec!["alpha", "beta"]);
+        assert_eq!(list.len(&dom), 2);
+        assert_eq!(list.item(&dom, 1), Some("beta".to_string()));
+        assert!(list.contains(&dom, "alpha"));
+        assert!(!list.contains(&dom, "gamma"));
+        assert_eq!(list.value(&dom), "alpha beta");
+        list.add(&mut dom, &["gamma", "alpha"]).unwrap();
+        assert_eq!(dom.get_attribute(div, "class"), Some("alpha beta gamma"));
+        list.remove(&mut dom, &["beta", "absent"]).unwrap();
+        assert_eq!(list.tokens(&dom), vec!["alpha", "gamma"]);
+        // toggle + force
+        assert!(!list.toggle(&mut dom, "gamma", None).unwrap());
+        assert!(list.toggle(&mut dom, "gamma", None).unwrap());
+        assert!(list.toggle(&mut dom, "gamma", Some(true)).unwrap());
+        assert!(list.contains(&dom, "gamma"));
+        // replace preserves position; absent old is a no-op false
+        assert!(list.replace(&mut dom, "alpha", "omega").unwrap());
+        assert_eq!(list.tokens(&dom), vec!["omega", "gamma"]);
+        assert!(!list.replace(&mut dom, "absent", "x").unwrap());
+        // replacing with an existing token removes the old one
+        assert!(list.replace(&mut dom, "omega", "gamma").unwrap());
+        assert_eq!(list.tokens(&dom), vec!["gamma"]);
+        // validation: empty and whitespace tokens error, no mutation
+        assert!(list.add(&mut dom, &[""]).is_err());
+        assert!(list.add(&mut dom, &["a b"]).is_err());
+        assert!(list.toggle(&mut dom, "a\tb", None).is_err());
+        assert_eq!(list.tokens(&dom), vec!["gamma"]);
+        list.set_tokens(&mut dom, &["x", "x", "y"]).unwrap();
+        assert_eq!(list.value(&dom), "x y");
+    }
+
+    #[test]
+    fn test_dataset_conversions_and_surface() {
+        assert_eq!(
+            dataset_attribute_name("fooBar"),
+            Some("data-foo-bar".to_string())
+        );
+        assert_eq!(dataset_attribute_name("x"), Some("data-x".to_string()));
+        assert_eq!(dataset_attribute_name(""), None);
+        assert_eq!(dataset_attribute_name("foo-bar"), None);
+        assert_eq!(
+            dataset_property_name("data-foo-bar"),
+            Some("fooBar".to_string())
+        );
+        assert_eq!(dataset_property_name("data-x"), Some("x".to_string()));
+        assert_eq!(dataset_property_name("data-"), None);
+        assert_eq!(dataset_property_name("data--lead"), None);
+        assert_eq!(dataset_property_name("id"), None);
+        // round trip through the Dom surface
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.dataset_set(div, "userId", "42").unwrap();
+        assert_eq!(dom.get_attribute(div, "data-user-id"), Some("42"));
+        assert_eq!(dom.dataset_get(div, "userId"), Some("42".to_string()));
+        assert_eq!(dom.dataset_get(div, "missing"), None);
+        assert!(dom.dataset_set(div, "bad-name", "v").is_err());
+        dom.set_attribute(div, "data-theme-name", "dark").unwrap();
+        dom.set_attribute(div, "id", "not-data").unwrap();
+        assert_eq!(
+            dom.dataset_names(div),
+            vec!["userId".to_string(), "themeName".to_string()]
+        );
+        assert!(dom.dataset_delete(div, "themeName"));
+        assert!(!dom.dataset_delete(div, "themeName"));
+        assert_eq!(dom.dataset_names(div), vec!["userId".to_string()]);
+    }
+
+    #[test]
+    fn test_global_attribute_reflection() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        let btn = dom.create_element("button");
+        // reflected strings default to ""
+        assert_eq!(dom.reflected_id(div), "");
+        dom.set_reflected_id(div, "main").unwrap();
+        assert_eq!(dom.get_attribute(div, "id"), Some("main"));
+        dom.set_reflected_class_name(div, "a b").unwrap();
+        assert_eq!(dom.reflected_class_name(div), "a b");
+        dom.set_reflected_title(div, "Hello").unwrap();
+        assert_eq!(dom.reflected_title(div), "Hello");
+        // setter lower-cases the attribute name
+        dom.set_reflected_string(div, "DATA-X", "1").unwrap();
+        assert_eq!(dom.get_attribute(div, "data-x"), Some("1"));
+        // hidden boolean reflection
+        assert!(!dom.reflected_hidden(div));
+        dom.set_reflected_hidden(div, true).unwrap();
+        assert!(dom.reflected_hidden(div));
+        dom.set_reflected_hidden(div, false).unwrap();
+        assert!(!dom.reflected_hidden(div));
+        // tabindex: default -1, focusable default 0, explicit parses
+        assert_eq!(dom.reflected_tabindex(div), -1);
+        assert_eq!(dom.reflected_tabindex(btn), 0);
+        let link = dom.create_element("a");
+        assert_eq!(dom.reflected_tabindex(link), -1);
+        dom.set_attribute(link, "href", "#x").unwrap();
+        assert_eq!(dom.reflected_tabindex(link), 0);
+        dom.set_reflected_tabindex(div, 3).unwrap();
+        assert_eq!(dom.reflected_tabindex(div), 3);
+        dom.set_attribute(div, "tabindex", "bogus").unwrap();
+        assert_eq!(dom.reflected_tabindex(div), -1);
+        // contenteditable enumerated reflection
+        assert_eq!(dom.reflected_content_editable(div), "inherit");
+        dom.set_reflected_content_editable(div, "true").unwrap();
+        assert_eq!(dom.get_attribute(div, "contenteditable"), Some(""));
+        assert_eq!(dom.reflected_content_editable(div), "true");
+        dom.set_reflected_content_editable(div, "false").unwrap();
+        assert_eq!(dom.reflected_content_editable(div), "false");
+        dom.set_reflected_content_editable(div, "inherit").unwrap();
+        assert!(!dom.has_attribute(div, "contenteditable"));
+        dom.set_attribute(div, "contenteditable", "plaintext-only")
+            .unwrap();
+        assert_eq!(dom.reflected_content_editable(div), "inherit");
+        // inert boolean reflection
+        assert!(!dom.reflected_inert(div));
+        dom.set_reflected_inert(div, true).unwrap();
+        assert!(dom.reflected_inert(div));
+        // popover enumerated reflection
+        assert_eq!(dom.reflected_popover(div), "");
+        dom.set_attribute(div, "popover", "").unwrap();
+        assert_eq!(dom.reflected_popover(div), "auto");
+        dom.set_reflected_popover(div, "MANUAL").unwrap();
+        assert_eq!(dom.get_attribute(div, "popover"), Some("manual"));
+        assert_eq!(dom.reflected_popover(div), "manual");
+        dom.set_attribute(div, "popover", "bogus").unwrap();
+        assert_eq!(dom.reflected_popover(div), "auto");
+    }
+
+    #[test]
+    fn test_document_type_surface() {
+        let mut dom = Dom::new();
+        assert_eq!(dom.document_type(), None);
+        let dt = dom.create_document_type("html", "-//W3C//DTD HTML 4.01//EN", "sys.dtd");
+        dom.append_child(dom.root, dt).unwrap();
+        assert_eq!(
+            dom.document_type(),
+            Some((
+                "html".to_string(),
+                "-//W3C//DTD HTML 4.01//EN".to_string(),
+                "sys.dtd".to_string()
+            ))
+        );
     }
 }

@@ -118,14 +118,11 @@ set -e
 #   spiral-vortex:Completion — statement-completion enum in
 #     vm/interpreter.rs; the interpreter propagates via
 #     VortexResult today, so the enum is unreferenced.
-#   spiral-vortex:create_document_object,
-#   spiral-vortex:create_window_object — Phase-1 dom_bindings
-#     stubs (crates/spiral-vortex/src/dom_bindings/mod.rs),
-#     unwired pending Phase-2 DOM binding work.
+#   (M2-04 retired the create_document_object /
+#   create_window_object entries: the dom_bindings constructors
+#   are implemented and exercised by crate tests now.)
 BASELINE="spiral-fmt:MAX_NESTING_DEPTH
-spiral-vortex:Completion
-spiral-vortex:create_document_object
-spiral-vortex:create_window_object"
+spiral-vortex:Completion"
 
 is_baselined() {
     # $1 = crate, $2 = symbol; returns 0 when listed.
