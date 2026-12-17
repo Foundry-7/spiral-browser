@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **OpenRouter model order (2026-12-17, PR #14).** Dispatcher opencode tiers move to OpenRouter in owner order Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash (toolchain: Ember standard/review/heavy, DeepSeek light/docs; wave.sh fallback chain adds GLM), with muse = meta maker mapping. OpenRouter is pay-as-you-go: Go-subscription headroom no longer gates the opencode harness (unknown fails closed for `--agent auto`; named runs warn and proceed).
 - **Wave update (2026-12-17, PR #12).** M0-05 marked done after the PR #11 auto-merge and green `main` run 49917797384; dispatcher adopted, with the live-dispatch owner setup item (standalone opencode login) recorded in STATE.
 - **Wave update (2026-12-17, PR #10).** M0-06 marked done after the PR #9 auto-merge and green `main` run 49821790731; round-3 review nits folded (ADR 0009 file-to-task pairing, scoped per-file provenance checks across all four authorised tasks, sequencing note).
 - **Differentiator audit (2026-12-17, PR #9).** Research-backed focused plan: three pillars (agent-safe browsing with egress ledger; hybrid shared-everything memory engine; gated engine policy filtering, default-OFF), ADR 0008 bet dispositions, ADR 0009 Miton salvage grant, audit report under docs/research/, and 17 reissued M2 tasks (M2-02…M2-18) replacing the archived June packet queue.

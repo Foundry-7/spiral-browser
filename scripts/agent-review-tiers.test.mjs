@@ -132,8 +132,8 @@ describe('budgets and rounds', () => {
 describe('docs reviews prefer the docs-review model', () => {
   const oc = {
     h: {
-      model: 'opencode-go/deepseek-v4.1-flash',
-      model_review_docs: 'opencode-go/deepseek-v4.1-flash',
+      model: 'openrouter/deepseek/deepseek-v4.1-flash',
+      model_review_docs: 'openrouter/deepseek/deepseek-v4.1-flash',
     },
     headroom: 10,
   };
@@ -258,7 +258,7 @@ describe('toolchain routes reviews by tier', () => {
   it('sends docs reviews to DeepSeek Flash and keeps critical reviews off OpenCode', () => {
     const t = toolchain();
     const oc = t.harnesses.opencode;
-    assert.equal(oc.model_review_docs, 'opencode-go/deepseek-v4.1-flash');
+    assert.equal(oc.model_review_docs, 'openrouter/deepseek/deepseek-v4.1-flash');
     assert.equal(makerOf(oc.model_review_docs, t.model_makers), 'deepseek');
     assert.equal(makerOf('opencode/hy4-flash-free', t.model_makers), 'tencent');
     assert.equal(makerOf('opencode-go/longcat-2.5', t.model_makers), 'meituan');
@@ -272,7 +272,7 @@ describe('toolchain routes reviews by tier', () => {
     const oc = toolchain().harnesses.opencode;
     for (const k of ['model', 'model_light', 'model_standard', 'model_review', 'model_review_docs'])
       assert.doesNotMatch(oc[k], /glm-5\.3$|longcat/, k);
-    assert.equal(oc.model_heavy, undefined);
+    assert.equal(oc.model_heavy, 'openrouter/meta/muse-ember-1.1');
   });
 
   it('paces OpenCode monthly with the 14-day float and the 90% weekly cap', () => {
@@ -309,7 +309,7 @@ describe('review --effort takes only risk tiers', () => {
   it('wraps ship and the risk tiers in wave.sh and agent.sh', () => {
     const wave = readFileSync(join(ROOT, 'scripts', 'wave.sh'), 'utf8');
     assert.ok(wave.includes('A ship "$1" --wait'));
-    assert.ok(wave.includes('--agent opencode --model opencode-go/deepseek-v4.1-flash'));
+    assert.ok(wave.includes('--agent opencode --model openrouter/meta/muse-ember-1.1'));
     const sh = readFileSync(join(ROOT, 'scripts', 'agent.sh'), 'utf8');
     assert.ok(sh.includes('exec node scripts/agent/agent.mjs "$@"'));
   });

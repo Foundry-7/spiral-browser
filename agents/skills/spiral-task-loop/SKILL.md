@@ -28,10 +28,10 @@ frontmatter field.
 
 | Tier | Claude | Antigravity (`agy`, effort in the slug) | OpenCode Go |
 |---|---|---|---|
-| light (docs, small tests, constants) | Haiku 5.5 | gemini-4-hydrogen-low | DeepSeek V4.1 Flash |
-| standard (most tasks) | Sonnet 5.5 | gemini-4-hydrogen-medium | DeepSeek V4.1 Flash |
+| light (docs, small tests, constants) | Haiku 5.5 | gemini-4-hydrogen-low | DeepSeek V4.1 Flash (OpenRouter) |
+| standard (most tasks) | Sonnet 5.5 | gemini-4-hydrogen-medium | Ember 1.1 (OpenRouter) |
 | heavy (contracts, hard bugs) | Opus 5.5 | gemini-4-hydrogen-high (escalate to gemini-4-neon-high by --model) | none: heavy work goes to Claude or Antigravity |
-| review | Sonnet 5.5 | gemini-4-hydrogen-medium (docs: -low; critical: -xhigh) | DeepSeek V4.1 Flash |
+| review | Sonnet 5.5 | gemini-4-hydrogen-medium (docs: -low; critical: -xhigh) | Ember 1.1 (OpenRouter) |
 
 Codex is retired (ChatGPT lapsed, December 2026); its entry stays in
 the toml as `available = false`.

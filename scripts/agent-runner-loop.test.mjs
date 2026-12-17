@@ -157,7 +157,7 @@ describe('agent runner helpers', () => {
   it('takes a multi-model harness vendor from the model maker, so opencode can review Claude or GPT work', () => {
     const toml = parseToml(readFileSync(join(ROOT, 'agents', 'toolchain.toml'), 'utf8'));
     const makers = toml.model_makers;
-    assert.equal(makerOf(toml.harnesses.opencode.model_standard, makers), 'deepseek');
+    assert.equal(makerOf(toml.harnesses.opencode.model_standard, makers), 'meta'); // Ember 1.1 via OpenRouter
     assert.equal(makerOf('opencode-go/kimi-k3.1-pro', makers), 'moonshot');
     assert.equal(makerOf('opencode-go/glm-5.4', makers), 'zhipu');
     assert.equal(makerOf('opencode-go/gpt-6-luna', makers), 'openai');
@@ -176,7 +176,7 @@ describe('agent runner helpers', () => {
       reasoning: 'high',
       explicit: true,
     });
-    assert.equal(pickModel(h.opencode, 'light').model, 'opencode-go/deepseek-v4.1-flash');
+    assert.equal(pickModel(h.opencode, 'light').model, 'openrouter/deepseek/deepseek-v4.1-flash');
     assert.equal(
       pickModel(h.opencode, 'standard', 'opencode-go/kimi-k3').model,
       'opencode-go/kimi-k3',
@@ -185,9 +185,10 @@ describe('agent runner helpers', () => {
     for (const name of ['claude-code', 'codex-cli', 'opencode'])
       for (const tier of ['light', 'standard', 'heavy', 'review'])
         if (!(name === 'opencode' && tier === 'heavy')) assert.ok(h[name][`model_${tier}`]);
-    // Last Light owner 2026-12-06: no Kimi; a named heavy OpenCode run falls back to the default model (Flash).
-    assert.equal(h.opencode.model_heavy, undefined);
-    assert.equal(pickModel(h.opencode, 'heavy').model, 'opencode-go/deepseek-v4.1-flash');
+    // Spiral owner 2026-12-17: heavy runs Ember 1.1 via OpenRouter (named heavy runs only;
+    // auto_tiers still excludes heavy).
+    assert.equal(h.opencode.model_heavy, 'openrouter/meta/muse-ember-1.1');
+    assert.equal(pickModel(h.opencode, 'heavy').model, 'openrouter/meta/muse-ember-1.1');
   });
 });
 
