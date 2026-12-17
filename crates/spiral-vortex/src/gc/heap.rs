@@ -108,6 +108,66 @@ impl VortexHeap {
     pub fn total_live_bytes(&self) -> usize {
         self.arenas.values().map(|a| a.live_bytes).sum::<usize>() + self.interned.live_bytes
     }
+
+    /// Total traced payload bytes across all arenas (see
+    /// `OriginArena::traced_payload_bytes`).
+    #[must_use]
+    pub fn traced_payload_bytes(&self) -> usize {
+        self.arenas
+            .values()
+            .map(|a| a.traced_payload_bytes())
+            .sum::<usize>()
+            + self.interned.traced_payload_bytes()
+    }
+
+    /// Modelled footprint of the whole heap in bytes: the sum of
+    /// the per-arena modelled contents, one `OriginArena` struct
+    /// and map entry per origin, and the `VortexHeap` struct
+    /// itself. This is the Bet-1 accounting gate's denominator
+    /// (M2-17); see `OriginArena::modelled_bytes` for what the
+    /// per-arena term includes and excludes.
+    #[must_use]
+    pub fn modelled_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<VortexHeap>();
+        total += (self.arenas.len() + 1) * std::mem::size_of::<OriginArena>();
+        total += self.arenas.len() * (std::mem::size_of::<u16>() + std::mem::size_of::<usize>());
+        total += self
+            .arenas
+            .values()
+            .map(|a| a.modelled_bytes())
+            .sum::<usize>();
+        total += self.interned.modelled_bytes();
+        total
+    }
+
+    /// Borrow the origin-to-arena map (checkpoint serialisation only).
+    pub(crate) fn arena_map(&self) -> &HashMap<u16, OriginArena> {
+        &self.arenas
+    }
+
+    /// Borrow the shared interned arena (checkpoint serialisation only).
+    pub(crate) fn interned_arena(&self) -> &OriginArena {
+        &self.interned
+    }
+
+    /// The next origin id that `new_origin` will hand out
+    /// (checkpoint serialisation only).
+    pub(crate) fn next_origin_id(&self) -> u16 {
+        self.next_origin
+    }
+
+    /// Rebuild a heap from checkpoint-restored parts.
+    pub(crate) fn from_parts(
+        arenas: HashMap<u16, OriginArena>,
+        interned: OriginArena,
+        next_origin: u16,
+    ) -> Self {
+        Self {
+            arenas,
+            interned,
+            next_origin,
+        }
+    }
 }
 
 impl Default for VortexHeap {
@@ -177,5 +237,18 @@ mod tests {
 
         let stats = heap.collect_all();
         assert_eq!(stats.swept, 2);
+    }
+
+    #[test]
+    fn modelled_bytes_exceed_accounted_live_bytes() {
+        let mut heap = VortexHeap::new();
+        let id = heap.new_origin();
+        let key = heap.alloc_in(id, TaggedCell::string("payload".into(), id));
+        heap.arena(id).add_root(key);
+        // Traced payload is exactly the string length; the modelled
+        // footprint adds slot, version, and struct overhead on top.
+        assert_eq!(heap.traced_payload_bytes(), 7);
+        assert_eq!(heap.total_live_bytes(), 7);
+        assert!(heap.modelled_bytes() > heap.total_live_bytes());
     }
 }

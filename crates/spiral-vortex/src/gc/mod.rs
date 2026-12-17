@@ -12,6 +12,8 @@
 //! - `key`: `GcKey` — versioned, origin-branded handle.
 //! - `arena`: `OriginArena` — one per origin.
 //! - `heap`: `VortexHeap` — process-wide, owns N arenas.
+//! - `checkpoint`: Bet-4 spike serialisation (M2-17).
+//! - `measurement`: Bet-1/Bet-4 measurement programme (M2-17).
 //!
 //! # Phase progression
 //!
@@ -21,11 +23,14 @@
 //! - Phase 4 (M19–M30): + concurrent mark on background thread.
 
 pub mod arena;
+pub mod checkpoint;
 pub mod header;
 pub mod heap;
 pub mod key;
+pub mod measurement;
 
 pub use arena::{CollectStats, OriginArena};
+pub use checkpoint::{restore_heap, serialise_heap, CheckpointError};
 pub use header::{CellHeader, CellType};
 pub use heap::VortexHeap;
 pub use key::{CellPayload, GcKey, Shape, TaggedCell};

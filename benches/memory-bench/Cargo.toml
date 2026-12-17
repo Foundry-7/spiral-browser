@@ -1,0 +1,21 @@
+[package]
+name = "memory-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only timing bench for the Bet-1/Bet-4 memory programme (task M2-17); never shipped"
+
+# Standalone dev-only crate: deliberately excluded from the root
+# workspace (run via --manifest-path in release mode), following
+# the tests/parser-wpt precedent. benches/ at the workspace root
+# is not a cargo bench target (the root manifest is virtual), so
+# the bench lives here as its own crate.
+[workspace]
+
+[[bin]]
+name = "memory-bench"
+path = "src/main.rs"
+
+[dependencies]
+spiral-vortex = { path = "../../crates/spiral-vortex" }

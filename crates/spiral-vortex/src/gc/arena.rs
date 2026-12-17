@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use super::key::{GcKey, TaggedCell};
+use super::key::{CellPayload, GcKey, TaggedCell};
 
 /// Statistics from a GC collection cycle.
 #[derive(Debug, Default, Clone, Copy)]
@@ -193,6 +193,106 @@ impl OriginArena {
     pub fn live_count(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
+
+    /// Sum of the `size` fields of live cells: the traced payload
+    /// bytes this arena accounts for. For string cells the size is
+    /// the byte length; for shape cells it is the size recorded at
+    /// construction; for object cells it is
+    /// `size_of::<JsObject>()`. This is the figure a per-origin
+    /// budget enforcer sees (`live_bytes` carries the same total),
+    /// and the Bet-1 accounting gate (M2-17) measures how far it
+    /// understates the modelled footprint below.
+    #[must_use]
+    pub fn traced_payload_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|cell| cell.size as usize)
+            .sum()
+    }
+
+    /// Modelled footprint of this arena's contents in bytes: a
+    /// documented capacity-based model, stated here so the M2-17 measurement
+    /// programme has one definition to calibrate against. It counts
+    /// slot and version array capacities, the free list, root and
+    /// stack-root arrays, and per-cell payload heap bytes (string
+    /// bytes; shape keys plus one `(String, u16)` entry per
+    /// property; object cells at their recorded size, which
+    /// excludes their property allocations). It excludes allocator
+    /// rounding, fragmentation, and RSS: it is a traced-bytes
+    /// model in the sense of audit section 4, not a committed-pages
+    /// measure.
+    #[must_use]
+    pub fn modelled_bytes(&self) -> usize {
+        let mut total = self.slots.capacity() * std::mem::size_of::<Option<TaggedCell>>();
+        total += self.versions.capacity() * std::mem::size_of::<u32>();
+        total += self.free_list.capacity() * std::mem::size_of::<u32>();
+        total +=
+            (self.roots.capacity() + self.stack_roots.capacity()) * std::mem::size_of::<GcKey>();
+        for cell in self.slots.iter().flatten() {
+            total += match &cell.payload {
+                CellPayload::Free => 0,
+                CellPayload::String(_) => cell.size as usize,
+                CellPayload::Shape(shape) => {
+                    shape.properties.keys().map(|key| key.len()).sum::<usize>()
+                        + shape.properties.len() * std::mem::size_of::<(String, u16)>()
+                }
+                CellPayload::Object(_) => cell.size as usize,
+            };
+        }
+        total
+    }
+
+    /// Borrow the slot array (checkpoint serialisation only).
+    pub(crate) fn slot_cells(&self) -> &[Option<TaggedCell>] {
+        &self.slots
+    }
+
+    /// Borrow the per-slot version array (checkpoint serialisation only).
+    pub(crate) fn slot_versions(&self) -> &[u32] {
+        &self.versions
+    }
+
+    /// Borrow the root keys (checkpoint serialisation only).
+    pub(crate) fn root_keys(&self) -> &[GcKey] {
+        &self.roots
+    }
+
+    /// Borrow the stack-root keys (checkpoint serialisation only).
+    pub(crate) fn stack_root_keys(&self) -> &[GcKey] {
+        &self.stack_roots
+    }
+
+    /// Rebuild an arena from checkpoint-restored parts. The free
+    /// list is rebuilt in ascending slot order, so slot reuse after
+    /// a restore pops in descending slot order; `live_bytes` is
+    /// recomputed from the restored cells rather than trusted.
+    pub(crate) fn restore(
+        origin_id: u16,
+        slots: Vec<Option<TaggedCell>>,
+        versions: Vec<u32>,
+        roots: Vec<GcKey>,
+        stack_roots: Vec<GcKey>,
+    ) -> Self {
+        debug_assert_eq!(slots.len(), versions.len());
+        let live_bytes = slots.iter().flatten().map(|cell| cell.size as usize).sum();
+        let free_list = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(index, _)| index as u32)
+            .collect();
+        Self {
+            origin_id,
+            slots,
+            versions,
+            free_list,
+            roots,
+            stack_roots,
+            gc_threshold: 1_048_576,
+            live_bytes,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -283,5 +383,30 @@ mod tests {
         let stats = arena.collect();
         assert_eq!(stats.swept, 0);
         assert!(arena.get(a).is_some());
+    }
+
+    #[test]
+    fn traced_payload_bytes_sums_live_cell_sizes() {
+        let mut arena = make_string_arena();
+        let a = arena.alloc(TaggedCell::string("hello".into(), 1));
+        let _b = arena.alloc(TaggedCell::string("world!".into(), 1));
+        arena.add_root(a);
+        arena.collect();
+        // Only the rooted cell remains; traced bytes are its length
+        // and agree with the accounted live_bytes total.
+        assert_eq!(arena.traced_payload_bytes(), 5);
+        assert_eq!(arena.traced_payload_bytes(), arena.live_bytes);
+    }
+
+    #[test]
+    fn modelled_bytes_cover_traced_payload_plus_slot_overhead() {
+        let mut arena = make_string_arena();
+        let a = arena.alloc(TaggedCell::string("x".repeat(64), 1));
+        arena.add_root(a);
+        let modelled = arena.modelled_bytes();
+        // Slot, version, and header overhead must push the modelled
+        // footprint strictly above the traced payload alone.
+        assert!(modelled > arena.traced_payload_bytes());
+        assert!(modelled > arena.live_bytes);
     }
 }
