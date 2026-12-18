@@ -80,6 +80,7 @@ impl Environment {
         Self::from_parts(Some(self.clone()), var_scope)
     }
 
+    /// Whether both handles name the same environment record.
     fn parent(&self) -> Option<Environment> {
         self.inner.borrow().parent.clone()
     }
@@ -173,6 +174,19 @@ impl Environment {
     }
 }
 
+/// Which engine executes a script/function unit (M2-06).
+/// `Auto` compiles to bytecode when the compiler accepts the
+/// unit and falls back to the tree-walker otherwise;
+/// `TreeOnly` forces the tree-walker (differential testing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecMode {
+    /// Bytecode VM with tree-walker fallback per unit.
+    #[default]
+    Auto,
+    /// Always the tree-walking interpreter.
+    TreeOnly,
+}
+
 /// Statement flow other than exceptions.
 #[derive(Debug, Clone)]
 pub(crate) enum Flow {
@@ -226,6 +240,11 @@ pub(crate) type FlowResult<T> = Result<T, FlowError>;
 
 fn type_error(message: impl Into<String>) -> FlowError {
     FlowError::Engine(VortexError::TypeError(message.into()))
+}
+
+/// Crate-visible alias used by the stack VM.
+pub(crate) fn type_error_pub(message: String) -> FlowError {
+    type_error(message)
 }
 
 fn reference_error(message: impl Into<String>) -> FlowError {
@@ -324,6 +343,8 @@ pub struct Interpreter {
     frames: Vec<EvalFrame>,
     await_ctx: Option<Rc<RefCell<AwaitCtx>>>,
     call_depth: usize,
+    /// Bytecode VM vs tree-walker selection (M2-06).
+    exec_mode: ExecMode,
 }
 
 const MAX_CALL_DEPTH: usize = 512;
@@ -357,6 +378,7 @@ impl Interpreter {
             frames: Vec::new(),
             await_ctx: None,
             call_depth: 0,
+            exec_mode: ExecMode::Auto,
         };
         interp.install_globals();
         interp
@@ -532,6 +554,7 @@ impl Interpreter {
             home_object: None,
             super_class: None,
             self_name: false,
+            compiled: None,
         };
         Ok(self.make_function_value(uf, true))
     }
@@ -583,7 +606,26 @@ impl Interpreter {
     /// Create a user function value. `needs_prototype` controls
     /// the automatic `.prototype` object (methods and arrows do
     /// not receive one).
-    pub(crate) fn make_function_value(&self, uf: UserFunction, needs_prototype: bool) -> JsValue {
+    pub(crate) fn make_function_value(
+        &self,
+        mut uf: UserFunction,
+        needs_prototype: bool,
+    ) -> JsValue {
+        // Compile once at creation (M2-06): the shared
+        // `CompiledFunction` rides along in every clone of this
+        // function value, so inline caches/feedback persist
+        // across calls without a per-call cache key.
+        if uf.compiled.is_none() && !uf.is_async {
+            if let UserBody::Block(stmts) = &uf.body {
+                let name = uf.name.clone().unwrap_or_default();
+                if let Ok(chunk) = crate::vm::compiler::compile_function(&name, stmts) {
+                    if chunk.verify().is_ok() {
+                        uf.compiled =
+                            Some(Rc::new(crate::vm::bytecode::CompiledFunction::new(chunk)));
+                    }
+                }
+            }
+        }
         let obj = JsObject::new("Function");
         obj.set_prototype_value(Some(self.function_prototype.clone()));
         let name = uf.name.clone().unwrap_or_default();
@@ -2295,6 +2337,28 @@ impl Interpreter {
         Ok(value)
     }
 
+    /// Attempt bytecode execution of a block body. Returns
+    /// `None` when the unit is ineligible or the compiler
+    /// rejects it (caller falls back to the tree-walker);
+    /// `Some` carries the VM's own result or runtime error —
+    /// runtime errors never fall back.
+    fn try_vm_function(
+        &mut self,
+        uf: &UserFunction,
+        _stmts: &[Stmt],
+        fields_empty: bool,
+    ) -> Option<FlowResult<JsValue>> {
+        if self.exec_mode == ExecMode::TreeOnly || uf.is_async || !fields_empty {
+            return None;
+        }
+        let compiled = uf.compiled.clone()?;
+        Some(crate::vm::stack_vm::execute(
+            self,
+            &compiled,
+            crate::vm::stack_vm::FrameMode::Function,
+        ))
+    }
+
     /// Execute a user function body, also reporting whether a
     /// derived constructor called `super(...)`.
     fn run_user_function_full(
@@ -2331,7 +2395,10 @@ impl Interpreter {
             UserBody::Expr(expr) => self.eval_expr(expr).map(Flow::Return),
             UserBody::Block(stmts) => {
                 self.hoist_vars(stmts, &env);
-                self.exec_stmts(stmts)
+                match self.try_vm_function(&uf, stmts, class_fields.is_empty()) {
+                    Some(vm_result) => vm_result.map(Flow::Return),
+                    None => self.exec_stmts(stmts),
+                }
             }
         });
         let frame = self.frames.pop().unwrap_or_default();
@@ -2556,6 +2623,7 @@ impl Interpreter {
                     home_object: None,
                     super_class: None,
                     self_name: false,
+                    compiled: None,
                 };
                 let value = self.make_function_value(uf, true);
                 env.define(name, value);
@@ -3281,6 +3349,7 @@ impl Interpreter {
                     home_object: None,
                     super_class: None,
                     self_name: false,
+                    compiled: None,
                 };
                 let value = self.make_function_value(uf, true);
                 self.env.define(name, value);
@@ -3647,6 +3716,100 @@ impl Interpreter {
         }
     }
 
+    /// Stack-VM delegation: assign an identifier (sloppy global
+    /// creation included), exactly as the tree-walker does.
+    pub(crate) fn assign_identifier_pub(&mut self, name: &str, value: JsValue) -> FlowResult<()> {
+        self.assign_identifier(name, value)
+    }
+
+    /// Stack-VM delegation: evaluate a binary operation with
+    /// tree-walker semantics (ToPrimitive, string concat, …).
+    pub(crate) fn eval_binary_op_pub(
+        &mut self,
+        op: BinaryOp,
+        left: &JsValue,
+        right: &JsValue,
+    ) -> FlowResult<JsValue> {
+        self.eval_binary_op(op, left, right)
+    }
+
+    /// Stack-VM delegation: identifier load, mirroring the
+    /// tree-walker's `ExprKind::Identifier` evaluation
+    /// (environment chain, then `globalThis` properties, then
+    /// ReferenceError).
+    pub(crate) fn load_name_vm(&mut self, name: &str) -> FlowResult<JsValue> {
+        if let Some(value) = self.env.get(name) {
+            return Ok(value);
+        }
+        if let Some(obj) = self.global_object.as_object() {
+            if obj.has(name) {
+                return self.get_property(&self.global_object.clone(), name);
+            }
+        }
+        Err(reference_error(format!("{name} is not defined")))
+    }
+
+    /// Stack-VM delegation: identifier load that yields
+    /// `undefined` for undeclared names (the `typeof x` path).
+    pub(crate) fn load_name_or_undefined_vm(&mut self, name: &str) -> JsValue {
+        if let Some(value) = self.env.get(name) {
+            return value;
+        }
+        if let Some(obj) = self.global_object.as_object() {
+            if obj.has(name) {
+                return self
+                    .get_property(&self.global_object.clone(), name)
+                    .unwrap_or(JsValue::Undefined);
+            }
+        }
+        JsValue::Undefined
+    }
+
+    /// Stack-VM delegation: define a let/const/var-style binding
+    /// in the current environment, mirroring to `globalThis`
+    /// when the current (or var-scope) environment is global.
+    pub(crate) fn define_name_vm(&mut self, name: &str, value: JsValue, mutable: bool) {
+        // let/const bindings live only in the declarative
+        // environment — even at top level they are NOT mirrored
+        // onto globalThis (unlike var/function declarations).
+        self.env.define_binding(name, value, mutable);
+    }
+
+    pub(crate) fn define_var_vm(&mut self, name: &str, value: JsValue) {
+        self.env.define_var(name, value.clone());
+        if self.env.var_scope_env().same(&self.global_env) {
+            self.mirror_global(name, &value);
+        }
+    }
+
+    /// Stack-VM delegation: create a closure value from a
+    /// compiled function template, capturing the current
+    /// environment by reference (shared `Rc` record).
+    pub(crate) fn make_closure_vm(
+        &self,
+        template: &crate::vm::bytecode::FunctionTemplate,
+    ) -> JsValue {
+        let uf = UserFunction {
+            name: template.name.clone(),
+            params: template.params.clone(),
+            body: UserBody::Block(template.body.clone()),
+            env: self.env.clone(),
+            is_async: false,
+            is_arrow: false,
+            captured_this: JsValue::Undefined,
+            home_object: None,
+            super_class: None,
+            self_name: false,
+            compiled: None,
+        };
+        self.make_function_value(uf, true)
+    }
+
+    /// Select the execution engine (differential testing).
+    pub(crate) fn set_exec_mode(&mut self, mode: ExecMode) {
+        self.exec_mode = mode;
+    }
+
     /// Assign a value to a target expression (identifier, member,
     /// or destructuring pattern).
     fn assign_to_target(&mut self, target: &Expr, value: JsValue) -> FlowResult<()> {
@@ -3915,6 +4078,7 @@ impl Interpreter {
                     None
                 },
                 self_name: false,
+                compiled: None,
             };
             if matches!(method.kind, crate::ast::expr::ClassMethodKind::Constructor) {
                 constructor_uf = Some(Box::new(uf));
@@ -4239,6 +4403,7 @@ impl Interpreter {
                     home_object: None,
                     super_class: None,
                     self_name: named,
+                    compiled: None,
                 };
                 Ok(self.make_function_value(uf, !is_async))
             }
@@ -4266,6 +4431,7 @@ impl Interpreter {
                     home_object: home,
                     super_class: None,
                     self_name: false,
+                    compiled: None,
                 };
                 Ok(self.make_function_value(uf, false))
             }
@@ -4603,6 +4769,7 @@ impl Interpreter {
                         home_object: Some(obj_value.clone()),
                         super_class: None,
                         self_name: false,
+                        compiled: None,
                     };
                     let fn_value = self.make_function_value(uf, false);
                     obj.define_descriptor(&key, PropDesc::data_attrs(fn_value, true, true, true));
@@ -4630,6 +4797,7 @@ impl Interpreter {
                         home_object: Some(obj_value.clone()),
                         super_class: None,
                         self_name: false,
+                        compiled: None,
                     };
                     let fn_value = self.make_function_value(uf, false);
                     let existing = obj.own_descriptor(&key);
@@ -4825,7 +4993,22 @@ impl Interpreter {
         let saved_env = self.env.clone();
         self.env = self.global_env.clone();
         self.hoist_vars(&program.body, &self.global_env.clone());
-        let result = self.exec_stmts(&program.body);
+        let result = if self.exec_mode == ExecMode::Auto {
+            match crate::vm::compiler::compile_script(&program.body) {
+                Ok(chunk) if chunk.verify().is_ok() => {
+                    let compiled = Rc::new(crate::vm::bytecode::CompiledFunction::new(chunk));
+                    crate::vm::stack_vm::execute(
+                        self,
+                        &compiled,
+                        crate::vm::stack_vm::FrameMode::Script,
+                    )
+                    .map(Flow::Normal)
+                }
+                _ => self.exec_stmts(&program.body),
+            }
+        } else {
+            self.exec_stmts(&program.body)
+        };
         self.env = saved_env;
         match result {
             Ok(Flow::Normal(value)) => Ok(value),

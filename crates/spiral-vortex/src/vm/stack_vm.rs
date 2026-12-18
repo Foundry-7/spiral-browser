@@ -1,0 +1,788 @@
+//! Stack-machine executor for compiled chunks (M2-06).
+//!
+//! The VM executes one [`CompiledFunction`] at a time with a
+//! value stack and name-based environment access delegated to
+//! the tree-walking [`Interpreter`] (loads, stores, calls,
+//! property access, construction, object/array creation).
+//! Delegating keeps semantics — closures over shared `Rc`
+//! environments, Proxy traps, `this` resolution, class
+//! construction — identical to the tree-walker by
+//! construction, while control flow and expression evaluation
+//! run on bytecode. Constructs the compiler rejects never
+//! reach here: the caller falls back to the tree-walker for
+//! the whole unit (see `compiler` module docs).
+//!
+//! Per-site feedback (execution counts, inline-cache
+//! hits/misses) lives in the [`CompiledFunction`] and persists
+//! across calls through the interpreter's compile cache.
+//! `GetProp` sites cache the last own-data value with its
+//! holder identity and key, validated against the holder's
+//! current own descriptor before use.
+//!
+//! [`MaterializedFrame`] snapshots (instruction index, stack,
+//! environment, `this`) at frame-materialisation points — the
+//! deopt/JIT seam: a future baseline JIT (M2-15) resumes from
+//! exactly this state.
+
+use crate::error::VortexResult;
+use crate::lexer;
+use crate::parser;
+use crate::value::JsValue;
+use crate::vm::bytecode::{CompiledFunction, Const, Op};
+use crate::vm::interpreter::{type_error_pub, Environment, ExecMode, FlowError, Interpreter};
+use std::rc::Rc;
+
+/// A snapshot of a VM frame, usable as a deopt resume point.
+#[derive(Debug, Clone)]
+pub struct MaterializedFrame {
+    /// Name of the executing chunk.
+    pub chunk_name: String,
+    /// Next instruction to execute.
+    pub ip: usize,
+    /// Value stack snapshot (bottom first).
+    pub stack: Vec<JsValue>,
+    /// Environment at snapshot time.
+    pub env: Environment,
+    /// `this` at snapshot time.
+    pub this_value: JsValue,
+    /// Script-completion slot contents at snapshot time.
+    pub last_result: JsValue,
+}
+
+/// Runtime frame for one chunk execution.
+pub struct VmFrame {
+    /// Next instruction index.
+    pub ip: usize,
+    /// Value stack.
+    pub stack: Vec<JsValue>,
+    /// Script completion slot (last expression-statement value).
+    pub last_result: JsValue,
+    /// Saved environments for nested blocks (outermost last).
+    pub env_stack: Vec<Environment>,
+    /// Environment to restore when the frame finishes.
+    pub base_env: Environment,
+    /// Materialisation points hit so far in this frame.
+    pub materializations: u64,
+}
+
+impl VmFrame {
+    /// Snapshot this frame as a deopt resume point.
+    pub fn materialize(
+        &self,
+        chunk_name: &str,
+        env: &Environment,
+        this: &JsValue,
+    ) -> MaterializedFrame {
+        MaterializedFrame {
+            chunk_name: chunk_name.to_string(),
+            ip: self.ip,
+            stack: self.stack.clone(),
+            env: env.clone(),
+            this_value: this.clone(),
+            last_result: self.last_result.clone(),
+        }
+    }
+}
+
+/// Whether a chunk runs as a script (completion value is the
+/// result) or a function (explicit `return` or `undefined`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMode {
+    /// Top-level script execution.
+    Script,
+    /// Function-body execution.
+    Function,
+}
+
+fn const_to_value(constant: &Const) -> JsValue {
+    match constant {
+        Const::Num(n) => JsValue::Number(*n),
+        Const::Str(s) => JsValue::String(s.clone()),
+        Const::Bool(b) => JsValue::Bool(*b),
+        Const::Null => JsValue::Null,
+        Const::Undef => JsValue::Undefined,
+    }
+}
+
+fn const_name(chunk_constants: &[Const], index: u32) -> &str {
+    match chunk_constants.get(index as usize) {
+        Some(Const::Str(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+/// Execute a compiled chunk on `interp`. The interpreter's
+/// current environment/`this` at entry define the frame's base
+/// state; both are restored on every exit path (including
+/// errors and block jumps — frame exit always reinstates the
+/// base environment).
+pub(crate) fn execute(
+    interp: &mut Interpreter,
+    compiled: &Rc<CompiledFunction>,
+    mode: FrameMode,
+) -> Result<JsValue, FlowError> {
+    let mut frame = VmFrame {
+        ip: 0,
+        stack: Vec::new(),
+        last_result: JsValue::Undefined,
+        env_stack: Vec::new(),
+        base_env: interp.env.clone(),
+        materializations: 0,
+    };
+    let result = execute_inner(interp, compiled, &mut frame, mode);
+    interp.env = frame.base_env.clone();
+    result
+}
+
+fn pop_n(stack: &mut Vec<JsValue>, n: usize) -> Vec<JsValue> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(stack.pop().unwrap_or(JsValue::Undefined));
+    }
+    out.reverse();
+    out
+}
+
+fn execute_inner(
+    interp: &mut Interpreter,
+    compiled: &Rc<CompiledFunction>,
+    frame: &mut VmFrame,
+    mode: FrameMode,
+) -> Result<JsValue, FlowError> {
+    let chunk = &compiled.chunk;
+    loop {
+        if frame.ip >= chunk.ops.len() {
+            return Ok(match mode {
+                FrameMode::Script => frame.last_result.clone(),
+                FrameMode::Function => JsValue::Undefined,
+            });
+        }
+        let ip = frame.ip;
+        compiled.record(ip);
+        let op = &chunk.ops[ip];
+        frame.ip += 1;
+        match op {
+            Op::Const(index) => {
+                let value = chunk
+                    .constants
+                    .get(*index as usize)
+                    .map(const_to_value)
+                    .unwrap_or(JsValue::Undefined);
+                frame.stack.push(value);
+            }
+            Op::LoadName(index) => {
+                let name = const_name(&chunk.constants, *index);
+                let value = interp.load_name_vm(name)?;
+                frame.stack.push(value);
+            }
+            Op::LoadNameOrUndef(index) => {
+                let name = const_name(&chunk.constants, *index);
+                let value = interp.load_name_or_undefined_vm(name);
+                frame.stack.push(value);
+            }
+            Op::StoreName(index) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let name = const_name(&chunk.constants, *index);
+                interp.assign_identifier_pub(name, value)?;
+            }
+            Op::DefineName(index, mutable) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let name = const_name(&chunk.constants, *index);
+                interp.define_name_vm(name, value, *mutable);
+            }
+            Op::DefineVar(index) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let name = const_name(&chunk.constants, *index);
+                interp.define_var_vm(name, value);
+            }
+            Op::LoadThis => {
+                frame.stack.push(interp.this.clone());
+            }
+            Op::Pop => {
+                frame.stack.pop();
+            }
+            Op::Dup => {
+                let value = frame.stack.last().cloned().unwrap_or(JsValue::Undefined);
+                frame.stack.push(value);
+            }
+            Op::Swap => {
+                let top = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let second = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                frame.stack.push(top);
+                frame.stack.push(second);
+            }
+            Op::Binary(kind) => {
+                let right = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let left = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let value = interp.eval_binary_op_pub((*kind).into(), &left, &right)?;
+                frame.stack.push(value);
+            }
+            Op::Negate => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let n = interp.to_number_value(&value)?;
+                frame.stack.push(JsValue::Number(-n));
+            }
+            Op::Not => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                frame.stack.push(JsValue::Bool(!value.to_boolean()));
+            }
+            Op::BitNot => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let n = interp.to_number_value(&value)?;
+                frame
+                    .stack
+                    .push(JsValue::Number(f64::from(!crate::value::number::to_int32(
+                        n,
+                    ))));
+            }
+            Op::Typeof => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                frame
+                    .stack
+                    .push(JsValue::String(value.type_of().to_string()));
+            }
+            Op::Void => {
+                frame.stack.pop();
+                frame.stack.push(JsValue::Undefined);
+            }
+            Op::ToString => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let s = interp.to_js_string(&value)?;
+                frame.stack.push(JsValue::String(s));
+            }
+            Op::IsNullish => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                frame.stack.push(JsValue::Bool(value.is_nullish()));
+            }
+            Op::Jump(target) => {
+                frame.ip = *target as usize;
+            }
+            Op::JumpIfFalse(target) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if !value.to_boolean() {
+                    frame.ip = *target as usize;
+                }
+            }
+            Op::JumpIfTrue(target) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if value.to_boolean() {
+                    frame.ip = *target as usize;
+                }
+            }
+            Op::JumpIfNotNullish(target) => {
+                // Pops the tested copy (the compiler emits Dup
+                // before it): not-nullish jumps with the
+                // original value still on the stack.
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if !value.is_nullish() {
+                    frame.ip = *target as usize;
+                }
+            }
+            Op::Call(nargs) => {
+                let args = pop_n(&mut frame.stack, *nargs as usize);
+                let callee = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                // Plain calls pass `undefined` as `this`
+                // (substituted per callee strictness by
+                // resolve_this in the interpreter), matching
+                // the tree-walker's eval_callee.
+                let value = interp.call_value(callee, JsValue::Undefined, args)?;
+                frame.stack.push(value);
+            }
+            Op::CallWithThis(nargs) => {
+                let args = pop_n(&mut frame.stack, *nargs as usize);
+                let callee = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let this = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let value = interp.call_value(callee, this, args)?;
+                frame.stack.push(value);
+            }
+            Op::New(nargs) => {
+                let args = pop_n(&mut frame.stack, *nargs as usize);
+                let callee = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let value = interp.construct_value(callee, args)?;
+                frame.stack.push(value);
+            }
+            Op::GetProp(index) => {
+                let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let key = const_name(&chunk.constants, *index);
+                let value = get_prop_cached(interp, compiled, ip, &obj, key)?;
+                frame.stack.push(value);
+            }
+            Op::GetComputed => {
+                let key_value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let key = interp.to_js_string(&key_value)?;
+                let value = interp.get_property(&obj, &key)?;
+                frame.stack.push(value);
+            }
+            Op::SetProp(index) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let key = const_name(&chunk.constants, *index);
+                interp.set_property(&obj, key, value.clone())?;
+                frame.stack.push(value);
+            }
+            Op::SetComputed => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let key_value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let key = interp.to_js_string(&key_value)?;
+                interp.set_property(&obj, &key, value.clone())?;
+                frame.stack.push(value);
+            }
+            Op::ArrayLit(n) => {
+                let values = pop_n(&mut frame.stack, *n as usize);
+                let value = interp.create_array(values);
+                frame.stack.push(value);
+            }
+            Op::ObjectLit(first_key, n) => {
+                let values = pop_n(&mut frame.stack, *n as usize);
+                let object = interp.create_object("Object", Some(interp.object_prototype_value()));
+                if let Some(obj) = object.as_object() {
+                    for (offset, value) in values.into_iter().enumerate() {
+                        let key = const_name(&chunk.constants, first_key + offset as u32);
+                        obj.set(key, value);
+                    }
+                }
+                frame.stack.push(object);
+            }
+            Op::Return => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                return Ok(value);
+            }
+            Op::EnterBlock => {
+                frame.env_stack.push(interp.env.clone());
+                interp.env = interp.env.child(false);
+            }
+            Op::ExitBlock => {
+                if let Some(saved) = frame.env_stack.pop() {
+                    interp.env = saved;
+                }
+            }
+            Op::MakeFunction(index) => {
+                let value = match chunk.templates.get(*index as usize) {
+                    Some(template) => interp.make_closure_vm(template),
+                    None => {
+                        return Err(type_error_pub(
+                            "bytecode template index out of range".to_string(),
+                        ))
+                    }
+                };
+                frame.stack.push(value);
+            }
+            Op::SetResult => {
+                frame.last_result = frame.stack.pop().unwrap_or(JsValue::Undefined);
+            }
+            Op::Materialize => {
+                // Count the point; snapshots are taken on demand
+                // via VmFrame::materialize, not cloned per hit.
+                frame.materializations += 1;
+            }
+        }
+    }
+}
+
+fn get_prop_cached(
+    interp: &mut Interpreter,
+    compiled: &Rc<CompiledFunction>,
+    ip: usize,
+    obj: &JsValue,
+    key: &str,
+) -> Result<JsValue, FlowError> {
+    let Some(js_obj) = obj.as_object() else {
+        return interp.get_property(obj, key);
+    };
+    let holder_id = js_obj.identity_id();
+    // Fast path: same holder + key, and the holder's current
+    // own-data descriptor still carries the cached value.
+    let cached_hit: Option<JsValue> = {
+        let feedback = compiled.feedback.borrow();
+        let site = feedback.get(ip);
+        match site {
+            Some(site)
+                if site.last_holder == holder_id
+                    && site.last_key == key
+                    && site.last_value.is_some() =>
+            {
+                let cached = site.last_value.clone().expect("checked is_some");
+                let current = js_obj.own_descriptor(key).and_then(|d| d.data_value());
+                if current.as_ref() == Some(&cached) {
+                    Some(cached)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some(cached) = cached_hit {
+        if let Some(site) = compiled.feedback.borrow_mut().get_mut(ip) {
+            site.ic_hits += 1;
+        }
+        return Ok(cached);
+    }
+    let value = interp.get_property(obj, key)?;
+    if let Some(site) = compiled.feedback.borrow_mut().get_mut(ip) {
+        site.ic_misses += 1;
+        site.last_holder = holder_id;
+        site.last_key = key.to_string();
+        site.last_value = js_obj.own_descriptor(key).and_then(|d| d.data_value());
+    }
+    Ok(value)
+}
+
+/// Evaluate `source` with an explicit execution mode — the
+/// differential-testing entry point. Each call builds a fresh
+/// interpreter, so tree-walker and VM runs are independent.
+pub fn eval_with_mode(source: &str, mode: ExecMode) -> VortexResult<JsValue> {
+    let tokens = lexer::lex(source);
+    let program = parser::parse(&tokens)?;
+    let mut interp = Interpreter::new();
+    interp.set_exec_mode(mode);
+    interp.run(&program)
+}
+
+/// Run `source` on both engines in fresh interpreters and
+/// return both results (tree-walker, VM). Used by differential
+/// tests; a mismatch is a VM bug by definition.
+pub fn eval_differential(source: &str) -> (VortexResult<JsValue>, VortexResult<JsValue>) {
+    let tree = eval_with_mode(source, ExecMode::TreeOnly);
+    let vm = eval_with_mode(source, ExecMode::Auto);
+    (tree, vm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn both_ok(src: &str) -> JsValue {
+        let (tree, vm) = eval_differential(src);
+        let tree = tree.expect("tree-walker run");
+        let vm = vm.expect("vm run");
+        assert_eq!(vm, tree, "differential mismatch for {src:?}");
+        tree
+    }
+
+    #[test]
+    fn differential_arithmetic_and_control_flow() {
+        assert_eq!(both_ok("1 + 2 * 3"), JsValue::Number(7.0));
+        assert_eq!(
+            both_ok("var s = 0; for (var i = 0; i < 10; i++) { s += i; } s"),
+            JsValue::Number(45.0)
+        );
+        assert_eq!(
+            both_ok("var x = 5; while (x > 0) { x--; } x"),
+            JsValue::Number(0.0)
+        );
+        assert_eq!(
+            both_ok("function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fib(10)"),
+            JsValue::Number(55.0)
+        );
+    }
+
+    #[test]
+    fn differential_objects_methods_and_closures() {
+        assert_eq!(
+            both_ok("var o = { x: 5, m: function() { return 1; }, get: null }; o.x"),
+            JsValue::Number(5.0)
+        );
+        assert_eq!(
+            both_ok(
+                "function Counter() { this.n = 0; this.inc = function() { return 1; }; } \
+                 var c = new Counter(); typeof c.inc"
+            ),
+            JsValue::String("function".to_string())
+        );
+        assert_eq!(
+            both_ok(
+                "var count = 0; function inc() { count = count + 1; return count; } \
+                 inc(); inc(); count"
+            ),
+            JsValue::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn differential_completion_and_return_semantics() {
+        // Block functions fall off the end -> undefined (both engines).
+        assert_eq!(
+            both_ok("function f() { 42; } typeof f()"),
+            JsValue::String("undefined".to_string())
+        );
+        assert_eq!(
+            both_ok("function g() { return 7; } g()"),
+            JsValue::Number(7.0)
+        );
+        assert_eq!(
+            both_ok("var a = [1, 2, 3]; a.length = 1; a.join(',')"),
+            JsValue::String("1".to_string())
+        );
+    }
+
+    #[test]
+    fn jump_if_not_nullish_pops_tested_copy() {
+        // Hand-built `a ?? b`: dup, jump-if-not-nullish (pops
+        // the copy), pop, evaluate right-hand side.
+        fn run(left: Const) -> JsValue {
+            use crate::vm::bytecode::Chunk;
+            let chunk = Chunk {
+                name: "nullish".to_string(),
+                ops: vec![
+                    Op::Const(0),
+                    Op::Dup,
+                    Op::JumpIfNotNullish(5),
+                    Op::Pop,
+                    Op::Const(1),
+                    Op::Return,
+                ],
+                constants: vec![left, Const::Num(5.0), Const::Num(7.0)],
+                templates: Vec::new(),
+            };
+            chunk.verify().expect("chunk verifies");
+            let compiled = Rc::new(CompiledFunction::new(chunk));
+            let mut interp = Interpreter::new();
+            execute(&mut interp, &compiled, FrameMode::Function).expect("run")
+        }
+        assert_eq!(run(Const::Null), JsValue::Number(5.0));
+        assert_eq!(run(Const::Undef), JsValue::Number(5.0));
+        // Non-nullish constant 7 is index 2 in run()'s pool
+        // construction below: rebuild explicitly for clarity.
+        use crate::vm::bytecode::Chunk;
+        let chunk = Chunk {
+            name: "nullish7".to_string(),
+            ops: vec![
+                Op::Const(0),
+                Op::Dup,
+                Op::JumpIfNotNullish(5),
+                Op::Pop,
+                Op::Const(1),
+                Op::Return,
+            ],
+            constants: vec![Const::Num(7.0), Const::Num(5.0)],
+            templates: Vec::new(),
+        };
+        chunk.verify().expect("chunk verifies");
+        let compiled = Rc::new(CompiledFunction::new(chunk));
+        let mut interp = Interpreter::new();
+        assert_eq!(
+            execute(&mut interp, &compiled, FrameMode::Function).expect("run"),
+            JsValue::Number(7.0)
+        );
+    }
+
+    #[test]
+    fn differential_literal_width_boundaries() {
+        // Array/object literal counts are u16 operands: at the
+        // limit compilation succeeds, past it the compiler must
+        // reject as Unsupported (tree-walker fallback) instead
+        // of truncating the count. Tested at compiler level
+        // with fabricated AST — parsing 65k-element sources is
+        // quadratic in the harness parser and not under test.
+        use crate::ast::expr::{Expr as AstExpr, ExprKind, Property, PropertyKey, PropertyKind};
+        use crate::ast::span::Span;
+        use crate::ast::stmt::StmtKind;
+        use crate::ast::{Program, Stmt};
+
+        fn expr_stmt(kind: ExprKind) -> Program {
+            Program {
+                body: vec![Stmt {
+                    kind: StmtKind::Expr(AstExpr {
+                        kind,
+                        span: Span::DUMMY,
+                    }),
+                    span: Span::DUMMY,
+                }],
+                is_module: false,
+            }
+        }
+        fn number(n: f64) -> AstExpr {
+            AstExpr {
+                kind: ExprKind::Number(n),
+                span: Span::DUMMY,
+            }
+        }
+
+        let at_limit = expr_stmt(ExprKind::Array(
+            (0..u16::MAX as usize).map(|_| Some(number(1.0))).collect(),
+        ));
+        let chunk =
+            crate::vm::compiler::compile_script(&at_limit.body).expect("at-limit array compiles");
+        chunk.verify().expect("at-limit chunk verifies");
+
+        let over_limit = expr_stmt(ExprKind::Array(
+            (0..=u16::MAX as usize).map(|_| Some(number(1.0))).collect(),
+        ));
+        assert!(
+            crate::vm::compiler::compile_script(&over_limit.body).is_err(),
+            "over-wide array literal must be Unsupported, not truncated"
+        );
+
+        let object = |count: usize| {
+            expr_stmt(ExprKind::Object(
+                (0..count)
+                    .map(|i| Property {
+                        key: PropertyKey::Ident(format!("k{i}")),
+                        value: number(i as f64),
+                        kind: PropertyKind::Init,
+                    })
+                    .collect(),
+            ))
+        };
+        assert!(
+            crate::vm::compiler::compile_script(&object(u16::MAX as usize).body).is_ok(),
+            "at-limit object compiles"
+        );
+        assert!(
+            crate::vm::compiler::compile_script(&object(u16::MAX as usize + 1).body).is_err(),
+            "over-wide object literal must be Unsupported, not truncated"
+        );
+    }
+
+    #[test]
+    fn materialized_frame_captures_state() {
+        let mut frame = VmFrame {
+            ip: 3,
+            stack: vec![JsValue::Number(1.0)],
+            last_result: JsValue::Number(9.0),
+            env_stack: Vec::new(),
+            base_env: Environment::new(None),
+            materializations: 0,
+        };
+        let snap = frame.materialize("fn", &frame.base_env.clone(), &JsValue::Null);
+        assert_eq!(snap.ip, 3);
+        assert_eq!(snap.stack, vec![JsValue::Number(1.0)]);
+        assert_eq!(snap.last_result, JsValue::Number(9.0));
+        frame.materializations += 1;
+        assert_eq!(frame.materializations, 1);
+    }
+
+    #[test]
+    fn differential_this_and_bitnot() {
+        // Plain calls substitute undefined `this` (never the
+        // caller's), whether the callee runs on the VM or not.
+        assert_eq!(
+            both_ok(
+                "function outer() { function inner() { return this === globalThis; } \
+                 return inner(); } outer.call({x: 1})"
+            ),
+            JsValue::Bool(true)
+        );
+        assert_eq!(
+            both_ok("function f() { return this === globalThis; } f()"),
+            JsValue::Bool(true)
+        );
+        // Bitwise NOT goes through ToInt32 (no string concat,
+        // no truncation shortcuts).
+        assert_eq!(both_ok("~5.5"), JsValue::Number(-6.0));
+        assert_eq!(both_ok("~'5'"), JsValue::Number(-6.0));
+        assert_eq!(both_ok("~undefined"), JsValue::Number(-1.0));
+        assert_eq!(both_ok("~null"), JsValue::Number(-1.0));
+    }
+
+    #[test]
+    fn differential_let_const_global_mirroring() {
+        // let/const globals are declarative-only; var mirrors
+        // onto globalThis. Both engines must agree.
+        assert_eq!(both_ok("let x = 1; globalThis.x"), JsValue::Undefined);
+        assert_eq!(both_ok("const y = 2; globalThis.y"), JsValue::Undefined);
+        assert_eq!(both_ok("var z = 3; globalThis.z"), JsValue::Number(3.0));
+    }
+
+    #[test]
+    fn differential_script_completion_values() {
+        for src in [
+            "if (true) { 5; }",
+            "if (true) 5;",
+            "if (false) 5;",
+            "if (false) { 5; } else { 6; }",
+            "var i = 0; while (i < 1) { i++; 5; }",
+            "while (false) { 5; }",
+            "for (var i = 0; i < 3; i++) {}",
+            "for (var i = 0; i < 3; i++) { 9; }",
+            "1; function f() {}",
+            "{ 5; }",
+            "1; { 5; }",
+            "1; var x = 2;",
+            "1; var x;",
+            "1; if (true) {}",
+            "1; {}",
+            "1; ;",
+            "do { 7; } while (false)",
+            "1; do { 7; } while (false)",
+            "var i = 0; while (i < 3) { i++; break; }",
+            "1; var i = 0; while (i < 3) { i++; 8; break; }",
+            "if (true) {} else { 3; }",
+            "var s = 0; for (var i = 0; i < 3; i++) { s += i; if (i === 2) { continue; } }",
+            "var i = 0; while (i < 3) { i++; i; if (i === 3) continue; }",
+            "var i = 0; do { i++; i; if (i === 3) continue; } while (i < 3);",
+            "var i = 0; while (i < 3) { i++; if (i === 2) continue; i; }",
+        ] {
+            let (tree, vm) = eval_differential(src);
+            match (&tree, &vm) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "completion mismatch for {src:?}"),
+                (Err(a), Err(b)) => assert_eq!(
+                    format!("{a:?}"),
+                    format!("{b:?}"),
+                    "completion error mismatch for {src:?}"
+                ),
+                _ => panic!("completion outcome mismatch for {src:?}: tree={tree:?} vm={vm:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn differential_break_continue_in_blocks() {
+        // Regression: compiler block-depth accounting panicked
+        // (subtract overflow) on continue/break inside a block.
+        assert_eq!(
+            both_ok("for (var i = 0; i < 3; i++) { continue; } i"),
+            JsValue::Number(3.0)
+        );
+        assert_eq!(
+            both_ok("var i = 0; while (true) { i++; if (i > 2) { break; } } i"),
+            JsValue::Number(3.0)
+        );
+        assert_eq!(
+            both_ok(
+                "var s = 0; for (var i = 0; i < 5; i++) { if (i === 2) { continue; } s += i; } s"
+            ),
+            JsValue::Number(8.0)
+        );
+    }
+
+    #[test]
+    #[ignore = "profile corpus measurement; run with -- --nocapture --ignored"]
+    fn profile_corpus() {
+        let corpus: Vec<(&str, &str)> = vec![
+            (
+                "fib(18)",
+                "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fib(18)",
+            ),
+            (
+                "loop-sum-200k",
+                "var s = 0; for (var i = 0; i < 200000; i++) { s += i; } s",
+            ),
+            (
+                "string-build-20k",
+                "var s = ''; for (var i = 0; i < 20000; i++) { s += 'x'; } s.length",
+            ),
+            (
+                "object-churn-20k",
+                "var o = {a: 1, b: 2}; var s = 0; for (var i = 0; i < 20000; i++) { s += o.a + o.b; } s",
+            ),
+        ];
+        for (label, src) in corpus {
+            for (mode_name, mode) in [("tree", ExecMode::TreeOnly), ("vm", ExecMode::Auto)] {
+                let mut times = Vec::new();
+                for _ in 0..15 {
+                    let start = std::time::Instant::now();
+                    let _ = eval_with_mode(src, mode).expect("profile run");
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                let p50 = times[times.len() / 2];
+                let p95 = times[(times.len() as f64 * 0.95) as usize];
+                eprintln!("PROFILE {label} {mode_name} p50={p50:?} p95={p95:?}");
+            }
+        }
+    }
+}
