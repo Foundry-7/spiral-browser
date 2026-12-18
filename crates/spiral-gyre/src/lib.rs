@@ -1,11 +1,17 @@
 //! Spiral Browser — Gyre Layout Engine
 //!
-//! Gyre is Spiral's custom layout engine. Today it computes the box
-//! model and block flow; flex and grid are planned packets (M2).
-//! Gyre is fully in-house — no Taffy, no Servo layout code.
+//! Gyre is Spiral's custom layout engine. It computes the box
+//! model with block, inline, flex, and grid formatting, floats
+//! with block formatting contexts, and static/relative/absolute/
+//! fixed/sticky positioning. Gyre is fully in-house — no Taffy,
+//! no Servo layout code.
 
 pub mod block;
 pub mod box_model;
+pub mod flex;
+pub mod grid;
+pub mod inline;
+pub mod measure;
 pub mod style;
 
 use spiral_core::Result;
@@ -41,7 +47,26 @@ impl LayoutEngine {
 
     /// Compute layout for the DOM tree.
     pub fn layout(&self, dom: &Dom, stylesheet: &Stylesheet) -> Result<LayoutNode> {
-        block::layout_node(dom, dom.root, stylesheet, 0.0, 0.0, self.viewport_width)
+        let ctx = block::LayoutCtx {
+            stylesheet,
+            viewport: LayoutDimensions {
+                x: 0.0,
+                y: 0.0,
+                width: self.viewport_width,
+                height: self.viewport_height,
+            },
+        };
+        let mut placed = block::layout_root(&ctx, dom, dom.root, 0.0, 0.0, self.viewport_width)?;
+        let pending = std::mem::take(&mut placed.pending);
+        let mut root = placed.node;
+        let remaining = block::resolve_viewport_pending(&ctx, dom, &mut root, pending)?;
+        if !remaining.is_empty() {
+            return Err(spiral_core::Error::Layout(format!(
+                "{} out-of-flow boxes could not be resolved against a containing block",
+                remaining.len()
+            )));
+        }
+        Ok(root)
     }
 
     /// Resize the viewport.

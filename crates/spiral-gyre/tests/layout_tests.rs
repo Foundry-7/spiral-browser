@@ -62,8 +62,11 @@ fn test_selector_matching_combinators() {
     // 1. Child combinator: .parent > span
     // 2. Descendant combinator: .parent p
     // 3. Invalid child combinator: .parent > p (grandchild is not a direct child of parent)
+    // The span is made block-level so its width applies: width
+    // has no effect on a non-replaced inline box (CSS 2.1
+    // §10.3.1), and Gyre now honours that.
     let css = "
-        .parent > span { width: 100px; }
+        .parent > span { display: block; width: 100px; }
         .parent p { height: 50px; }
         .parent > p { height: 100px; }
     ";
