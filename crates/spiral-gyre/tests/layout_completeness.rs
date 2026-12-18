@@ -597,6 +597,51 @@ fn bfc_blocks_parent_child_margin_collapsing() {
 }
 
 #[test]
+fn bottom_margin_collapses_despite_top_padding() {
+    // Review round 1 regression: bottom collapse-through must
+    // not depend on top separation.
+    let mut dom = Dom::new();
+    let wrap = top(&mut dom, "div", Some("wrap"));
+    el(&mut dom, wrap, "div", Some("child"));
+    let css = ".wrap { padding-top: 10px; width: 200px; } \
+               .child { height: 50px; margin-bottom: 30px; }";
+    let layout = layout_dom_css(&dom, css, 800.0, 600.0);
+    let wrap_node = box_of(&layout, wrap);
+    assert_eq!(wrap_node.box_model.content.height, 50.0);
+    assert_eq!(wrap_node.box_model.margin.bottom, 30.0);
+}
+
+#[test]
+fn whitespace_only_text_is_not_a_flex_or_grid_item() {
+    // Review round 1 regression: whitespace-only text runs
+    // between items must not generate anonymous items (or gaps).
+    let mut dom = Dom::new();
+    let flex = top(&mut dom, "div", Some("flex"));
+    let first = el(&mut dom, flex, "div", Some("item"));
+    txt(&mut dom, flex, "   ");
+    let second = el(&mut dom, flex, "div", Some("item"));
+    let css = ".flex { display: flex; gap: 10px; width: 300px; } \
+               .item { width: 50px; height: 20px; }";
+    let layout = layout_dom_css(&dom, css, 800.0, 600.0);
+    assert_eq!(box_of(&layout, first).box_model.content.x, 0.0);
+    assert_eq!(box_of(&layout, second).box_model.content.x, 60.0);
+    assert_eq!(box_of(&layout, flex).children.len(), 2);
+
+    let mut dom = Dom::new();
+    let grid = top(&mut dom, "div", Some("grid"));
+    let g_first = el(&mut dom, grid, "div", Some("item"));
+    txt(&mut dom, grid, "   ");
+    let g_second = el(&mut dom, grid, "div", Some("item"));
+    let css =
+        ".grid { display: grid; grid-template-columns: 50px 50px; gap: 10px; width: 200px; } \
+               .item { height: 20px; }";
+    let layout = layout_dom_css(&dom, css, 800.0, 600.0);
+    assert_eq!(box_of(&layout, g_first).box_model.content.x, 0.0);
+    assert_eq!(box_of(&layout, g_second).box_model.content.x, 60.0);
+    assert_eq!(box_of(&layout, grid).children.len(), 2);
+}
+
+#[test]
 fn display_none_removes_the_subtree_from_flow_and_tree() {
     let mut dom = Dom::new();
     let container = top(&mut dom, "div", Some("wrap"));

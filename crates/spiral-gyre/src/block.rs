@@ -1251,7 +1251,10 @@ fn layout_element(
     let is_grid = matches!(display.as_str(), "grid" | "inline-grid");
     let collapse_through_top =
         display == "block" && !forms_bfc && geom.padding_top == 0.0 && geom.border_top == 0.0;
-    let collapse_through_bottom = collapse_through_top
+    // Bottom-margin collapse-through depends only on the
+    // bottom edge (CSS 2.1 §8.3.1), never on top separation.
+    let collapse_through_bottom = display == "block"
+        && !forms_bfc
         && geom.padding_bottom == 0.0
         && geom.border_bottom == 0.0
         && geom.specified_height.is_none();

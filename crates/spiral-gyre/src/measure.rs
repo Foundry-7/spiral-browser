@@ -52,7 +52,11 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
     }
     chain.reverse();
 
+    // Font size at each chain element (after its own
+    // declaration), so a numeric/percentage line-height uses
+    // the declaring element's own font size, not the final one.
     let mut font_size = 16.0_f32;
+    let mut font_sizes: Vec<f32> = Vec::with_capacity(chain.len());
     for &id in &chain {
         let style = ResolvedStyle::resolve(dom, id, stylesheet);
         match &style.font_size {
@@ -61,17 +65,19 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
             Some(Value::Percentage(pct)) => font_size *= pct / 100.0,
             _ => {}
         }
+        font_sizes.push(font_size);
     }
 
     let mut line_height: Option<f32> = None;
-    for &id in chain.iter().rev() {
+    for (idx, &id) in chain.iter().enumerate().rev() {
+        let own_font_size = font_sizes[idx];
         let style = ResolvedStyle::resolve(dom, id, stylesheet);
         match &style.line_height {
             Some(Value::Length(px)) => line_height = Some(*px),
-            Some(Value::Number(n)) => line_height = Some(n * font_size),
-            Some(Value::Percentage(pct)) => line_height = Some(pct / 100.0 * font_size),
+            Some(Value::Number(n)) => line_height = Some(n * own_font_size),
+            Some(Value::Percentage(pct)) => line_height = Some(pct / 100.0 * own_font_size),
             Some(Value::Keyword(kw)) if kw == "normal" => {
-                line_height = Some(font_size * 1.25);
+                line_height = Some(own_font_size * 1.25);
             }
             _ => {}
         }

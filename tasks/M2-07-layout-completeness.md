@@ -72,7 +72,7 @@ What changed:
   as wrappers.
 - `src/lib.rs` — wires the new modules and the viewport-aware
   root layout into `LayoutEngine::layout`.
-- `tests/layout_completeness.rs` (new, 36 tests) — end-to-end
+- `tests/layout_completeness.rs` (new, 36 tests; 38 after review-round fixes) — end-to-end
   coordinates for inline flow/wrapping/alignment, flex grow/
   shrink/wrap/column/order/stretch/gap/auto margins, grid `fr`/
   placement/spans/alignment/subgrid, floats/BFC/clearance, all
@@ -87,9 +87,14 @@ Verification (exact commands, all run in this worktree):
 
 - `bash scripts/doctor.sh` — healthy (`doctor: healthy`).
 - `cargo test -p spiral-gyre` — baseline before changes: 12
-  passed. After changes: **70 passed** (26 unit, 36
+  passed. After changes: **72 passed** (26 unit, 38
   completeness, 6 layout_tests, 1 edge-sizes surface, 1 engine
-  surface), 0 failed.
+  surface), 0 failed. (70 at hand-in; review round 1 added 2
+  regression tests: bottom-margin collapse despite top
+  padding, whitespace-only text not a flex/grid item — both
+  probe-found by DeepSeek and fixed in block.rs/flex.rs/
+  grid.rs; the flex-shorthand 0% basis default and numeric
+  line-height own-font-size suggestions were fixed too.)
 - `cargo test -p spiral-gyre --test layout_completeness` — 36 passed.
 - `cargo clippy --locked -p spiral-gyre --all-targets -- -D warnings` — clean.
 - `cargo fmt --all` — applied; `git status` shows changes only

@@ -442,7 +442,15 @@ pub(crate) fn layout_flex(input: FlexInput) -> Result<FlexResult> {
             continue;
         }
         if matches!(dom.get_node(*child_id), Some(Node::Text(_))) {
-            items.push(text_item(*child_id));
+            // Whitespace-only text is not rendered and generates
+            // no flex item (Flexbox §4).
+            let whitespace_only = match dom.get_node(*child_id) {
+                Some(Node::Text(t)) => crate::measure::collapsed_words(&t.content).is_empty(),
+                _ => false,
+            };
+            if !whitespace_only {
+                items.push(text_item(*child_id));
+            }
             continue;
         }
         items.push(placeholder_item(*child_id, &style));

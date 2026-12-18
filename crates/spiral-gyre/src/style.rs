@@ -731,6 +731,10 @@ fn apply_flex_shorthand(val: &Value, style: &mut ResolvedStyle) {
     }
     if let Some(basis) = parts.iter().find(|part| !matches!(part, Value::Number(_))) {
         style.flex_basis = Some(basis.clone());
+    } else {
+        // `flex: <grow> <shrink>` with no basis component means
+        // a 0% basis per the shorthand grammar.
+        style.flex_basis = Some(Value::Percentage(0.0));
     }
 }
 

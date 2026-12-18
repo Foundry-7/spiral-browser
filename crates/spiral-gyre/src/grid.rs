@@ -678,7 +678,15 @@ pub(crate) fn layout_grid(input: GridInput) -> Result<GridResult> {
             continue;
         }
         if matches!(dom.get_node(*child_id), Some(Node::Text(_))) {
-            items.push(text_grid_item(*child_id, container_style));
+            // Whitespace-only text is not rendered and generates
+            // no grid item (Grid §6).
+            let whitespace_only = match dom.get_node(*child_id) {
+                Some(Node::Text(t)) => crate::measure::collapsed_words(&t.content).is_empty(),
+                _ => false,
+            };
+            if !whitespace_only {
+                items.push(text_grid_item(*child_id, container_style));
+            }
             continue;
         }
         let (col_start, col_span) = resolve_axis(
