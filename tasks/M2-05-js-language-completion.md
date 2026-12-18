@@ -96,7 +96,7 @@ Worked in `crates/spiral-vortex/` only.
 - `bash scripts/doctor.sh` — healthy.
 - `cargo test -p spiral-vortex` — **145 unit tests + 38
   integration tests passed, 0 failed** at the merged head
-  (31 at hand-in; review rounds 1\u20132 added 7 regression tests;
+  (31 at hand-in; review rounds 1–2 added 7 regression tests;
   baseline at task start: 120 + 12). New coverage is colocated in the touched modules
   (`vm/interpreter`, `value/object`, `builtins/{promise,proxy,
   reflect,structured_clone,json,wrappers,error,object,array,
