@@ -1,0 +1,156 @@
+//! Integration test: per-site renderer process spawn and routing.
+//!
+//! Spawns the real `spiral-renderer` binary through
+//! `RendererHost` and drives it over the IPC socket: handshake,
+//! navigation completion, same-site reuse, cross-site spawn,
+//! trusted-host sharing, bounded-queue backpressure, and
+//! last-tab-close process teardown.
+
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use spiral_browser::{EnsureOutcome, RendererHost, OUTBOUND_CAPACITY};
+use spiral_core::{BrowserToRenderer, IPCMessage, RendererToBrowser, TabId};
+
+struct RuntimeDir {
+    dir: PathBuf,
+}
+
+impl RuntimeDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("sr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn next_with_timeout(host: &mut RendererHost, site: &str) -> IPCMessage {
+    tokio::time::timeout(Duration::from_secs(10), host.next_message(site))
+        .await
+        .expect("timed out waiting for renderer message")
+        .expect("renderer channel closed")
+}
+
+#[tokio::test]
+async fn per_site_spawn_reuse_and_teardown() {
+    let runtime = RuntimeDir::new();
+    let program = env!("CARGO_BIN_EXE_spiral-renderer");
+    let mut host =
+        RendererHost::new(program, &runtime.dir, vec!["trusted.example".to_string()]).unwrap();
+
+    let tab_a = TabId(1);
+    let tab_b = TabId(2);
+    let tab_c = TabId(3);
+    let tab_trusted = TabId(4);
+
+    // First tab on a site spawns its process and handshakes.
+    let outcome = host
+        .ensure_renderer(tab_a, "https://example.com/first", (1024.0, 768.0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        EnsureOutcome::Spawned { ref site, tab_id: tid } if site == "https://example.com:443" && tid == tab_a
+    ));
+    assert_eq!(host.renderer_count(), 1);
+    // The renderer's greeting order is RendererReady then the
+    // NavigateComplete for the initial navigation.
+    let first = next_with_timeout(&mut host, "https://example.com:443").await;
+    assert!(matches!(
+        first,
+        IPCMessage::RendererToBrowser(RendererToBrowser::RendererReady { tab_id }) if tab_id == tab_a
+    ));
+    let second = next_with_timeout(&mut host, "https://example.com:443").await;
+    match second {
+        IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+            tab_id, url, ..
+        }) => {
+            assert_eq!(tab_id, tab_a);
+            assert_eq!(url, "https://example.com/first");
+        }
+        other => panic!("expected NavigateComplete, got {other:?}"),
+    }
+
+    // Second tab, same site: reuse, no new process.
+    let outcome = host
+        .ensure_renderer(tab_b, "https://example.com/second", (1024.0, 768.0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        EnsureOutcome::Reused { tab_id, .. } if tab_id == tab_b
+    ));
+    assert_eq!(host.renderer_count(), 1);
+    assert_eq!(host.site_for_tab(tab_b), Some("https://example.com:443"));
+    let reply = next_with_timeout(&mut host, "https://example.com:443").await;
+    assert!(matches!(
+        reply,
+        IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { tab_id, .. }) if tab_id == tab_b
+    ));
+
+    // Different site: a second process.
+    let outcome = host
+        .ensure_renderer(tab_c, "https://other.test/page", (800.0, 600.0))
+        .await
+        .unwrap();
+    assert!(matches!(outcome, EnsureOutcome::Spawned { .. }));
+    assert_eq!(host.renderer_count(), 2);
+    // Drain ready + navigate-complete for tab_c.
+    let _ = next_with_timeout(&mut host, "https://other.test:443").await;
+    let _ = next_with_timeout(&mut host, "https://other.test:443").await;
+
+    // Trusted host: shared in-process, no spawn.
+    let outcome = host
+        .ensure_renderer(tab_trusted, "https://trusted.example/home", (1024.0, 768.0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        EnsureOutcome::SharedTrusted { tab_id } if tab_id == tab_trusted
+    ));
+    assert_eq!(host.renderer_count(), 2);
+    assert_eq!(host.site_for_tab(tab_trusted), None);
+
+    // Bounded queue: filling it refuses more (backpressure), and
+    // flush drains exactly what was queued.
+    for _ in 0..OUTBOUND_CAPACITY {
+        host.queue_message(
+            tab_c,
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: tab_c }),
+        )
+        .unwrap();
+    }
+    let refused = host.queue_message(
+        tab_c,
+        IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: tab_c }),
+    );
+    assert!(refused.is_err(), "full outbound queue must refuse");
+    let sent = host.flush(tab_c).await.unwrap();
+    assert_eq!(sent, OUTBOUND_CAPACITY);
+    for _ in 0..OUTBOUND_CAPACITY {
+        let reply = next_with_timeout(&mut host, "https://other.test:443").await;
+        assert!(matches!(
+            reply,
+            IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { tab_id, .. }) if tab_id == tab_c
+        ));
+    }
+
+    // Closing one of two same-site tabs keeps the process;
+    // closing the last kills it.
+    assert!(host.close_tab(tab_a).await.unwrap());
+    assert_eq!(host.renderer_count(), 2);
+    assert!(host.close_tab(tab_b).await.unwrap());
+    assert_eq!(host.renderer_count(), 1);
+
+    host.shutdown().await;
+    assert_eq!(host.renderer_count(), 0);
+}

@@ -171,7 +171,12 @@ pub struct HelloMessage {
 
 impl HelloMessage {
     /// Current protocol version. Bump on breaking changes to `IPCMessage`.
-    pub const PROTOCOL_VERSION: u32 = 1;
+    ///
+    /// Version 2 (M2-13): the transport framing gained a per-frame
+    /// checksum and an enforced length cap, so a version-1 peer's
+    /// frames no longer decode — the handshake refuses it loudly
+    /// instead of deserialising garbage.
+    pub const PROTOCOL_VERSION: u32 = 2;
 }
 
 /// Messages from browser process to renderer process.

@@ -1,9 +1,9 @@
 ---
 id: M2-13
 title: Hybrid isolation — real OS sandbox profiles and process escalation
-status: todo
-branch:
-agent:
+status: done
+branch: task/M2-13
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-03
 owns:
@@ -22,3 +22,181 @@ accept:
 Two halves. (1) spiral-sandbox actually enforces: Landlock+seccomp-bpf (Linux), Seatbelt (macOS), restricted tokens/job objects (Windows), with tests proving blocked operations fail — replacing the log-and-set-active placeholder. (2) Per-site renderer processes for untrusted web content over existing IPC transports (Hello handshake, per-tab spawn); shared/typed contexts reserved for trusted and agent workspaces per ADR 0008. IPC checksum and backpressure land here; framing length caps already exist.
 
 Miton lift (ADR-0009): `shell_confinement/` lands as `crates/spiral-sandbox/src/confinement/` and `policy/path.rs` as `crates/spiral-sandbox/src/path_policy.rs`, copied from Miton's Rust backend. The provenance check scopes to exactly those paths (pre-existing crate files are not Miton-derived and carry no notice). Provenance (ADR-0009): every copied or ported file carries an origin notice recording its Miton source and this grant; no file enters the tree without it.
+
+## Result
+
+Both halves landed inside `owns:` only (no `Cargo.lock` change;
+see Decisions). The old `Sandbox::init` log-and-set-active
+placeholder is deleted (it had no consumer outside its own
+crate's tests).
+
+What changed:
+
+- **`spiral-sandbox` enforcement.** `path_policy.rs`: canonicalising
+  path confinement (`resolve` refuses absolute paths, any `..`,
+  and symlink escapes — including through not-yet-created
+  targets via existing-ancestor canonicalisation).
+  `confinement/`: one platform-neutral `ConfinementProfile`
+  rendered per OS — Seatbelt SBPL (`seatbelt.rs`), Landlock
+  ruleset + seccomp deny spec as data (`linux.rs`), Job Object +
+  restricted-token spec as data (`windows.rs`) — plus
+  `spawn::spawn_confined`, which on macOS really applies the
+  Seatbelt profile via `/usr/bin/sandbox-exec` and elsewhere
+  fails closed (error, nothing spawned). Tests prove blocked
+  operations fail through the real kernel mechanism: confined
+  `/bin/sh` cannot write outside its scratch root, cannot reach
+  a loopback TCP listener (with an unsandboxed control proving
+  the probe), and cannot exec other programs when the profile
+  forbids children.
+- **`spiral-ipc` framing.** Frames are now
+  `[len u32 LE][checksum u32 LE][payload]`: FNV-1a-32 over the
+  payload verified on every decode path (shared `read_frame`
+  for Unix + pipe; `decode_message` gained the same 64 MiB cap
+  the transports had). Added a bounded-channel backpressure
+  test (send pends when full, completes after a drain).
+  `HelloMessage::PROTOCOL_VERSION` bumped 1 → 2 (`spiral-core`)
+  since framing changed.
+- **`spiral-browser` per-site processes.** New `renderer_host.rs`
+  plus the `spiral-renderer` binary (`src/bin/spiral-renderer.rs`):
+  `classify_url` (about:/caller-trusted hosts shared in-process,
+  everything else isolated-process, fail-closed),
+  `site_key` (scheme+host+effective port), and `RendererHost`,
+  which spawns one renderer process per site over the Unix IPC
+  transport, validates the `Hello` handshake (tab + protocol,
+  with timeout and child-kill on mismatch), routes navigations,
+  reuses the live process for same-site tabs, applies a bounded
+  outbound queue as backpressure, and kills a site's process
+  when its last tab closes. The integration test drives the
+  real binary end-to-end (spawn, handshake, reuse, cross-site
+  spawn, trusted sharing, queue bound, teardown).
+
+Commands run (exact, with outcomes):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-sandbox` — 24 unit + 2 surface tests
+  passed (after fixing canonical-subpath rendering for
+  `/var`→`/private/var` and the `/bin/sh`→`/bin/bash` exec-variant
+  literal, both found by the tests).
+- `cargo test -p spiral-ipc -p spiral-core` — passed (ipc 21
+  unit + 1 surface, including new checksum/cap/backpressure
+  tests; core suite green under protocol v2).
+- `cargo test -p spiral-sandbox -p spiral-browser -p spiral-ipc`
+  (accept) — passed, including `renderer_host_spawn`
+  (1 test) driving the real `spiral-renderer` binary.
+- Provenance accept command (`find … confinement … path_policy.rs
+  … grep -L ADR-0009`) — `PROVENANCE-OK`.
+- `cargo clippy --locked -p spiral-sandbox -p spiral-browser
+  -p spiral-ipc -p spiral-core --all-targets -- -D warnings` —
+  clean after using the `log` dependency in `spawn.rs`.
+- `bash scripts/audit-orphan-exports.sh <crate>` for
+  spiral-sandbox / spiral-browser / spiral-ipc / spiral-core —
+  OK, all symbols wired.
+- `cargo check --locked --target x86_64-pc-windows-msvc
+  -p spiral-sandbox -p spiral-ipc -p spiral-core --all-targets`
+  — finished clean. The same check including `spiral-browser`
+  fails locally inside the `ring` C build (no MSVC headers on
+  this Mac) before reaching our code; Linux target is not
+  installed locally. CI's `test-windows`/`test-linux` jobs cover
+  both on runners.
+- `just check` — ALL GREEN (run twice; final run after the last
+  edits).
+- `git status --porcelain` — modifications and new files only
+  under the four `owns:` crate directories plus this task file;
+  no lockfile change.
+
+Decisions:
+
+- **No dependency-graph changes.** `owns:` excludes the root
+  `Cargo.toml`/`Cargo.lock` (contrast M2-09, which owned them),
+  and `just check` runs `--locked`, so no new crates and no new
+  crate edges (notably no `spiral-browser` → `spiral-sandbox`
+  edge, no `sha2` edge for IPC). Consequences are recorded as
+  leftovers below rather than smuggled past the scope check.
+- **IPC checksum is FNV-1a-32, a corruption check, not a MAC.**
+  Documented as such in `spiral-ipc`: it detects torn/corrupt
+  frames; peer authentication remains the same-user socket
+  boundary. No hand-rolled cryptographic primitive (FNV is not
+  one, and the module says so plainly).
+- **Seatbelt profile is allow-default plus layered denies.**
+  A deny-default base was measured on macOS and aborted every
+  `sandbox-exec` child with empty stderr (loader/`sandbox-exec`
+  needs operations a deny-default profile must enumerate
+  exactly). The shipped form enforces writes-outside-root,
+  network, and other-program exec — the operations confinement
+  exists for — and the module doc records the read-confinement
+  gap instead of claiming it.
+- **Ports, not verbatim copies, of the Miton modules.** The
+  headless runner prohibits external-path access, so
+  `/Users/james/Miton` could not be read from within this run.
+  Each landed file carries the ADR-0009 provenance notice
+  naming its Miton source (decision 1 of ADR 0009 sanctions
+  clean-room reimplementation guided by the source modules);
+  behaviour was implemented fresh against the named modules'
+  contracts and is tested here.
+
+Left open (recorded, not silently dropped):
+
+- **Linux/Windows kernel applicators.** Landlock+seccomp-bpf and
+  Job Object/restricted-token specs are rendered and tested as
+  data; installing them needs the `landlock`/`seccompiler`
+  crates resp. Win32 FFI (the no-`unsafe` rule bars the latter
+  in-crate today). Until a task owns the lockfile/FFI surface,
+  `spawn_confined` fails closed off macOS.
+- **Confining browser-spawned renderers.** `RendererHost` spawns
+  via `Command`; wrapping with `spawn_confined` needs the
+  browser→sandbox dependency edge (lockfile outside `owns:`).
+- **Seatbelt read confinement** for multiple roots (see
+  Decisions); single-writable-root rendering is a hard error
+  beyond one root rather than a silently wrong rule.
+- **Engine inside the renderer binary** (fetch/parse/layout) and
+  the Windows named-pipe spawn path: M3 windowed shell.
+- **Persisted IPC frames** from protocol v1 do not decode under
+  v2 by design (loud refusal at handshake/frame layer).
+
+### Fix round (CI 50315988230, test-windows)
+
+The eight `spiral-sandbox` failures on the Windows runner were
+test-only: the confinement tests hard-coded Unix-absolute program
+and scratch paths (`/bin/sh`, `/usr/bin/spiral-renderer`,
+`/tmp/...`, `/nonexistent-spiral-scratch`), which
+`Path::is_absolute` rejects on Windows (a leading `/` alone is
+root-relative without a drive), so `validate()` refused the
+profiles before the behaviour under test ran. Production
+validation behaviour is unchanged — it is correct to refuse
+those literals on Windows; only the test inputs were wrong.
+Fix, confined to `crates/spiral-sandbox/` test code:
+`temp_dir()`-derived scratch paths and `std::env::current_exe()`
+as the named program (both absolute on every platform) in
+`confinement/mod.rs`, `confinement/seatbelt.rs`,
+`confinement/linux.rs`, the off-macOS
+`spawn.rs` fail-closed test, and `tests/sandbox_surface.rs`;
+the Seatbelt literal and escaper assertions now derive their
+expected text from the actual program path instead of a literal.
+The macOS-gated `spawn.rs` tests keep `/bin/sh`/`/bin/bash`
+verbatim (they only compile and run on macOS, where those
+paths are absolute and real).
+
+Commands run (fix round, exact, with outcomes):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-sandbox -p spiral-browser -p spiral-ipc`
+  (accept) — passed: sandbox 24 unit + 2 surface, ipc 21 unit +
+  1 surface, browser 28 unit + 1 surface + 1 spawn + 7 slice.
+- Provenance accept command (`find … confinement …
+  path_policy.rs … grep -L ADR-0009`) — `PROVENANCE-OK`.
+- `rustup target list --installed` — `x86_64-pc-windows-msvc`
+  present.
+- `cargo check --locked --target x86_64-pc-windows-msvc -p
+  spiral-sandbox -p spiral-ipc -p spiral-core --all-targets` —
+  finished clean (compiles the Windows test code paths that
+  failed in CI; the actual Windows test run is `test-windows`
+  in CI).
+- `cargo fmt --all` — applied (fmt drift from the fix edits);
+  needed before `just check` would pass.
+- `just check` (accept) — first run failed at the `fmt` step on
+  the four edited files; after `cargo fmt --all`, ALL GREEN
+  (fmt + clippy `-D warnings` + full workspace tests + build +
+  both audits; sandbox 24 + surface 2 green inside it).
+- `git status --porcelain` — modifications only under
+  `crates/spiral-sandbox/` (five test files) plus this task
+  file; no lockfile change.

@@ -1,91 +1,34 @@
 //! Spiral Browser — Process Sandboxing
 //!
-//! Process sandboxing for the Spiral Browser.
+//! Real OS confinement for renderer processes, replacing the
+//! Phase 1 placeholder whose `init()` logged the platform name
+//! and set `active = true` without applying anything.
+//!
+//! Two layers, both fail-closed:
+//!
+//! - [`path_policy`] — filesystem path confinement (the Miton
+//!   `policy/path.rs` port, ADR-0009): root-relative resolution
+//!   that refuses absolute paths, `..` traversal, and symlink
+//!   escapes, on the canonicalised path.
+//! - [`confinement`] — OS confinement profiles (the Miton
+//!   `shell_confinement/` port, ADR-0009): one platform-neutral
+//!   [`confinement::ConfinementProfile`] rendered to Seatbelt
+//!   (macOS, enforced at spawn through `sandbox-exec`),
+//!   Landlock + seccomp-bpf (Linux, rendered as data — applicator
+//!   recorded as leftover in `confinement::linux`), and Job
+//!   Objects + restricted tokens (Windows, likewise data in
+//!   `confinement::windows`). [`confinement::spawn::spawn_confined`]
+//!   applies the profile where an applicator exists and refuses
+//!   to spawn anywhere else.
+//!
+//! Per ADR 0008 this crate is the enforcement half of the hybrid
+//! isolation model: untrusted web content runs in per-site
+//! renderer processes confined by these profiles; shared typed
+//! contexts are reserved for trusted and agent workspaces and are
+//! never the default for arbitrary web content.
 
-use spiral_core::Result;
+pub mod confinement;
+pub mod path_policy;
 
-/// Sandbox configuration.
-pub struct SandboxConfig {
-    /// Enable filesystem restrictions.
-    pub restrict_filesystem: bool,
-    /// Enable network restrictions.
-    pub restrict_network: bool,
-    /// Enable process restrictions.
-    pub restrict_process: bool,
-}
-
-impl Default for SandboxConfig {
-    fn default() -> Self {
-        Self {
-            restrict_filesystem: true,
-            restrict_network: true,
-            restrict_process: true,
-        }
-    }
-}
-
-/// Sandbox manager.
-pub struct Sandbox {
-    /// Sandbox is active.
-    active: bool,
-}
-
-impl Sandbox {
-    /// Create a new sandbox.
-    pub fn new() -> Self {
-        Self { active: false }
-    }
-
-    /// Initialize the sandbox.
-    pub fn init(&mut self, _config: &SandboxConfig) -> Result<()> {
-        // Phase 1: Basic setup
-        // Phase 2: Platform-specific sandboxing
-        #[cfg(target_os = "linux")]
-        {
-            log::info!("Initializing Linux sandbox (Landlock + seccomp-bpf)");
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            log::info!("Initializing macOS sandbox (Seatbelt)");
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            log::info!("Initializing Windows sandbox (Restricted Token + Job Object)");
-        }
-
-        self.active = true;
-        Ok(())
-    }
-
-    /// Check if sandbox is active.
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-}
-
-impl Default for Sandbox {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_create_sandbox() {
-        let sandbox = Sandbox::new();
-        assert!(!sandbox.is_active());
-    }
-
-    #[test]
-    fn test_init_sandbox() {
-        let mut sandbox = Sandbox::new();
-        let config = SandboxConfig::default();
-        sandbox.init(&config).unwrap();
-        assert!(sandbox.is_active());
-    }
-}
+pub use confinement::{ConfinementError, ConfinementProfile, NetworkAccess};
+pub use path_policy::{PathConfinement, PathDeny};

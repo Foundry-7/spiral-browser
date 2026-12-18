@@ -3,6 +3,21 @@
 //! Inter-process communication via Unix domain sockets (Linux/macOS)
 //! or named pipes (Windows). Provides a transport-agnostic `IpcTransport`
 //! trait, length-prefixed postcard framing, and platform-native backends.
+//!
+//! Framing (M2-13): `[payload_len: u32 LE][checksum: u32 LE][payload]`.
+//! The checksum is FNV-1a-32 over the payload — a corruption check
+//! for the stream, not authentication (the peer process is already
+//! trusted to speak the protocol; a renderer that wanted to forge
+//! a checksum could compute one). Lengths above
+//! [`MAX_FRAME_LEN`] are refused before any payload bytes are read,
+//! on every decode path.
+//!
+//! Backpressure: every transport's `send` awaits real capacity —
+//! a bounded channel (`MockTransport`, capacity
+//! [`MockTransport::pair`] documents) or the socket/pipe buffer —
+//! and this crate never buffers unboundedly on the sender's
+//! behalf. A caller that needs non-blocking admission control
+//! bounds its own queue (see `spiral-browser`'s renderer host).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -15,6 +30,32 @@ use spiral_core::{Error, IPCMessage, Result};
 // ---------------------------------------------------------------------------
 // Framing: length-prefixed postcard (u32 LE header + payload)
 // ---------------------------------------------------------------------------
+
+/// Maximum payload bytes in one IPC frame (64 MiB). Frames above
+/// this are refused on both encode and every decode path, before
+/// the payload is read or allocated for.
+pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+
+/// Bytes in a frame header: 4-byte little-endian payload length
+/// plus 4-byte little-endian payload checksum.
+pub const FRAME_HEADER_LEN: usize = 8;
+
+/// FNV-1a-32 checksum of `payload` (offset basis `0x811c9dc5`,
+/// prime `0x01000193`).
+///
+/// Deliberately a plain checksum, not a MAC: it detects stream
+/// corruption and torn writes, which is the failure the framing
+/// layer can actually attribute. Authenticating a peer is the
+/// transport's job (same-user socket directory permissions), not
+/// a checksum's.
+fn frame_checksum(payload: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in payload {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
 
 /// Serialise `msg` as a postcard payload (serde flavour: varint integers,
 /// little-endian fixed-width floats).
@@ -36,35 +77,71 @@ fn decode_payload(payload: &[u8]) -> Result<IPCMessage> {
     Ok(msg)
 }
 
-/// Encode an `IPCMessage` into a length-prefixed frame.
+/// Encode an `IPCMessage` into a length-prefixed, checksummed frame.
+///
+/// # Errors
+///
+/// Returns [`Error::Serialization`] when the payload exceeds
+/// [`MAX_FRAME_LEN`].
 pub fn encode_message(msg: &IPCMessage) -> Result<Vec<u8>> {
     let payload = encode_payload(msg)?;
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(Error::Serialization(format!(
+            "Payload too large: {} bytes (max {MAX_FRAME_LEN})",
+            payload.len()
+        )));
+    }
     let len = u32::try_from(payload.len())
         .map_err(|e| Error::Serialization(format!("Payload too large: {e}")))?;
-    let mut buf = Vec::with_capacity(4 + payload.len());
+    let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&frame_checksum(&payload).to_le_bytes());
     buf.extend_from_slice(&payload);
     Ok(buf)
 }
 
-/// Decode a single `IPCMessage` from a length-prefixed frame.
+/// Decode a single `IPCMessage` from a length-prefixed, checksummed
+/// frame.
 ///
 /// Returns the decoded message and the total number of bytes consumed
-/// (4-byte header + payload).
+/// (`FRAME_HEADER_LEN`-byte header + payload). The length cap and
+/// the payload checksum are both verified here, so every caller of
+/// this function gets the same refusals.
+///
+/// # Errors
+///
+/// - [`Error::Ipc`] for a short or incomplete frame, an over-cap
+///   length, or a checksum mismatch;
+/// - [`Error::Serialization`] for a payload that does not decode.
 pub fn decode_message(data: &[u8]) -> Result<(IPCMessage, usize)> {
-    if data.len() < 4 {
-        return Err(Error::Ipc("Frame too short (< 4 bytes)".to_string()));
+    if data.len() < FRAME_HEADER_LEN {
+        return Err(Error::Ipc(format!(
+            "Frame too short (< {FRAME_HEADER_LEN} bytes)"
+        )));
     }
     let len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    if data.len() < 4 + len {
+    if len > MAX_FRAME_LEN {
+        return Err(Error::Ipc(format!(
+            "Frame too large: {len} bytes (max {MAX_FRAME_LEN})"
+        )));
+    }
+    if data.len() < FRAME_HEADER_LEN + len {
         return Err(Error::Ipc(format!(
             "Incomplete payload: expected {} bytes, got {}",
             len,
-            data.len() - 4,
+            data.len() - FRAME_HEADER_LEN,
         )));
     }
-    let msg = decode_payload(&data[4..4 + len])?;
-    Ok((msg, 4 + len))
+    let expected = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let payload = &data[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len];
+    let actual = frame_checksum(payload);
+    if actual != expected {
+        return Err(Error::Ipc(format!(
+            "Frame checksum mismatch: header {expected:#010x}, computed {actual:#010x}"
+        )));
+    }
+    let msg = decode_payload(payload)?;
+    Ok((msg, FRAME_HEADER_LEN + len))
 }
 
 /// Read exactly `n` bytes from an async reader.
@@ -75,6 +152,30 @@ async fn read_exact<R: AsyncReadExt + Unpin>(reader: &mut R, n: usize) -> Result
         .await
         .map_err(|e| Error::Ipc(format!("Read failed: {e}")))?;
     Ok(buf)
+}
+
+/// Read one complete frame from `reader`: header, length-cap check,
+/// payload, checksum verification, decode. Shared by the Unix and
+/// named-pipe transports so both enforce identical framing refusals
+/// (a divergent copy is how a cap gets enforced on one platform
+/// and forgotten on the other).
+async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<IPCMessage> {
+    let header = read_exact(reader, FRAME_HEADER_LEN).await?;
+    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(Error::Ipc(format!(
+            "Frame too large: {len} bytes (max {MAX_FRAME_LEN})"
+        )));
+    }
+    let expected = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let payload = read_exact(reader, len).await?;
+    let actual = frame_checksum(&payload);
+    if actual != expected {
+        return Err(Error::Ipc(format!(
+            "Frame checksum mismatch: header {expected:#010x}, computed {actual:#010x}"
+        )));
+    }
+    decode_payload(&payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -179,18 +280,7 @@ pub mod unix {
         }
 
         fn recv(&mut self) -> Pin<Box<dyn Future<Output = Result<IPCMessage>> + Send + '_>> {
-            Box::pin(async move {
-                let header = read_exact(&mut self.stream, 4).await?;
-                let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-                if len > 64 * 1024 * 1024 {
-                    return Err(Error::Ipc(format!(
-                        "Frame too large: {len} bytes (max 64 MiB)"
-                    )));
-                }
-                let payload = read_exact(&mut self.stream, len).await?;
-                let msg = decode_payload(&payload)?;
-                Ok(msg)
-            })
+            Box::pin(async move { read_frame(&mut self.stream).await })
         }
 
         fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -341,18 +431,7 @@ pub mod pipe {
         }
 
         fn recv(&mut self) -> Pin<Box<dyn Future<Output = Result<IPCMessage>> + Send + '_>> {
-            Box::pin(async move {
-                let header = read_exact(&mut self.pipe, 4).await?;
-                let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-                if len > 64 * 1024 * 1024 {
-                    return Err(Error::Ipc(format!(
-                        "Frame too large: {len} bytes (max 64 MiB)"
-                    )));
-                }
-                let payload = read_exact(&mut self.pipe, len).await?;
-                let msg = decode_payload(&payload)?;
-                Ok(msg)
-            })
+            Box::pin(async move { read_frame(&mut self.pipe).await })
         }
 
         fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -489,7 +568,7 @@ mod tests {
     #[test]
     fn decode_incomplete_payload() {
         // Header says 100 bytes but only 2 bytes of payload follow
-        let mut frame = vec![100, 0, 0, 0];
+        let mut frame = vec![100, 0, 0, 0, 0, 0, 0, 0];
         frame.extend_from_slice(&[0xAA, 0xBB]);
         let result = decode_message(&frame);
         assert!(result.is_err());
@@ -502,7 +581,7 @@ mod tests {
     #[test]
     fn decode_zero_length_payload() {
         // Valid header but zero-length payload should fail to deserialise
-        let frame = [0, 0, 0, 0];
+        let frame = [0, 0, 0, 0, 0, 0, 0, 0];
         let result = decode_message(&frame);
         assert!(result.is_err());
     }
@@ -511,14 +590,55 @@ mod tests {
     fn decode_trailing_bytes_in_payload_errors() {
         // Extra byte inside the declared payload length is corruption: the
         // encoder never produces it, so decoding must fail, not ignore it.
+        // The checksum is recomputed over the corrupted payload so the
+        // refusal is the trailing-byte check, not the checksum.
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: TAB });
         let frame = encode_message(&msg).unwrap();
-        let mut payload = frame[4..].to_vec();
+        let mut payload = frame[FRAME_HEADER_LEN..].to_vec();
         payload.push(0xAA);
         let mut corrupted = (payload.len() as u32).to_le_bytes().to_vec();
+        corrupted.extend_from_slice(&frame_checksum(&payload).to_le_bytes());
         corrupted.extend_from_slice(&payload);
         let result = decode_message(&corrupted);
         assert!(result.is_err(), "trailing payload bytes must be rejected");
+    }
+
+    #[test]
+    fn checksum_matches_fnv1a_vectors() {
+        // FNV-1a-32: empty input is the offset basis.
+        assert_eq!(frame_checksum(b""), 0x811c_9dc5);
+        assert_eq!(frame_checksum(b"a"), 0xe40c_292c);
+        assert_eq!(frame_checksum(b"foobar"), 0xbf9c_f968);
+    }
+
+    #[test]
+    fn decode_checksum_mismatch_errors() {
+        let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: TAB });
+        let mut frame = encode_message(&msg).unwrap();
+        // Flip a payload bit; the header checksum no longer matches.
+        let last = frame.len() - 1;
+        frame[last] ^= 0xFF;
+        let result = decode_message(&frame);
+        assert!(result.is_err(), "corrupted payload must be rejected");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch"),
+            "expected checksum refusal"
+        );
+    }
+
+    #[test]
+    fn decode_over_cap_frame_errors_before_reading_payload() {
+        let mut frame = ((MAX_FRAME_LEN + 1) as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        let result = decode_message(&frame);
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("too large"),
+            "expected over-cap refusal"
+        );
     }
 
     #[test]
@@ -699,6 +819,30 @@ mod tests {
                 other => panic!("unexpected: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mock_send_applies_backpressure_when_channel_full() {
+        // M2-13 backpressure: the mock channel is bounded, so once
+        // it is full a further send must pend (not buffer
+        // unboundedly), and must complete once the receiver drains
+        // one slot.
+        use std::time::Duration;
+        let (mut client, mut server) = MockTransport::pair();
+        let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: TAB });
+        for _ in 0..MockTransport::PAIR_CAPACITY {
+            client.send(&msg).await.unwrap();
+        }
+        let blocked = tokio::time::timeout(Duration::from_millis(100), client.send(&msg)).await;
+        assert!(
+            blocked.is_err(),
+            "send into a full bounded channel must pend (backpressure)"
+        );
+        server.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client.send(&msg))
+            .await
+            .expect("send must complete after a slot frees")
+            .unwrap();
     }
 
     // -- Unix transport integration test (task 2.1) -----------------------
