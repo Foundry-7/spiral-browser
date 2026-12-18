@@ -1,53 +1,52 @@
-# Build the fourth engine with us
+# Contributing to Spiral
 
-Spiral is an independent browser engine in safe Rust — parsers, layout, JavaScript, storage, networking — written from scratch, from the specs, in the open. There's no legacy codebase to fight and no inherited architecture to be polite about: if you want to implement a piece of the web platform properly, cite the spec section, prove it against the standard test suites, and land it, this is a unusually good place to do it.
+Spiral is a browser engine written from scratch in Rust. There is plenty of normal engineering work available: parser and layout bugs, JavaScript conformance, networking, storage, text handling and test tooling. Most changes are small, focused fixes based on a failing test or a specification detail.
 
-**Where the interesting work is right now:**
+## Getting started
 
-- **Parsers vs. the Web Platform Tests** — Fmt's measured baseline is 43.2% on the WPT parser harness, with tree construction the known frontier. Pick a failing cluster, fix the spec divergence, watch the number move.
-- **JavaScript vs. Test262** — Vortex sits at 45.4% on the smoke subset and climbing by failure cluster: language completion, builtins, the bytecode VM's next tier.
-- **Layout** — flex, grid, floats, positioning, and the cascade are in behind a green test suite; the WPT layout harness is the next measurement to earn, and layout fixes are wanted with it.
-- **Networking** — HTTP/1.1 dialling works; TLS, real DNS, cookies, redirects, pooling, and WebSockets are the active frontier.
-- **Storage, text, and measurement** — hardening the partitioned storage suite, internationalisation, and the memory/performance harnesses that gate our architectural bets.
-
-(Scoped work items live in [`tasks/`](tasks/); [`PLAN.md`](PLAN.md) explains the ethos and the three technical pillars behind them, and [`docs/architecture.md`](docs/architecture.md) is the honest current map, stubs included.)
-
-## Get set up
+You will need Rust, `just`, and `gh`. Rust is pinned by `rust-toolchain.toml`.
 
 ```bash
 git clone https://github.com/Foundry-7/spiral-browser.git
 cd spiral-browser
 
-bash scripts/doctor.sh            # environment check; fix what it names
-just check                        # fmt + clippy + tests + build + audits (the CI gate)
-just test-fast spiral-fmt parse   # one crate mid-work, no full build
-cargo run -p spiral-browser -- --hello   # render the demo frame to a PNG
+bash scripts/doctor.sh
+just check
+just test-fast spiral-fmt parse
+cargo run -p spiral-browser -- --hello
 ```
 
-You need Rust (pinned by `rust-toolchain.toml`), `just`, and `gh`. `node` is only needed for the agent-runner scripts, not for building the browser. CI runs on GitHub-hosted runners — `check` on macOS, `deny`/`test-linux` on Linux, `test-windows` on Windows — so fork PRs are safe and run the same gate you'll run locally.
+`just check` runs formatting, Clippy, the test suite, a build and the repository audits. It is the main gate used by CI. `just test-fast <crate> [pattern]` is useful while working on one crate.
+
+Scoped work items are recorded in [`tasks/`](tasks/). [`PLAN.md`](PLAN.md) explains the wider direction, and [`docs/architecture.md`](docs/architecture.md) describes what the crates do today, including unfinished parts.
 
 ## Making a change
 
-1. **Pick a scoped slice.** One engine, one behaviour, one spec section is a good size. If it needs to sprawl, that's a design conversation first — open an issue.
-2. **Branch and build in the open.** Work on a branch, keep the diff focused, and touch only what the change needs.
-3. **Prove it.** Tests that fail without your change and pass with it. If you touch conformance, include the harness numbers (WPT, Test262, a bench) with how you measured them — *never claim a check you didn't run.* We hold every number in this repo to that standard, including our own.
-4. **Run the gate.** `just check` green locally, then CI green on the PR.
-5. **Independent review before merge.** Every PR is reviewed by someone other than its author (maintainer or a different-maker reviewer) and merged only when the required checks — `check`, `deny`, and the cross-vendor review status — are green. Expect a few rounds on anything subtle; that's the process working, and probe-style reviews ("here's the input that breaks it") are the norm.
+Try to keep a pull request to one problem. A useful change normally includes:
 
-AI-assisted contributions are welcome and normal here — much of Spiral is agent-built under human direction. Disclose the tool/model in the PR, and you own the verification either way: run the checks yourself and describe what you actually ran.
+1. A branch with a focused diff.
+2. A regression test, ideally one that fails before the fix and passes after it.
+3. The commands you ran and their results.
+4. For conformance or performance work, the relevant harness numbers and how they were measured.
 
-Maintenance work — CI/tooling fixes, documentation, dependency bumps — follows the same path minus the task file: focused branch, green checks, independent review.
+Please run `just check` before opening the pull request, and again if CI finds something. Do not claim that a check passed if you did not run it.
 
-## House rules (the short version)
+Every pull request needs an independent review before it can merge. Subtle engine changes often take a couple of rounds. Comments that include a concrete failing input are especially helpful.
 
-- **AU English** in code, docs, and commits (`initialise`, `behaviour`, `organisation`). `snake_case` functions, `PascalCase` types.
-- **No `unsafe` in engine crates.** Prefer `?` over `.unwrap()` in library code (tests exempt).
-- **Never hand-roll cryptography.** Wrap a vetted crate behind `spiral-crypto`.
-- **Cite the spec.** If the code implements a standard, the comment names the section. Oracles (real browsers, upstream suites) are for testing against, not for copying.
-- **A `pub` symbol needs a consumer** outside its crate, not just a test that names it — dead public surface is a wiring bug, and an audit fails the build on it.
-- **Dependencies point down** toward `spiral-core`; an upward edge needs a short ADR in `docs/decisions/` first. New dependencies go through `cargo deny` (licences/advisories/bans) in CI.
-- **Commits:** `type(scope): description` — `feat`, `fix`, `refactor`, `test`, `docs`, `chore` × crate short-name or `workflow`. Example: `fix(vortex): honour block-function completion values in constructors`.
+AI-assisted contributions are fine, as they are common in this repository. Please say which tool or model was used, and check the result yourself. The person submitting the pull request is responsible for the tests and claims in it.
 
-## Security reports
+Maintenance changes, such as CI fixes, documentation and dependency updates, follow the same basic process. If a dependency update breaks because an API changed, include the small code fix needed for the new version rather than leaving the pull request red.
 
-Please don't open public issues for vulnerabilities — use the private process in [`SECURITY.md`](SECURITY.md). Everything else (bugs, spec divergences, harness results that contradict our baselines) is a welcome public issue or PR.
+## Rules worth knowing
+
+- Write in Australian English (`initialise`, `behaviour`, `organisation`). Use `snake_case` for functions and `PascalCase` for types.
+- Do not add `unsafe` to engine crates. Prefer `?` to `.unwrap()` in library code; tests are exempt.
+- Do not implement cryptography from scratch. Use `spiral-crypto`, which wraps maintained libraries.
+- Cite the relevant specification section in code comments when implementing part of a standard.
+- A new public item should have a real consumer outside its crate. The orphan-export audit will fail if public surface is left unused.
+- Keep dependencies flowing towards `spiral-core`. If a change needs a dependency in the other direction, discuss it first and record the decision in an ADR under `docs/decisions/`.
+- Use commit subjects in this form: `type(scope): description`. For example, `fix(vortex): honour block-function completion values in constructors`.
+
+## Security problems
+
+Do not open a public issue for a suspected vulnerability. Follow the private reporting process in [`SECURITY.md`](SECURITY.md).

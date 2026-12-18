@@ -2,76 +2,80 @@
 
 ![Spiral Browser Logo](resources/icons/logo.png)
 
-> **A fourth browser engine — written from scratch in safe Rust, and built to be inspected.**
-> Not Chromium. Not WebKit. Not Gecko. No borrowed engine code anywhere in the tree.
+Spiral is a browser engine written from scratch in Rust. It is not based on Chromium, WebKit or Gecko, and it does not ship parts borrowed from other browser engines.
 
----
+Most of the web now depends on three engines. That concentrates risk. A serious bug in one engine can affect a large part of the browser market, and browser behaviour increasingly follows whichever implementations dominate. Spiral is an attempt to build a smaller, independent alternative that can be read and tested properly.
 
-## The web runs on three engines. That's a problem worth fixing.
+We also think browsers need a better answer for automated agents. Giving an agent a normal browser profile gives it broad access and usually leaves no useful record of what it sent or changed. Spiral's longer-term design is to make agent access explicit: grants limited by origin and action, approval for irreversible steps, and a tamper-evident record of network egress. That work is in design. It is not finished, and this README will say so where relevant.
 
-Blink, WebKit, and Gecko carry the entire web. When one of them has a bad year, everyone has a bad year: shared vulnerabilities, shared standards drift, shared assumptions baked so deep that "the web platform" quietly means "whatever those three do."
+## What exists now
 
-Meanwhile, a second shift is arriving: AI agents that browse the web on our behalf. Today's browsers were never designed to answer the obvious questions — *what is this agent allowed to do, on which origins, with what data, and where did everything it sent actually go?* Bolting a chatbot onto an inherited engine doesn't answer them either.
+Spiral is pre-alpha. It is not yet a usable everyday browser.
 
-**Spiral is the alternative: an independent browser engine, written from scratch in safe Rust, where the trust boundary is designed in — and where every claim is backed by a measurement you can rerun.**
+The main pieces are:
 
-## Why Spiral is different
+- **Fmt** (`spiral-fmt`): HTML and CSS parsers written against the relevant specifications.
+- **Vortex** (`spiral-vortex`): a JavaScript engine with a lexer, parser, tree-walking interpreter, garbage collector and a bytecode VM for a subset of the language.
+- **Gyre** (`spiral-gyre`): layout for block, inline, flex and grid content, floats, positioning and the CSS cascade features needed by those layouts.
+- **Filter** (`spiral-filter`): content policy hooks. Network rules are used by the current binary path. Cosmetic filtering and response rewriting are not wired up yet.
+- **Storage** (`spiral-storage`): Local Storage, Session Storage and subsets of IndexedDB and OPFS. Storage is partitioned by origin; third-party storage is also partitioned by the embedding site.
+- **Networking:** real HTTP/1.1 through Hyper. HTTPS and DNS are still to come.
 
-- **No inherited attack surface.** There is no Blink, WebKit, Gecko, Servo, html5ever, or V8 code in the tree. Every parser, the layout engine, and the JavaScript engine are ours, written in Spiral-native Rust. Mature upstream engines are used the way they should be: as *test oracles* to check our work against, never as runtime dependencies.
-- **Memory safety is the architecture, not a patch.** Engine code is safe Rust — our December 2026 audit found zero `unsafe` in our crates, and CI enforces the discipline (clippy with warnings denied, full test suite, licence/advisory gating on every change). Whole classes of parser and renderer bugs are eliminated by construction rather than patched after the fact.
-- **Private by architecture, not by settings page.** No telemetry. No phone-home. No browsing-history lookups. Storage shipped in the engine today is partitioned by origin — and third-party storage additionally by embedding site, so one tracker can't correlate across unrelated sites — under unified per-partition quotas.
-- **Built for the agent era, with the human in command.** This is the design goal that shapes the roadmap: browser-enforced capability grants for agent actions (per origin, action, data class, and spend/export caps), human approval bound to the exact parameters at irreversible steps, and an append-only, tamper-evident ledger of everything an agent sends. Deterministic enforcement in the browser process — the model stays outside the trust boundary, and no claim is made to "prevent" prompt injection; the guarantee is the bound, and the ledger to prove it. An advisory copilot follows the same rule: it may warn, explain, and propose on-device — it never permits, blocks, or acts.
-- **Numbers, not adjectives.** Conformance is measured against the Web Platform Tests and Test262 harnesses, baselines are published, and regressions fail the gate. Our own favourite architectural bet was killed by its pre-registered measurement — and we published that too. If a number matters here, a harness produced it.
+The binary can fetch a page from a local HTTP server, parse and lay it out, paint the result and write it as a PNG. It does not yet run pages in a window, and it does not run JavaScript in that path.
 
-## Meet the engines
+We measure the parsers and JavaScript engine against standard test suites. The current published results are 654/1513 (43.2%) for the Web Platform Tests parser harness and 148/326 (45.4%) for a Test262 smoke subset. Layout does not have a published WPT score yet. We would rather leave a number out than present an estimate as a measurement.
 
-| Engine | What it is |
-|---|---|
-| **Fmt** (`spiral-fmt`) | From-spec HTML5 and CSS parsers, following the WHATWG and CSS Syntax specifications section by section, with the spec cited in the code. |
-| **Vortex** (`spiral-vortex`) | A JavaScript engine written from scratch: lexer, parser, interpreter, mark-sweep GC, and a bytecode VM with a verified instruction format and whole-unit fallback. |
-| **Gyre** (`spiral-gyre`) | Layout: block, inline, flexbox, grid, floats, and positioning, driven by a CSS cascade with origins, layers, inheritance, `var()`, and `calc()`. |
-| **Filter** (`spiral-filter`) | Engine-side content policy — network rules run on the fetch path today; richer transforms stay off by default until they pass a strict conformance and breakage gate. |
-| **Context** (`spiral-context`) | Per-origin identity and branded capability types — the foundation the agent-safety grants will be enforced with. Types today; runtime enforcement is the roadmap item, and we don't claim otherwise. |
+## Design choices
 
-Everything else — networking, storage, IPC, crypto wrappers, the shell — is plumbing in service of the engines, kept deliberately boring.
+**Safe Rust.** The engine crates are written without `unsafe`. An audit in December 2026 found no `unsafe` in `crates/*/src`; that is a dated audit result, not a promise that no issue could exist. Keeping unsafe code out of the engines removes some common memory-safety failures by construction.
 
-## Proof it runs
+**No borrowed engines.** We use other projects as references and test oracles, including for differential testing, but we do not ship their parser, layout or JavaScript engines. Ordinary libraries, such as Hyper for HTTP, are of course used where they are the right tool.
 
-This is a pre-alpha engine, not a daily driver — but it is real, measured software:
+**Privacy by default.** Spiral is not designed to send telemetry or browsing history to a vendor. Storage partitioning is meant to stop third-party storage from becoming a cross-site identifier. If we add features that send data anywhere, that needs to be visible and justified.
 
-- **End-to-end slice:** the binary fetches a page over HTTP, applies policy, parses it, lays it out, paints it, and writes a PNG. One honest path from wire to pixels.
-- **Web Platform Tests (parser):** 654/1513 (43.2%) on the measured WPT parser harness — tokeniser near-complete, tree construction the known frontier.
-- **Test262 (smoke subset):** 148/326 (45.4%), up from an 11.3% first baseline — functions, classes, promises, Proxy/Reflect, and the bytecode VM all landed through measured failure clusters.
-- **Layout & cascade:** flex, grid (including subgrid), floats, positioning, layers, and `var()`/`calc()` working, with the WPT layout harness as the next measurement to earn a number.
-- **Storage suite:** Local/Session Storage and IndexedDB/OPFS subsets, partitioned as described above.
+**Agents under human control.** The planned agent model is deliberately narrower than "give the agent a browser profile". An agent would get specific permissions for specific origins and actions. Irreversible steps would need approval tied to the exact action proposed. Network sends would be recorded in an append-only ledger. We also have a separate design for an adviser that can explain or warn about a page, but cannot approve actions or act on its own. Neither feature should be treated as available today.
 
-Not yet, and we say so plainly: no windowed shell (the slice is headless today), HTTPS and real DNS wiring (HTTP/1.1 today), JavaScript execution in the binary path, and OS sandbox profiles. That's the roadmap, in roughly that order — see [`PLAN.md`](PLAN.md) for phases and the design reasoning in [`docs/architecture.md`](docs/architecture.md).
+**Measure first.** Some bets did not survive measurement. For example, our pre-registered test of a shared-memory browser design failed its performance gate, so per-site process isolation remains the default direction for untrusted content. We keep those results in `PLAN.md` and the ADRs because they affect what we build next.
 
 ## Try it
+
+You need Rust. The version is pinned in `rust-toolchain.toml`.
 
 ```bash
 git clone https://github.com/Foundry-7/spiral-browser.git
 cd spiral-browser
 
-cargo build                 # all 20 crates — Rust is pinned by rust-toolchain.toml
-cargo test --workspace      # the full suite
+cargo build
+cargo test --workspace
 
-# Render the built-in demo frame to a PNG:
+# Render the built-in demo frame:
 cargo run -p spiral-browser -- --hello
 
-# Or render a real local page: serve any directory, then point the slice at it:
-#   python3 -m http.server 8123        (in the directory you want to render)
-cargo run -p spiral-browser           # fetches http://127.0.0.1:8123/ → target/m1-03-slice.png
+# Or render a page served locally on port 8123:
+# python3 -m http.server 8123
+cargo run -p spiral-browser
 
-just check                  # fmt + clippy + tests + build + audits — the same gate CI runs
+just check
 ```
 
-## Who Spiral is for
+The second command fetches `http://127.0.0.1:8123/`, renders it and writes `target/m1-03-slice.png`, assuming a server is already running there.
 
-Engine hackers who want a parser, layout, or JS problem with a measurable frontier. Standards readers who've always wanted to implement the spec, section by section. Security-minded engineers who'd rather audit a safe-Rust tree than fuzz a legacy one. Builders working on agent infrastructure who need a browser whose trust boundary is a mechanism, not a promise.
+## Limitations
 
-If that's you — [`CONTRIBUTING.md`](CONTRIBUTING.md) is the two-minute version of how to land a change. Found something scary? [`SECURITY.md`](SECURITY.md) — please use the private channel there, not a public issue.
+The important ones are worth stating directly:
 
-Spiral is **MPL-2.0**, public from day one, with no private fork. Decisions are recorded as architecture decision records in [`docs/decisions/`](docs/decisions/); progress is measured in the open with the standard test suites.
+- There is no windowed browser yet. The current binary is a headless rendering path.
+- It speaks HTTP/1.1. HTTPS and real DNS are not finished.
+- JavaScript is not executed by the binary's page-rendering path yet.
+- The OS sandbox does not apply restrictions yet.
+- Capability types exist in `spiral-context`, but they are not runtime enforcement. Do not rely on them as a security boundary.
 
-There's never been a better time to build a browser from scratch — the specs are complete, the test suites are excellent, and the language finally makes the memory-safety part boring. Spiral is doing it in the open. Come measure things with us.
+[`PLAN.md`](PLAN.md) gives the phase plan, and [`docs/architecture.md`](docs/architecture.md) describes the current code in more detail.
+
+## Contributing and security
+
+Contributions are welcome, especially fixes backed by a failing test or a harness result. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+If you find a security problem, please use the private reporting process in [`SECURITY.md`](SECURITY.md) rather than opening a public issue.
+
+Spiral is released under the Mozilla Public License 2.0. See [`LICENSE`](LICENSE).
