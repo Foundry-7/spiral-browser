@@ -20,9 +20,12 @@ pub enum JsValue {
     Number(f64),
     /// String (interned per-realm in a future optimisation pass).
     String(String),
-    /// Symbol (not yet implemented — placeholder).
+    /// Symbol value. Reserved for the Symbol type; no `Symbol`
+    /// constructor is registered yet, so scripts cannot produce
+    /// one today.
     Symbol,
-    /// BigInt (not yet implemented — placeholder).
+    /// BigInt value, likewise reserved (no BigInt literals or
+    /// constructor yet).
     BigInt,
     /// Object reference (GC-managed heap object).
     Object(JsObject),
@@ -76,6 +79,19 @@ impl JsValue {
                 if trimmed.is_empty() {
                     return 0.0;
                 }
+                match trimmed {
+                    "Infinity" | "+Infinity" => return f64::INFINITY,
+                    "-Infinity" => return f64::NEG_INFINITY,
+                    _ => {}
+                }
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    return u64::from_str_radix(hex, 16)
+                        .map(|n| n as f64)
+                        .unwrap_or(f64::NAN);
+                }
                 trimmed.parse::<f64>().unwrap_or(f64::NAN)
             }
             Self::Symbol | Self::BigInt => f64::NAN,
@@ -113,7 +129,13 @@ impl JsValue {
                 let n = other.to_number();
                 self.loose_eq(&Self::Number(n))
             }
-            // object == string/number: use ToPrimitive (stub for now)
+            // Same shared object compares equal; object against a
+            // primitive needs ToPrimitive, which only the
+            // interpreter can perform (it may invoke user code).
+            (Self::Object(a), Self::Object(b))
+            | (Self::Function(a), Self::Function(b))
+            | (Self::Object(a), Self::Function(b))
+            | (Self::Function(a), Self::Object(b)) => a.same_object(b),
             _ => false,
         }
     }
@@ -131,6 +153,10 @@ impl JsValue {
                 a == b
             }
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Object(a), Self::Object(b))
+            | (Self::Function(a), Self::Function(b))
+            | (Self::Object(a), Self::Function(b))
+            | (Self::Function(a), Self::Object(b)) => a.same_object(b),
             // Different types are never strictly equal.
             _ => false,
         }
@@ -139,6 +165,19 @@ impl JsValue {
     /// Check if the value is nullish (null or undefined).
     pub fn is_nullish(&self) -> bool {
         matches!(self, Self::Null | Self::Undefined)
+    }
+
+    /// Check whether the value is an object or function reference.
+    pub(crate) fn is_object(&self) -> bool {
+        matches!(self, Self::Object(_) | Self::Function(_))
+    }
+
+    /// The shared object behind an object/function value, if any.
+    pub(crate) fn as_object(&self) -> Option<&JsObject> {
+        match self {
+            Self::Object(obj) | Self::Function(obj) => Some(obj),
+            _ => None,
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use crate::value::object::JsObject;
 use crate::value::JsValue;
 use spiral_dom::{Attr, Dom, DomTokenList, HTMLCollection, NamedNodeMap, NodeId, NodeList};
 
-fn set_indexed(obj: &mut JsObject, items: Vec<JsValue>) {
+fn set_indexed(obj: &JsObject, items: Vec<JsValue>) {
     let len = items.len();
     for (index, item) in items.into_iter().enumerate() {
         obj.set(index.to_string(), item);
@@ -25,7 +25,7 @@ fn set_indexed(obj: &mut JsObject, items: Vec<JsValue>) {
 
 /// Build an `Attr` object (`name`/`value`) from a snapshot.
 pub fn create_attr_object(attr: &Attr) -> JsObject {
-    let mut obj = JsObject::new("Attr");
+    let obj = JsObject::new("Attr");
     obj.set("name", JsValue::String(attr.name.clone()));
     obj.set("value", JsValue::String(attr.value.clone()));
     obj
@@ -35,13 +35,13 @@ pub fn create_attr_object(attr: &Attr) -> JsObject {
 /// objects, and each attribute also reachable by name
 /// (`map.getNamedItem("id")` / `map.id` in a live binding).
 pub fn create_named_node_map_object(map: &NamedNodeMap) -> JsObject {
-    let mut obj = JsObject::new("NamedNodeMap");
+    let obj = JsObject::new("NamedNodeMap");
     let items: Vec<JsValue> = map
         .attrs()
         .iter()
         .map(|attr| JsValue::Object(create_attr_object(attr)))
         .collect();
-    set_indexed(&mut obj, items);
+    set_indexed(&obj, items);
     for attr in map.attrs() {
         obj.set(attr.name.clone(), JsValue::Object(create_attr_object(attr)));
     }
@@ -51,9 +51,9 @@ pub fn create_named_node_map_object(map: &NamedNodeMap) -> JsObject {
 /// Build a `DOMTokenList` object snapshot: `length`, indexed
 /// tokens, and `value` (the joined backing attribute).
 pub fn create_dom_token_list_object(list: &DomTokenList, dom: &Dom) -> JsObject {
-    let mut obj = JsObject::new("DOMTokenList");
+    let obj = JsObject::new("DOMTokenList");
     let items: Vec<JsValue> = list.tokens(dom).into_iter().map(JsValue::String).collect();
-    set_indexed(&mut obj, items);
+    set_indexed(&obj, items);
     obj.set("value", JsValue::String(list.value(dom)));
     obj
 }
@@ -61,18 +61,18 @@ pub fn create_dom_token_list_object(list: &DomTokenList, dom: &Dom) -> JsObject 
 /// Build a `NodeList` object from the list's current resolution
 /// in `dom`; each item is an element/text/comment object.
 pub fn create_node_list_object(list: &NodeList, dom: &Dom) -> JsObject {
-    let mut obj = JsObject::new("NodeList");
+    let obj = JsObject::new("NodeList");
     let items: Vec<JsValue> = collection_items(list.resolve(dom), dom);
-    set_indexed(&mut obj, items);
+    set_indexed(&obj, items);
     obj
 }
 
 /// Build an `HTMLCollection` object from the collection's
 /// current resolution in `dom`.
 pub fn create_html_collection_object(collection: &HTMLCollection, dom: &Dom) -> JsObject {
-    let mut obj = JsObject::new("HTMLCollection");
+    let obj = JsObject::new("HTMLCollection");
     let items: Vec<JsValue> = collection_items(collection.resolve(dom), dom);
-    set_indexed(&mut obj, items);
+    set_indexed(&obj, items);
     obj
 }
 
@@ -92,7 +92,7 @@ pub fn create_node_object(id: NodeId, dom: &Dom) -> Option<JsValue> {
     match dom.node_kind(id)? {
         NodeKind::Element => Some(JsValue::Object(create_element_object(id, dom)?)),
         NodeKind::Text => {
-            let mut obj = JsObject::new("Text");
+            let obj = JsObject::new("Text");
             obj.set(
                 "data",
                 JsValue::String(
@@ -104,7 +104,7 @@ pub fn create_node_object(id: NodeId, dom: &Dom) -> Option<JsValue> {
             Some(JsValue::Object(obj))
         }
         NodeKind::Comment => {
-            let mut obj = JsObject::new("Comment");
+            let obj = JsObject::new("Comment");
             obj.set(
                 "data",
                 JsValue::String(
@@ -119,7 +119,7 @@ pub fn create_node_object(id: NodeId, dom: &Dom) -> Option<JsValue> {
             Some(JsValue::Object(obj))
         }
         NodeKind::DocumentFragment => {
-            let mut obj = JsObject::new("DocumentFragment");
+            let obj = JsObject::new("DocumentFragment");
             let list = dom.child_node_list(id);
             obj.set(
                 "childNodes",
@@ -145,7 +145,7 @@ pub fn create_node_object(id: NodeId, dom: &Dom) -> Option<JsValue> {
 /// Returns `None` when `id` is not an element.
 pub fn create_element_object(id: NodeId, dom: &Dom) -> Option<JsObject> {
     let tag = dom.get_tag(id)?.to_string();
-    let mut obj = JsObject::new("Element");
+    let obj = JsObject::new("Element");
     obj.set("tagName", JsValue::String(tag.to_uppercase()));
     obj.set("localName", JsValue::String(tag));
     obj.set("id", JsValue::String(dom.reflected_id(id)));
@@ -201,7 +201,7 @@ pub fn create_element_object(id: NodeId, dom: &Dom) -> Option<JsObject> {
 /// supported `data-*` attribute, keyed by camelCase property
 /// name.
 pub fn create_dataset_object(id: NodeId, dom: &Dom) -> JsObject {
-    let mut obj = JsObject::new("DOMStringMap");
+    let obj = JsObject::new("DOMStringMap");
     for property in dom.dataset_names(id) {
         if let Some(value) = dom.dataset_get(id, &property) {
             obj.set(property, JsValue::String(value));
@@ -214,7 +214,7 @@ pub fn create_dataset_object(id: NodeId, dom: &Dom) -> JsObject {
 /// for the DOCTYPE node `id`; `None` for non-DOCTYPE ids.
 pub fn create_document_type_object(id: NodeId, dom: &Dom) -> Option<JsObject> {
     let dt = dom.get_document_type(id)?;
-    let mut obj = JsObject::new("DocumentType");
+    let obj = JsObject::new("DocumentType");
     obj.set("name", JsValue::String(dt.name.clone()));
     obj.set("publicId", JsValue::String(dt.public_id.clone()));
     obj.set("systemId", JsValue::String(dt.system_id.clone()));
@@ -241,7 +241,7 @@ mod tests {
         (dom, div, span)
     }
 
-    fn prop<'a>(obj: &'a JsObject, key: &str) -> &'a JsValue {
+    fn prop(obj: &JsObject, key: &str) -> JsValue {
         obj.get(key).expect("property present")
     }
 
@@ -250,49 +250,46 @@ mod tests {
         let (dom, div, _) = sample_dom();
         let el = create_element_object(div, &dom).expect("element object");
         assert_eq!(el.class, "Element");
-        assert_eq!(prop(&el, "tagName"), &JsValue::String("DIV".into()));
-        assert_eq!(prop(&el, "localName"), &JsValue::String("div".into()));
-        assert_eq!(prop(&el, "id"), &JsValue::String("main".into()));
-        assert_eq!(
-            prop(&el, "className"),
-            &JsValue::String("alpha beta".into())
-        );
-        assert_eq!(prop(&el, "tabIndex"), &JsValue::Number(2.0));
-        assert_eq!(prop(&el, "hidden"), &JsValue::Bool(false));
+        assert_eq!(prop(&el, "tagName"), JsValue::String("DIV".into()));
+        assert_eq!(prop(&el, "localName"), JsValue::String("div".into()));
+        assert_eq!(prop(&el, "id"), JsValue::String("main".into()));
+        assert_eq!(prop(&el, "className"), JsValue::String("alpha beta".into()));
+        assert_eq!(prop(&el, "tabIndex"), JsValue::Number(2.0));
+        assert_eq!(prop(&el, "hidden"), JsValue::Bool(false));
         assert_eq!(
             prop(&el, "contentEditable"),
-            &JsValue::String("inherit".into())
+            JsValue::String("inherit".into())
         );
-        assert_eq!(prop(&el, "inert"), &JsValue::Bool(false));
-        assert_eq!(prop(&el, "popover"), &JsValue::Null);
+        assert_eq!(prop(&el, "inert"), JsValue::Bool(false));
+        assert_eq!(prop(&el, "popover"), JsValue::Null);
         // classList snapshot
         let JsValue::Object(class_list) = prop(&el, "classList") else {
             panic!("classList must be an object");
         };
         assert_eq!(class_list.class, "DOMTokenList");
-        assert_eq!(prop(class_list, "length"), &JsValue::Number(2.0));
-        assert_eq!(prop(class_list, "1"), &JsValue::String("beta".into()));
+        assert_eq!(prop(&class_list, "length"), JsValue::Number(2.0));
+        assert_eq!(prop(&class_list, "1"), JsValue::String("beta".into()));
         assert_eq!(
-            prop(class_list, "value"),
-            &JsValue::String("alpha beta".into())
+            prop(&class_list, "value"),
+            JsValue::String("alpha beta".into())
         );
         // dataset snapshot uses camelCase property names
         let JsValue::Object(dataset) = prop(&el, "dataset") else {
             panic!("dataset must be an object");
         };
         assert_eq!(dataset.class, "DOMStringMap");
-        assert_eq!(prop(dataset, "userId"), &JsValue::String("42".into()));
+        assert_eq!(prop(&dataset, "userId"), JsValue::String("42".into()));
         // attributes NamedNodeMap snapshot
         let JsValue::Object(attrs) = prop(&el, "attributes") else {
             panic!("attributes must be an object");
         };
         assert_eq!(attrs.class, "NamedNodeMap");
-        assert_eq!(prop(attrs, "length"), &JsValue::Number(4.0));
-        let JsValue::Object(id_attr) = prop(attrs, "id") else {
+        assert_eq!(prop(&attrs, "length"), JsValue::Number(4.0));
+        let JsValue::Object(id_attr) = prop(&attrs, "id") else {
             panic!("named attr must be an object");
         };
         assert_eq!(id_attr.class, "Attr");
-        assert_eq!(prop(id_attr, "value"), &JsValue::String("main".into()));
+        assert_eq!(prop(&id_attr, "value"), JsValue::String("main".into()));
     }
 
     #[test]
@@ -303,28 +300,28 @@ mod tests {
             panic!("childNodes must be an object");
         };
         assert_eq!(child_nodes.class, "NodeList");
-        assert_eq!(prop(child_nodes, "length"), &JsValue::Number(2.0));
-        let JsValue::Object(first) = prop(child_nodes, "0") else {
+        assert_eq!(prop(&child_nodes, "length"), JsValue::Number(2.0));
+        let JsValue::Object(first) = prop(&child_nodes, "0") else {
             panic!("first child must be an object");
         };
-        assert_eq!(prop(first, "localName"), &JsValue::String("span".into()));
-        let JsValue::Object(second) = prop(child_nodes, "1") else {
+        assert_eq!(prop(&first, "localName"), JsValue::String("span".into()));
+        let JsValue::Object(second) = prop(&child_nodes, "1") else {
             panic!("second child must be an object");
         };
         assert_eq!(second.class, "Text");
-        assert_eq!(prop(second, "data"), &JsValue::String("hello".into()));
+        assert_eq!(prop(&second, "data"), JsValue::String("hello".into()));
         // children HTMLCollection: elements only
         let JsValue::Object(children) = prop(&el, "children") else {
             panic!("children must be an object");
         };
         assert_eq!(children.class, "HTMLCollection");
-        assert_eq!(prop(children, "length"), &JsValue::Number(1.0));
+        assert_eq!(prop(&children, "length"), JsValue::Number(1.0));
         // direct builders agree
         let live = dom.child_node_list(div);
         assert_eq!(create_node_list_object(&live, &dom).class, "NodeList");
         let frozen = dom.static_node_list(vec![span]);
         let frozen_obj = create_node_list_object(&frozen, &dom);
-        assert_eq!(prop(&frozen_obj, "length"), &JsValue::Number(1.0));
+        assert_eq!(prop(&frozen_obj, "length"), JsValue::Number(1.0));
         assert!(create_element_object(dom.root, &dom).is_none());
     }
 
@@ -335,12 +332,12 @@ mod tests {
         dom.append_child(dom.root, dt).unwrap();
         let obj = create_document_type_object(dt, &dom).expect("doctype object");
         assert_eq!(obj.class, "DocumentType");
-        assert_eq!(prop(&obj, "name"), &JsValue::String("html".into()));
+        assert_eq!(prop(&obj, "name"), JsValue::String("html".into()));
         assert_eq!(
             prop(&obj, "publicId"),
-            &JsValue::String("-//W3C//DTD HTML 4.01//EN".into())
+            JsValue::String("-//W3C//DTD HTML 4.01//EN".into())
         );
-        assert_eq!(prop(&obj, "systemId"), &JsValue::String("sys.dtd".into()));
+        assert_eq!(prop(&obj, "systemId"), JsValue::String("sys.dtd".into()));
         let div = dom.create_element("div");
         assert!(create_document_type_object(div, &dom).is_none());
     }
@@ -350,17 +347,17 @@ mod tests {
         let (dom, div, _) = sample_dom();
         let list = dom.class_token_list(div);
         let obj = create_dom_token_list_object(&list, &dom);
-        assert_eq!(prop(&obj, "0"), &JsValue::String("alpha".into()));
+        assert_eq!(prop(&obj, "0"), JsValue::String("alpha".into()));
         let map = dom.named_node_map(div).expect("map");
         let map_obj = create_named_node_map_object(&map);
         let JsValue::Object(first) = prop(&map_obj, "0") else {
             panic!("first attr must be an object");
         };
-        assert_eq!(prop(first, "name"), &JsValue::String("id".into()));
+        assert_eq!(prop(&first, "name"), JsValue::String("id".into()));
         let attr_obj = create_attr_object(&spiral_dom::Attr {
             name: "href".to_string(),
             value: "#x".to_string(),
         });
-        assert_eq!(prop(&attr_obj, "value"), &JsValue::String("#x".into()));
+        assert_eq!(prop(&attr_obj, "value"), JsValue::String("#x".into()));
     }
 }

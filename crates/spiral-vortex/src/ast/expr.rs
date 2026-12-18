@@ -72,6 +72,13 @@ pub enum ExprKind {
         name: Option<String>,
         super_class: Option<Box<Expr>>,
         methods: Vec<ClassMethod>,
+        fields: Vec<ClassField>,
+    },
+    /// `++x`, `x--`, and friends.
+    Update {
+        op: UpdateOp,
+        target: Box<Expr>,
+        prefix: bool,
     },
     /// Spread element: `...expr`.
     Spread(Box<Expr>),
@@ -212,6 +219,16 @@ pub enum PropertyKind {
     Get,
     Set,
     Method,
+    /// Spread element in an object literal (`...expr`); the key is
+    /// unused and the value holds the spread expression.
+    Spread,
+}
+
+/// Increment or decrement operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOp {
+    Increment,
+    Decrement,
 }
 
 /// A function parameter.
@@ -225,9 +242,17 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub enum BindingPattern {
     Identifier(String),
-    Array(Vec<Option<BindingPattern>>),
+    Array(Vec<Option<ArrayPatternElement>>),
     Object(Vec<ObjectBindingProperty>),
     Rest(Box<BindingPattern>),
+}
+
+/// One element of an array binding pattern, with an optional
+/// default used when the element value is `undefined`.
+#[derive(Debug, Clone)]
+pub struct ArrayPatternElement {
+    pub pattern: BindingPattern,
+    pub default: Option<Expr>,
 }
 
 /// An object destructuring property.
@@ -264,4 +289,12 @@ pub enum ClassMethodKind {
     Constructor,
     Get,
     Set,
+}
+
+/// A class field definition: `x;`, `x = expr;`, or a static field.
+#[derive(Debug, Clone)]
+pub struct ClassField {
+    pub key: PropertyKey,
+    pub init: Option<Expr>,
+    pub is_static: bool,
 }

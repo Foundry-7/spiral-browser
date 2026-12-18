@@ -5,14 +5,13 @@
 //! [`crate::builtins::dom`]; this module assembles the `Document`
 //! and `Window` roots from them.
 //!
-//! Phase 1 (tree-walking interpreter): objects are snapshots — the
-//! interpreter has no member/call dispatch yet, so the live
+//! Phase 1 (tree-walking interpreter): objects are snapshots
+//! resolved from `dom` at build time, so the live
 //! re-resolution semantics stay in `spiral-dom` (`NodeList` /
-//! `HTMLCollection::resolve`) until M2-05 wires property access.
-//! Phase 2: `document.getElementById`, `createElement`,
-//! `appendChild`, `setAttribute`, `textContent`, `innerHTML` as
-//! callable bindings. Phase 3: full event dispatch
-//! (`addEventListener`, `dispatchEvent`, `MouseEvent`,
+//! `HTMLCollection::resolve`). Phase 2: `document.getElementById`,
+//! `createElement`, `appendChild`, `setAttribute`, `textContent`,
+//! `innerHTML` as callable bindings. Phase 3: full event
+//! dispatch (`addEventListener`, `dispatchEvent`, `MouseEvent`,
 //! `KeyboardEvent`, etc.).
 
 use crate::builtins::dom;
@@ -28,7 +27,7 @@ use spiral_dom::Dom;
 /// root's `childNodes` NodeList, all resolved from `dom` at
 /// build time.
 pub fn create_document_object(dom: &Dom) -> JsObject {
-    let mut doc = JsObject::new("Document");
+    let doc = JsObject::new("Document");
     let doctype = dom
         .doctype_id()
         .and_then(|id| dom::create_document_type_object(id, dom))
@@ -51,7 +50,7 @@ pub fn create_document_object(dom: &Dom) -> JsObject {
 
 /// Create the `window` object (the global object for browser JS).
 pub fn create_window_object() -> JsObject {
-    let mut window = JsObject::new("Window");
+    let window = JsObject::new("Window");
     window.set("length", JsValue::Number(0.0));
     window
 }
@@ -80,11 +79,11 @@ mod tests {
             panic!("doctype must be an object");
         };
         assert_eq!(doctype.class, "DocumentType");
-        assert_eq!(doctype.get("name"), Some(&JsValue::String("html".into())));
+        assert_eq!(doctype.get("name"), Some(JsValue::String("html".into())));
         let JsValue::Object(element) = doc.get("documentElement").expect("documentElement") else {
             panic!("documentElement must be an object");
         };
-        assert_eq!(element.get("id"), Some(&JsValue::String("root-el".into())));
+        assert_eq!(element.get("id"), Some(JsValue::String("root-el".into())));
         // Builder-level agreement: the same element object the
         // document assembly uses.
         let direct = create_element_object(html, &dom).expect("element object");
@@ -95,10 +94,10 @@ mod tests {
     fn test_document_without_doctype_or_elements() {
         let dom = Dom::new();
         let doc = create_document_object(&dom);
-        assert_eq!(doc.get("doctype"), Some(&JsValue::Null));
-        assert_eq!(doc.get("documentElement"), Some(&JsValue::Null));
+        assert_eq!(doc.get("doctype"), Some(JsValue::Null));
+        assert_eq!(doc.get("documentElement"), Some(JsValue::Null));
         let window = create_window_object();
         assert_eq!(window.class, "Window");
-        assert_eq!(window.get("length"), Some(&JsValue::Number(0.0)));
+        assert_eq!(window.get("length"), Some(JsValue::Number(0.0)));
     }
 }

@@ -71,12 +71,29 @@ pub fn sign(x: f64) -> f64 {
 
 /// Math.max(...values)
 pub fn max(values: &[f64]) -> f64 {
+    if values.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
     values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// Math.min(...values)
 pub fn min(values: &[f64]) -> f64 {
+    if values.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
     values.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+/// Math.hypot(...values)
+pub fn hypot(values: &[f64]) -> f64 {
+    if values.iter().any(|v| v.is_nan()) {
+        if values.iter().any(|v| v.is_infinite()) {
+            return f64::INFINITY;
+        }
+        return f64::NAN;
+    }
+    values.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
 /// Math.pow(base, exponent)
@@ -178,6 +195,118 @@ pub fn random() -> f64 {
     })
 }
 
+/// Register the `Math` object (null-prototype, per spec) with
+/// its constants and functions.
+pub(crate) fn install(interp: &mut crate::vm::interpreter::Interpreter) {
+    use crate::value::object::{JsObject, PropDesc};
+    use crate::value::JsValue;
+
+    let obj = JsObject::null_prototype("Math");
+    let constant = |obj: &JsObject, name: &str, value: f64| {
+        obj.define_descriptor(
+            name,
+            PropDesc::data_attrs(JsValue::Number(value), false, false, false),
+        );
+    };
+    constant(&obj, "PI", PI);
+    constant(&obj, "E", E);
+    constant(&obj, "LN2", LN2);
+    constant(&obj, "LN10", LN10);
+    constant(&obj, "LOG2E", LOG2E);
+    constant(&obj, "LOG10E", LOG10E);
+    constant(&obj, "SQRT2", SQRT2);
+    constant(&obj, "SQRT1_2", SQRT1_2);
+
+    // (name, arity, implementation over numeric arguments)
+    type MathFn = fn(f64) -> f64;
+    let unary: &[(&str, MathFn)] = &[
+        ("abs", abs),
+        ("floor", floor),
+        ("ceil", ceil),
+        ("round", round),
+        ("trunc", trunc),
+        ("sign", sign),
+        ("sqrt", sqrt),
+        ("log", log),
+        ("log2", log2),
+        ("log10", log10),
+        ("exp", exp),
+        ("sin", sin),
+        ("cos", cos),
+        ("tan", tan),
+        ("asin", asin),
+        ("acos", acos),
+        ("atan", atan),
+    ];
+    for (name, f) in unary {
+        let function = *f;
+        let method = interp.make_native(name, 1, move |interp, _this, args, _is_new| {
+            let arg = crate::vm::interpreter::first_arg(&args);
+            let number = interp.to_number_value(&arg)?;
+            Ok(JsValue::Number(function(number)))
+        });
+        obj.define_descriptor(name, PropDesc::data_attrs(method, true, false, true));
+    }
+
+    let atan2_method = interp.make_native("atan2", 2, |interp, _this, args, _is_new| {
+        let y = interp.to_number_value(&crate::vm::interpreter::first_arg(&args))?;
+        let x = interp.to_number_value(&args.get(1).cloned().unwrap_or(JsValue::Undefined))?;
+        Ok(JsValue::Number(crate::builtins::math::atan2(y, x)))
+    });
+    obj.define_descriptor(
+        "atan2",
+        PropDesc::data_attrs(atan2_method, true, false, true),
+    );
+
+    let pow_method = interp.make_native("pow", 2, |interp, _this, args, _is_new| {
+        let base = interp.to_number_value(&crate::vm::interpreter::first_arg(&args))?;
+        let exponent =
+            interp.to_number_value(&args.get(1).cloned().unwrap_or(JsValue::Undefined))?;
+        Ok(JsValue::Number(crate::builtins::math::pow(base, exponent)))
+    });
+    obj.define_descriptor("pow", PropDesc::data_attrs(pow_method, true, false, true));
+
+    let max_method = interp.make_native("max", 2, |interp, _this, args, _is_new| {
+        let mut numbers = Vec::new();
+        for arg in &args {
+            numbers.push(interp.to_number_value(arg)?);
+        }
+        Ok(JsValue::Number(crate::builtins::math::max(&numbers)))
+    });
+    obj.define_descriptor("max", PropDesc::data_attrs(max_method, true, false, true));
+
+    let min_method = interp.make_native("min", 2, |interp, _this, args, _is_new| {
+        let mut numbers = Vec::new();
+        for arg in &args {
+            numbers.push(interp.to_number_value(arg)?);
+        }
+        Ok(JsValue::Number(crate::builtins::math::min(&numbers)))
+    });
+    obj.define_descriptor("min", PropDesc::data_attrs(min_method, true, false, true));
+
+    let hypot_method = interp.make_native("hypot", 2, |interp, _this, args, _is_new| {
+        let mut numbers = Vec::new();
+        for arg in &args {
+            numbers.push(interp.to_number_value(arg)?);
+        }
+        Ok(JsValue::Number(crate::builtins::math::hypot(&numbers)))
+    });
+    obj.define_descriptor(
+        "hypot",
+        PropDesc::data_attrs(hypot_method, true, false, true),
+    );
+
+    let random_method = interp.make_native("random", 0, |_interp, _this, _args, _is_new| {
+        Ok(JsValue::Number(crate::builtins::math::random()))
+    });
+    obj.define_descriptor(
+        "random",
+        PropDesc::data_attrs(random_method, true, false, true),
+    );
+
+    interp.define_global("Math", JsValue::Object(obj));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +329,10 @@ mod tests {
     fn test_max_min() {
         assert_eq!(max(&[1.0, 3.0, 2.0]), 3.0);
         assert_eq!(min(&[1.0, 3.0, 2.0]), 1.0);
+        assert!(max(&[1.0, f64::NAN]).is_nan());
+        assert!(min(&[f64::NAN, 1.0]).is_nan());
+        assert_eq!(max(&[]), f64::NEG_INFINITY);
+        assert_eq!(min(&[]), f64::INFINITY);
     }
 
     #[test]

@@ -35,7 +35,11 @@ pub fn infix_binding_power(kind: &TokenKind) -> u32 {
         TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 24,
         TokenKind::StarStar => 26,
 
+        TokenKind::PlusPlus | TokenKind::MinusMinus => 28,
+
         TokenKind::Dot | TokenKind::LeftBracket | TokenKind::LeftParen => 30,
+
+        TokenKind::Question => 3,
 
         _ => 0,
     }
