@@ -17,6 +17,14 @@ spiral-fmt.workspace = true
 spiral-dom.workspace = true
 log.workspace = true
 thiserror.workspace = true
+# M2-12 text stack: ICU4X normalisation/segmentation/properties,
+# unicode-bidi, harfrust shaping over skrifa fonts.
+icu_normalizer.workspace = true
+icu_segmenter.workspace = true
+icu_properties.workspace = true
+unicode-bidi.workspace = true
+harfrust.workspace = true
+skrifa.workspace = true
 
 [dev-dependencies]
 spiral-css.workspace = true
