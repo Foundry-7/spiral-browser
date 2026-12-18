@@ -1,9 +1,9 @@
 ---
 id: M2-14
 title: Tiled rendering — layout-to-paint glue and picture cache
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-14
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-03
 owns:
