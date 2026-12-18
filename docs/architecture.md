@@ -15,7 +15,7 @@ spiral-fmt ── HTML/CSS parsers (subset; WPT baseline 43.2%)
   │
 spiral-dom ── arena DOM (basics)
   │
-spiral-gyre ── box model + block layout only (no flex/grid code)
+spiral-gyre ── block/inline/flex/grid layout, floats, positioning (M2-07)
   │
 spiral-paint ── display list types
   │
@@ -35,7 +35,7 @@ The M1-03 vertical slice (PR #23) replaced the stub path with this real one: fet
 |---|---|
 | `spiral-fmt` | **Works, subset.** Tokeniser + tree builder over a strict subset of WHATWG insertion modes (Initial…AfterAfterBody plus table modes from foster parenting); CSS Syntax 3 tokenizer/parser/selectors/specificity. No `var()`/`calc()` resolution. Measured WPT baseline: 43.2% (M1-01). |
 | `spiral-vortex` | **Partial.** Lexer, Pratt parser, AST, tree-walking interpreter plus M2-06 bytecode VM (subset compiler with tree-walker fallback; shared-object model with by-reference closures), mark-sweep GC types not on the execution path, full builtin surface (Promise/async, classes, Proxy/Reflect, structuredClone). Measured Test262 smoke baseline: 45.4% (148/326, refreshed at M2-05). |
-| `spiral-gyre` | **Partial.** Box model, margin collapsing, block flow, selector matching + a small style resolver. No flex, grid, inline formatting, floats, or positioning algorithms. |
+| `spiral-gyre` | **Partial.** Box model, margin collapsing, block/inline/flex/grid formatting, floats/BFC, and positioning (M2-07, 72 gyre tests; no WPT layout-harness number yet). Selector matching + a small style resolver in `style.rs`; `spiral-fmt` value parsing limits some grid shorthands (recorded in M2-07). |
 | `spiral-filter` | **Works, slice-wired.** Rule model, network-rule matching, cosmetic rules, default "worst offenders" policy, runtime. Consumed via a `FilterHook` trait in `spiral-core`; the default policy is installed on the M1-03 slice fetch path. |
 | `spiral-context` | **Types only.** Branded capability tokens (`FsCap`, `NetCap`, …) and per-origin `Context`. Nothing enforces capabilities at runtime; `run_script` is a hardcoded placeholder (fixed string for one exact input, error otherwise) — the crate does not depend on `spiral-vortex`, and no pipeline calls it. |
 | `spiral-dom` | **Works, basic.** Arena `Vec<Node>` + indices, iterators, fragment transplant helpers. IDL surface (NodeList, collections, dataset, URL) largely absent. |
