@@ -647,3 +647,76 @@ fn switch_stops_evaluating_case_tests_at_match() {
         spiral_vortex::JsValue::String("onetwoTWO".to_string())
     );
 }
+
+#[test]
+fn static_class_inheritance_via_constructor_prototype() {
+    // Review round 2 regression: a derived class constructor's
+    // [[Prototype]] is the superclass constructor, so statics
+    // (methods, getters, fields) inherit and `super` in static
+    // methods resolves there.
+    assert!(eval_bool(
+        "class A { static m() { return 1; } } \
+         class B extends A {} B.m() === 1"
+    ));
+    assert!(eval_bool(
+        "class A { static m() { return 1; } } \
+         class B extends A {} Object.getPrototypeOf(B) === A"
+    ));
+    assert!(eval_bool(
+        "class A { static m() { return 'A'; } } \
+         class B extends A { static m() { return super.m() + 'B'; } } \
+         B.m() === 'AB'"
+    ));
+    assert!(eval_bool(
+        "class A { static s = 5; static get p() { return 3; } } \
+         class B extends A {} B.s === 5 && B.p === 3"
+    ));
+    // Instance inheritance and plain-class Function.prototype
+    // linkage are unaffected.
+    assert!(eval_bool(
+        "class A { m() { return 1; } } class B extends A {} \
+         new B().m() === 1 && typeof B.call === 'function'"
+    ));
+}
+
+#[test]
+fn invalid_array_length_writes_throw_range_error() {
+    // Review round 2 regression: non-uint32 length values throw
+    // RangeError instead of clearing the array / NaN length.
+    for bad in ["'x'", "1.5", "NaN", "undefined", "-1", "4294967296"] {
+        let src = format!(
+            "var a = [1, 2, 3]; try {{ a.length = {bad}; 'no-throw'; }} \
+             catch (e) {{ e.constructor.name }}"
+        );
+        assert_eq!(
+            crate::vortex_eval(&src).expect("length script"),
+            spiral_vortex::JsValue::String("RangeError".to_string()),
+            "length = {bad}"
+        );
+    }
+    assert!(eval_bool(
+        "var a = [1, 2, 3]; try { a.length = 'x'; } catch (e) {} \
+         a.length === 3 && a.join(',') === '1,2,3'"
+    ));
+    // Valid uint32 coercions still work.
+    assert_eq!(
+        eval_number("var a = [1, 2, 3]; a.length = null; a.length"),
+        0.0
+    );
+    assert!(eval_bool(
+        "var a = [1]; a.length = 4294967295; a.length === 4294967295"
+    ));
+}
+
+#[test]
+fn number_tostring_radix_digits() {
+    // Review round 2 regression: digits >= 10 must render as
+    // letters, not digit characters.
+    assert!(eval_bool("(255).toString(16) === 'ff'"));
+    assert!(eval_bool("(10).toString(16) === 'a'"));
+    assert!(eval_bool("(26).toString(36) === 'q'"));
+    assert!(eval_bool("(35).toString(36) === 'z'"));
+    assert!(eval_bool("(-255).toString(16) === '-ff'"));
+    assert!(eval_bool("(0).toString(16) === '0'"));
+    assert!(eval_bool("(42).toString(10) === '42'"));
+}

@@ -636,13 +636,9 @@ fn format_number_radix(number: f64, radix: u32) -> String {
         let mut digits = Vec::new();
         while magnitude > 0 {
             let digit = (magnitude % radix as u64) as u32;
-            let ch = if digit < 10 {
-                char::from_digit(digit, 10).unwrap_or('0')
-            } else {
-                char::from_digit(digit - 10, 26)
-                    .map(|c| c.to_ascii_lowercase())
-                    .unwrap_or('0')
-            };
+            let ch = char::from_digit(digit, 36)
+                .map(|c| c.to_ascii_lowercase())
+                .unwrap_or('0');
             digits.push(ch);
             magnitude /= radix as u64;
         }

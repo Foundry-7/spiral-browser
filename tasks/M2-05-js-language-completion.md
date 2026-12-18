@@ -180,3 +180,13 @@ The orchestrator independently reproduced the Test262 scratch
 run (148/326 = 45.4%, per-area identical) on both the original
 and fix heads; `tests/test262-smoke/baseline.tsv` is refreshed
 in the M2-05 wave update.
+
+Round 2 (DeepSeek probing again) found three more defects in
+new code, all fixed with regression tests: derived class
+constructors now link `[[Prototype]]` to the superclass
+constructor (statics and static `super` inherit through it);
+array `length` writes validate uint32-ness per ArraySetLength
+(non-uint32 values throw `RangeError` instead of clearing the
+array); `Number.prototype.toString(radix)` renders digits
+≥ 10 as letters via `from_digit(digit, 36)`. Test262 scratch
+score after round-2 fixes: still 148/326.

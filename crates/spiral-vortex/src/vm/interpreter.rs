@@ -1163,12 +1163,27 @@ impl Interpreter {
                 }
                 if obj.class == "Array" && key == "length" {
                     let number = self.to_number_value(&value)?;
-                    let new_len = number.trunc();
-                    if new_len < 0.0 || new_len > 4_294_967_295.0 {
+                    // ArraySetLength: the value must already be a
+                    // uint32 (`len = ToUint32(num)`; a mismatch is
+                    // a RangeError rather than silent truncation
+                    // or clearing the array).
+                    let uint32 = if number.is_nan() || number.is_infinite() || number == 0.0 {
+                        0.0
+                    } else {
+                        let wrapped = number % 4_294_967_296.0;
+                        (if wrapped < 0.0 {
+                            wrapped + 4_294_967_296.0
+                        } else {
+                            wrapped
+                        })
+                        .trunc()
+                    };
+                    if number != uint32 {
                         return Err(FlowError::Engine(VortexError::RangeError(
                             "Invalid array length".to_string(),
                         )));
                     }
+                    let new_len = uint32;
                     let target_obj = receiver
                         .as_object()
                         .filter(|r| r.same_object(&obj))
@@ -3841,7 +3856,18 @@ impl Interpreter {
         let prototype_value = JsValue::Object(prototype_obj.clone());
 
         let ctor_obj = JsObject::new("Function");
-        ctor_obj.set_prototype_value(Some(self.function_prototype.clone()));
+        // A derived class constructor's [[Prototype]] is the
+        // superclass constructor (statics inherit through it,
+        // and `super.prop` in static methods finds the
+        // superclass there); plain classes link to
+        // %Function.prototype%.
+        let ctor_prototype = match &super_value {
+            Some(super_ctor @ JsValue::Object(_)) | Some(super_ctor @ JsValue::Function(_)) => {
+                super_ctor.clone()
+            }
+            _ => self.function_prototype.clone(),
+        };
+        ctor_obj.set_prototype_value(Some(ctor_prototype));
         ctor_obj.set("name", JsValue::String(display_name.clone()));
         ctor_obj.set("length", JsValue::Number(0.0));
         let ctor_value = JsValue::Function(ctor_obj.clone());
