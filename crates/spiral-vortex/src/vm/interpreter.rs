@@ -137,6 +137,15 @@ impl Environment {
         self.inner.borrow().bindings.contains_key(name)
     }
 
+    /// Value of this scope's own binding, without walking parents.
+    pub(crate) fn get_own_local(&self, name: &str) -> Option<JsValue> {
+        self.inner
+            .borrow()
+            .bindings
+            .get(name)
+            .map(|b| b.value.clone())
+    }
+
     /// Look up a binding by name, walking the scope chain.
     pub fn get(&self, name: &str) -> Option<JsValue> {
         let found = {
@@ -618,7 +627,7 @@ impl Interpreter {
         if uf.compiled.is_none() && !uf.is_async {
             if let UserBody::Block(stmts) = &uf.body {
                 let name = uf.name.clone().unwrap_or_default();
-                if let Ok(chunk) = crate::vm::compiler::compile_function(&name, stmts) {
+                if let Ok(chunk) = crate::vm::compiler::compile_function(&name, &uf.params, stmts) {
                     if chunk.verify().is_ok() {
                         uf.compiled =
                             Some(Rc::new(crate::vm::bytecode::CompiledFunction::new(chunk)));
@@ -3779,6 +3788,89 @@ impl Interpreter {
         self.env.define_var(name, value.clone());
         if self.env.var_scope_env().same(&self.global_env) {
             self.mirror_global(name, &value);
+        }
+    }
+
+    /// Whether `env` is the global environment (Stack-VM
+    /// delegation): script-level slots are observable through
+    /// `globalThis` and the global environment during property
+    /// access, function-level slots are not (captured names stay
+    /// environment-backed), so property materialisation only
+    /// applies to global frames.
+    pub(crate) fn env_is_global_vm(&self, env: &Environment) -> bool {
+        env.same(&self.global_env)
+    }
+
+    /// Stack-VM delegation (M2-15): write unit-scope frame slots
+    /// back into the var-scope environment `var_env`, mirroring
+    /// `var` slots onto `globalThis` when that environment is
+    /// the global one. `let`/`const`/parameter slots never mirror.
+    /// Only slots marked dirty (written since the last flush or
+    /// reload) are written; flushed slots clear their flag.
+    pub(crate) fn flush_local_slots_vm(
+        &self,
+        var_env: &Environment,
+        locals: &[crate::vm::bytecode::LocalSlot],
+        slots: &[JsValue],
+        dirty: &mut [bool],
+    ) {
+        let mirror = var_env.same(&self.global_env);
+        for (index, local) in locals.iter().enumerate() {
+            if !local.unit_scope {
+                continue;
+            }
+            if !matches!(dirty.get(index), Some(true)) {
+                continue;
+            }
+            let Some(value) = slots.get(index) else {
+                continue;
+            };
+            var_env.define_binding(&local.name, value.clone(), local.kind.mutable());
+            if mirror && matches!(local.kind, crate::vm::bytecode::LocalKind::Var) {
+                self.mirror_global(&local.name, value);
+            }
+            if let Some(flag) = dirty.get_mut(index) {
+                *flag = false;
+            }
+        }
+    }
+
+    /// Stack-VM delegation (M2-15): reload unit-scope frame slots
+    /// from `var_env` after a call, so mutations a callee made
+    /// through the shared environment (captured or global
+    /// bindings) become visible to the caller frame again.
+    /// Slots with no own binding in `var_env` keep their value
+    /// (and their dirty flag).
+    ///
+    /// Reload only applies to global frames: a function frame's
+    /// var-scope environment is a fresh record the callee's
+    /// environment chain cannot reach (names a closure captured
+    /// from it stay environment-backed, never slotted), so its
+    /// own bindings cannot change under a call.
+    pub(crate) fn reload_local_slots_vm(
+        &self,
+        var_env: &Environment,
+        locals: &[crate::vm::bytecode::LocalSlot],
+        slots: &mut [JsValue],
+        dirty: &mut [bool],
+    ) {
+        if !var_env.same(&self.global_env) {
+            return;
+        }
+        for (index, local) in locals.iter().enumerate() {
+            if !local.unit_scope {
+                continue;
+            }
+            if let Some(value) = var_env.get_own_local(&local.name) {
+                if let Some(slot) = slots.get_mut(index) {
+                    *slot = value;
+                } else {
+                    continue;
+                }
+                if let Some(flag) = dirty.get_mut(index) {
+                    *flag = false;
+                }
+            }
         }
     }
 

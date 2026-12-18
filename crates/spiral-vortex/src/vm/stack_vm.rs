@@ -23,6 +23,16 @@
 //! environment, `this`) at frame-materialisation points — the
 //! deopt/JIT seam: a future baseline JIT (M2-15) resumes from
 //! exactly this state.
+//!
+//! Local slots (M2-15): slot ops read/write the frame array in
+//! [`VmFrame::slots`] instead of the environment hashmaps.
+//! Unit-scope slots initialise from the var-scope environment
+//! at frame entry, flush back at materialisation points
+//! (`Materialize` ops, which the compiler emits before calls,
+//! construction, and closure creation) and at frame exit, and
+//! reload after calls so callee mutations through the shared
+//! environment are visible again. Block slots stay in the
+//! frame array for the whole execution.
 
 use crate::error::VortexResult;
 use crate::lexer;
@@ -47,6 +57,11 @@ pub struct MaterializedFrame {
     pub this_value: JsValue,
     /// Script-completion slot contents at snapshot time.
     pub last_result: JsValue,
+    /// Local-slot array contents at snapshot time (M2-15).
+    pub slots: Vec<JsValue>,
+    /// Per-slot dirty flags at snapshot time (M2-15): slots
+    /// written since their last environment flush.
+    pub dirty: Vec<bool>,
 }
 
 /// Runtime frame for one chunk execution.
@@ -55,6 +70,13 @@ pub struct VmFrame {
     pub ip: usize,
     /// Value stack.
     pub stack: Vec<JsValue>,
+    /// Local-slot array, one entry per `Chunk::locals` (M2-15).
+    pub slots: Vec<JsValue>,
+    /// Per-slot dirty flags: set on slot stores/defines, cleared
+    /// when the slot flushes to or reloads from `var_env`.
+    pub dirty: Vec<bool>,
+    /// Var-scope environment unit slots flush to / reload from.
+    pub var_env: Environment,
     /// Script completion slot (last expression-statement value).
     pub last_result: JsValue,
     /// Saved environments for nested blocks (outermost last).
@@ -80,6 +102,8 @@ impl VmFrame {
             env: env.clone(),
             this_value: this.clone(),
             last_result: self.last_result.clone(),
+            slots: self.slots.clone(),
+            dirty: self.dirty.clone(),
         }
     }
 }
@@ -121,15 +145,40 @@ pub(crate) fn execute(
     compiled: &Rc<CompiledFunction>,
     mode: FrameMode,
 ) -> Result<JsValue, FlowError> {
+    let var_env = interp.env.var_scope_env();
+    // Unit slots initialise from the var-scope environment
+    // (parameters and hoisted vars are already bound there);
+    // block slots start undefined and are defined by their
+    // `DefineLocal` before any load the compiler resolved.
+    let mut slots = vec![JsValue::Undefined; compiled.chunk.locals.len()];
+    for (index, local) in compiled.chunk.locals.iter().enumerate() {
+        if local.unit_scope {
+            if let Some(value) = var_env.get_own_local(&local.name) {
+                slots[index] = value;
+            }
+        }
+    }
     let mut frame = VmFrame {
         ip: 0,
         stack: Vec::new(),
+        dirty: vec![false; slots.len()],
+        slots,
+        var_env,
         last_result: JsValue::Undefined,
         env_stack: Vec::new(),
         base_env: interp.env.clone(),
         materializations: 0,
     };
     let result = execute_inner(interp, compiled, &mut frame, mode);
+    // Frame exit is a materialisation point on every path
+    // (including errors): script globals and captured function
+    // environments must observe the final slot values.
+    interp.flush_local_slots_vm(
+        &frame.var_env,
+        &compiled.chunk.locals,
+        &frame.slots,
+        &mut frame.dirty,
+    );
     interp.env = frame.base_env.clone();
     result
 }
@@ -141,6 +190,24 @@ fn pop_n(stack: &mut Vec<JsValue>, n: usize) -> Vec<JsValue> {
     }
     out.reverse();
     out
+}
+
+/// Property access and object-to-primitive conversion can run
+/// user code (getters, proxy traps, `valueOf`/`toString`) that
+/// observes script-level slots directly via `globalThis` or the
+/// global environment, so global frames materialise unit slots
+/// before them. Function frames skip this: their slotted names
+/// are unobservable during such conversions (captured names
+/// stay environment-backed).
+fn materialise_before_user_code(
+    interp: &Interpreter,
+    frame: &mut VmFrame,
+    locals: &[crate::vm::bytecode::LocalSlot],
+) {
+    if interp.env_is_global_vm(&frame.var_env) {
+        let var_env = frame.var_env.clone();
+        interp.flush_local_slots_vm(&var_env, locals, &frame.slots, &mut frame.dirty);
+    }
 }
 
 fn execute_inner(
@@ -214,11 +281,18 @@ fn execute_inner(
             Op::Binary(kind) => {
                 let right = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let left = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if left.is_object() || right.is_object() {
+                    // ToPrimitive may run user code observing globals.
+                    materialise_before_user_code(interp, frame, &chunk.locals);
+                }
                 let value = interp.eval_binary_op_pub((*kind).into(), &left, &right)?;
                 frame.stack.push(value);
             }
             Op::Negate => {
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if value.is_object() {
+                    materialise_before_user_code(interp, frame, &chunk.locals);
+                }
                 let n = interp.to_number_value(&value)?;
                 frame.stack.push(JsValue::Number(-n));
             }
@@ -228,6 +302,9 @@ fn execute_inner(
             }
             Op::BitNot => {
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if value.is_object() {
+                    materialise_before_user_code(interp, frame, &chunk.locals);
+                }
                 let n = interp.to_number_value(&value)?;
                 frame
                     .stack
@@ -247,12 +324,67 @@ fn execute_inner(
             }
             Op::ToString => {
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                if value.is_object() {
+                    materialise_before_user_code(interp, frame, &chunk.locals);
+                }
                 let s = interp.to_js_string(&value)?;
                 frame.stack.push(JsValue::String(s));
             }
             Op::IsNullish => {
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 frame.stack.push(JsValue::Bool(value.is_nullish()));
+            }
+            Op::LoadLocal(index) => {
+                let value = frame
+                    .slots
+                    .get(*index as usize)
+                    .cloned()
+                    .unwrap_or(JsValue::Undefined);
+                frame.stack.push(value);
+            }
+            Op::LoadLocalOrUndef(index) => {
+                let value = frame
+                    .slots
+                    .get(*index as usize)
+                    .cloned()
+                    .unwrap_or(JsValue::Undefined);
+                frame.stack.push(value);
+            }
+            Op::StoreLocal(index) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let kind = chunk.locals.get(*index as usize).map(|local| local.kind);
+                match kind {
+                    Some(kind) if !kind.mutable() => {
+                        return Err(type_error_pub(
+                            "Assignment to constant variable.".to_string(),
+                        ));
+                    }
+                    Some(_) => {
+                        if let Some(slot) = frame.slots.get_mut(*index as usize) {
+                            *slot = value;
+                        }
+                        if let Some(flag) = frame.dirty.get_mut(*index as usize) {
+                            *flag = true;
+                        }
+                    }
+                    None => {
+                        return Err(type_error_pub(format!("local slot {index} out of range")));
+                    }
+                }
+            }
+            Op::DefineLocal(index) => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                match frame.slots.get_mut(*index as usize) {
+                    Some(slot) => {
+                        *slot = value;
+                    }
+                    None => {
+                        return Err(type_error_pub(format!("local slot {index} out of range")));
+                    }
+                }
+                if let Some(flag) = frame.dirty.get_mut(*index as usize) {
+                    *flag = true;
+                }
             }
             Op::Jump(target) => {
                 frame.ip = *target as usize;
@@ -286,6 +418,13 @@ fn execute_inner(
                 // resolve_this in the interpreter), matching
                 // the tree-walker's eval_callee.
                 let value = interp.call_value(callee, JsValue::Undefined, args)?;
+                let var_env = frame.var_env.clone();
+                interp.reload_local_slots_vm(
+                    &var_env,
+                    &chunk.locals,
+                    &mut frame.slots,
+                    &mut frame.dirty,
+                );
                 frame.stack.push(value);
             }
             Op::CallWithThis(nargs) => {
@@ -293,16 +432,31 @@ fn execute_inner(
                 let callee = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let this = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let value = interp.call_value(callee, this, args)?;
+                let var_env = frame.var_env.clone();
+                interp.reload_local_slots_vm(
+                    &var_env,
+                    &chunk.locals,
+                    &mut frame.slots,
+                    &mut frame.dirty,
+                );
                 frame.stack.push(value);
             }
             Op::New(nargs) => {
                 let args = pop_n(&mut frame.stack, *nargs as usize);
                 let callee = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let value = interp.construct_value(callee, args)?;
+                let var_env = frame.var_env.clone();
+                interp.reload_local_slots_vm(
+                    &var_env,
+                    &chunk.locals,
+                    &mut frame.slots,
+                    &mut frame.dirty,
+                );
                 frame.stack.push(value);
             }
             Op::GetProp(index) => {
                 let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                materialise_before_user_code(interp, frame, &chunk.locals);
                 let key = const_name(&chunk.constants, *index);
                 let value = get_prop_cached(interp, compiled, ip, &obj, key)?;
                 frame.stack.push(value);
@@ -310,6 +464,7 @@ fn execute_inner(
             Op::GetComputed => {
                 let key_value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                materialise_before_user_code(interp, frame, &chunk.locals);
                 let key = interp.to_js_string(&key_value)?;
                 let value = interp.get_property(&obj, &key)?;
                 frame.stack.push(value);
@@ -317,6 +472,7 @@ fn execute_inner(
             Op::SetProp(index) => {
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                materialise_before_user_code(interp, frame, &chunk.locals);
                 let key = const_name(&chunk.constants, *index);
                 interp.set_property(&obj, key, value.clone())?;
                 frame.stack.push(value);
@@ -325,6 +481,7 @@ fn execute_inner(
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let key_value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                materialise_before_user_code(interp, frame, &chunk.locals);
                 let key = interp.to_js_string(&key_value)?;
                 interp.set_property(&obj, &key, value.clone())?;
                 frame.stack.push(value);
@@ -373,9 +530,19 @@ fn execute_inner(
                 frame.last_result = frame.stack.pop().unwrap_or(JsValue::Undefined);
             }
             Op::Materialize => {
-                // Count the point; snapshots are taken on demand
-                // via VmFrame::materialize, not cloned per hit.
+                // Materialisation point (M2-15): unit slots flush
+                // to the var-scope environment so the upcoming
+                // call/closure/deopt observes current values.
+                // Snapshots are taken on demand via
+                // VmFrame::materialize, not cloned per hit.
                 frame.materializations += 1;
+                let var_env = frame.var_env.clone();
+                interp.flush_local_slots_vm(
+                    &var_env,
+                    &chunk.locals,
+                    &frame.slots,
+                    &mut frame.dirty,
+                );
             }
         }
     }
@@ -535,6 +702,7 @@ mod tests {
                     Op::Return,
                 ],
                 constants: vec![left, Const::Num(5.0), Const::Num(7.0)],
+                locals: Vec::new(),
                 templates: Vec::new(),
             };
             chunk.verify().expect("chunk verifies");
@@ -558,6 +726,7 @@ mod tests {
                 Op::Return,
             ],
             constants: vec![Const::Num(7.0), Const::Num(5.0)],
+            locals: Vec::new(),
             templates: Vec::new(),
         };
         chunk.verify().expect("chunk verifies");
@@ -642,6 +811,9 @@ mod tests {
         let mut frame = VmFrame {
             ip: 3,
             stack: vec![JsValue::Number(1.0)],
+            slots: vec![JsValue::Number(4.0)],
+            dirty: vec![true],
+            var_env: Environment::new(None),
             last_result: JsValue::Number(9.0),
             env_stack: Vec::new(),
             base_env: Environment::new(None),
@@ -650,6 +822,8 @@ mod tests {
         let snap = frame.materialize("fn", &frame.base_env.clone(), &JsValue::Null);
         assert_eq!(snap.ip, 3);
         assert_eq!(snap.stack, vec![JsValue::Number(1.0)]);
+        assert_eq!(snap.slots, vec![JsValue::Number(4.0)]);
+        assert_eq!(snap.dirty, vec![true]);
         assert_eq!(snap.last_result, JsValue::Number(9.0));
         frame.materializations += 1;
         assert_eq!(frame.materializations, 1);
@@ -685,6 +859,171 @@ mod tests {
         assert_eq!(both_ok("let x = 1; globalThis.x"), JsValue::Undefined);
         assert_eq!(both_ok("const y = 2; globalThis.y"), JsValue::Undefined);
         assert_eq!(both_ok("var z = 3; globalThis.z"), JsValue::Number(3.0));
+    }
+
+    fn both_same(src: &str) {
+        let (tree, vm) = eval_differential(src);
+        match (&tree, &vm) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "slot mismatch for {src:?}"),
+            (Err(a), Err(b)) => assert_eq!(
+                format!("{a:?}"),
+                format!("{b:?}"),
+                "slot error mismatch for {src:?}"
+            ),
+            _ => panic!("slot outcome mismatch for {src:?}: tree={tree:?} vm={vm:?}"),
+        }
+    }
+
+    #[test]
+    fn differential_local_slots() {
+        // Shadowing: block slots are distinct from unit slots.
+        assert_eq!(
+            both_ok("var x = 1; { let x = 2; x; } x"),
+            JsValue::Number(1.0)
+        );
+        assert_eq!(
+            both_ok("var x = 1; var r = 0; { let x = 2; r = x; } r"),
+            JsValue::Number(2.0)
+        );
+        assert_eq!(both_ok("var x = 1; { var x = 2; } x"), JsValue::Number(2.0));
+        assert_eq!(both_ok("let x = 1; { let x = 2; } x"), JsValue::Number(1.0));
+        assert_eq!(
+            both_ok("function f(x) { { let x = 9; } return x; } f(3)"),
+            JsValue::Number(3.0)
+        );
+        // Parameters, defaults, rest, and same-name vars init
+        // from the interpreter-bound environment.
+        assert_eq!(
+            both_ok("function f(a = 5) { var b = a + 1; let c = b + 1; return c; } f()"),
+            JsValue::Number(7.0)
+        );
+        assert_eq!(
+            both_ok("function g(a, ...rest) { return rest.length + a; } g(10, 1, 2)"),
+            JsValue::Number(12.0)
+        );
+        assert_eq!(
+            both_ok("function f(x) { var x = 7; return x; } f(3)"),
+            JsValue::Number(7.0)
+        );
+        // Updates and compound assignment through slots.
+        assert_eq!(both_ok("let a = 1; a++; a"), JsValue::Number(2.0));
+        assert_eq!(both_ok("let a = 1; ++a"), JsValue::Number(2.0));
+        assert_eq!(both_ok("var a = 1; a += 5; a"), JsValue::Number(6.0));
+        assert_eq!(
+            both_ok("let q = 5; typeof q"),
+            JsValue::String("number".to_string())
+        );
+        assert_eq!(
+            both_ok("typeof nothere"),
+            JsValue::String("undefined".to_string())
+        );
+        // Captured unit names stay environment-backed and keep
+        // closure-by-reference semantics.
+        assert_eq!(
+            both_ok(
+                "function outer() { let c = 0; function inc() { c = c + 1; return c; } \
+                 inc(); inc(); return c; } outer()"
+            ),
+            JsValue::Number(2.0)
+        );
+        assert_eq!(
+            both_ok("var x = 0; function set(v) { x = v; } set(41); x"),
+            JsValue::Number(41.0)
+        );
+        // Const assignment through a slot errors identically.
+        both_same("const c = 1; c = 2; c");
+        both_same("const c = 1; c += 2; c");
+        for src in [
+            "function f() { return x; var x = 5; } f()",
+            "function f(x) { x = 8; var x; return x; } f(3)",
+            "var s = 0; for (var i = 0; i < 3; i++) { let q = i * 2; s += q; } s",
+            "let x = 1; { let x = 2; x = 3; } x",
+            "x; var x = 5; x",
+            "var x = 1; globalThis.x = 9; x",
+            "var z = 3; z = 4; globalThis.z",
+            "var z = 3; z++; globalThis.z",
+            "let x = 1; function getX() { return x; } var o = {}; \
+             Object.defineProperty(o, 'p', { get: getX }); x = 2; o.p",
+            "var x = 1; function getX() { return globalThis.x; } var o = {}; \
+             Object.defineProperty(o, 'p', { get: getX }); x = 2; o.p",
+            "var x = 1; function val() { return x; } var o = { valueOf: val }; x = 2; o + 0",
+            "var x = 1; function val() { return globalThis['x']; } var o = { valueOf: val }; x = 2; o + 0",
+            "var x = 1; function val() { var k = 'x'; return globalThis[k]; } var o = { valueOf: val }; x = 2; o + 0",
+            "var z = 0; for (var i = 0; i < 3; i++) { z++; } globalThis.z",
+            "var s = 0; for (var i = 0; i < 5; i++) { let q = i; \
+             if (i === 2) { continue; } if (i === 4) { break; } s += q; } s",
+            "if (false) { var u = 5; } typeof u",
+            "var x = 9; if (false) { let x = 1; } x",
+            "{ y = 5; var y = 6; } y",
+            "var x = 5; var r = 0; { let x = x + 1; r = x; } r + x",
+            "function f(x) { { var x = 9; } return x; } f(1)",
+            "function f() { return 1; } f = 5; f",
+            "function f(a) { return arguments.length + a; } f(3, 4)",
+            "{ const c = 1; c = 2; }",
+            "const c = 1; c++;",
+            "var x = 7; var r = 0; { r = x; let x = 1; } r",
+            "var s = 0; var i = 0; while (i < 3) { let q = i + 10; s += q; i++; } s",
+            "function outer(x) { function get() { return x; } return get(); } outer(7)",
+            "function get() { return y; } var y = 5; get()",
+            "function get() { return y; } let y = 5; get()",
+            "function f() { var a = 1; g = 5; return a + g; } f()",
+            "function f(g) { function g() { return 9; } return g(); } f(123)",
+            "var x = 3; var o = { x: x }; o.x",
+            "var x = 1; eval('x = 5'); x",
+            "function f(a, a) { return a; } f(1, 2)",
+            "var a = 1; var b = 2; var t = a; a = b; b = t; a + b",
+        ] {
+            both_same(src);
+        }
+    }
+
+    #[test]
+    fn slotted_script_globals_persist_across_runs() {
+        // Frame-exit flush must leave script `var` slots visible
+        // (in the environment and on globalThis) to later runs
+        // on the same interpreter, on both engines.
+        fn run_sequence(mode: ExecMode) -> JsValue {
+            let mut interp = Interpreter::new();
+            interp.set_exec_mode(mode);
+            for src in [
+                "var x = 0; for (var i = 0; i < 5; i++) { x += i; } x",
+                "x + globalThis.x",
+            ] {
+                let tokens = lexer::lex(src);
+                let program = parser::parse(&tokens).expect("parse");
+                let value = interp.run(&program).expect("run");
+                if src.ends_with("globalThis.x") {
+                    return value;
+                }
+            }
+            JsValue::Undefined
+        }
+        assert_eq!(run_sequence(ExecMode::Auto), JsValue::Number(20.0));
+        assert_eq!(run_sequence(ExecMode::TreeOnly), JsValue::Number(20.0));
+    }
+
+    #[test]
+    fn callee_mutation_of_global_is_reloaded_after_call() {
+        // `setter` is defined by an earlier run, so `x` is not
+        // captured by any template in the second unit and is
+        // slotted there; flush-before-call plus reload-after-call
+        // must surface the callee's environment mutation.
+        fn run_sequence(mode: ExecMode) -> JsValue {
+            let mut interp = Interpreter::new();
+            interp.set_exec_mode(mode);
+            let mut last = JsValue::Undefined;
+            for src in [
+                "var x = 0; function setter(v) { x = v; }",
+                "var x = 0; setter(41); x = x + 1; x",
+            ] {
+                let tokens = lexer::lex(src);
+                let program = parser::parse(&tokens).expect("parse");
+                last = interp.run(&program).expect("run");
+            }
+            last
+        }
+        assert_eq!(run_sequence(ExecMode::Auto), JsValue::Number(42.0));
+        assert_eq!(run_sequence(ExecMode::TreeOnly), JsValue::Number(42.0));
     }
 
     #[test]

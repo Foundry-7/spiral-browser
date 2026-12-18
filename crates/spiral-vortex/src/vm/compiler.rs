@@ -24,13 +24,30 @@
 //! tree-walker, never both, so semantics cannot diverge
 //! mid-unit. The differential tests in `stack_vm` pin the two
 //! engines to identical results on the supported subset.
+//!
+//! Local slots (M2-15): names declared in the unit (simple
+//! parameters, hoisted `var`s, and `let`/`const` in statement
+//! lists) resolve at compile time to frame slots. Unit-scope
+//! slots are flushed to the environment before calls, closure
+//! creation, and materialisation points and reloaded after
+//! calls, so closures and later scripts see current values;
+//! block `let`/`const` slots are frame-private (any construct
+//! that could capture them — function expressions, block-level
+//! function declarations — already falls back). A unit-scope
+//! name referenced by any nested function template in the unit
+//! is not slotted at all: it stays environment-backed, so the
+//! closure observes it by reference exactly as on the
+//! tree-walker. Names whose scoping the compiler cannot model
+//! exactly (duplicate lexical declarations, bare
+//! `let`/`const` statement bodies) yield [`Unsupported`].
 
 use crate::ast::expr::{
-    AssignOp, BindingPattern, Expr, ExprKind, LogicalOp, MemberOp, PropertyKey, PropertyKind,
-    TemplatePart, UnaryOp, UpdateOp,
+    ArrowBody, AssignOp, BindingPattern, Expr, ExprKind, LogicalOp, MemberOp, PropertyKey,
+    PropertyKind, TemplatePart, UnaryOp, UpdateOp,
 };
 use crate::ast::stmt::{ForInit, Stmt, StmtKind, VarDeclarator};
-use crate::vm::bytecode::{BinKind, Chunk, Const, FunctionTemplate, Op};
+use crate::vm::bytecode::{BinKind, Chunk, Const, FunctionTemplate, LocalKind, LocalSlot, Op};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Compilation stopped at an unsupported construct; the caller
@@ -52,6 +69,17 @@ fn unsupported<T>(what: &'static str) -> CResult<T> {
     Err(Unsupported(what))
 }
 
+/// A bare `let`/`const` as the body of `if`/a loop has no
+/// block scope to register the binding in (the alternate
+/// branch compiles as if the declaration had run). Fall back
+/// to the tree-walker for the whole unit instead.
+fn ensure_block_scoped_body(stmt: &Stmt) -> CResult<()> {
+    if matches!(stmt.kind, StmtKind::Let { .. } | StmtKind::Const { .. }) {
+        return unsupported("lexical declaration as a bare statement body");
+    }
+    Ok(())
+}
+
 struct LoopCtx {
     break_patches: Vec<usize>,
     continue_patches: Vec<usize>,
@@ -60,9 +88,37 @@ struct LoopCtx {
     block_depth: usize,
 }
 
+/// One lexical scope during compilation: binding name → slot
+/// index in [`Compiler::locals`]. The outermost scope is the
+/// unit scope (parameters and hoisted `var`s land there, as do
+/// unit-level `let`/`const` registrations); nested block scopes
+/// stack above it.
+struct Scope {
+    names: HashMap<String, u16>,
+}
+
+impl Scope {
+    fn new() -> Self {
+        Self {
+            names: HashMap::new(),
+        }
+    }
+}
+
 struct Compiler {
     ops: Vec<Op>,
     constants: Vec<Const>,
+    /// Local-slot table being built (M2-15).
+    locals: Vec<LocalSlot>,
+    /// Lexical scope stack; `scopes[0]` is the unit scope.
+    scopes: Vec<Scope>,
+    /// Unit-scope names referenced by nested function templates;
+    /// these stay environment-backed (see module docs).
+    captured: HashSet<String>,
+    /// Conservative capture fallback: a template body contained
+    /// a construct the capture walk does not model, so every
+    /// unit-scope name is treated as captured.
+    capture_all: bool,
     /// Dedup indexes so constant interning stays O(1) amortised
     /// (a linear pool scan per literal is quadratic on large
     /// literals).
@@ -79,6 +135,10 @@ impl Compiler {
         Self {
             ops: Vec::new(),
             constants: Vec::new(),
+            locals: Vec::new(),
+            scopes: vec![Scope::new()],
+            captured: HashSet::new(),
+            capture_all: false,
             str_consts: std::collections::HashMap::new(),
             num_consts: std::collections::HashMap::new(),
             templates: Vec::new(),
@@ -86,6 +146,87 @@ impl Compiler {
             block_depth: 0,
             script,
         }
+    }
+
+    /// Whether `name` must stay environment-backed because a
+    /// nested function template in this unit references it.
+    fn is_captured(&self, name: &str) -> bool {
+        self.capture_all || self.captured.contains(name)
+    }
+
+    fn alloc_slot(&mut self, name: &str, kind: LocalKind, unit_scope: bool) -> CResult<u16> {
+        if self.locals.len() > u16::MAX as usize {
+            return unsupported("more local slots than the u16 slot operand can address");
+        }
+        let slot = self.locals.len() as u16;
+        self.locals.push(LocalSlot {
+            name: name.to_string(),
+            kind,
+            unit_scope,
+        });
+        Ok(slot)
+    }
+
+    /// Resolve `name` through the lexical scope stack.
+    fn lookup_local(&self, name: &str) -> Option<u16> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.names.get(name).copied())
+    }
+
+    /// Resolve the hoisted `var` slot for `name` in the unit
+    /// scope, regardless of intervening block `let` bindings.
+    fn lookup_var_local(&self, name: &str) -> Option<u16> {
+        self.scopes
+            .first()
+            .and_then(|scope| scope.names.get(name).copied())
+    }
+
+    /// Prepare unit-scope slots: simple parameters first, then
+    /// hoisted `var` names. Captured names are skipped so they
+    /// keep the environment-backed ops.
+    fn prepare_unit(&mut self, body: &[Stmt], param_names: &[String]) -> CResult<()> {
+        let (captured, capture_all) = collect_captured_names(body);
+        self.captured = captured;
+        self.capture_all = capture_all;
+        // Names of hoisted function declarations stay
+        // environment-backed: the prologue defines them there,
+        // and a same-named parameter or `var` must observe that
+        // definition, not a stale slot initialised from the
+        // pre-prologue environment.
+        let function_names: HashSet<&str> = body
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::FunctionDecl { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for name in param_names {
+            if self.scopes[0].names.contains_key(name)
+                || self.is_captured(name)
+                || function_names.contains(name.as_str())
+            {
+                continue;
+            }
+            let slot = self.alloc_slot(name, LocalKind::Param, true)?;
+            self.scopes[0].names.insert(name.clone(), slot);
+        }
+        let mut var_names: Vec<String> = Vec::new();
+        for stmt in body {
+            collect_var_names_stmt(stmt, &mut var_names);
+        }
+        for name in &var_names {
+            if self.scopes[0].names.contains_key(name)
+                || self.is_captured(name)
+                || function_names.contains(name.as_str())
+            {
+                continue;
+            }
+            let slot = self.alloc_slot(name, LocalKind::Var, true)?;
+            self.scopes[0].names.insert(name.clone(), slot);
+        }
+        Ok(())
     }
 
     fn emit(&mut self, op: Op) -> usize {
@@ -208,6 +349,9 @@ impl Compiler {
                     params: params.clone(),
                     body: fn_body.clone(),
                 });
+                // Closure creation is a materialisation point:
+                // unit slots flush to the captured environment.
+                self.emit(Op::Materialize);
                 self.emit(Op::MakeFunction(template_idx));
                 let name_const = self.const_str(name);
                 self.emit(Op::DefineVar(name_const));
@@ -229,6 +373,7 @@ impl Compiler {
     fn compile_block_stmts(&mut self, body: &[Stmt]) -> CResult<()> {
         self.emit(Op::EnterBlock);
         self.block_depth += 1;
+        self.scopes.push(Scope::new());
         if body.is_empty() {
             // Empty block completion is undefined.
             self.emit_undef_result();
@@ -240,6 +385,7 @@ impl Compiler {
                 break;
             }
         }
+        self.scopes.pop();
         self.block_depth -= 1;
         self.emit(Op::ExitBlock);
         result
@@ -254,6 +400,21 @@ impl Compiler {
             let BindingPattern::Identifier(name) = &decl.pattern else {
                 return unsupported("destructuring declaration");
             };
+            // A lexical name already registered in the current
+            // scope (duplicate let/const, or let shadowing a
+            // parameter/`var` in the same scope) has scoping the
+            // slot table does not model: fall back wholesale.
+            if !matches!(define, DefineKind::Var)
+                && self
+                    .scopes
+                    .last()
+                    .is_some_and(|scope| scope.names.contains_key(name))
+            {
+                return unsupported("duplicate lexical declaration in VM unit");
+            }
+            // The initializer compiles before a lexical slot is
+            // registered, mirroring environment semantics: a
+            // self-reference resolves outward, not to this slot.
             match &decl.init {
                 Some(init) => self.compile_expr(init)?,
                 None => {
@@ -261,16 +422,32 @@ impl Compiler {
                     self.emit(Op::Const(c));
                 }
             }
-            let name_const = self.const_str(name);
             match define {
                 DefineKind::Var => {
-                    self.emit(Op::DefineVar(name_const));
+                    if let Some(slot) = self.lookup_var_local(name) {
+                        self.emit(Op::DefineLocal(slot));
+                    } else {
+                        let name_const = self.const_str(name);
+                        self.emit(Op::DefineVar(name_const));
+                    }
                 }
-                DefineKind::Let => {
-                    self.emit(Op::DefineName(name_const, true));
-                }
-                DefineKind::Const => {
-                    self.emit(Op::DefineName(name_const, false));
+                DefineKind::Let | DefineKind::Const => {
+                    let kind = if matches!(define, DefineKind::Let) {
+                        LocalKind::Let
+                    } else {
+                        LocalKind::Const
+                    };
+                    let unit_scope = self.scopes.len() == 1;
+                    if unit_scope && self.is_captured(name) {
+                        let name_const = self.const_str(name);
+                        self.emit(Op::DefineName(name_const, kind.mutable()));
+                    } else {
+                        let slot = self.alloc_slot(name, kind, unit_scope)?;
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.names.insert(name.clone(), slot);
+                        }
+                        self.emit(Op::DefineLocal(slot));
+                    }
                 }
             }
         }
@@ -313,6 +490,10 @@ impl Compiler {
                 consequent,
                 alternate,
             } => {
+                ensure_block_scoped_body(consequent)?;
+                if let Some(else_stmt) = alternate {
+                    ensure_block_scoped_body(else_stmt)?;
+                }
                 self.compile_expr(test)?;
                 let jump_false = self.emit(Op::JumpIfFalse(0));
                 self.compile_stmt(consequent)?;
@@ -337,6 +518,7 @@ impl Compiler {
                 Ok(())
             }
             StmtKind::While { test, body } => {
+                ensure_block_scoped_body(body)?;
                 // Zero-iteration completion is undefined; the
                 // body overwrites it per iteration.
                 self.emit_undef_result();
@@ -363,6 +545,7 @@ impl Compiler {
                 Ok(())
             }
             StmtKind::DoWhile { body, test } => {
+                ensure_block_scoped_body(body)?;
                 self.emit_undef_result();
                 let start = self.here();
                 self.loops.push(LoopCtx {
@@ -459,6 +642,7 @@ impl Compiler {
         update: &Option<Expr>,
         body: &Stmt,
     ) -> CResult<()> {
+        ensure_block_scoped_body(body)?;
         match init {
             Some(ForInit::Var(declarations)) => {
                 self.compile_declarators(declarations, DefineKind::Var)?;
@@ -547,8 +731,12 @@ impl Compiler {
                 self.emit(Op::LoadThis);
             }
             ExprKind::Identifier(name) => {
-                let c = self.const_str(name);
-                self.emit(Op::LoadName(c));
+                if let Some(slot) = self.lookup_local(name) {
+                    self.emit(Op::LoadLocal(slot));
+                } else {
+                    let c = self.const_str(name);
+                    self.emit(Op::LoadName(c));
+                }
             }
             ExprKind::Template { parts } => self.compile_template(parts)?,
             ExprKind::Binary(op, left, right) => {
@@ -644,8 +832,12 @@ impl Compiler {
 
     fn compile_typeof(&mut self, operand: &Expr) -> CResult<()> {
         if let ExprKind::Identifier(name) = &operand.kind {
-            let c = self.const_str(name);
-            self.emit(Op::LoadNameOrUndef(c));
+            if let Some(slot) = self.lookup_local(name) {
+                self.emit(Op::LoadLocalOrUndef(slot));
+            } else {
+                let c = self.const_str(name);
+                self.emit(Op::LoadNameOrUndef(c));
+            }
         } else {
             self.compile_expr(operand)?;
         }
@@ -771,19 +963,43 @@ impl Compiler {
     fn compile_assign(&mut self, op: AssignOp, target: &Expr, value: &Expr) -> CResult<()> {
         match target.kind.clone() {
             ExprKind::Identifier(name) => {
-                let name_const = self.const_str(&name);
+                let slot = self.lookup_local(&name);
                 match op {
                     AssignOp::Assign => {
                         self.compile_expr(value)?;
                         self.emit(Op::Dup);
-                        self.emit(Op::StoreName(name_const));
+                        match slot {
+                            Some(slot) => {
+                                self.emit(Op::StoreLocal(slot));
+                            }
+                            None => {
+                                let name_const = self.const_str(&name);
+                                self.emit(Op::StoreName(name_const));
+                            }
+                        }
                     }
                     compound => {
-                        self.emit(Op::LoadName(name_const));
+                        match slot {
+                            Some(slot) => {
+                                self.emit(Op::LoadLocal(slot));
+                            }
+                            None => {
+                                let name_const = self.const_str(&name);
+                                self.emit(Op::LoadName(name_const));
+                            }
+                        }
                         self.compile_expr(value)?;
                         self.emit(Op::Binary(compound_kind(compound)));
                         self.emit(Op::Dup);
-                        self.emit(Op::StoreName(name_const));
+                        match slot {
+                            Some(slot) => {
+                                self.emit(Op::StoreLocal(slot));
+                            }
+                            None => {
+                                let name_const = self.const_str(&name);
+                                self.emit(Op::StoreName(name_const));
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -814,24 +1030,42 @@ impl Compiler {
         let ExprKind::Identifier(name) = &target.kind else {
             return unsupported("update on non-identifier");
         };
-        let name_const = self.const_str(name);
         let kind = match op {
             UpdateOp::Increment => BinKind::Add,
             UpdateOp::Decrement => BinKind::Sub,
         };
         let one = self.const_num(1.0);
+        let slot = self.lookup_local(name);
+        let load = |compiler: &mut Compiler| match slot {
+            Some(slot) => {
+                compiler.emit(Op::LoadLocal(slot));
+            }
+            None => {
+                let name_const = compiler.const_str(name);
+                compiler.emit(Op::LoadName(name_const));
+            }
+        };
+        let store = |compiler: &mut Compiler| match slot {
+            Some(slot) => {
+                compiler.emit(Op::StoreLocal(slot));
+            }
+            None => {
+                let name_const = compiler.const_str(name);
+                compiler.emit(Op::StoreName(name_const));
+            }
+        };
         if prefix {
-            self.emit(Op::LoadName(name_const));
+            load(self);
             self.emit(Op::Const(one));
             self.emit(Op::Binary(kind));
             self.emit(Op::Dup);
-            self.emit(Op::StoreName(name_const));
+            store(self);
         } else {
-            self.emit(Op::LoadName(name_const));
+            load(self);
             self.emit(Op::Dup);
             self.emit(Op::Const(one));
             self.emit(Op::Binary(kind));
-            self.emit(Op::StoreName(name_const));
+            store(self);
         }
         Ok(())
     }
@@ -850,6 +1084,7 @@ impl Compiler {
             for arg in args {
                 self.compile_expr(arg)?;
             }
+            self.emit(Op::Materialize);
             self.emit(Op::New(args.len() as u8));
             return Ok(());
         }
@@ -871,6 +1106,7 @@ impl Compiler {
             for arg in args {
                 self.compile_expr(arg)?;
             }
+            self.emit(Op::Materialize);
             self.emit(Op::CallWithThis(args.len() as u8));
             return Ok(());
         }
@@ -878,6 +1114,7 @@ impl Compiler {
         for arg in args {
             self.compile_expr(arg)?;
         }
+        self.emit(Op::Materialize);
         self.emit(Op::Call(args.len() as u8));
         Ok(())
     }
@@ -908,15 +1145,465 @@ fn compound_kind(op: AssignOp) -> BinKind {
     }
 }
 
+/// Simple parameter names eligible for slots: plain identifier
+/// parameters (defaults allowed — the interpreter binds them
+/// before the VM starts) and identifier rest parameters. Any
+/// other pattern stays environment-bound.
+fn simple_param_names(params: &[crate::ast::expr::Param]) -> Vec<String> {
+    let mut names = Vec::new();
+    for param in params {
+        match &param.pattern {
+            BindingPattern::Identifier(name) => names.push(name.clone()),
+            BindingPattern::Rest(inner) => {
+                if let BindingPattern::Identifier(name) = &**inner {
+                    names.push(name.clone());
+                }
+            }
+            BindingPattern::Array(_) | BindingPattern::Object(_) => {}
+        }
+    }
+    names
+}
+
+fn collect_pattern_names(pattern: &BindingPattern, out: &mut Vec<String>) {
+    match pattern {
+        BindingPattern::Identifier(name) => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        BindingPattern::Array(elements) => {
+            for element in elements.iter().flatten() {
+                collect_pattern_names(&element.pattern, out);
+            }
+        }
+        BindingPattern::Object(properties) => {
+            for property in properties {
+                collect_pattern_names(&property.pattern, out);
+            }
+        }
+        BindingPattern::Rest(inner) => collect_pattern_names(inner, out),
+    }
+}
+
+/// Collect `var` names anywhere in a statement (without
+/// descending into nested function or class bodies), mirroring
+/// the interpreter's hoisting walk.
+fn collect_var_names_stmt(stmt: &Stmt, out: &mut Vec<String>) {
+    match &stmt.kind {
+        StmtKind::Var { declarations } => {
+            for declaration in declarations {
+                collect_pattern_names(&declaration.pattern, out);
+            }
+        }
+        StmtKind::Block(stmts) => {
+            for inner in stmts {
+                collect_var_names_stmt(inner, out);
+            }
+        }
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_var_names_stmt(consequent, out);
+            if let Some(alternate) = alternate {
+                collect_var_names_stmt(alternate, out);
+            }
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labelled { body, .. } => {
+            collect_var_names_stmt(body, out);
+        }
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::Var(declarations)) = init {
+                for declaration in declarations {
+                    collect_pattern_names(&declaration.pattern, out);
+                }
+            }
+            collect_var_names_stmt(body, out);
+        }
+        StmtKind::ForOf { left, body, .. } | StmtKind::ForIn { left, body, .. } => {
+            if let ForInit::Var(declarations) = left {
+                for declaration in declarations {
+                    collect_pattern_names(&declaration.pattern, out);
+                }
+            }
+            collect_var_names_stmt(body, out);
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            for inner in block {
+                collect_var_names_stmt(inner, out);
+            }
+            if let Some(handler) = handler {
+                for inner in &handler.body {
+                    collect_var_names_stmt(inner, out);
+                }
+            }
+            if let Some(finalizer) = finalizer {
+                for inner in finalizer {
+                    collect_var_names_stmt(inner, out);
+                }
+            }
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in cases {
+                for inner in &case.consequent {
+                    collect_var_names_stmt(inner, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Names a nested function template in this unit may capture:
+/// every identifier occurrence in the templates' bodies
+/// (over-approximate — member property identifiers and
+/// shadowed locals included — because missing one would break
+/// closure-by-reference). The second return value requests the
+/// conservative capture-all fallback when a template contains
+/// a construct the walk does not model.
+fn collect_captured_names(body: &[Stmt]) -> (HashSet<String>, bool) {
+    let mut walk = CaptureWalk {
+        names: HashSet::new(),
+        capture_all: false,
+    };
+    for stmt in body {
+        if let StmtKind::FunctionDecl {
+            params,
+            body: fn_body,
+            ..
+        } = &stmt.kind
+        {
+            walk_params(params, &mut walk);
+            walk_stmts(fn_body, &mut walk);
+        }
+    }
+    (walk.names, walk.capture_all)
+}
+
+struct CaptureWalk {
+    names: HashSet<String>,
+    capture_all: bool,
+}
+
+fn walk_pattern(pattern: &BindingPattern, walk: &mut CaptureWalk) {
+    match pattern {
+        BindingPattern::Identifier(_) => {}
+        BindingPattern::Rest(inner) => walk_pattern(inner, walk),
+        BindingPattern::Array(elements) => {
+            for element in elements.iter().flatten() {
+                walk_pattern(&element.pattern, walk);
+                if let Some(default) = &element.default {
+                    walk_expr(default, walk);
+                }
+            }
+        }
+        BindingPattern::Object(properties) => {
+            for property in properties {
+                walk_pattern(&property.pattern, walk);
+                if let Some(default) = &property.default {
+                    walk_expr(default, walk);
+                }
+                match &property.key {
+                    PropertyKey::Computed(key) => walk_expr(key, walk),
+                    PropertyKey::String(text) => {
+                        walk.names.insert(text.clone());
+                    }
+                    PropertyKey::Ident(_) | PropertyKey::Number(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn walk_params(params: &[crate::ast::expr::Param], walk: &mut CaptureWalk) {
+    for param in params {
+        walk_pattern(&param.pattern, walk);
+        if let Some(default) = &param.default {
+            walk_expr(default, walk);
+        }
+    }
+}
+
+fn walk_declarators(declarations: &[VarDeclarator], walk: &mut CaptureWalk) {
+    for declaration in declarations {
+        walk_pattern(&declaration.pattern, walk);
+        if let Some(init) = &declaration.init {
+            walk_expr(init, walk);
+        }
+    }
+}
+
+fn walk_stmts(stmts: &[Stmt], walk: &mut CaptureWalk) {
+    for stmt in stmts {
+        walk_stmt(stmt, walk);
+    }
+}
+
+fn walk_stmt(stmt: &Stmt, walk: &mut CaptureWalk) {
+    match &stmt.kind {
+        StmtKind::Expr(expr) => walk_expr(expr, walk),
+        StmtKind::Var { declarations }
+        | StmtKind::Let { declarations }
+        | StmtKind::Const { declarations } => walk_declarators(declarations, walk),
+        StmtKind::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            walk_expr(test, walk);
+            walk_stmt(consequent, walk);
+            if let Some(alternate) = alternate {
+                walk_stmt(alternate, walk);
+            }
+        }
+        StmtKind::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            match init {
+                Some(ForInit::Var(declarations))
+                | Some(ForInit::Let(declarations))
+                | Some(ForInit::Const(declarations)) => walk_declarators(declarations, walk),
+                Some(ForInit::Expr(expr)) => walk_expr(expr, walk),
+                None => {}
+            }
+            if let Some(test) = test {
+                walk_expr(test, walk);
+            }
+            if let Some(update) = update {
+                walk_expr(update, walk);
+            }
+            walk_stmt(body, walk);
+        }
+        StmtKind::ForOf {
+            left, right, body, ..
+        }
+        | StmtKind::ForIn { left, right, body } => {
+            match left {
+                ForInit::Var(declarations)
+                | ForInit::Let(declarations)
+                | ForInit::Const(declarations) => walk_declarators(declarations, walk),
+                ForInit::Expr(expr) => walk_expr(expr, walk),
+            }
+            walk_expr(right, walk);
+            walk_stmt(body, walk);
+        }
+        StmtKind::While { test, body } => {
+            walk_expr(test, walk);
+            walk_stmt(body, walk);
+        }
+        StmtKind::DoWhile { body, test } => {
+            walk_stmt(body, walk);
+            walk_expr(test, walk);
+        }
+        StmtKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            walk_expr(discriminant, walk);
+            for case in cases {
+                if let Some(test) = &case.test {
+                    walk_expr(test, walk);
+                }
+                walk_stmts(&case.consequent, walk);
+            }
+        }
+        StmtKind::Break { .. } | StmtKind::Continue { .. } => {}
+        StmtKind::Return { value } => {
+            if let Some(value) = value {
+                walk_expr(value, walk);
+            }
+        }
+        StmtKind::Throw { value } => walk_expr(value, walk),
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            walk_stmts(block, walk);
+            if let Some(handler) = handler {
+                if let Some(param) = &handler.param {
+                    walk_pattern(param, walk);
+                }
+                walk_stmts(&handler.body, walk);
+            }
+            if let Some(finalizer) = finalizer {
+                walk_stmts(finalizer, walk);
+            }
+        }
+        StmtKind::Block(stmts) => walk_stmts(stmts, walk),
+        StmtKind::Labelled { body, .. } => walk_stmt(body, walk),
+        StmtKind::FunctionDecl { params, body, .. } => {
+            walk_params(params, walk);
+            walk_stmts(body, walk);
+        }
+        StmtKind::ClassDecl { super_class, .. } => {
+            walk.capture_all = true;
+            if let Some(super_class) = super_class {
+                walk_expr(super_class, walk);
+            }
+        }
+        StmtKind::Import { .. } => {
+            walk.capture_all = true;
+        }
+        StmtKind::Export { declaration } => {
+            walk.capture_all = true;
+            if let crate::ast::stmt::ExportDeclaration::Default(expr) = declaration {
+                walk_expr(expr, walk);
+            }
+        }
+        StmtKind::Empty | StmtKind::Directive { .. } | StmtKind::Debugger => {}
+    }
+}
+
+fn walk_expr(expr: &Expr, walk: &mut CaptureWalk) {
+    match &expr.kind {
+        ExprKind::Null
+        | ExprKind::Undefined
+        | ExprKind::Bool(_)
+        | ExprKind::Number(_)
+        | ExprKind::This => {}
+        // String literals are `globalThis['x']`-style accesses in
+        // waiting: capture them as potential variable names too.
+        ExprKind::String(text) => {
+            walk.names.insert(text.clone());
+        }
+        ExprKind::Identifier(name) => {
+            walk.names.insert(name.clone());
+        }
+        ExprKind::Template { parts } => {
+            for part in parts {
+                match part {
+                    TemplatePart::Raw(text) => {
+                        walk.names.insert(text.clone());
+                    }
+                    TemplatePart::Expr(inner) => walk_expr(inner, walk),
+                }
+            }
+        }
+        ExprKind::Binary(_, left, right) => {
+            walk_expr(left, walk);
+            walk_expr(right, walk);
+        }
+        ExprKind::Unary(_, operand, _) => walk_expr(operand, walk),
+        ExprKind::Logical(_, left, right) => {
+            walk_expr(left, walk);
+            walk_expr(right, walk);
+        }
+        ExprKind::Assign(_, target, value) => {
+            walk_expr(target, walk);
+            walk_expr(value, walk);
+        }
+        ExprKind::Member(_, object, property) => {
+            walk_expr(object, walk);
+            walk_expr(property, walk);
+        }
+        ExprKind::Call { callee, args } | ExprKind::New { callee, args } => {
+            walk_expr(callee, walk);
+            for arg in args {
+                walk_expr(arg, walk);
+            }
+        }
+        ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            walk_expr(test, walk);
+            walk_expr(consequent, walk);
+            walk_expr(alternate, walk);
+        }
+        ExprKind::Array(elements) => {
+            for element in elements.iter().flatten() {
+                walk_expr(element, walk);
+            }
+        }
+        ExprKind::Object(properties) => {
+            for property in properties {
+                match &property.key {
+                    PropertyKey::Computed(key) => walk_expr(key, walk),
+                    PropertyKey::String(text) => {
+                        walk.names.insert(text.clone());
+                    }
+                    PropertyKey::Ident(_) | PropertyKey::Number(_) => {}
+                }
+                walk_expr(&property.value, walk);
+            }
+        }
+        ExprKind::Function { params, body, .. } => {
+            walk_params(params, walk);
+            walk_stmts(body, walk);
+        }
+        ExprKind::ArrowFunction { params, body, .. } => {
+            walk_params(params, walk);
+            match body {
+                ArrowBody::Expr(inner) => walk_expr(inner, walk),
+                ArrowBody::Block(stmts) => walk_stmts(stmts, walk),
+            }
+        }
+        ExprKind::Class { super_class, .. } => {
+            walk.capture_all = true;
+            if let Some(super_class) = super_class {
+                walk_expr(super_class, walk);
+            }
+        }
+        ExprKind::Update { target, .. } => walk_expr(target, walk),
+        ExprKind::Spread(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Void(inner)
+        | ExprKind::Typeof(inner)
+        | ExprKind::Delete(inner) => walk_expr(inner, walk),
+        ExprKind::Yield { value, .. } => {
+            if let Some(value) = value {
+                walk_expr(value, walk);
+            }
+        }
+        ExprKind::Sequence(inner) => {
+            for element in inner {
+                walk_expr(element, walk);
+            }
+        }
+        ExprKind::SuperMember(_, property) => walk_expr(property, walk),
+        ExprKind::SuperCall(args) => {
+            for arg in args {
+                walk_expr(arg, walk);
+            }
+        }
+        ExprKind::TaggedTemplate { tag, parts } => {
+            walk_expr(tag, walk);
+            for part in parts {
+                match part {
+                    TemplatePart::Raw(text) => {
+                        walk.names.insert(text.clone());
+                    }
+                    TemplatePart::Expr(inner) => walk_expr(inner, walk),
+                }
+            }
+        }
+    }
+}
+
 /// Compile a whole script body. The resulting chunk leaves its
 /// completion value in the frame's result slot.
 pub fn compile_script(body: &[Stmt]) -> Result<Chunk, Unsupported> {
     let mut compiler = Compiler::new(true);
+    compiler.prepare_unit(body, &[])?;
     compiler.compile_body_top(body)?;
     Ok(Chunk {
         name: "<script>".to_string(),
         ops: compiler.ops,
         constants: compiler.constants,
+        locals: compiler.locals,
         templates: compiler.templates,
     })
 }
@@ -924,13 +1611,20 @@ pub fn compile_script(body: &[Stmt]) -> Result<Chunk, Unsupported> {
 /// Compile a function body. Fall-off-the-end yields
 /// `undefined` at runtime (the executor maps frame exit to the
 /// result slot / undefined per mode).
-pub fn compile_function(name: &str, body: &[Stmt]) -> Result<Chunk, Unsupported> {
+pub fn compile_function(
+    name: &str,
+    params: &[crate::ast::expr::Param],
+    body: &[Stmt],
+) -> Result<Chunk, Unsupported> {
     let mut compiler = Compiler::new(false);
+    let param_names = simple_param_names(params);
+    compiler.prepare_unit(body, &param_names)?;
     compiler.compile_body_top(body)?;
     Ok(Chunk {
         name: name.to_string(),
         ops: compiler.ops,
         constants: compiler.constants,
+        locals: compiler.locals,
         templates: compiler.templates,
     })
 }
@@ -951,6 +1645,52 @@ mod tests {
     fn compiles_arithmetic_and_control_flow() {
         let chunk = compile_src("var x = 1; if (x) { x = x + 1; } x").expect("compile");
         chunk.verify().expect("verify");
+    }
+
+    #[test]
+    fn slotting_allocates_unit_and_block_locals() {
+        let chunk =
+            compile_src("var s = 0; for (var i = 0; i < 3; i++) { s += i; } s").expect("compile");
+        let names: Vec<&str> = chunk.locals.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"s") && names.contains(&"i"), "{names:?}");
+        assert!(chunk.locals.iter().all(|l| l.unit_scope));
+        assert!(chunk.ops.iter().any(|op| matches!(op, Op::LoadLocal(_))));
+        chunk.verify().expect("verify");
+
+        let chunk = compile_src("var x = 1; { let x = 2; x; } x").expect("compile");
+        // Outer `var x` (unit) and block `let x` are distinct slots.
+        assert_eq!(chunk.locals.len(), 2, "{:?}", chunk.locals);
+        assert!(!chunk.locals[1].unit_scope);
+        chunk.verify().expect("verify block chunk");
+    }
+
+    #[test]
+    fn captured_unit_names_stay_environment_backed() {
+        // `count` is referenced by the nested template `inc`, so
+        // it must not become a slot in the script chunk.
+        let chunk = compile_src(
+            "var count = 0; function inc() { count = count + 1; return count; } inc(); count",
+        )
+        .expect("compile");
+        assert!(
+            chunk.locals.iter().all(|l| l.name != "count"),
+            "{:?}",
+            chunk.locals
+        );
+        chunk.verify().expect("verify");
+    }
+
+    #[test]
+    fn scoping_gaps_fall_back_to_tree_walker() {
+        for src in [
+            "let x = 1; let x = 2; x",                // duplicate lexical
+            "var x = 1; let x = 2; x",                // var + let same scope
+            "if (true) let x = 1;",                   // bare lexical body
+            "while (false) let x = 1;",               // bare lexical body
+            "for (var i = 0; i < 1; i++) let x = 1;", // bare lexical body
+        ] {
+            assert!(compile_src(src).is_err(), "expected unsupported: {src}");
+        }
     }
 
     #[test]

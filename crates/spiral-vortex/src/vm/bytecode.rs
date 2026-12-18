@@ -9,7 +9,7 @@
 //! encoded — one opcode byte followed by fixed-width operands —
 //! so a future baseline JIT (M2-15) can decode instruction
 //! streams without an AST. Function templates hold AST bodies
-//! for closure creation and are **not** wire-encoded in v1
+//! for closure creation and are **not** wire-encoded
 //! (chunks containing templates return
 //! [`EncodeError::TemplatesPresent`]); compilation always starts
 //! from in-memory AST in this version, and the wire format is
@@ -17,8 +17,19 @@
 //!
 //! [`verify`] abstractly interprets stack depth over the op
 //! list: jump targets must be in range, constant indices must
-//! resolve, the stack must never underflow, and every reachable
-//! instruction must agree on its entry stack depth.
+//! resolve, local-slot indices must resolve, the stack must
+//! never underflow, and every reachable instruction must agree
+//! on its entry stack depth.
+//!
+//! Format v2 (M2-15) adds local slots: a chunk carries a
+//! [`LocalSlot`] table and `LoadLocal`/`StoreLocal`/
+//! `DefineLocal`/`LoadLocalOrUndef` ops address it by index.
+//! Unit-scope slots (parameters, hoisted `var`s, and unit-level
+//! `let`/`const`) are flushed to the environment at call,
+//! closure-creation, materialisation, and frame-exit points so
+//! closures and later scripts observe current values; block
+//! slots live only in the frame array. Format v1 bytes are
+//! rejected as an unsupported version rather than mis-decoded.
 
 use crate::ast::expr::{BinaryOp, Param};
 use crate::ast::stmt::Stmt;
@@ -27,8 +38,8 @@ use std::fmt;
 
 /// Magic bytes at the start of every encoded chunk.
 pub const MAGIC: &[u8; 4] = b"SPBC";
-/// Wire format version.
-pub const FORMAT_VERSION: u8 = 1;
+/// Wire format version. v2 adds the local-slot table (M2-15).
+pub const FORMAT_VERSION: u8 = 2;
 
 /// A snapshot of compile output that can be executed and
 /// re-encoded. Templates are runtime-only in v1 (see module
@@ -45,8 +56,65 @@ pub struct Chunk {
     pub ops: Vec<Op>,
     /// Constant pool referenced by index from instructions.
     pub constants: Vec<Const>,
+    /// Local-slot table (M2-15); slot ops index into this list.
+    /// Empty for hand-built chunks that use only named ops.
+    pub locals: Vec<LocalSlot>,
     /// Nested function declarations this chunk can create.
     pub templates: Vec<FunctionTemplate>,
+}
+
+/// How one local slot was declared; decides mutability and
+/// whether flushing the slot mirrors onto `globalThis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    /// A simple identifier parameter (rest-of-identifier included).
+    Param,
+    /// A hoisted `var` binding (function scope).
+    Var,
+    /// A `let` binding.
+    Let,
+    /// A `const` binding.
+    Const,
+}
+
+impl LocalKind {
+    fn byte(self) -> u8 {
+        match self {
+            LocalKind::Param => 0,
+            LocalKind::Var => 1,
+            LocalKind::Let => 2,
+            LocalKind::Const => 3,
+        }
+    }
+
+    fn from_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => LocalKind::Param,
+            1 => LocalKind::Var,
+            2 => LocalKind::Let,
+            3 => LocalKind::Const,
+            _ => return None,
+        })
+    }
+
+    /// Whether assignment to a slot of this kind is permitted.
+    pub fn mutable(self) -> bool {
+        !matches!(self, LocalKind::Const)
+    }
+}
+
+/// One entry in a chunk's local-slot table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSlot {
+    /// Binding name this slot was resolved from at compile time.
+    pub name: String,
+    /// Declaration kind (mutability and global mirroring).
+    pub kind: LocalKind,
+    /// Whether this slot belongs to the unit (function/script)
+    /// scope and is therefore flushed to/reloaded from the
+    /// var-scope environment at materialisation points. Block
+    /// slots are frame-private and never flushed.
+    pub unit_scope: bool,
 }
 
 /// A nested function declaration captured by the compiler.
@@ -181,6 +249,17 @@ pub enum Op {
     LoadNameOrUndef(u32),
     /// Bitwise NOT of the top (ToInt32 then invert). 0.
     BitNot,
+    /// Push the local slot's value. +1.
+    LoadLocal(u16),
+    /// Store the top into a local slot (const slots are a
+    /// TypeError at runtime). Pops 1.
+    StoreLocal(u16),
+    /// Define a local slot from the top of stack. Pops 1.
+    DefineLocal(u16),
+    /// Push the local slot's value, or `undefined` when the
+    /// slot index is out of range (hand-built chunk guard;
+    /// verified chunks always resolve). +1.
+    LoadLocalOrUndef(u16),
 }
 
 impl Op {
@@ -226,6 +305,10 @@ impl Op {
             Op::CallWithThis(_) => 0x23,
             Op::LoadNameOrUndef(_) => 0x24,
             Op::BitNot => 0x25,
+            Op::LoadLocal(_) => 0x26,
+            Op::StoreLocal(_) => 0x27,
+            Op::DefineLocal(_) => 0x28,
+            Op::LoadLocalOrUndef(_) => 0x29,
         }
     }
 
@@ -236,10 +319,14 @@ impl Op {
             Op::Const(_)
             | Op::LoadName(_)
             | Op::LoadNameOrUndef(_)
+            | Op::LoadLocal(_)
+            | Op::LoadLocalOrUndef(_)
             | Op::LoadThis
             | Op::Dup
             | Op::MakeFunction(_) => 1,
             Op::StoreName(_)
+            | Op::StoreLocal(_)
+            | Op::DefineLocal(_)
             | Op::DefineName(_, _)
             | Op::DefineVar(_)
             | Op::Pop
@@ -278,6 +365,8 @@ impl Op {
             Op::Const(_)
             | Op::LoadName(_)
             | Op::LoadNameOrUndef(_)
+            | Op::LoadLocal(_)
+            | Op::LoadLocalOrUndef(_)
             | Op::LoadThis
             | Op::Jump(_)
             | Op::EnterBlock
@@ -564,6 +653,10 @@ pub enum FormatError {
     BadConstIndex { at: usize, index: u32 },
     /// Template index out of range.
     BadTemplateIndex { at: usize, index: u32 },
+    /// Local-slot index out of range.
+    BadLocalIndex { at: usize, index: u32 },
+    /// Unknown local-kind byte.
+    BadLocalKind(u8),
     /// Stack underflow at an instruction.
     StackUnderflow { at: usize },
     /// Inconsistent stack depth at a join point.
@@ -597,6 +690,10 @@ impl fmt::Display for FormatError {
             FormatError::BadTemplateIndex { at, index } => {
                 write!(f, "instruction {at} references missing template {index}")
             }
+            FormatError::BadLocalIndex { at, index } => {
+                write!(f, "instruction {at} references missing local slot {index}")
+            }
+            FormatError::BadLocalKind(k) => write!(f, "unknown local kind {k}"),
             FormatError::StackUnderflow { at } => {
                 write!(f, "stack underflow at instruction {at}")
             }
@@ -672,7 +769,7 @@ impl<'a> Reader<'a> {
 }
 
 impl Chunk {
-    /// Encode to the v1 wire format. Fails when the chunk
+    /// Encode to the v2 wire format. Fails when the chunk
     /// carries function templates (see module docs).
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         if !self.templates.is_empty() {
@@ -710,8 +807,18 @@ impl Chunk {
                 Op::Binary(kind) => out.push(kind.byte()),
                 Op::Call(n) | Op::New(n) => out.push(*n),
                 Op::ArrayLit(n) => put_u16(&mut out, *n),
+                Op::LoadLocal(i)
+                | Op::StoreLocal(i)
+                | Op::DefineLocal(i)
+                | Op::LoadLocalOrUndef(i) => put_u16(&mut out, *i),
                 _ => {}
             }
+        }
+        put_u32(&mut out, self.locals.len() as u32);
+        for local in &self.locals {
+            put_str(&mut out, &local.name);
+            out.push(local.kind.byte());
+            out.push(u8::from(local.unit_scope));
         }
         put_u32(&mut out, self.constants.len() as u32);
         for constant in &self.constants {
@@ -792,6 +899,10 @@ impl Chunk {
                 0x23 => Op::CallWithThis(reader.u8()?),
                 0x24 => Op::LoadNameOrUndef(reader.u32()?),
                 0x25 => Op::BitNot,
+                0x26 => Op::LoadLocal(reader.u16()?),
+                0x27 => Op::StoreLocal(reader.u16()?),
+                0x28 => Op::DefineLocal(reader.u16()?),
+                0x29 => Op::LoadLocalOrUndef(reader.u16()?),
                 other => {
                     return Err(FormatError::BadOpcode {
                         offset,
@@ -800,6 +911,20 @@ impl Chunk {
                 }
             };
             ops.push(op);
+        }
+        let local_count = reader.u32()? as usize;
+        let mut locals = Vec::with_capacity(local_count);
+        for _ in 0..local_count {
+            let name = reader.string()?;
+            let kind_byte = reader.u8()?;
+            let kind =
+                LocalKind::from_byte(kind_byte).ok_or(FormatError::BadLocalKind(kind_byte))?;
+            let unit_scope = reader.u8()? != 0;
+            locals.push(LocalSlot {
+                name,
+                kind,
+                unit_scope,
+            });
         }
         let const_count = reader.u32()? as usize;
         let mut constants = Vec::with_capacity(const_count);
@@ -822,6 +947,7 @@ impl Chunk {
             name,
             ops,
             constants,
+            locals,
             templates: Vec::new(),
         };
         chunk.verify()?;
@@ -876,6 +1002,21 @@ impl Chunk {
                     return Err(FormatError::BadTemplateIndex {
                         at: ip,
                         index: *index,
+                    });
+                }
+            }
+            let local_index = match op {
+                Op::LoadLocal(i)
+                | Op::StoreLocal(i)
+                | Op::DefineLocal(i)
+                | Op::LoadLocalOrUndef(i) => Some(*i),
+                _ => None,
+            };
+            if let Some(index) = local_index {
+                if index as usize >= self.locals.len() {
+                    return Err(FormatError::BadLocalIndex {
+                        at: ip,
+                        index: u32::from(index),
                     });
                 }
             }
@@ -944,9 +1085,16 @@ mod tests {
                 Op::Binary(BinKind::Add),
                 Op::Dup,
                 Op::StoreName(0),
+                Op::LoadLocal(0),
+                Op::StoreLocal(0),
                 Op::Return,
             ],
             constants: vec![Const::Str("x".to_string()), Const::Num(41.0)],
+            locals: vec![LocalSlot {
+                name: "tmp".to_string(),
+                kind: LocalKind::Var,
+                unit_scope: true,
+            }],
             templates: Vec::new(),
         }
     }
@@ -960,6 +1108,7 @@ mod tests {
         assert_eq!(decoded.name, chunk.name);
         assert_eq!(decoded.ops, chunk.ops);
         assert_eq!(decoded.constants, chunk.constants);
+        assert_eq!(decoded.locals, chunk.locals);
         assert!(decoded.templates.is_empty());
     }
 
@@ -1010,6 +1159,7 @@ mod tests {
             name: String::new(),
             ops: vec![Op::Binary(BinKind::Add), Op::Return],
             constants: Vec::new(),
+            locals: Vec::new(),
             templates: Vec::new(),
         };
         assert!(matches!(
@@ -1031,6 +1181,7 @@ mod tests {
                 Op::Return,
             ],
             constants: vec![Const::Bool(true)],
+            locals: Vec::new(),
             templates: Vec::new(),
         };
         assert!(matches!(
@@ -1043,5 +1194,15 @@ mod tests {
     fn verify_accepts_well_formed_chunk() {
         let depth = sample_chunk().verify().expect("verify ok");
         assert!(depth >= 2);
+    }
+
+    #[test]
+    fn verify_rejects_bad_local_index() {
+        let mut chunk = sample_chunk();
+        chunk.ops[7] = Op::LoadLocal(9);
+        assert!(matches!(
+            chunk.verify(),
+            Err(FormatError::BadLocalIndex { .. })
+        ));
     }
 }

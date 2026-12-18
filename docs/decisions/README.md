@@ -1,10 +1,11 @@
 # Decisions (ADRs)
 
-New ADRs start at **0014** and live here. (0008 = three pillars
+New ADRs start at **0015** and live here. (0008 = three pillars
 and bet dispositions; 0009 = Miton salvage grant and
 dispositions; 0010 = crate consolidation; 0011 = Bet-1/Bet-4
 measurement programme results; 0012 = single-owner URL/IDNA;
-0013 = advisory-copilot architecture.) One decision per file: `NNNN-short-title.md`,
+0013 = advisory-copilot architecture; 0014 = baseline JIT spike
+outcome.) One decision per file: `NNNN-short-title.md`,
 structured as Context / Decision / Consequences plus a
 "Wiring" note naming the task that implements it (template:
 `archive/2026-06-pre-consolidation/docs/decisions/0000-template.md`).
@@ -18,7 +19,8 @@ bot-architecture ADR (0010) was drafted on the archived
 0008–0011 are now in use on `main` (pillars; Miton salvage;
 crate consolidation; Bet-1/Bet-4 measurement results), 0012 is
 single-owner URL/IDNA in `spiral-core`, 0013 advisory-copilot architecture,
-so 0014 onward is free (the archived bot
+0014 baseline JIT spike outcome (local slots ship, Cranelift tier-up deferred),
+so 0015 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
