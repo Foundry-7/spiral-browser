@@ -24,10 +24,13 @@
 //!   — the parser does not interpret the body, but
 //!   records the structure)
 //!
-//! Not in this chunk (deferred to M5+):
+//! Not in this chunk (deferred):
 //!
-//! - The CSS cascade (priority / origin ordering)
-//! - `var(--x)` and `calc(...)` resolution
+//! - `var(--x)` and `calc(...)` *resolution*. The parser
+//!   records both as [`Value::Function`] trees (with
+//!   math operators as keyword parts); substitution and
+//!   math folding happen at computed-value time in the
+//!   cascade (`spiral-gyre::style`).
 //! - Selector matching against a DOM (the matcher
 //!   consumes the parsed `Stylesheet` and lives in
 //!   `spiral-gyre`)

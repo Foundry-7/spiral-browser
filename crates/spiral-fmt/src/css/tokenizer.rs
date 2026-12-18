@@ -254,9 +254,12 @@ fn next_token(cursor: &mut Cursor<'_>) -> Result<Token, String> {
             Ok(Token::Delim('.'))
         }
         b'+' | b'-' | b'*' | b'~' | b'>' => {
-            // These are all 1-char delimiters. The
-            // multi-char matchers (`~=`, `|=`, `^=`, `*=`)
-            // are handled as 2-char lookups.
+            // These are all delimiters, except where the
+            // bytes that follow start a number, a custom
+            // property name (`--ident`), or a vendor-prefixed
+            // ident (`-webkit-box`). The multi-char matchers
+            // (`~=`, `|=`, `^=`, `*=`) are handled as 2-char
+            // lookups.
             let c = b as char;
             cursor.advance();
             if b == b'~' && cursor.peek_byte() == Some(b'=') {
@@ -268,27 +271,53 @@ fn next_token(cursor: &mut Cursor<'_>) -> Result<Token, String> {
                 return Ok(Token::SubstringMatch);
             }
             if b == b'-' {
-                if let Some(b'-') = cursor.peek_byte() {
-                    cursor.advance();
-                    // `-->` ? Or `--ident` (CSS custom prop)
-                    if cursor.peek_byte() == Some(b'>') {
-                        cursor.advance();
+                if cursor.peek_byte() == Some(b'-') {
+                    // `-->` is the CDC token; anything else
+                    // after `--` starts a custom property
+                    // name (CSS Variables: a dashed ident).
+                    // The dashes are part of the name and
+                    // the name is case-sensitive, so both
+                    // are preserved here.
+                    if cursor.peek_byte_at(1) == Some(b'>') {
+                        cursor.advance_n(2);
                         return Ok(Token::Cdc);
                     }
-                    // CSS custom property: consume the rest
-                    // of the ident and return a normal
-                    // `Ident`. The parser doesn't currently
-                    // distinguish them; that's a M5+ item.
-                    return Ok(Token::Ident(read_name(cursor)));
+                    cursor.advance();
+                    let name = read_name(cursor);
+                    return Ok(Token::Ident(format!("--{name}")));
                 }
-                // `-5` is a number; the leading `-` is the
-                // sign.
-                if let Some(b) = cursor.peek_byte() {
-                    if b.is_ascii_digit() {
+                // `-5` / `-.5` are numbers; the leading `-`
+                // is the sign.
+                if let Some(next) = cursor.peek_byte() {
+                    if next.is_ascii_digit() {
                         return read_number_or_dimension(cursor, '-', false);
+                    }
+                    if next == b'.' && cursor.peek_byte_at(1).is_some_and(|d| d.is_ascii_digit()) {
+                        cursor.advance();
+                        return read_number_or_dimension(cursor, '-', true);
+                    }
+                    // `-webkit-box` and friends are single
+                    // idents, not a delimiter plus an ident.
+                    if is_ident_start(next) || next == b'\\' {
+                        let rest = read_name(cursor);
+                        return Ok(Token::Ident(format!("-{rest}")));
                     }
                 }
                 return Ok(Token::Delim('-'));
+            }
+            if b == b'+' {
+                // `+5` / `+.5` are numbers. A `+` followed by
+                // anything else (in `calc()` the operator is
+                // whitespace-separated) stays a delimiter.
+                if let Some(next) = cursor.peek_byte() {
+                    if next.is_ascii_digit() {
+                        return read_number_or_dimension(cursor, '+', false);
+                    }
+                    if next == b'.' && cursor.peek_byte_at(1).is_some_and(|d| d.is_ascii_digit()) {
+                        cursor.advance();
+                        return read_number_or_dimension(cursor, '+', true);
+                    }
+                }
             }
             Ok(Token::Delim(c))
         }
@@ -715,5 +744,44 @@ mod tests {
     fn hash_with_ident() {
         let ts = t("#main");
         assert!(matches!(ts[0], Token::Hash(ref s) if s == "main"));
+    }
+
+    #[test]
+    fn custom_property_name_keeps_dashes_and_case() {
+        let ts = t("--MyVar --gap");
+        assert!(matches!(ts[0], Token::Ident(ref s) if s == "--MyVar"));
+        assert!(matches!(ts[2], Token::Ident(ref s) if s == "--gap"));
+    }
+
+    #[test]
+    fn vendor_prefixed_ident_is_one_token() {
+        let ts = t("-webkit-box -moz-fit");
+        assert!(matches!(ts[0], Token::Ident(ref s) if s == "-webkit-box"));
+        assert!(matches!(ts[2], Token::Ident(ref s) if s == "-moz-fit"));
+    }
+
+    #[test]
+    fn signed_numbers() {
+        let ts = t("+5 -.5 +.25 -3px");
+        assert!(matches!(ts[0], Token::Number(n) if (n - 5.0).abs() < 1e-6));
+        assert!(matches!(ts[2], Token::Number(n) if (n + 0.5).abs() < 1e-6));
+        assert!(matches!(ts[4], Token::Number(n) if (n - 0.25).abs() < 1e-6));
+        assert!(matches!(ts[6], Token::Dimension(n, ref u) if (n + 3.0).abs() < 1e-6 && u == "px"));
+    }
+
+    #[test]
+    fn calc_operators_stay_delimiters_when_spaced() {
+        // In `calc(100% - 10px)` the `-` is whitespace
+        // separated from the following dimension, so the
+        // tokeniser must not fuse it into a signed number.
+        let ts = t("100% - 10px + 2 * 3 / 4");
+        let delims: Vec<char> = ts
+            .iter()
+            .filter_map(|tok| match tok {
+                Token::Delim(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delims, vec!['-', '+', '*', '/']);
     }
 }

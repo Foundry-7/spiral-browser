@@ -1,11 +1,73 @@
 //! Style resolution and selector matching for the Gyre layout engine.
+//!
+//! This module owns the CSS cascade and computed values for
+//! layout. The implemented subset (CSS Cascade 5, CSS
+//! Variables 1, CSS Values 4 math) is:
+//!
+//! - **Origins and importance**, weakest to strongest:
+//!   UA normal, user normal, author normal (including the
+//!   inline `style` attribute, which outranks selector
+//!   rules inside its tranche), author `!important`, user
+//!   `!important`, UA `!important`. Specificity then
+//!   source order break ties inside a tranche.
+//! - **Cascade layers** (`@layer`, including statement
+//!   form, dotted/nested and anonymous layers): layer
+//!   order outranks specificity, unlayered styles win
+//!   over layered ones for normal declarations, and the
+//!   whole layer order reverses for `!important`.
+//! - **CSS-wide keywords**: `inherit`, `initial`,
+//!   `unset`, `revert` (previous origin tranche) and
+//!   `revert-layer` (previous layer in the same origin,
+//!   else previous tranche).
+//! - **Inheritance** for the inherited properties layout
+//!   consumes (`font-size`, `line-height`, `text-align`)
+//!   plus all custom properties. Percentage `font-size`
+//!   and `line-height` compute to absolute lengths at the
+//!   element that declares them, as the spec requires;
+//!   a unitless `line-height` inherits as a number.
+//! - **Custom properties and `var()`**: substitution at
+//!   computed-value time on the element whose declaration
+//!   wins, fallbacks, and guaranteed-invalid handling for
+//!   undefined and cyclic references (a cyclic reference
+//!   uses its fallback at the use site, but a custom
+//!   property that is itself part of a dependency cycle
+//!   is guaranteed-invalid).
+//! - **`calc()` / `min()` / `max()` / `clamp()`** folding
+//!   for homogeneous values (all lengths, all
+//!   percentages, or all numbers), with `*` / `/` typing.
+//!   Mixed length-percentage sums and units the parser
+//!   does not reduce to px (for example `vw`) cannot fold
+//!   without a containing block or viewport, which style
+//!   resolution does not have; they are invalid at
+//!   computed-value time and behave as `unset`.
+//! - **Vendor prefixes, minimal**: a prefixed property
+//!   name whose remainder is a property this engine
+//!   knows (`-webkit-flex-direction`, `-moz-box-sizing`,
+//!   …) aliases the unprefixed property in the same
+//!   cascade slot; `display: -webkit-flex` /
+//!   `-webkit-inline-flex` / `-webkit-box` alias
+//!   `flex` / `inline-flex` / `flex`, and
+//!   `position: -webkit-sticky` aliases `sticky`.
+//!   Everything else prefixed is ignored.
+//!
+//! Conditional at-rules other than `@layer` (`@media`,
+//! `@supports`, …) are not evaluated: style resolution
+//! has no media or supports context, so their contents
+//! never apply. Pseudo-classes are structural only
+//! (`:root`, `:first-child`, `:last-child`,
+//! `:only-child`, the `nth-*` family, `:empty`);
+//! dynamic and unsupported pseudo-classes never match
+//! statically, and pseudo-elements never match a real
+//! element (Gyre generates no pseudo boxes).
 
 use spiral_dom::{Dom, NodeId};
 use spiral_fmt::{
     AttributeCase, AttributeMatcher, Combinator, ComplexSelector, ComplexSelectorStep,
     CompoundSelector, Declaration, Rule, Specificity, Stylesheet, TypeSelector, Value,
 };
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Resolved CSS properties for a layout node.
 #[derive(Debug, Clone)]
@@ -184,382 +246,1818 @@ impl ResolvedStyle {
     pub fn is_positioned(&self) -> bool {
         self.position != "static"
     }
-}
 
-/// A matched declaration in the CSS cascade.
-struct MatchedDeclaration {
-    value: Value,
-    specificity: Specificity,
-    important: bool,
-    source_order: usize,
-}
-
-impl ResolvedStyle {
-    /// Resolve style for a given DOM node against the stylesheet.
+    /// Resolve style for a given DOM node against a single author
+    /// stylesheet, with Spiral's built-in user-agent stylesheet
+    /// beneath it (and the element's inline `style` attribute in
+    /// the author origin). This is the entry point layout uses.
+    #[must_use]
     pub fn resolve(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> Self {
-        let node = match dom.get_node(node_id) {
-            Some(spiral_dom::Node::Element(el)) => el,
-            _ => return ResolvedStyle::default(),
+        let sheets = CascadeStylesheets {
+            user_agent: Some(builtin_user_agent_stylesheet()),
+            user: None,
+            author: stylesheet,
         };
+        Self::resolve_with_stylesheets(dom, node_id, &sheets)
+    }
 
-        // Collect all matched qualified rules in the stylesheet
-        let mut raw_decls: Vec<(Declaration, Specificity, usize)> = Vec::new();
-        let mut source_order = 0;
+    /// Resolve style against explicit UA, user and author
+    /// stylesheets, in cascade-origin order. Unlike
+    /// [`Self::resolve`], no built-in UA stylesheet is added:
+    /// pass `user_agent: None` for a genuinely empty UA origin.
+    /// The inline `style` attribute always participates as
+    /// author origin.
+    #[must_use]
+    pub fn resolve_with_stylesheets(
+        dom: &Dom,
+        node_id: NodeId,
+        sheets: &CascadeStylesheets<'_>,
+    ) -> Self {
+        compute_style(dom, node_id, sheets).style
+    }
+}
 
-        for rule in &stylesheet.rules {
-            if let Rule::Qualified(q_rule) = rule {
-                let mut matches = false;
-                let mut best_specificity = Specificity::default();
+/// The stylesheets participating in the cascade for one
+/// resolution: user-agent, user and author origins, weakest
+/// first. Lifetimes tie the sheets to the caller's storage.
+#[derive(Debug, Clone, Copy)]
+pub struct CascadeStylesheets<'a> {
+    /// User-agent origin stylesheet, if any.
+    pub user_agent: Option<&'a Stylesheet>,
+    /// User origin stylesheet, if any.
+    pub user: Option<&'a Stylesheet>,
+    /// Author origin stylesheet.
+    pub author: &'a Stylesheet,
+}
 
-                for selector in &q_rule.selector.alternatives {
-                    if matches_selector(dom, node_id, selector) {
-                        matches = true;
-                        if selector.specificity > best_specificity {
-                            best_specificity = selector.specificity;
-                        }
-                    }
-                }
-
-                if matches {
-                    for decl in &q_rule.declarations {
-                        raw_decls.push((decl.clone(), best_specificity, source_order));
-                    }
-                }
-                source_order += 1;
-            }
+impl<'a> CascadeStylesheets<'a> {
+    /// Author origin only: no UA and no user stylesheet. (Use
+    /// [`ResolvedStyle::resolve`] to include Spiral's built-in
+    /// UA stylesheet under an author sheet.)
+    #[must_use]
+    pub fn new(author: &'a Stylesheet) -> Self {
+        Self {
+            user_agent: None,
+            user: None,
+            author,
         }
+    }
 
-        // Apply cascading rules to resolve final properties
-        let mut cascade: HashMap<String, MatchedDeclaration> = HashMap::new();
-
-        for (decl, specificity, order) in raw_decls {
-            let name = decl.name.to_lowercase();
-            let new_matched = MatchedDeclaration {
-                value: decl.value,
-                specificity,
-                important: decl.important,
-                source_order: order,
-            };
-
-            if let Some(existing) = cascade.get(&name) {
-                if is_higher_priority(&new_matched, existing) {
-                    cascade.insert(name, new_matched);
-                }
-            } else {
-                cascade.insert(name, new_matched);
-            }
+    /// All three origins explicitly.
+    #[must_use]
+    pub fn with_origins(
+        user_agent: Option<&'a Stylesheet>,
+        user: Option<&'a Stylesheet>,
+        author: &'a Stylesheet,
+    ) -> Self {
+        Self {
+            user_agent,
+            user,
+            author,
         }
+    }
+}
 
-        // Shorthand expansion helpers
-        let get_prop = |name: &str, cascade: &HashMap<String, MatchedDeclaration>| {
-            cascade.get(name).map(|m| m.value.clone())
-        };
+/// The built-in UA stylesheet: only what the engine has
+/// always assumed by tag name (block-level containers are
+/// `block`, everything else `inline`), expressed as rules
+/// so author and user sheets override it through the
+/// ordinary cascade. No other UA defaults are applied, to
+/// preserve existing layout behaviour.
+const USER_AGENT_CSS: &str = "* { display: inline; }\n\
+    div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, section, header, footer, \
+    nav, article, aside, hr { display: block; }";
 
-        let mut style = ResolvedStyle::default();
+fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
+    static UA: OnceLock<Stylesheet> = OnceLock::new();
+    UA.get_or_init(|| {
+        spiral_fmt::parse_css(USER_AGENT_CSS).expect("built-in UA stylesheet must parse")
+    })
+}
 
-        // 1. Resolve Display (including the two-keyword syntax,
-        // e.g. `display: inline flex`).
-        if let Some(val) = get_prop("display", &cascade) {
-            if let Some(disp) = resolve_display_value(&val) {
-                style.display = disp;
+/// Inline-block-level tag fallback, used only when a
+/// `display` value is present but is not a keyword this
+/// engine recognises.
+fn tag_default_display(tag: &str) -> &str {
+    match tag.to_ascii_lowercase().as_str() {
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "section"
+        | "header" | "footer" | "nav" | "article" | "aside" | "hr" => "block",
+        _ => "inline",
+    }
+}
+
+// ------------------------------------------------------------
+// Cascade machinery
+// ------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CascadeOrigin {
+    UserAgent,
+    User,
+    Author,
+}
+
+/// One declaration after shorthand expansion (or kept raw
+/// awaiting `var()` substitution), carrying its full
+/// cascade sort key.
+#[derive(Debug, Clone)]
+struct DeclEntry {
+    name: String,
+    value: Value,
+    origin: CascadeOrigin,
+    important: bool,
+    inline: bool,
+    specificity: Specificity,
+    /// Layer index path within its origin (`None` for
+    /// unlayered declarations).
+    layer: Option<Vec<usize>>,
+    order: usize,
+}
+
+impl DeclEntry {
+    /// Origin-and-importance tranche, weakest (0) to
+    /// strongest (5): UA normal, user normal, author
+    /// normal, author important, user important, UA
+    /// important. `!important` reverses the origin order.
+    fn tranche(&self) -> u8 {
+        match (self.origin, self.important) {
+            (CascadeOrigin::UserAgent, false) => 0,
+            (CascadeOrigin::User, false) => 1,
+            (CascadeOrigin::Author, false) => 2,
+            (CascadeOrigin::Author, true) => 3,
+            (CascadeOrigin::User, true) => 4,
+            (CascadeOrigin::UserAgent, true) => 5,
+        }
+    }
+}
+
+/// Compare two entries by the full cascade sort, weakest
+/// first: tranche, element-attached (inline) style, layer
+/// (reversed inside important tranches), specificity,
+/// source order (Cascade 5 §6.1: element-attached styles
+/// rank above layers).
+fn compare_entries(a: &DeclEntry, b: &DeclEntry) -> Ordering {
+    a.tranche()
+        .cmp(&b.tranche())
+        .then_with(|| a.inline.cmp(&b.inline))
+        .then_with(|| layer_priority_cmp(a, b))
+        .then_with(|| a.specificity.cmp(&b.specificity))
+        .then_with(|| a.order.cmp(&b.order))
+}
+
+/// Layer ordering within one tranche. For normal
+/// declarations earlier-declared layers are weaker and
+/// unlayered styles are strongest; for `!important` the
+/// order reverses entirely (Cascade 5 §4.3).
+fn layer_priority_cmp(a: &DeclEntry, b: &DeclEntry) -> Ordering {
+    let ord = compare_layer_normal(a.layer.as_deref(), b.layer.as_deref());
+    if a.tranche() >= 3 {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+fn compare_layer_normal(a: Option<&[usize]>, b: Option<&[usize]>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            for (xi, yi) in x.iter().zip(y.iter()) {
+                match xi.cmp(yi) {
+                    Ordering::Equal => continue,
+                    other => return other,
+                }
             }
+            // A parent layer's own rules sort after its
+            // sublayers, mirroring unlayered-after-layered.
+            y.len().cmp(&x.len())
+        }
+    }
+}
+
+/// The strongest declaration for `name` satisfying
+/// `accept`, if any.
+fn winning_entry<'a>(
+    pool: &'a [DeclEntry],
+    name: &str,
+    accept: impl Fn(&DeclEntry) -> bool,
+) -> Option<&'a DeclEntry> {
+    pool.iter()
+        .filter(|entry| entry.name == name && accept(entry))
+        .max_by(|a, b| compare_entries(a, b))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WideKeyword {
+    Inherit,
+    Initial,
+    Unset,
+    Revert,
+    RevertLayer,
+}
+
+fn wide_keyword(value: &Value) -> Option<WideKeyword> {
+    let Value::Keyword(kw) = value else {
+        return None;
+    };
+    match kw.to_ascii_lowercase().as_str() {
+        "inherit" => Some(WideKeyword::Inherit),
+        "initial" => Some(WideKeyword::Initial),
+        "unset" => Some(WideKeyword::Unset),
+        "revert" => Some(WideKeyword::Revert),
+        "revert-layer" => Some(WideKeyword::RevertLayer),
+        _ => None,
+    }
+}
+
+/// The outcome of resolving CSS-wide keywords for one
+/// property: a concrete value, or the inherited/initial
+/// default.
+#[derive(Debug, Clone)]
+enum EffectiveValue {
+    Initial,
+    Inherited,
+    Concrete(Value),
+}
+
+/// Resolve CSS-wide keywords on the winning declaration
+/// for `name` (including `revert` / `revert-layer`
+/// rollback through `pool`) down to an `EffectiveValue`.
+fn effective_value(pool: &[DeclEntry], name: &str, inherited: bool) -> EffectiveValue {
+    let Some(winner) = winning_entry(pool, name, |_| true).cloned() else {
+        return if inherited {
+            EffectiveValue::Inherited
         } else {
-            // Default inline vs block depending on tag name
-            let tag = node.tag.to_lowercase();
-            if matches!(
-                tag.as_str(),
-                "div"
-                    | "p"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "ul"
-                    | "ol"
-                    | "li"
-                    | "section"
-                    | "header"
-                    | "footer"
-                    | "nav"
-                    | "article"
-                    | "aside"
-                    | "hr"
-            ) {
-                style.display = "block".to_string();
-            } else {
-                style.display = "inline".to_string();
+            EffectiveValue::Initial
+        };
+    };
+    let mut current = winner;
+    loop {
+        match wide_keyword(&current.value) {
+            None => return EffectiveValue::Concrete(current.value.clone()),
+            Some(WideKeyword::Inherit) => return EffectiveValue::Inherited,
+            Some(WideKeyword::Initial) => return EffectiveValue::Initial,
+            Some(WideKeyword::Unset) => {
+                return if inherited {
+                    EffectiveValue::Inherited
+                } else {
+                    EffectiveValue::Initial
+                };
             }
-        }
-
-        // 2. Resolve width and height
-        style.width = get_prop("width", &cascade);
-        style.height = get_prop("height", &cascade);
-
-        // 3. Resolve Margins
-        if let Some(val) = get_prop("margin", &cascade) {
-            let (t, r, b, l) = expand_four_sides(&val);
-            style.margin_top = t;
-            style.margin_right = r;
-            style.margin_bottom = b;
-            style.margin_left = l;
-        }
-        if let Some(t) = get_prop("margin-top", &cascade) {
-            style.margin_top = t;
-        }
-        if let Some(r) = get_prop("margin-right", &cascade) {
-            style.margin_right = r;
-        }
-        if let Some(b) = get_prop("margin-bottom", &cascade) {
-            style.margin_bottom = b;
-        }
-        if let Some(l) = get_prop("margin-left", &cascade) {
-            style.margin_left = l;
-        }
-
-        // 4. Resolve Padding
-        if let Some(val) = get_prop("padding", &cascade) {
-            let (t, r, b, l) = expand_four_sides(&val);
-            style.padding_top = t;
-            style.padding_right = r;
-            style.padding_bottom = b;
-            style.padding_left = l;
-        }
-        if let Some(t) = get_prop("padding-top", &cascade) {
-            style.padding_top = t;
-        }
-        if let Some(r) = get_prop("padding-right", &cascade) {
-            style.padding_right = r;
-        }
-        if let Some(b) = get_prop("padding-bottom", &cascade) {
-            style.padding_bottom = b;
-        }
-        if let Some(l) = get_prop("padding-left", &cascade) {
-            style.padding_left = l;
-        }
-
-        // 5. Resolve Border Width
-        if let Some(val) = get_prop("border", &cascade) {
-            let width = extract_border_width(&val);
-            style.border_top_width = width.clone();
-            style.border_right_width = width.clone();
-            style.border_bottom_width = width.clone();
-            style.border_left_width = width;
-        }
-        if let Some(val) = get_prop("border-width", &cascade) {
-            let (t, r, b, l) = expand_four_sides(&val);
-            style.border_top_width = t;
-            style.border_right_width = r;
-            style.border_bottom_width = b;
-            style.border_left_width = l;
-        }
-        if let Some(t) = get_prop("border-top-width", &cascade) {
-            style.border_top_width = t;
-        }
-        if let Some(r) = get_prop("border-right-width", &cascade) {
-            style.border_right_width = r;
-        }
-        if let Some(b) = get_prop("border-bottom-width", &cascade) {
-            style.border_bottom_width = b;
-        }
-        if let Some(l) = get_prop("border-left-width", &cascade) {
-            style.border_left_width = l;
-        }
-
-        // 6. Sizing constraints and box sizing.
-        style.min_width = get_prop("min-width", &cascade);
-        style.max_width = get_prop("max-width", &cascade);
-        style.min_height = get_prop("min-height", &cascade);
-        style.max_height = get_prop("max-height", &cascade);
-        if let Some(kw) = keyword_prop("box-sizing", &cascade) {
-            style.box_sizing = kw;
-        }
-
-        // 7. Positioning, floats, clearance, and overflow.
-        if let Some(kw) = keyword_prop("position", &cascade) {
-            style.position = kw;
-        }
-        style.top = get_prop("top", &cascade);
-        style.right = get_prop("right", &cascade);
-        style.bottom = get_prop("bottom", &cascade);
-        style.left = get_prop("left", &cascade);
-        if let Some(kw) = keyword_prop("float", &cascade) {
-            style.float = map_float_keyword(&kw);
-        }
-        if let Some(kw) = keyword_prop("clear", &cascade) {
-            style.clear = kw;
-        }
-        if let Some(val) = get_prop("overflow", &cascade) {
-            let kws = keyword_words(&val);
-            if let Some(first) = kws.first() {
-                style.overflow_x = first.clone();
+            Some(WideKeyword::Revert) => {
+                match winning_entry(pool, name, |d| d.tranche() < current.tranche()).cloned() {
+                    Some(next) => current = next,
+                    None => {
+                        return if inherited {
+                            EffectiveValue::Inherited
+                        } else {
+                            EffectiveValue::Initial
+                        };
+                    }
+                }
             }
-            style.overflow_y = kws
-                .get(1)
+            Some(WideKeyword::RevertLayer) => {
+                let cur = current.clone();
+                let next = winning_entry(pool, name, |d| {
+                    d.tranche() == cur.tranche() && layer_priority_cmp(d, &cur) == Ordering::Less
+                })
                 .cloned()
-                .unwrap_or_else(|| style.overflow_x.clone());
+                .or_else(|| winning_entry(pool, name, |d| d.tranche() < cur.tranche()).cloned());
+                match next {
+                    Some(next) => current = next,
+                    None => {
+                        return if inherited {
+                            EffectiveValue::Inherited
+                        } else {
+                            EffectiveValue::Initial
+                        };
+                    }
+                }
+            }
         }
-        if let Some(kw) = keyword_prop("overflow-x", &cascade) {
-            style.overflow_x = kw;
-        }
-        if let Some(kw) = keyword_prop("overflow-y", &cascade) {
-            style.overflow_y = kw;
-        }
+    }
+}
 
-        // 8. Flex container and item properties.
-        if let Some(kw) = keyword_prop("flex-direction", &cascade) {
-            style.flex_direction = kw;
+/// `effective_value` plus math folding: a concrete value
+/// whose `calc()` / `min()` / `max()` / `clamp()` cannot
+/// fold is invalid at computed-value time and behaves
+/// as `unset`.
+fn effective_folded(pool: &[DeclEntry], name: &str, inherited: bool) -> EffectiveValue {
+    match effective_value(pool, name, inherited) {
+        EffectiveValue::Concrete(value) => match resolve_math_value(&value) {
+            Some(folded) => EffectiveValue::Concrete(folded),
+            None => {
+                if inherited {
+                    EffectiveValue::Inherited
+                } else {
+                    EffectiveValue::Initial
+                }
+            }
+        },
+        other => other,
+    }
+}
+
+// ------------------------------------------------------------
+// Declaration collection (origins, layers, inline style)
+// ------------------------------------------------------------
+
+/// Properties this engine reads or expands. A vendor
+/// prefix is stripped only when the remainder is one of
+/// these, so `-webkit-flex-direction` aliases
+/// `flex-direction` but an unknown prefixed property
+/// stays unknown (and therefore unread).
+const KNOWN_PROPERTIES: &[&str] = &[
+    "display",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "box-sizing",
+    "margin",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border",
+    "border-width",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "float",
+    "clear",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "flex",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "flex-direction",
+    "flex-wrap",
+    "flex-flow",
+    "justify-content",
+    "align-items",
+    "align-content",
+    "align-self",
+    "justify-self",
+    "justify-items",
+    "order",
+    "gap",
+    "row-gap",
+    "column-gap",
+    "grid-template-columns",
+    "grid-template-rows",
+    "grid-auto-columns",
+    "grid-auto-rows",
+    "grid-auto-flow",
+    "grid-column",
+    "grid-row",
+    "grid-area",
+    "grid-column-start",
+    "grid-column-end",
+    "grid-row-start",
+    "grid-row-end",
+    "font-size",
+    "line-height",
+    "text-align",
+    "vertical-align",
+];
+
+/// Canonical cascade name for a declared property:
+/// custom properties keep their (case-sensitive)
+/// spelling, known vendor-prefixed names lose the
+/// prefix, legacy `grid-*-gap` aliases map to their
+/// modern names, and everything else is lower-cased.
+fn canonical_property_name(raw: &str) -> String {
+    if raw.starts_with("--") {
+        return raw.to_string();
+    }
+    let lower = raw.to_ascii_lowercase();
+    for prefix in ["-webkit-", "-moz-", "-ms-", "-o-"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if KNOWN_PROPERTIES.contains(&rest) {
+                return rest.to_string();
+            }
         }
-        if let Some(kw) = keyword_prop("flex-wrap", &cascade) {
-            style.flex_wrap = kw;
+    }
+    match lower.as_str() {
+        "grid-gap" => "gap".to_string(),
+        "grid-row-gap" => "row-gap".to_string(),
+        "grid-column-gap" => "column-gap".to_string(),
+        _ => lower,
+    }
+}
+
+/// The longhands a shorthand expands to, when it is one
+/// of the shorthands this engine expands.
+fn shorthand_longhands(name: &str) -> Option<Vec<String>> {
+    let four = |top: &str, right: &str, bottom: &str, left: &str| {
+        vec![
+            top.to_string(),
+            right.to_string(),
+            bottom.to_string(),
+            left.to_string(),
+        ]
+    };
+    match name {
+        "margin" => Some(four(
+            "margin-top",
+            "margin-right",
+            "margin-bottom",
+            "margin-left",
+        )),
+        "padding" => Some(four(
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        )),
+        "border-width" | "border" => Some(four(
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        )),
+        "overflow" => Some(vec!["overflow-x".to_string(), "overflow-y".to_string()]),
+        "flex-flow" => Some(vec!["flex-direction".to_string(), "flex-wrap".to_string()]),
+        "flex" => Some(vec![
+            "flex-grow".to_string(),
+            "flex-shrink".to_string(),
+            "flex-basis".to_string(),
+        ]),
+        "gap" => Some(vec!["row-gap".to_string(), "column-gap".to_string()]),
+        "grid-column" => Some(vec![
+            "grid-column-start".to_string(),
+            "grid-column-end".to_string(),
+        ]),
+        "grid-row" => Some(vec![
+            "grid-row-start".to_string(),
+            "grid-row-end".to_string(),
+        ]),
+        "grid-area" => Some(four(
+            "grid-row-start",
+            "grid-column-start",
+            "grid-row-end",
+            "grid-column-end",
+        )),
+        _ => None,
+    }
+}
+
+/// Expand one declaration into longhand `(name, value)`
+/// pairs. A shorthand carrying a CSS-wide keyword gives
+/// that keyword to every longhand (so `margin: inherit`
+/// inherits each margin). Unknown and longhand
+/// properties pass through unchanged.
+fn expand_declaration(name: &str, value: &Value) -> Vec<(String, Value)> {
+    if wide_keyword(value).is_some() {
+        if let Some(longhands) = shorthand_longhands(name) {
+            return longhands
+                .into_iter()
+                .map(|longhand| (longhand, value.clone()))
+                .collect();
         }
-        if let Some(val) = get_prop("flex-flow", &cascade) {
-            for word in keyword_words(&val) {
+        return vec![(name.to_string(), value.clone())];
+    }
+    match name {
+        "margin" => {
+            let (t, r, b, l) = expand_four_sides(value);
+            vec![
+                ("margin-top".to_string(), t),
+                ("margin-right".to_string(), r),
+                ("margin-bottom".to_string(), b),
+                ("margin-left".to_string(), l),
+            ]
+        }
+        "padding" => {
+            let (t, r, b, l) = expand_four_sides(value);
+            vec![
+                ("padding-top".to_string(), t),
+                ("padding-right".to_string(), r),
+                ("padding-bottom".to_string(), b),
+                ("padding-left".to_string(), l),
+            ]
+        }
+        "border-width" => {
+            let (t, r, b, l) = expand_four_sides(value);
+            vec![
+                ("border-top-width".to_string(), t),
+                ("border-right-width".to_string(), r),
+                ("border-bottom-width".to_string(), b),
+                ("border-left-width".to_string(), l),
+            ]
+        }
+        "border" => {
+            let width = extract_border_width(value);
+            vec![
+                ("border-top-width".to_string(), width.clone()),
+                ("border-right-width".to_string(), width.clone()),
+                ("border-bottom-width".to_string(), width.clone()),
+                ("border-left-width".to_string(), width),
+            ]
+        }
+        "overflow" => {
+            let parts = value_parts(value);
+            if parts.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    ("overflow-x".to_string(), parts[0].clone()),
+                    (
+                        "overflow-y".to_string(),
+                        parts.get(1).cloned().unwrap_or_else(|| parts[0].clone()),
+                    ),
+                ]
+            }
+        }
+        "flex-flow" => {
+            let mut out = Vec::new();
+            for word in keyword_words(value) {
                 match word.as_str() {
                     "row" | "row-reverse" | "column" | "column-reverse" => {
-                        style.flex_direction = word;
+                        out.push(("flex-direction".to_string(), Value::Keyword(word)));
                     }
                     "nowrap" | "wrap" | "wrap-reverse" => {
-                        style.flex_wrap = word;
+                        out.push(("flex-wrap".to_string(), Value::Keyword(word)));
                     }
                     _ => {}
                 }
             }
+            out
         }
-        if let Some(kw) = keyword_prop("justify-content", &cascade) {
-            style.justify_content = kw;
+        "flex" => {
+            let (grow, shrink, basis) = flex_shorthand_parts(value);
+            let mut out = vec![
+                ("flex-grow".to_string(), Value::Number(grow)),
+                ("flex-shrink".to_string(), Value::Number(shrink)),
+            ];
+            if let Some(basis) = basis {
+                out.push(("flex-basis".to_string(), basis));
+            }
+            out
         }
-        if let Some(kw) = keyword_prop("align-items", &cascade) {
-            style.align_items = kw;
-        }
-        if let Some(kw) = keyword_prop("align-content", &cascade) {
-            style.align_content = kw;
-        }
-        if let Some(kw) = keyword_prop("align-self", &cascade) {
-            style.align_self = kw;
-        }
-        if let Some(kw) = keyword_prop("justify-self", &cascade) {
-            style.justify_self = kw;
-        }
-        if let Some(kw) = keyword_prop("justify-items", &cascade) {
-            style.justify_items = kw;
-        }
-        if let Some(val) = get_prop("flex", &cascade) {
-            apply_flex_shorthand(&val, &mut style);
-        }
-        if let Some(num) = number_prop("flex-grow", &cascade) {
-            style.flex_grow = num.max(0.0);
-        }
-        if let Some(num) = number_prop("flex-shrink", &cascade) {
-            style.flex_shrink = num.max(0.0);
-        }
-        if let Some(basis) = get_prop("flex-basis", &cascade) {
-            style.flex_basis = Some(basis);
-        }
-        if let Some(num) = number_prop("order", &cascade) {
-            style.order = num as i32;
-        }
-
-        // 9. Gaps (`gap` shorthand, then longhands and legacy aliases).
-        if let Some(val) = get_prop("gap", &cascade).or_else(|| get_prop("grid-gap", &cascade)) {
-            let parts = value_parts(&val);
-            if let Some(first) = parts.first() {
-                style.row_gap = first.clone();
-                style.column_gap = parts.get(1).cloned().unwrap_or_else(|| first.clone());
+        "gap" => {
+            let parts = value_parts(value);
+            if parts.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    ("row-gap".to_string(), parts[0].clone()),
+                    (
+                        "column-gap".to_string(),
+                        parts.get(1).cloned().unwrap_or_else(|| parts[0].clone()),
+                    ),
+                ]
             }
         }
-        if let Some(v) =
-            get_prop("row-gap", &cascade).or_else(|| get_prop("grid-row-gap", &cascade))
-        {
-            style.row_gap = v;
-        }
-        if let Some(v) =
-            get_prop("column-gap", &cascade).or_else(|| get_prop("grid-column-gap", &cascade))
-        {
-            style.column_gap = v;
-        }
-
-        // 10. Grid container templates and auto placement.
-        style.grid_template_columns = get_prop("grid-template-columns", &cascade);
-        style.grid_template_rows = get_prop("grid-template-rows", &cascade);
-        style.grid_auto_columns = get_prop("grid-auto-columns", &cascade);
-        style.grid_auto_rows = get_prop("grid-auto-rows", &cascade);
-        if let Some(val) = get_prop("grid-auto-flow", &cascade) {
-            let words = keyword_words(&val);
-            if !words.is_empty() {
-                style.grid_auto_flow = words.join(" ");
+        "grid-column" | "grid-row" => {
+            let (start, end) = parse_line_shorthand(value);
+            let (start_name, end_name) = if name == "grid-column" {
+                ("grid-column-start", "grid-column-end")
+            } else {
+                ("grid-row-start", "grid-row-end")
+            };
+            let mut out = Vec::new();
+            if let Some(start) = start {
+                out.push((start_name.to_string(), start));
             }
+            if let Some(end) = end {
+                out.push((end_name.to_string(), end));
+            }
+            out
         }
-
-        // 11. Grid item placement (shorthands first, longhands win).
-        if let Some(val) = get_prop("grid-column", &cascade) {
-            let (start, end) = parse_line_shorthand(&val);
-            style.grid_column_start = start;
-            style.grid_column_end = end;
-        }
-        if let Some(val) = get_prop("grid-row", &cascade) {
-            let (start, end) = parse_line_shorthand(&val);
-            style.grid_row_start = start;
-            style.grid_row_end = end;
-        }
-        if let Some(val) = get_prop("grid-area", &cascade) {
-            let parts = split_on_slash(&value_parts(&val));
+        "grid-area" => {
+            let parts = split_on_slash(&value_parts(value));
+            let mut out = Vec::new();
             if !parts.is_empty() {
-                style.grid_row_start = parts.first().cloned();
-                style.grid_column_start = parts.get(1).cloned().or_else(|| parts.first().cloned());
-                style.grid_row_end = parts.get(2).cloned().or_else(|| parts.first().cloned());
-                style.grid_column_end = parts
-                    .get(3)
-                    .cloned()
-                    .or_else(|| parts.get(1).cloned())
-                    .or_else(|| parts.first().cloned());
+                let mut push = |name: &str, part: Option<Value>| {
+                    if let Some(part) = part {
+                        out.push((name.to_string(), part));
+                    }
+                };
+                push("grid-row-start", parts.first().cloned());
+                push(
+                    "grid-column-start",
+                    parts.get(1).cloned().or_else(|| parts.first().cloned()),
+                );
+                push(
+                    "grid-row-end",
+                    parts.get(2).cloned().or_else(|| parts.first().cloned()),
+                );
+                push(
+                    "grid-column-end",
+                    parts
+                        .get(3)
+                        .cloned()
+                        .or_else(|| parts.get(1).cloned())
+                        .or_else(|| parts.first().cloned()),
+                );
+            }
+            out
+        }
+        _ => vec![(name.to_string(), value.clone())],
+    }
+}
+
+/// Push one parsed declaration into the pool, expanding
+/// shorthands now unless the value contains `var()`
+/// (expansion must wait until after substitution, when
+/// the substituted components are known).
+#[allow(clippy::too_many_arguments)]
+fn push_expanded(
+    out: &mut Vec<DeclEntry>,
+    decl: Declaration,
+    origin: CascadeOrigin,
+    inline: bool,
+    specificity: Specificity,
+    layer: Option<Vec<usize>>,
+    order: usize,
+) {
+    let name = canonical_property_name(&decl.name);
+    if !name.starts_with("--") && contains_var(&decl.value) && shorthand_longhands(&name).is_some()
+    {
+        out.push(DeclEntry {
+            name,
+            value: decl.value,
+            origin,
+            important: decl.important,
+            inline,
+            specificity,
+            layer,
+            order,
+        });
+        return;
+    }
+    for (longhand, value) in expand_declaration(&name, &decl.value) {
+        out.push(DeclEntry {
+            name: longhand,
+            value,
+            origin,
+            important: decl.important,
+            inline,
+            specificity,
+            layer: layer.clone(),
+            order,
+        });
+    }
+}
+
+/// Layer registration state for one stylesheet: layer
+/// identity is the name path; the index path records
+/// first-appearance order at each naming level.
+#[derive(Default)]
+struct LayerFlatten {
+    registry: HashMap<Vec<String>, Vec<usize>>,
+    child_counts: HashMap<Vec<String>, usize>,
+    anonymous: usize,
+}
+
+impl LayerFlatten {
+    /// Index path for `segment` newly added (or already
+    /// present) under the layer named by `parent_names`.
+    fn ensure_layer(&mut self, parent_names: &[String], segment: &str) -> Vec<usize> {
+        let mut full = parent_names.to_vec();
+        full.push(segment.to_string());
+        if let Some(path) = self.registry.get(&full) {
+            return path.clone();
+        }
+        let count = self.child_counts.entry(parent_names.to_vec()).or_insert(0);
+        let index = *count;
+        *count += 1;
+        let mut path = self.registry.get(parent_names).cloned().unwrap_or_default();
+        path.push(index);
+        self.registry.insert(full, path.clone());
+        path
+    }
+
+    /// Register a (possibly dotted) layer name under
+    /// `parent_names`, returning the full name path and
+    /// index path of the innermost layer.
+    fn register_name(
+        &mut self,
+        parent_names: &[String],
+        dotted: &str,
+    ) -> (Vec<String>, Vec<usize>) {
+        let mut names = parent_names.to_vec();
+        let mut path = self.registry.get(parent_names).cloned().unwrap_or_default();
+        for segment in dotted.split('.').filter(|s| !s.is_empty()) {
+            path = self.ensure_layer(&names, segment);
+            names.push(segment.to_string());
+        }
+        (names, path)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LayerContext {
+    name_path: Vec<String>,
+    index_path: Option<Vec<usize>>,
+}
+
+/// Render an at-rule prelude back to text. The token
+/// type lives in a private module; its `Display` impl
+/// is enough to recover layer names (idents, dots,
+/// commas, whitespace).
+fn render_prelude(prelude: &[impl std::fmt::Display]) -> String {
+    prelude.iter().map(ToString::to_string).collect()
+}
+
+/// Walk a rule list, appending this element's matched
+/// declarations from `origin`. `@layer` blocks recurse
+/// with a layer context; other at-rules are skipped
+/// (see the module docs).
+#[allow(clippy::too_many_arguments)]
+fn collect_rules(
+    dom: &Dom,
+    node_id: NodeId,
+    rules: &[Rule],
+    origin: CascadeOrigin,
+    layer: &LayerContext,
+    flatten: &mut LayerFlatten,
+    seq: &mut usize,
+    out: &mut Vec<DeclEntry>,
+) {
+    for rule in rules {
+        match rule {
+            Rule::Qualified(q_rule) => {
+                let mut best: Option<Specificity> = None;
+                for selector in &q_rule.selector.alternatives {
+                    if matches_selector(dom, node_id, selector) {
+                        best = Some(match best {
+                            None => selector.specificity,
+                            Some(current) => current.max(selector.specificity),
+                        });
+                    }
+                }
+                let Some(specificity) = best else {
+                    continue;
+                };
+                for decl in &q_rule.declarations {
+                    let order = *seq;
+                    *seq += 1;
+                    push_expanded(
+                        out,
+                        decl.clone(),
+                        origin,
+                        false,
+                        specificity,
+                        layer.index_path.clone(),
+                        order,
+                    );
+                }
+            }
+            Rule::At(at_rule) if at_rule.name == "layer" => {
+                let rendered = render_prelude(&at_rule.prelude);
+                if let Some(block) = &at_rule.block {
+                    let first = rendered.split(',').next().unwrap_or("").trim();
+                    let (name_path, index_path) = if first.is_empty() {
+                        flatten.anonymous += 1;
+                        let segment = format!("\u{0}anonymous-{}", flatten.anonymous);
+                        flatten.register_name(&layer.name_path, &segment)
+                    } else {
+                        flatten.register_name(&layer.name_path, first)
+                    };
+                    let child = LayerContext {
+                        name_path,
+                        index_path: Some(index_path),
+                    };
+                    collect_rules(
+                        dom,
+                        node_id,
+                        &block.rules,
+                        origin,
+                        &child,
+                        flatten,
+                        seq,
+                        out,
+                    );
+                } else {
+                    // Statement form: `@layer a, b;`
+                    // registers those layers in order.
+                    for part in rendered.split(',') {
+                        let part = part.trim();
+                        if !part.is_empty() {
+                            flatten.register_name(&layer.name_path, part);
+                        }
+                    }
+                }
+            }
+            Rule::At(_) => {
+                // @media / @supports / @keyframes / …:
+                // not evaluated without a media context.
             }
         }
-        if let Some(v) = get_prop("grid-column-start", &cascade) {
-            style.grid_column_start = Some(v);
-        }
-        if let Some(v) = get_prop("grid-column-end", &cascade) {
-            style.grid_column_end = Some(v);
-        }
-        if let Some(v) = get_prop("grid-row-start", &cascade) {
-            style.grid_row_start = Some(v);
-        }
-        if let Some(v) = get_prop("grid-row-end", &cascade) {
-            style.grid_row_end = Some(v);
-        }
-
-        // 12. Text properties. `text-align` inherits; the recursion
-        // terminates at the document root, whose children resolve
-        // against a parentless default.
-        style.font_size = get_prop("font-size", &cascade);
-        style.line_height = get_prop("line-height", &cascade);
-        if let Some(kw) = keyword_prop("text-align", &cascade) {
-            style.text_align = kw;
-        } else if let Some(parent_id) = dom.get_parent(node_id) {
-            let parent_style = ResolvedStyle::resolve(dom, parent_id, stylesheet);
-            style.text_align = parent_style.text_align;
-        }
-        if let Some(kw) = keyword_prop("vertical-align", &cascade) {
-            style.vertical_align = kw;
-        }
-
-        style
     }
 }
 
-/// Helper to sort matched declarations in cascade priority order.
-fn is_higher_priority(new_decl: &MatchedDeclaration, existing: &MatchedDeclaration) -> bool {
-    if new_decl.important != existing.important {
-        return new_decl.important; // important overrides non-important
+/// Collect every declaration targeting `node_id` from
+/// all three origins (weakest first) plus the inline
+/// `style` attribute.
+fn collect_declarations(
+    dom: &Dom,
+    node_id: NodeId,
+    style_attr: Option<&str>,
+    sheets: &CascadeStylesheets<'_>,
+) -> Vec<DeclEntry> {
+    let mut out = Vec::new();
+    let mut seq = 0usize;
+    for (origin, sheet) in [
+        (CascadeOrigin::UserAgent, sheets.user_agent),
+        (CascadeOrigin::User, sheets.user),
+        (CascadeOrigin::Author, Some(sheets.author)),
+    ] {
+        let Some(sheet) = sheet else {
+            continue;
+        };
+        let mut flatten = LayerFlatten::default();
+        collect_rules(
+            dom,
+            node_id,
+            &sheet.rules,
+            origin,
+            &LayerContext::default(),
+            &mut flatten,
+            &mut seq,
+            &mut out,
+        );
     }
-    if new_decl.specificity != existing.specificity {
-        return new_decl.specificity > existing.specificity;
+    if let Some(attr) = style_attr {
+        for (order, decl) in Declaration::parse_list(attr).into_iter().enumerate() {
+            push_expanded(
+                &mut out,
+                decl,
+                CascadeOrigin::Author,
+                true,
+                Specificity::default(),
+                None,
+                order,
+            );
+        }
     }
-    new_decl.source_order >= existing.source_order
+    out
 }
 
-/// Helper to expand 1, 2, 3, or 4 sides of shorthand values.
+// ------------------------------------------------------------
+// Custom properties and var() substitution
+// ------------------------------------------------------------
+
+/// Source of custom-property values for `var()`
+/// substitution: a computed map (for regular properties)
+/// or the resolving environment (for custom properties
+/// themselves).
+trait VarSource {
+    fn lookup(&mut self, name: &str) -> Option<Value>;
+}
+
+struct MapVarSource<'a> {
+    map: &'a HashMap<String, Value>,
+}
+
+impl VarSource for MapVarSource<'_> {
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.map.get(name).cloned()
+    }
+}
+
+/// Whether the value tree contains a `var()` call.
+fn contains_var(value: &Value) -> bool {
+    match value {
+        Value::Function(name, args) => {
+            name.eq_ignore_ascii_case("var") || args.iter().any(contains_var)
+        }
+        Value::List(parts) => parts.iter().any(contains_var),
+        _ => false,
+    }
+}
+
+/// Substitute `var()` calls in a value tree. Returns
+/// `None` when substitution fails (undefined or
+/// guaranteed-invalid reference without a fallback, or
+/// a malformed `var()` name), making the declaration
+/// invalid at computed-value time. Fallbacks are
+/// substituted recursively and may themselves contain
+/// `var()`.
+fn substitute_vars<S: VarSource>(value: &Value, src: &mut S) -> Option<Value> {
+    match value {
+        Value::Function(name, args) if name.eq_ignore_ascii_case("var") => {
+            let Value::Keyword(prop) = args.first()? else {
+                return None;
+            };
+            if !prop.starts_with("--") {
+                return None;
+            }
+            if let Some(found) = src.lookup(prop) {
+                return Some(found);
+            }
+            let fallback = &args[1..];
+            if fallback.is_empty() {
+                return None;
+            }
+            if fallback.len() == 1 {
+                return substitute_vars(&fallback[0], src);
+            }
+            let mut out = Vec::with_capacity(fallback.len());
+            for arg in fallback {
+                out.push(substitute_vars(arg, src)?);
+            }
+            Some(Value::List(out))
+        }
+        Value::Function(name, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for arg in args {
+                out.push(substitute_vars(arg, src)?);
+            }
+            Some(Value::Function(name.clone(), out))
+        }
+        Value::List(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                out.push(substitute_vars(part, src)?);
+            }
+            Some(Value::List(out))
+        }
+        _ => Some(value.clone()),
+    }
+}
+
+/// Resolution environment for one element's own custom
+/// properties: inherited values arrive already computed
+/// (`base`), the element's own winning declarations are
+/// substituted against the union (`raw_own`) with cycle
+/// detection. A name in a dependency cycle is
+/// guaranteed-invalid even when the cyclic reference
+/// carries a fallback.
+struct CustomEnv {
+    base: HashMap<String, Value>,
+    raw_own: HashMap<String, Value>,
+    cache: HashMap<String, Option<Value>>,
+    visiting: Vec<String>,
+    cyclic: HashSet<String>,
+}
+
+impl CustomEnv {
+    fn resolve_custom(&mut self, name: &str) -> Option<Value> {
+        if let Some(cached) = self.cache.get(name) {
+            return cached.clone();
+        }
+        if let Some(idx) = self.visiting.iter().position(|n| n == name) {
+            for cyclic_name in self.visiting[idx..].iter().cloned() {
+                self.cyclic.insert(cyclic_name);
+            }
+            return None;
+        }
+        if let Some(raw) = self.raw_own.get(name).cloned() {
+            self.visiting.push(name.to_string());
+            let result = substitute_vars(&raw, self);
+            self.visiting.pop();
+            let result = if self.cyclic.contains(name) {
+                None
+            } else {
+                result
+            };
+            self.cache.insert(name.to_string(), result.clone());
+            return result;
+        }
+        let inherited = self.base.get(name).cloned();
+        self.cache.insert(name.to_string(), inherited.clone());
+        inherited
+    }
+
+    /// The computed custom-property map for inheritance
+    /// by descendants: every resolvable name, with
+    /// `var()` already substituted.
+    fn computed_map(&mut self) -> HashMap<String, Value> {
+        let mut names: Vec<String> = self
+            .base
+            .keys()
+            .chain(self.raw_own.keys())
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut out = HashMap::new();
+        for name in names {
+            if let Some(value) = self.resolve_custom(&name) {
+                out.insert(name, value);
+            }
+        }
+        out
+    }
+}
+
+impl VarSource for CustomEnv {
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.resolve_custom(name)
+    }
+}
+
+/// Build the custom-property environment for one
+/// element from the declaration pool and its parent's
+/// computed custom map, honouring CSS-wide keywords
+/// (custom properties inherit, so `unset` behaves as
+/// `inherit`; `initial` is the guaranteed-invalid
+/// value, i.e. absence).
+fn build_custom_env(pool: &[DeclEntry], parent_custom: &HashMap<String, Value>) -> CustomEnv {
+    let mut base = parent_custom.clone();
+    let mut raw_own: HashMap<String, Value> = HashMap::new();
+    let mut cache: HashMap<String, Option<Value>> = HashMap::new();
+    let names: HashSet<String> = pool
+        .iter()
+        .filter(|entry| entry.name.starts_with("--"))
+        .map(|entry| entry.name.clone())
+        .collect();
+    for name in names {
+        let Some(winner) = winning_entry(pool, &name, |_| true).cloned() else {
+            continue;
+        };
+        let mut current = winner;
+        loop {
+            match wide_keyword(&current.value) {
+                None => {
+                    raw_own.insert(name.clone(), current.value.clone());
+                    break;
+                }
+                Some(WideKeyword::Inherit | WideKeyword::Unset) => {
+                    if !base.contains_key(&name) {
+                        cache.insert(name.clone(), None);
+                    }
+                    break;
+                }
+                Some(WideKeyword::Initial) => {
+                    base.remove(&name);
+                    cache.insert(name.clone(), None);
+                    break;
+                }
+                Some(WideKeyword::Revert) => {
+                    match winning_entry(pool, &name, |d| d.tranche() < current.tranche()).cloned() {
+                        Some(next) => current = next,
+                        None => {
+                            base.remove(&name);
+                            cache.insert(name.clone(), None);
+                            break;
+                        }
+                    }
+                }
+                Some(WideKeyword::RevertLayer) => {
+                    let cur = current.clone();
+                    let next = winning_entry(pool, &name, |d| {
+                        d.tranche() == cur.tranche()
+                            && layer_priority_cmp(d, &cur) == Ordering::Less
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        winning_entry(pool, &name, |d| d.tranche() < cur.tranche()).cloned()
+                    });
+                    match next {
+                        Some(next) => current = next,
+                        None => {
+                            base.remove(&name);
+                            cache.insert(name.clone(), None);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CustomEnv {
+        base,
+        raw_own,
+        cache,
+        visiting: Vec::new(),
+        cyclic: HashSet::new(),
+    }
+}
+
+/// Prepare the regular (non-custom) pool for winner
+/// selection: substitute `var()` against the computed
+/// custom map (failure becomes `unset`, the
+/// invalid-at-computed-value-time behaviour), then
+/// expand any shorthand that was held back for that
+/// substitution.
+fn prepare_regular_pool(
+    raw_pool: Vec<DeclEntry>,
+    computed_custom: &HashMap<String, Value>,
+) -> Vec<DeclEntry> {
+    let mut src = MapVarSource {
+        map: computed_custom,
+    };
+    let mut out = Vec::new();
+    for entry in raw_pool {
+        if entry.name.starts_with("--") {
+            continue;
+        }
+        let value = if contains_var(&entry.value) {
+            substitute_vars(&entry.value, &mut src)
+                .unwrap_or_else(|| Value::Keyword("unset".to_string()))
+        } else {
+            entry.value.clone()
+        };
+        if shorthand_longhands(&entry.name).is_some() {
+            for (longhand, longhand_value) in expand_declaration(&entry.name, &value) {
+                let mut expanded = entry.clone();
+                expanded.name = longhand;
+                expanded.value = longhand_value;
+                out.push(expanded);
+            }
+        } else {
+            let mut substituted = entry;
+            substituted.value = value;
+            out.push(substituted);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------
+// calc() / math-function folding
+// ------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Quantity {
+    Number(f32),
+    Length(f32),
+    Percentage(f32),
+}
+
+impl Quantity {
+    fn value(self) -> f32 {
+        match self {
+            Quantity::Number(n) | Quantity::Length(n) | Quantity::Percentage(n) => n,
+        }
+    }
+
+    fn scaled(self, factor: f32) -> Quantity {
+        match self {
+            Quantity::Number(n) => Quantity::Number(n * factor),
+            Quantity::Length(n) => Quantity::Length(n * factor),
+            Quantity::Percentage(n) => Quantity::Percentage(n * factor),
+        }
+    }
+
+    fn with_value(self, value: f32) -> Quantity {
+        match self {
+            Quantity::Number(_) => Quantity::Number(value),
+            Quantity::Length(_) => Quantity::Length(value),
+            Quantity::Percentage(_) => Quantity::Percentage(value),
+        }
+    }
+
+    fn to_value(self) -> Value {
+        match self {
+            Quantity::Number(n) => Value::Number(n),
+            Quantity::Length(n) => Value::Length(n),
+            Quantity::Percentage(n) => Value::Percentage(n),
+        }
+    }
+}
+
+fn is_math_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc" | "min" | "max" | "clamp"
+    )
+}
+
+/// Fold math functions in a value: the top-level
+/// function when the value itself is one, and each
+/// part of a list (so `grid-template-columns:
+/// calc(10px + 5px) 1fr` folds its first track).
+/// Returns `None` when any math function cannot fold.
+fn resolve_math_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::Function(name, args) if is_math_function(name) => {
+            eval_math_function(name, args).map(Quantity::to_value)
+        }
+        Value::List(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                out.push(resolve_math_value(part)?);
+            }
+            Some(Value::List(out))
+        }
+        _ => Some(value.clone()),
+    }
+}
+
+fn quantity_of_value(value: &Value) -> Option<Quantity> {
+    match value {
+        Value::Number(n) => Some(Quantity::Number(*n)),
+        Value::Length(n) => Some(Quantity::Length(*n)),
+        Value::Percentage(n) => Some(Quantity::Percentage(*n)),
+        Value::Function(name, args) if is_math_function(name) => eval_math_function(name, args),
+        _ => None,
+    }
+}
+
+fn eval_math_function(name: &str, args: &[Value]) -> Option<Quantity> {
+    match name.to_ascii_lowercase().as_str() {
+        "calc" => {
+            let mut parser = CalcParser { args, pos: 0 };
+            let quantity = parser.parse_expr()?;
+            if parser.pos == args.len() {
+                Some(quantity)
+            } else {
+                None
+            }
+        }
+        "min" | "max" => {
+            if args.is_empty() {
+                return None;
+            }
+            let mut quantities = Vec::with_capacity(args.len());
+            for arg in args {
+                quantities.push(quantity_of_value(arg)?);
+            }
+            let first = quantities[0];
+            if quantities
+                .iter()
+                .any(|q| std::mem::discriminant(q) != std::mem::discriminant(&first))
+            {
+                return None;
+            }
+            let folded = if name.eq_ignore_ascii_case("min") {
+                quantities
+                    .iter()
+                    .map(|q| q.value())
+                    .fold(f32::INFINITY, f32::min)
+            } else {
+                quantities
+                    .iter()
+                    .map(|q| q.value())
+                    .fold(f32::NEG_INFINITY, f32::max)
+            };
+            Some(first.with_value(folded))
+        }
+        "clamp" => {
+            if args.len() != 3 {
+                return None;
+            }
+            let bounds = [
+                quantity_of_value(&args[0])?,
+                quantity_of_value(&args[1])?,
+                quantity_of_value(&args[2])?,
+            ];
+            if bounds
+                .iter()
+                .any(|q| std::mem::discriminant(q) != std::mem::discriminant(&bounds[0]))
+            {
+                return None;
+            }
+            let clamped = bounds[0]
+                .value()
+                .max(bounds[1].value().min(bounds[2].value()));
+            Some(bounds[0].with_value(clamped))
+        }
+        _ => None,
+    }
+}
+
+/// Recursive-descent evaluator for a `calc()` argument
+/// sequence: operands interleaved with `+ - * /`
+/// keywords, `*`/`/` binding tighter than `+`/`-`.
+struct CalcParser<'a> {
+    args: &'a [Value],
+    pos: usize,
+}
+
+impl CalcParser<'_> {
+    fn peek_operator(&self, op: &str) -> bool {
+        matches!(self.args.get(self.pos), Some(Value::Keyword(kw)) if kw == op)
+    }
+
+    fn parse_expr(&mut self) -> Option<Quantity> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            if self.peek_operator("+") {
+                self.pos += 1;
+                lhs = quantity_add(lhs, self.parse_term()?, false)?;
+            } else if self.peek_operator("-") {
+                self.pos += 1;
+                lhs = quantity_add(lhs, self.parse_term()?, true)?;
+            } else {
+                return Some(lhs);
+            }
+        }
+    }
+
+    fn parse_term(&mut self) -> Option<Quantity> {
+        let mut lhs = self.parse_factor()?;
+        loop {
+            if self.peek_operator("*") {
+                self.pos += 1;
+                lhs = quantity_mul(lhs, self.parse_factor()?)?;
+            } else if self.peek_operator("/") {
+                self.pos += 1;
+                lhs = quantity_div(lhs, self.parse_factor()?)?;
+            } else {
+                return Some(lhs);
+            }
+        }
+    }
+
+    fn parse_factor(&mut self) -> Option<Quantity> {
+        if self.peek_operator("-") {
+            self.pos += 1;
+            return self.parse_factor().map(|q| q.scaled(-1.0));
+        }
+        if self.peek_operator("+") {
+            self.pos += 1;
+            return self.parse_factor();
+        }
+        let value = self.args.get(self.pos)?;
+        self.pos += 1;
+        quantity_of_value(value)
+    }
+}
+
+fn quantity_add(lhs: Quantity, rhs: Quantity, subtract: bool) -> Option<Quantity> {
+    let result = if subtract {
+        lhs.value() - rhs.value()
+    } else {
+        lhs.value() + rhs.value()
+    };
+    match (lhs, rhs) {
+        (Quantity::Number(_), Quantity::Number(_)) => Some(Quantity::Number(result)),
+        (Quantity::Length(_), Quantity::Length(_)) => Some(Quantity::Length(result)),
+        (Quantity::Percentage(_), Quantity::Percentage(_)) => Some(Quantity::Percentage(result)),
+        _ => None,
+    }
+}
+
+fn quantity_mul(lhs: Quantity, rhs: Quantity) -> Option<Quantity> {
+    match (lhs, rhs) {
+        (Quantity::Number(a), Quantity::Number(b)) => Some(Quantity::Number(a * b)),
+        (Quantity::Number(f), other) | (other, Quantity::Number(f)) => Some(other.scaled(f)),
+        _ => None,
+    }
+}
+
+fn quantity_div(lhs: Quantity, rhs: Quantity) -> Option<Quantity> {
+    match rhs {
+        Quantity::Number(0.0) => None,
+        Quantity::Number(divisor) => Some(lhs.scaled(1.0 / divisor)),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------
+// Computed style assembly
+// ------------------------------------------------------------
+
+struct ComputedStyle {
+    style: ResolvedStyle,
+    custom: HashMap<String, Value>,
+}
+
+fn compute_style(dom: &Dom, node_id: NodeId, sheets: &CascadeStylesheets<'_>) -> ComputedStyle {
+    let element = match dom.get_node(node_id) {
+        Some(spiral_dom::Node::Element(el)) => el,
+        _ => {
+            return ComputedStyle {
+                style: ResolvedStyle::default(),
+                custom: HashMap::new(),
+            };
+        }
+    };
+    let tag = element.tag.clone();
+    let style_attr = element
+        .attributes
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("style"))
+        .map(|(_, v)| v.clone());
+
+    let parent_computed = dom
+        .get_parent(node_id)
+        .map(|parent_id| compute_style(dom, parent_id, sheets));
+    let default_parent = ResolvedStyle::default();
+    let parent_style = parent_computed
+        .as_ref()
+        .map(|parent| &parent.style)
+        .unwrap_or(&default_parent);
+    let parent_custom = parent_computed
+        .as_ref()
+        .map(|parent| parent.custom.clone())
+        .unwrap_or_default();
+
+    let raw_pool = collect_declarations(dom, node_id, style_attr.as_deref(), sheets);
+    let mut custom_env = build_custom_env(&raw_pool, &parent_custom);
+    let computed_custom = custom_env.computed_map();
+    let pool = prepare_regular_pool(raw_pool, &computed_custom);
+    let style = build_style(&pool, parent_style, &tag);
+    ComputedStyle {
+        style,
+        custom: computed_custom,
+    }
+}
+
+/// Pick a `Value`-typed field: concrete folded value,
+/// parent's computed value on `inherit`, or the
+/// property's initial value.
+fn plain_value(eff: EffectiveValue, parent: Value, initial: Value) -> Value {
+    match eff {
+        EffectiveValue::Concrete(value) => value,
+        EffectiveValue::Inherited => parent,
+        EffectiveValue::Initial => initial,
+    }
+}
+
+fn option_value(
+    eff: EffectiveValue,
+    parent: Option<Value>,
+    initial: Option<Value>,
+) -> Option<Value> {
+    match eff {
+        EffectiveValue::Concrete(value) => Some(value),
+        EffectiveValue::Inherited => parent,
+        EffectiveValue::Initial => initial,
+    }
+}
+
+fn keyword_value(eff: EffectiveValue, parent: String, initial: &str) -> String {
+    match eff {
+        EffectiveValue::Concrete(value) => keyword_words(&value)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| initial.to_string()),
+        EffectiveValue::Inherited => parent,
+        EffectiveValue::Initial => initial.to_string(),
+    }
+}
+
+fn number_field(eff: EffectiveValue, parent: f32, initial: f32) -> f32 {
+    match eff {
+        EffectiveValue::Concrete(Value::Number(n) | Value::Length(n)) => n,
+        EffectiveValue::Inherited => parent,
+        _ => initial,
+    }
+}
+
+/// Absolute font size in px for percentage resolution:
+/// the engine's 16px initial when unspecified.
+fn font_size_px(value: Option<&Value>) -> f32 {
+    match value {
+        Some(Value::Length(n) | Value::Number(n)) => *n,
+        Some(Value::Percentage(pct)) => 16.0 * pct / 100.0,
+        _ => 16.0,
+    }
+}
+
+/// Assemble the computed style from the prepared pool.
+fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> ResolvedStyle {
+    let defaults = ResolvedStyle::default();
+
+    // Display. The UA stylesheet supplies `inline`/`block`
+    // by tag; `display: initial` is `inline` per spec. A
+    // present but unrecognised keyword falls back to the
+    // tag default (invalid values are dropped, as at
+    // parse time in a full engine).
+    let display = match effective_folded(pool, "display", false) {
+        EffectiveValue::Inherited => parent.display.clone(),
+        EffectiveValue::Initial => "inline".to_string(),
+        EffectiveValue::Concrete(value) => {
+            resolve_display_value(&value).unwrap_or_else(|| tag_default_display(tag).to_string())
+        }
+    };
+    let mut style = ResolvedStyle {
+        display,
+        ..ResolvedStyle::default()
+    };
+
+    style.width = option_value(
+        effective_folded(pool, "width", false),
+        parent.width.clone(),
+        None,
+    );
+    style.height = option_value(
+        effective_folded(pool, "height", false),
+        parent.height.clone(),
+        None,
+    );
+    style.min_width = option_value(
+        effective_folded(pool, "min-width", false),
+        parent.min_width.clone(),
+        None,
+    );
+    style.max_width = option_value(
+        effective_folded(pool, "max-width", false),
+        parent.max_width.clone(),
+        None,
+    );
+    style.min_height = option_value(
+        effective_folded(pool, "min-height", false),
+        parent.min_height.clone(),
+        None,
+    );
+    style.max_height = option_value(
+        effective_folded(pool, "max-height", false),
+        parent.max_height.clone(),
+        None,
+    );
+
+    style.margin_top = plain_value(
+        effective_folded(pool, "margin-top", false),
+        parent.margin_top.clone(),
+        defaults.margin_top.clone(),
+    );
+    style.margin_right = plain_value(
+        effective_folded(pool, "margin-right", false),
+        parent.margin_right.clone(),
+        defaults.margin_right.clone(),
+    );
+    style.margin_bottom = plain_value(
+        effective_folded(pool, "margin-bottom", false),
+        parent.margin_bottom.clone(),
+        defaults.margin_bottom.clone(),
+    );
+    style.margin_left = plain_value(
+        effective_folded(pool, "margin-left", false),
+        parent.margin_left.clone(),
+        defaults.margin_left.clone(),
+    );
+    style.padding_top = plain_value(
+        effective_folded(pool, "padding-top", false),
+        parent.padding_top.clone(),
+        defaults.padding_top.clone(),
+    );
+    style.padding_right = plain_value(
+        effective_folded(pool, "padding-right", false),
+        parent.padding_right.clone(),
+        defaults.padding_right.clone(),
+    );
+    style.padding_bottom = plain_value(
+        effective_folded(pool, "padding-bottom", false),
+        parent.padding_bottom.clone(),
+        defaults.padding_bottom.clone(),
+    );
+    style.padding_left = plain_value(
+        effective_folded(pool, "padding-left", false),
+        parent.padding_left.clone(),
+        defaults.padding_left.clone(),
+    );
+    style.border_top_width = plain_value(
+        effective_folded(pool, "border-top-width", false),
+        parent.border_top_width.clone(),
+        defaults.border_top_width.clone(),
+    );
+    style.border_right_width = plain_value(
+        effective_folded(pool, "border-right-width", false),
+        parent.border_right_width.clone(),
+        defaults.border_right_width.clone(),
+    );
+    style.border_bottom_width = plain_value(
+        effective_folded(pool, "border-bottom-width", false),
+        parent.border_bottom_width.clone(),
+        defaults.border_bottom_width.clone(),
+    );
+    style.border_left_width = plain_value(
+        effective_folded(pool, "border-left-width", false),
+        parent.border_left_width.clone(),
+        defaults.border_left_width.clone(),
+    );
+
+    style.box_sizing = keyword_value(
+        effective_folded(pool, "box-sizing", false),
+        parent.box_sizing.clone(),
+        &defaults.box_sizing,
+    );
+    let position = keyword_value(
+        effective_folded(pool, "position", false),
+        parent.position.clone(),
+        &defaults.position,
+    );
+    style.position = if position == "-webkit-sticky" {
+        "sticky".to_string()
+    } else {
+        position
+    };
+    style.top = option_value(
+        effective_folded(pool, "top", false),
+        parent.top.clone(),
+        None,
+    );
+    style.right = option_value(
+        effective_folded(pool, "right", false),
+        parent.right.clone(),
+        None,
+    );
+    style.bottom = option_value(
+        effective_folded(pool, "bottom", false),
+        parent.bottom.clone(),
+        None,
+    );
+    style.left = option_value(
+        effective_folded(pool, "left", false),
+        parent.left.clone(),
+        None,
+    );
+    style.float = map_float_keyword(&keyword_value(
+        effective_folded(pool, "float", false),
+        parent.float.clone(),
+        &defaults.float,
+    ));
+    style.clear = keyword_value(
+        effective_folded(pool, "clear", false),
+        parent.clear.clone(),
+        &defaults.clear,
+    );
+    style.overflow_x = keyword_value(
+        effective_folded(pool, "overflow-x", false),
+        parent.overflow_x.clone(),
+        &defaults.overflow_x,
+    );
+    style.overflow_y = keyword_value(
+        effective_folded(pool, "overflow-y", false),
+        parent.overflow_y.clone(),
+        &defaults.overflow_y,
+    );
+
+    style.flex_direction = keyword_value(
+        effective_folded(pool, "flex-direction", false),
+        parent.flex_direction.clone(),
+        &defaults.flex_direction,
+    );
+    style.flex_wrap = keyword_value(
+        effective_folded(pool, "flex-wrap", false),
+        parent.flex_wrap.clone(),
+        &defaults.flex_wrap,
+    );
+    style.justify_content = keyword_value(
+        effective_folded(pool, "justify-content", false),
+        parent.justify_content.clone(),
+        &defaults.justify_content,
+    );
+    style.align_items = keyword_value(
+        effective_folded(pool, "align-items", false),
+        parent.align_items.clone(),
+        &defaults.align_items,
+    );
+    style.align_content = keyword_value(
+        effective_folded(pool, "align-content", false),
+        parent.align_content.clone(),
+        &defaults.align_content,
+    );
+    style.align_self = keyword_value(
+        effective_folded(pool, "align-self", false),
+        parent.align_self.clone(),
+        &defaults.align_self,
+    );
+    style.justify_self = keyword_value(
+        effective_folded(pool, "justify-self", false),
+        parent.justify_self.clone(),
+        &defaults.justify_self,
+    );
+    style.justify_items = keyword_value(
+        effective_folded(pool, "justify-items", false),
+        parent.justify_items.clone(),
+        &defaults.justify_items,
+    );
+    style.flex_grow = number_field(
+        effective_folded(pool, "flex-grow", false),
+        parent.flex_grow,
+        defaults.flex_grow,
+    )
+    .max(0.0);
+    style.flex_shrink = number_field(
+        effective_folded(pool, "flex-shrink", false),
+        parent.flex_shrink,
+        defaults.flex_shrink,
+    )
+    .max(0.0);
+    style.flex_basis = option_value(
+        effective_folded(pool, "flex-basis", false),
+        parent.flex_basis.clone(),
+        None,
+    );
+    style.order = number_field(
+        effective_folded(pool, "order", false),
+        parent.order as f32,
+        defaults.order as f32,
+    ) as i32;
+
+    style.row_gap = plain_value(
+        effective_folded(pool, "row-gap", false),
+        parent.row_gap.clone(),
+        defaults.row_gap.clone(),
+    );
+    style.column_gap = plain_value(
+        effective_folded(pool, "column-gap", false),
+        parent.column_gap.clone(),
+        defaults.column_gap.clone(),
+    );
+
+    style.grid_template_columns = option_value(
+        effective_folded(pool, "grid-template-columns", false),
+        parent.grid_template_columns.clone(),
+        None,
+    );
+    style.grid_template_rows = option_value(
+        effective_folded(pool, "grid-template-rows", false),
+        parent.grid_template_rows.clone(),
+        None,
+    );
+    style.grid_auto_columns = option_value(
+        effective_folded(pool, "grid-auto-columns", false),
+        parent.grid_auto_columns.clone(),
+        None,
+    );
+    style.grid_auto_rows = option_value(
+        effective_folded(pool, "grid-auto-rows", false),
+        parent.grid_auto_rows.clone(),
+        None,
+    );
+    style.grid_auto_flow = match effective_folded(pool, "grid-auto-flow", false) {
+        EffectiveValue::Concrete(value) => {
+            let words = keyword_words(&value);
+            if words.is_empty() {
+                defaults.grid_auto_flow.clone()
+            } else {
+                words.join(" ")
+            }
+        }
+        EffectiveValue::Inherited => parent.grid_auto_flow.clone(),
+        EffectiveValue::Initial => defaults.grid_auto_flow.clone(),
+    };
+    style.grid_column_start = option_value(
+        effective_folded(pool, "grid-column-start", false),
+        parent.grid_column_start.clone(),
+        None,
+    );
+    style.grid_column_end = option_value(
+        effective_folded(pool, "grid-column-end", false),
+        parent.grid_column_end.clone(),
+        None,
+    );
+    style.grid_row_start = option_value(
+        effective_folded(pool, "grid-row-start", false),
+        parent.grid_row_start.clone(),
+        None,
+    );
+    style.grid_row_end = option_value(
+        effective_folded(pool, "grid-row-end", false),
+        parent.grid_row_end.clone(),
+        None,
+    );
+
+    // Text properties. `font-size`, `line-height` and
+    // `text-align` inherit. A percentage font size
+    // computes against the parent's font size and a
+    // percentage line height against this element's own,
+    // both to absolute lengths (spec computed values);
+    // a unitless line height inherits as a number.
+    let parent_font_px = font_size_px(parent.font_size.as_ref());
+    style.font_size = match effective_folded(pool, "font-size", true) {
+        EffectiveValue::Inherited => parent.font_size.clone(),
+        EffectiveValue::Initial => None,
+        EffectiveValue::Concrete(Value::Percentage(pct)) => {
+            Some(Value::Length(pct / 100.0 * parent_font_px))
+        }
+        EffectiveValue::Concrete(value) => Some(value),
+    };
+    let own_font_px = font_size_px(style.font_size.as_ref());
+    style.line_height = match effective_folded(pool, "line-height", true) {
+        EffectiveValue::Inherited => parent.line_height.clone(),
+        EffectiveValue::Initial => None,
+        EffectiveValue::Concrete(Value::Percentage(pct)) => {
+            Some(Value::Length(pct / 100.0 * own_font_px))
+        }
+        EffectiveValue::Concrete(value) => Some(value),
+    };
+    style.text_align = keyword_value(
+        effective_folded(pool, "text-align", true),
+        parent.text_align.clone(),
+        &defaults.text_align,
+    );
+    style.vertical_align = keyword_value(
+        effective_folded(pool, "vertical-align", false),
+        parent.vertical_align.clone(),
+        &defaults.vertical_align,
+    );
+
+    style
+}
+
+// ------------------------------------------------------------
+// Value helpers
+// ------------------------------------------------------------
+
+/// Expand 1, 2, 3, or 4 sides of shorthand values.
 fn expand_four_sides(val: &Value) -> (Value, Value, Value, Value) {
     match val {
         Value::List(list) if !list.is_empty() => match list.len() {
@@ -634,22 +2132,6 @@ fn keyword_words(val: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The keyword named by property `name` in the cascade (first
-/// keyword of a list value), lower-cased.
-fn keyword_prop(name: &str, cascade: &HashMap<String, MatchedDeclaration>) -> Option<String> {
-    let val = cascade.get(name)?.value.clone();
-    keyword_words(&val).into_iter().next()
-}
-
-/// The numeric value of property `name` in the cascade, if numeric.
-fn number_prop(name: &str, cascade: &HashMap<String, MatchedDeclaration>) -> Option<f32> {
-    match &cascade.get(name)?.value {
-        Value::Number(n) => Some(*n),
-        Value::Length(n) => Some(*n),
-        _ => None,
-    }
-}
-
 /// Map `float` keywords under the left-to-right assumption:
 /// `inline-start` is `left`, `inline-end` is `right`.
 fn map_float_keyword(kw: &str) -> String {
@@ -660,23 +2142,36 @@ fn map_float_keyword(kw: &str) -> String {
     }
 }
 
+/// Legacy vendor display keywords aliased to their
+/// modern equivalents (the minimal vendor handling
+/// documented at the top of this module).
+fn display_alias(word: &str) -> &str {
+    match word {
+        "-webkit-flex" | "-webkit-box" => "flex",
+        "-webkit-inline-flex" => "inline-flex",
+        other => other,
+    }
+}
+
 /// Resolve a `display` value, including the two-keyword syntax
-/// (`inline flex`, `block flow-root`, …) from CSS Display 3.
+/// (`inline flex`, `block flow-root`, …) from CSS Display 3
+/// and the minimal legacy vendor aliases (`-webkit-flex`,
+/// `-webkit-inline-flex`, `-webkit-box`).
 fn resolve_display_value(val: &Value) -> Option<String> {
     let words = keyword_words(val);
     match words.len() {
         0 => None,
-        1 => Some(words[0].clone()),
+        1 => Some(display_alias(&words[0]).to_string()),
         _ => {
             let outer = words[0].as_str();
-            let inner = words[1].as_str();
-            match inner {
+            let inner = display_alias(&words[1]).to_string();
+            match inner.as_str() {
                 "flow-root" => Some("flow-root".to_string()),
                 "flex" | "grid" | "table" => {
                     if outer == "inline" {
                         Some(format!("inline-{inner}"))
                     } else {
-                        Some(inner.to_string())
+                        Some(inner)
                     }
                 }
                 _ => Some(outer.to_string()),
@@ -685,77 +2180,49 @@ fn resolve_display_value(val: &Value) -> Option<String> {
     }
 }
 
-/// Apply the `flex` shorthand: `none`, `auto`, a grow factor, a
-/// basis, or `<grow> <shrink>? <basis>?` in any order the parser
-/// hands us (numbers are grow then shrink; the remaining part is
-/// the basis).
-fn apply_flex_shorthand(val: &Value, style: &mut ResolvedStyle) {
+/// The `flex` shorthand as `(grow, shrink, basis)`:
+/// `none`, `auto`, a grow factor, a basis, or
+/// `<grow> <shrink>? <basis>?` in any order the parser
+/// hands us (numbers are grow then shrink; the remaining
+/// part is the basis).
+fn flex_shorthand_parts(val: &Value) -> (f32, f32, Option<Value>) {
     let parts = value_parts(val);
     if parts.len() == 1 {
-        match &parts[0] {
+        return match &parts[0] {
             Value::Keyword(kw) if kw.eq_ignore_ascii_case("none") => {
-                style.flex_grow = 0.0;
-                style.flex_shrink = 0.0;
-                style.flex_basis = Some(Value::Keyword("auto".to_string()));
-                return;
+                (0.0, 0.0, Some(Value::Keyword("auto".to_string())))
             }
             Value::Keyword(kw) if kw.eq_ignore_ascii_case("auto") => {
-                style.flex_grow = 1.0;
-                style.flex_shrink = 1.0;
-                style.flex_basis = Some(Value::Keyword("auto".to_string()));
-                return;
+                (1.0, 1.0, Some(Value::Keyword("auto".to_string())))
             }
-            Value::Number(n) => {
-                style.flex_grow = n.max(0.0);
-                style.flex_shrink = 1.0;
-                style.flex_basis = Some(Value::Percentage(0.0));
-                return;
-            }
-            other => {
-                style.flex_grow = 1.0;
-                style.flex_shrink = 1.0;
-                style.flex_basis = Some(other.clone());
-                return;
-            }
-        }
+            Value::Number(n) => (n.max(0.0), 1.0, Some(Value::Percentage(0.0))),
+            other => (1.0, 1.0, Some(other.clone())),
+        };
     }
     let mut numbers = parts.iter().filter_map(|part| match part {
         Value::Number(n) => Some(*n),
         _ => None,
     });
-    if let Some(grow) = numbers.next() {
-        style.flex_grow = grow.max(0.0);
-    }
-    if let Some(shrink) = numbers.next() {
-        style.flex_shrink = shrink.max(0.0);
-    }
-    if let Some(basis) = parts.iter().find(|part| !matches!(part, Value::Number(_))) {
-        style.flex_basis = Some(basis.clone());
-    } else {
-        // `flex: <grow> <shrink>` with no basis component means
-        // a 0% basis per the shorthand grammar.
-        style.flex_basis = Some(Value::Percentage(0.0));
-    }
+    let grow = numbers.next().map_or(0.0, |n| n.max(0.0));
+    let shrink = numbers.next().map_or(1.0, |n| n.max(0.0));
+    let basis = parts
+        .iter()
+        .find(|part| !matches!(part, Value::Number(_)))
+        .cloned();
+    // `flex: <grow> <shrink>` with no basis component
+    // means a 0% basis per the shorthand grammar.
+    (grow, shrink, Some(basis.unwrap_or(Value::Percentage(0.0))))
 }
 
 /// Split value parts on a `/` separator keyword (the grid
-/// shorthand separator). The CSS parser currently rejects `/` in
-/// values, so this serves programmatically built values; the
-/// longhand properties are the reachable path from parsed CSS.
+/// shorthand separator). The CSS parser records `/` as a
+/// keyword part; markers are dropped, preserving the
+/// order of the line values.
 fn split_on_slash(parts: &[Value]) -> Vec<Value> {
-    let mut out = Vec::new();
-    for part in parts {
-        match part {
-            Value::Keyword(kw) if kw == "/" => out.push(Value::Keyword("/".to_string())),
-            Value::String(s) if s == "/" => out.push(Value::Keyword("/".to_string())),
-            _ => out.push(part.clone()),
-        }
-    }
-    // Collapse `a / b` triples into a marker-free part list split
-    // by position is handled by callers via index; here we simply
-    // drop the markers, preserving order of the line values.
-    out.into_iter()
+    parts
+        .iter()
         .filter(|part| !matches!(part, Value::Keyword(kw) if kw == "/"))
+        .cloned()
         .collect()
 }
 
@@ -774,6 +2241,10 @@ fn parse_line_shorthand(val: &Value) -> (Option<Value>, Option<Value>) {
         }
     }
 }
+
+// ------------------------------------------------------------
+// Selector matching
+// ------------------------------------------------------------
 
 /// Match a `ComplexSelector` against a DOM element node.
 pub fn matches_selector(dom: &Dom, node_id: NodeId, selector: &ComplexSelector) -> bool {
@@ -903,7 +2374,143 @@ fn matches_compound(dom: &Dom, node_id: NodeId, compound: &CompoundSelector) -> 
         }
     }
 
+    // 5. Pseudo-elements style generated boxes, which
+    // Gyre does not create: they never match an element.
+    if !compound.pseudo_elements.is_empty() {
+        return false;
+    }
+
+    // 6. Pseudo-classes: structural ones are evaluated
+    // against the tree; dynamic/unsupported ones never
+    // match in a static resolution.
+    for (name, arg) in &compound.pseudo_classes {
+        if !matches_pseudo_class(dom, node_id, name, arg.as_deref()) {
+            return false;
+        }
+    }
+
     true
+}
+
+/// Element siblings of `node_id` in document order,
+/// optionally restricted to the same tag (`*-of-type`).
+fn element_siblings(dom: &Dom, node_id: NodeId, of_type: bool) -> Vec<NodeId> {
+    let tag = match dom.get_node(node_id) {
+        Some(spiral_dom::Node::Element(el)) => el.tag.to_lowercase(),
+        _ => return Vec::new(),
+    };
+    let mut siblings: Vec<NodeId> = match dom.get_parent(node_id) {
+        Some(parent_id) => dom
+            .get_children(parent_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| matches!(dom.get_node(*id), Some(spiral_dom::Node::Element(_))))
+            .collect(),
+        None => vec![node_id],
+    };
+    if of_type {
+        siblings.retain(|id| {
+            matches!(dom.get_node(*id), Some(spiral_dom::Node::Element(el)) if el.tag.to_lowercase() == tag)
+        });
+    }
+    siblings
+}
+
+/// 1-based position of `node_id` in `siblings`, counting
+/// from the start (`from_end == false`) or the end.
+fn sibling_position(siblings: &[NodeId], node_id: NodeId, from_end: bool) -> Option<usize> {
+    let pos = siblings.iter().position(|id| *id == node_id)?;
+    Some(if from_end {
+        siblings.len() - pos
+    } else {
+        pos + 1
+    })
+}
+
+/// Evaluate a structural pseudo-class. The `of S`
+/// selector-list form of the `nth-*` family is not
+/// supported (its argument fails to parse and the
+/// pseudo-class does not match).
+fn matches_pseudo_class(dom: &Dom, node_id: NodeId, name: &str, arg: Option<&str>) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "root" => match dom.get_parent(node_id) {
+            None => true,
+            Some(parent_id) => {
+                !matches!(dom.get_node(parent_id), Some(spiral_dom::Node::Element(_)))
+            }
+        },
+        "empty" => dom.get_children(node_id).is_none_or(|c| c.is_empty()),
+        "first-child" => {
+            sibling_position(&element_siblings(dom, node_id, false), node_id, false) == Some(1)
+        }
+        "last-child" => {
+            sibling_position(&element_siblings(dom, node_id, false), node_id, true) == Some(1)
+        }
+        "only-child" => element_siblings(dom, node_id, false).len() == 1,
+        "first-of-type" => {
+            sibling_position(&element_siblings(dom, node_id, true), node_id, false) == Some(1)
+        }
+        "last-of-type" => {
+            sibling_position(&element_siblings(dom, node_id, true), node_id, true) == Some(1)
+        }
+        "only-of-type" => element_siblings(dom, node_id, true).len() == 1,
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let Some(arg) = arg else {
+                return false;
+            };
+            let Some((a, b)) = parse_an_plus_b(arg) else {
+                return false;
+            };
+            let of_type = name.contains("of-type");
+            let from_end = name.contains("last");
+            let siblings = element_siblings(dom, node_id, of_type);
+            match sibling_position(&siblings, node_id, from_end) {
+                Some(index) => nth_matches(a, b, index as i32),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Parse an `An+B` micro-syntax argument (`odd`, `even`,
+/// an integer, `n`, `-n+3`, `2n+1`, …).
+fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match compact.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    if let Ok(n) = compact.parse::<i32>() {
+        return Some((0, n));
+    }
+    let (a_part, b_part) = compact.split_once('n')?;
+    let a = match a_part {
+        "" | "+" => 1,
+        "-" => -1,
+        other => other.parse::<i32>().ok()?,
+    };
+    let b = if b_part.is_empty() {
+        0
+    } else {
+        b_part.parse::<i32>().ok()?
+    };
+    Some((a, b))
+}
+
+/// Whether 1-based `index` satisfies `index = a*n + b`
+/// for some integer `n >= 0`.
+fn nth_matches(a: i32, b: i32, index: i32) -> bool {
+    if a == 0 {
+        return index == b;
+    }
+    let diff = index - b;
+    diff % a == 0 && (a > 0 && diff >= 0 || a < 0 && diff <= 0)
 }
 
 fn match_attribute_value(val: &str, matcher: &AttributeMatcher, case: AttributeCase) -> bool {
@@ -991,6 +2598,37 @@ mod tests {
         (dom, div, style)
     }
 
+    fn styled_with_origins(
+        ua: Option<&str>,
+        user: Option<&str>,
+        author: &str,
+    ) -> (Dom, NodeId, ResolvedStyle) {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        let ua_sheet = ua.map(|css| spiral_fmt::parse_css(css).expect("ua css"));
+        let user_sheet = user.map(|css| spiral_fmt::parse_css(css).expect("user css"));
+        let author_sheet = spiral_fmt::parse_css(author).expect("author css");
+        let sheets =
+            CascadeStylesheets::with_origins(ua_sheet.as_ref(), user_sheet.as_ref(), &author_sheet);
+        let style = ResolvedStyle::resolve_with_stylesheets(&dom, div, &sheets);
+        (dom, div, style)
+    }
+
+    fn two_elements(
+        css: &str,
+        parent_tag: &str,
+        child_tag: &str,
+    ) -> (Dom, NodeId, NodeId, Stylesheet) {
+        let mut dom = Dom::new();
+        let parent = dom.create_element(parent_tag);
+        dom.append_child(dom.root, parent).unwrap();
+        let child = dom.create_element(child_tag);
+        dom.append_child(parent, child).unwrap();
+        let sheet = spiral_fmt::parse_css(css).expect("css parse");
+        (dom, parent, child, sheet)
+    }
+
     #[test]
     fn flex_shorthand_and_longhands_resolve() {
         let (_, _, style) = styled("div { display: flex; flex: 2 0 100px; order: 3; }");
@@ -1068,5 +2706,389 @@ mod tests {
         let (_, _, style) = styled("div { display: block flow-root; }");
         assert_eq!(style.display, "flow-root");
         assert!(style.forms_block_formatting_context());
+    }
+
+    #[test]
+    fn ua_defaults_apply_by_tag() {
+        let (_, _, style) = styled("");
+        assert_eq!(style.display, "block");
+        let mut dom = Dom::new();
+        let span = dom.create_element("span");
+        dom.append_child(dom.root, span).unwrap();
+        let empty = Stylesheet::default();
+        let style = ResolvedStyle::resolve(&dom, span, &empty);
+        assert_eq!(style.display, "inline");
+    }
+
+    #[test]
+    fn origin_tranches_order_normal_and_important() {
+        // author normal > user normal > UA normal.
+        let (_, _, style) = styled_with_origins(
+            Some("div { width: 1px; }"),
+            Some("div { width: 2px; }"),
+            "div { width: 3px; }",
+        );
+        assert_eq!(style.width, Some(Value::Length(3.0)));
+
+        let (_, _, style) = styled_with_origins(
+            Some("div { width: 1px; }"),
+            Some("div { width: 2px; }"),
+            "div { color: red; }",
+        );
+        assert_eq!(style.width, Some(Value::Length(2.0)));
+
+        // Importance reverses origins: user !important
+        // beats author !important, UA !important beats both.
+        let (_, _, style) = styled_with_origins(
+            Some("div { width: 1px; }"),
+            Some("div { width: 2px !important; }"),
+            "div { width: 3px !important; }",
+        );
+        assert_eq!(style.width, Some(Value::Length(2.0)));
+
+        let (_, _, style) = styled_with_origins(
+            Some("div { width: 1px !important; }"),
+            Some("div { width: 2px !important; }"),
+            "div { width: 3px !important; }",
+        );
+        assert_eq!(style.width, Some(Value::Length(1.0)));
+    }
+
+    #[test]
+    fn inline_style_wins_within_author_origin() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        dom.set_attribute(div, "class", "box").expect("set class");
+        dom.set_attribute(div, "style", "width: 42px")
+            .expect("set style");
+        let sheet = spiral_fmt::parse_css(".box { width: 10px !important; }").expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        // Author !important (selector) still beats the
+        // normal inline declaration.
+        assert_eq!(style.width, Some(Value::Length(10.0)));
+
+        dom.set_attribute(div, "style", "width: 42px !important")
+            .expect("set style");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(42.0)));
+    }
+
+    #[test]
+    fn inline_important_beats_layered_important() {
+        // Review round 1 regression: Cascade 5 §6.1 ranks
+        // element-attached styles above layers, so an inline
+        // !important must beat a layered !important (the old
+        // layer-first sort reversed this inside the important
+        // tranche and resolved to 10px).
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        dom.set_attribute(div, "class", "box").expect("set class");
+        dom.set_attribute(div, "style", "width: 42px !important")
+            .expect("set style");
+        let sheet =
+            spiral_fmt::parse_css("@layer x { .box { width: 10px !important; } }").expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(42.0)));
+
+        // Normal inline also outranks layered normal.
+        dom.set_attribute(div, "style", "width: 42px")
+            .expect("set style");
+        let sheet = spiral_fmt::parse_css("@layer x { .box { width: 10px; } }").expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(42.0)));
+    }
+
+    #[test]
+    fn inline_style_recovers_from_bad_declaration() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        dom.set_attribute(div, "style", "width: 7px; : broken; height: 9px")
+            .expect("set style");
+        let sheet = Stylesheet::default();
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(7.0)));
+        assert_eq!(style.height, Some(Value::Length(9.0)));
+    }
+
+    #[test]
+    fn shorthand_and_longhand_order_by_source() {
+        // Later declaration wins, whichever form it takes.
+        let (_, _, style) = styled("div { margin: 10px; margin-top: 3px; }");
+        assert_eq!(style.margin_top, Value::Length(3.0));
+        assert_eq!(style.margin_right, Value::Length(10.0));
+
+        let (_, _, style) = styled("div { margin-top: 3px; margin: 10px; }");
+        assert_eq!(style.margin_top, Value::Length(10.0));
+
+        let (_, _, style) = styled("div { flex-grow: 5; flex: 1; }");
+        assert_eq!(style.flex_grow, 1.0);
+        let (_, _, style) = styled("div { flex: 1; flex-grow: 5; }");
+        assert_eq!(style.flex_grow, 5.0);
+    }
+
+    #[test]
+    fn layers_order_normal_and_reverse_for_important() {
+        // Later-declared layer wins (normal), even
+        // against higher specificity in the earlier one.
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        dom.set_attribute(div, "class", "box").expect("class");
+        let sheet = spiral_fmt::parse_css(
+            "@layer a { .box { width: 1px; } } @layer b { div { width: 2px; } }",
+        )
+        .expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(2.0)));
+
+        // Unlayered normal beats layered normal.
+        let sheet = spiral_fmt::parse_css("@layer a { .box { width: 1px; } } div { width: 3px; }")
+            .expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(3.0)));
+
+        // Important reverses layers: earlier layer wins,
+        // and unlayered important is weakest of all.
+        let sheet = spiral_fmt::parse_css(
+            "@layer a { div { width: 1px !important; } } \
+             @layer b { div { width: 2px !important; } } div { width: 3px !important; }",
+        )
+        .expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(1.0)));
+    }
+
+    #[test]
+    fn layer_statement_registers_order() {
+        let (_, _, style) = styled(
+            "@layer b, a; @layer a { div { width: 1px; } } @layer b { div { width: 2px; } }",
+        );
+        // `b` was declared first by the statement, so
+        // `a` is the later (stronger) layer.
+        assert_eq!(style.width, Some(Value::Length(1.0)));
+    }
+
+    #[test]
+    fn css_wide_keywords_apply() {
+        let (dom, parent, child, sheet) = two_elements(
+            "div { width: 50px; text-align: right; } \
+             p { width: inherit; text-align: unset; margin-top: unset; }",
+            "div",
+            "p",
+        );
+        let style = ResolvedStyle::resolve(&dom, child, &sheet);
+        assert_eq!(style.width, Some(Value::Length(50.0)));
+        assert_eq!(style.text_align, "right");
+        assert_eq!(style.margin_top, Value::Length(0.0));
+        let _ = parent;
+
+        let (_, _, style) = styled("div { text-align: center; } div { text-align: initial; }");
+        assert_eq!(style.text_align, "");
+
+        // revert rolls back to the user origin.
+        let (_, _, style) = styled_with_origins(
+            Some("div { width: 1px; }"),
+            Some("div { width: 5px; }"),
+            "div { width: revert; }",
+        );
+        assert_eq!(style.width, Some(Value::Length(5.0)));
+    }
+
+    #[test]
+    fn font_properties_inherit_as_computed_values() {
+        let (dom, _, child, sheet) = two_elements(
+            "div { font-size: 200%; line-height: 150%; } p { font-size: 50%; }",
+            "div",
+            "p",
+        );
+        let parent_style = ResolvedStyle::resolve(&dom, dom.get_parent(child).unwrap(), &sheet);
+        // 200% of the 16px initial root size, computed
+        // where declared; line-height % likewise absolute.
+        assert_eq!(parent_style.font_size, Some(Value::Length(32.0)));
+        assert_eq!(parent_style.line_height, Some(Value::Length(48.0)));
+
+        let child_style = ResolvedStyle::resolve(&dom, child, &sheet);
+        // 50% of the parent's computed 32px — not of 16px
+        // again, and not the specified percentage.
+        assert_eq!(child_style.font_size, Some(Value::Length(16.0)));
+        // Inherited line-height is the parent's computed
+        // length, not re-percentaged on the child.
+        assert_eq!(child_style.line_height, Some(Value::Length(48.0)));
+    }
+
+    #[test]
+    fn unitless_line_height_inherits_as_number() {
+        let (dom, _, child, sheet) = two_elements("div { line-height: 1.5; }", "div", "p");
+        let style = ResolvedStyle::resolve(&dom, child, &sheet);
+        assert_eq!(style.line_height, Some(Value::Number(1.5)));
+    }
+
+    #[test]
+    fn var_substitution_fallback_and_undefined() {
+        let (_, _, style) = styled(
+            "div { --w: 12px; width: var(--w); height: var(--missing, 3px); \
+             margin-top: var(--missing); }",
+        );
+        assert_eq!(style.width, Some(Value::Length(12.0)));
+        assert_eq!(style.height, Some(Value::Length(3.0)));
+        // Undefined without fallback: invalid at
+        // computed-value time, so `unset` -> initial 0.
+        assert_eq!(style.margin_top, Value::Length(0.0));
+    }
+
+    #[test]
+    fn var_fallback_can_reference_other_vars() {
+        let (_, _, style) = styled("div { --a: 4px; width: var(--missing, var(--a)); }");
+        assert_eq!(style.width, Some(Value::Length(4.0)));
+    }
+
+    #[test]
+    fn custom_properties_inherit_and_resolve_at_declaration_site() {
+        let (dom, _, child, sheet) = two_elements(
+            "div { --base: 10px; --derived: var(--base); } \
+             p { --base: 99px; width: var(--derived); height: var(--base); }",
+            "div",
+            "p",
+        );
+        let style = ResolvedStyle::resolve(&dom, child, &sheet);
+        // --derived computed on the parent, where --base
+        // was 10px; the child's own --base does not
+        // re-resolve the inherited custom property.
+        assert_eq!(style.width, Some(Value::Length(10.0)));
+        assert_eq!(style.height, Some(Value::Length(99.0)));
+    }
+
+    #[test]
+    fn custom_properties_are_case_sensitive() {
+        let (_, _, style) =
+            styled("div { --Gap: 3px; --gap: 9px; width: var(--Gap); height: var(--gap); }");
+        assert_eq!(style.width, Some(Value::Length(3.0)));
+        assert_eq!(style.height, Some(Value::Length(9.0)));
+    }
+
+    #[test]
+    fn cyclic_custom_properties_are_guaranteed_invalid() {
+        let (_, _, style) = styled(
+            "div { --a: var(--b); --b: var(--a); \
+             width: var(--a, 6px); height: var(--a); }",
+        );
+        // The cyclic property is guaranteed-invalid, so
+        // the use-site fallback applies; without a
+        // fallback the property is unset.
+        assert_eq!(style.width, Some(Value::Length(6.0)));
+        assert_eq!(style.height, None);
+    }
+
+    #[test]
+    fn var_in_shorthand_expands_after_substitution() {
+        let (_, _, style) = styled("div { --m: 1px 2px; margin: var(--m); }");
+        assert_eq!(style.margin_top, Value::Length(1.0));
+        assert_eq!(style.margin_right, Value::Length(2.0));
+        assert_eq!(style.margin_bottom, Value::Length(1.0));
+        assert_eq!(style.margin_left, Value::Length(2.0));
+    }
+
+    #[test]
+    fn calc_folds_homogeneous_values() {
+        let (_, _, style) = styled(
+            "div { width: calc(10px + 5px * 2); height: calc(50% - 10%); \
+             margin-top: calc((10px + 5px) * 2); padding-left: min(12px, 4px); \
+             padding-right: clamp(5px, 20px, 8px); }",
+        );
+        assert_eq!(style.width, Some(Value::Length(20.0)));
+        assert_eq!(style.height, Some(Value::Percentage(40.0)));
+        assert_eq!(style.margin_top, Value::Length(30.0));
+        assert_eq!(style.padding_left, Value::Length(4.0));
+        assert_eq!(style.padding_right, Value::Length(8.0));
+
+        let (_, _, style) = styled("div { width: calc(100px / 4); }");
+        assert_eq!(style.width, Some(Value::Length(25.0)));
+    }
+
+    #[test]
+    fn calc_with_var_folds_after_substitution() {
+        let (_, _, style) = styled("div { --w: 20px; width: calc(var(--w) + 10px); }");
+        assert_eq!(style.width, Some(Value::Length(30.0)));
+    }
+
+    #[test]
+    fn calc_invalid_is_unset() {
+        // Mixed length/percentage cannot fold without a
+        // containing block; division by zero is invalid.
+        let (_, _, style) = styled("div { width: calc(50% - 10px); height: calc(10px / 0); }");
+        assert_eq!(style.width, None);
+        assert_eq!(style.height, None);
+    }
+
+    #[test]
+    fn structural_pseudo_classes_match() {
+        let mut dom = Dom::new();
+        let root = dom.create_element("div");
+        dom.append_child(dom.root, root).unwrap();
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            let p = dom.create_element("p");
+            dom.append_child(root, p).unwrap();
+            children.push(p);
+        }
+        let sheet = spiral_fmt::parse_css(
+            ":root { --gap: 7px; } \
+             p:first-child { width: var(--gap); } \
+             p:nth-child(2n) { height: 2px; } \
+             p:last-of-type { margin-top: 1px; }",
+        )
+        .expect("css");
+        let first = ResolvedStyle::resolve(&dom, children[0], &sheet);
+        assert_eq!(first.width, Some(Value::Length(7.0)));
+        assert_eq!(first.height, None);
+        let second = ResolvedStyle::resolve(&dom, children[1], &sheet);
+        assert_eq!(second.width, None);
+        assert_eq!(second.height, Some(Value::Length(2.0)));
+        let third = ResolvedStyle::resolve(&dom, children[2], &sheet);
+        assert_eq!(third.margin_top, Value::Length(1.0));
+    }
+
+    #[test]
+    fn dynamic_and_pseudo_element_selectors_do_not_match_elements() {
+        let (_, _, style) = styled("div:hover { width: 1px; } div::before { height: 2px; }");
+        assert_eq!(style.width, None);
+        assert_eq!(style.height, None);
+    }
+
+    #[test]
+    fn revert_layer_rolls_back_within_origin() {
+        let (_, _, style) = styled(
+            "@layer a { div { width: 1px; } } \
+             @layer b { div { width: 2px; width: revert-layer; } }",
+        );
+        assert_eq!(style.width, Some(Value::Length(1.0)));
+    }
+
+    #[test]
+    fn anonymous_layers_order_by_appearance() {
+        let (_, _, style) = styled("@layer { div { width: 1px; } } @layer { div { width: 2px; } }");
+        assert_eq!(style.width, Some(Value::Length(2.0)));
+    }
+
+    #[test]
+    fn media_rules_are_not_evaluated() {
+        // Style resolution has no media context, so
+        // @media contents never apply (documented subset).
+        let (_, _, style) = styled("@media screen { div { width: 5px; } }");
+        assert_eq!(style.width, None);
+    }
+
+    #[test]
+    fn vendor_aliases_apply_minimally() {
+        let (_, _, style) = styled(
+            "div { -webkit-flex-direction: column; display: -webkit-flex; \
+             position: -webkit-sticky; }",
+        );
+        assert_eq!(style.flex_direction, "column");
+        assert_eq!(style.display, "flex");
+        assert_eq!(style.position, "sticky");
     }
 }

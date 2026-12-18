@@ -19,6 +19,7 @@ use spiral_dom::{Dom, NodeId};
 use spiral_fmt::Stylesheet;
 
 pub use box_model::{BoxModel, EdgeSizes, LayoutDimensions};
+pub use style::{CascadeStylesheets, ResolvedStyle};
 
 /// Layout node.
 #[derive(Debug, Clone)]

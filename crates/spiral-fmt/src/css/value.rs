@@ -87,11 +87,26 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join(" "),
             Value::Function(name, args) => {
+                // Math functions carry their operators as
+                // keyword arguments (`calc(1px + 2px)`):
+                // render those space-separated rather than
+                // comma-separated. This is a diagnostic
+                // rendering, not a round-trip canonisation
+                // (the parser drops argument commas).
+                let is_math = matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "calc" | "min" | "max" | "clamp"
+                );
+                let has_operator = args.iter().any(|arg| {
+                    matches!(arg, Value::Keyword(kw)
+                        if matches!(kw.as_str(), "+" | "-" | "*" | "/"))
+                });
+                let sep = if is_math && has_operator { " " } else { ", " };
                 let arg_s = args
                     .iter()
                     .map(|v| v.to_css())
                     .collect::<Vec<_>>()
-                    .join(", ");
+                    .join(sep);
                 format!("{}({})", name, arg_s)
             }
         }
