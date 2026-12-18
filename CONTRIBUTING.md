@@ -44,10 +44,12 @@ just test-fast spiral-fmt parse   # one crate mid-task
 
 Requirements: Rust stable (pinned by `rust-toolchain.toml`), `just`,
 `gh`. On the owner's Mac, agent `bin/` folders can shadow `git` with a
-broken shim — doctor checks for this; CI puts `/usr/bin` first.
+broken shim — doctor checks for this.
 
-CI runs on the owner's self-hosted `spiral-macos` runner and never
-executes fork-PR code. See `.github/workflows/ci.yml`.
+CI runs on GitHub-hosted standard runners (free for public
+repositories): `check` on macOS, `deny`/`test-linux` on Linux,
+`test-windows` on Windows. Fork PRs run safely on the ephemeral VMs.
+See `.github/workflows/ci.yml`.
 
 ## Code conventions
 

@@ -210,7 +210,61 @@ pub mod unix {
 #[cfg(windows)]
 pub mod pipe {
     use super::*;
-    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
+    use std::io;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+
+    /// A connected named-pipe end: the server side returned by
+    /// [`PipeListener::accept`] or the client side from
+    /// [`PipeTransport::connect`]. Both wrap the same async byte stream,
+    /// so the framing code can treat them uniformly.
+    enum PipeStream {
+        Server(NamedPipeServer),
+        Client(NamedPipeClient),
+    }
+
+    impl AsyncRead for PipeStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Server(server) => Pin::new(server).poll_read(cx, buf),
+                Self::Client(client) => Pin::new(client).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for PipeStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.get_mut() {
+                Self::Server(server) => Pin::new(server).poll_write(cx, buf),
+                Self::Client(client) => Pin::new(client).poll_write(cx, buf),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Server(server) => Pin::new(server).poll_flush(cx),
+                Self::Client(client) => Pin::new(client).poll_flush(cx),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Server(server) => Pin::new(server).poll_shutdown(cx),
+                Self::Client(client) => Pin::new(client).poll_shutdown(cx),
+            }
+        }
+    }
 
     /// Listens on a Windows named pipe for incoming IPC connections.
     pub struct PipeListener {
@@ -237,7 +291,9 @@ pub mod pipe {
                 .await
                 .map_err(|e| Error::Ipc(format!("Pipe connect failed: {e}")))?;
             debug!("Accepted named pipe IPC connection");
-            Ok(PipeTransport { pipe: server })
+            Ok(PipeTransport {
+                pipe: PipeStream::Server(server),
+            })
         }
 
         pub fn pipe_name(&self) -> &str {
@@ -247,17 +303,25 @@ pub mod pipe {
 
     /// Bidirectional IPC transport over a Windows named pipe.
     pub struct PipeTransport {
-        pipe: NamedPipeServer,
+        pipe: PipeStream,
     }
 
     impl PipeTransport {
         /// Connect to a named pipe at `pipe_name`.
+        ///
+        /// The server pipe must already exist (see [`PipeListener`]); a
+        /// single open attempt is made, mirroring `UnixTransport::connect`.
+        /// Kept `async` for symmetry with the Unix backend even though
+        /// tokio's client open is synchronous.
+        #[allow(clippy::async_without_await)]
         pub async fn connect(pipe_name: &str) -> Result<Self> {
-            let client = NamedPipeClient::connect(pipe_name)
-                .await
+            let client = ClientOptions::new()
+                .open(pipe_name)
                 .map_err(|e| Error::Ipc(format!("Pipe connect failed: {e}")))?;
             debug!("Connected to named pipe IPC server at {pipe_name}");
-            Ok(Self { pipe: client })
+            Ok(Self {
+                pipe: PipeStream::Client(client),
+            })
         }
     }
 
@@ -666,6 +730,62 @@ mod tests {
         match reply {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { url, .. }) => {
                 assert_eq!(url, "https://unix-socket-test.example");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        client.close().await.unwrap();
+        handle.await.unwrap();
+    }
+
+    // -- Named pipe transport integration test (Windows) -------------------
+    //
+    // Mirror of `unix_echo_round_trip` for the Windows backend. The client
+    // connect is retried briefly because `PipeListener::accept` creates the
+    // pipe instance inside the spawned task, so an immediate single open
+    // can race ahead of the server.
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_echo_round_trip() {
+        use std::time::Duration;
+
+        let pipe_name = format!(r"\\.\pipe\spiral-ipc-test-{}", std::process::id());
+        let listener = pipe::PipeListener::bind(&pipe_name).unwrap();
+
+        let handle = tokio::spawn(async move {
+            let mut server = listener.accept().await.unwrap();
+            let msg = server.recv().await.unwrap();
+            server.send(&msg).await.unwrap();
+            server.close().await.unwrap();
+        });
+
+        let mut client = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match pipe::PipeTransport::connect(&pipe_name).await {
+                    Ok(client) => break client,
+                    Err(e) => {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "pipe connect never succeeded: {e}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        };
+        let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
+            tab_id: TAB,
+            url: "https://named-pipe-test.example".to_string(),
+        });
+        client.send(&msg).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("timeout waiting for reply")
+            .expect("recv failed");
+        match reply {
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { url, .. }) => {
+                assert_eq!(url, "https://named-pipe-test.example");
             }
             other => panic!("unexpected: {other:?}"),
         }

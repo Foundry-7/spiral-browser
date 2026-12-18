@@ -30,8 +30,10 @@ pub mod caps;
 pub mod context;
 pub mod dom;
 pub mod origin;
+pub mod storage_key;
 
 pub use brand::Brand;
 pub use caps::{CapabilitySet, ClockCap, DomCap, FsCap, NetCap, RngCap};
 pub use context::{Context, ContextOps, InProcess};
 pub use origin::Origin;
+pub use storage_key::{StorageDurability, StorageKey};

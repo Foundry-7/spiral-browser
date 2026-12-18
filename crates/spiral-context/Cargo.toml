@@ -10,6 +10,10 @@ description = "Spiral — capability-typed API surface for the shared-everything
 spiral-core.workspace = true
 spiral-dom.workspace = true
 thiserror.workspace = true
+# M2-09: `StorageDurability` serialises inside `spiral-storage`
+# snapshots; the policy enum lives here so the storage engine and
+# the M2-10 cookie jar share one definition.
+serde.workspace = true
 
 [dev-dependencies]
 trybuild = "1"

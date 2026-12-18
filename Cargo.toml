@@ -19,6 +19,7 @@ members = [
     "crates/spiral-context",
     "crates/spiral-filter",
     "crates/spiral-fmt",
+    "crates/spiral-storage",
 ]
 resolver = "2"
 
@@ -53,6 +54,9 @@ spiral-imagedecoder = { path = "crates/spiral-imagedecoder" }
 spiral-context = { path = "crates/spiral-context" }
 spiral-filter = { path = "crates/spiral-filter" }
 spiral-fmt = { path = "crates/spiral-fmt" }
+# M2-09: the storage suite. Depends on spiral-context for the
+# shared StorageKey/StorageDurability policy; down-only toward core.
+spiral-storage = { path = "crates/spiral-storage" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
