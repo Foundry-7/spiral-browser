@@ -1,0 +1,148 @@
+//! M2-10 integration tests: the cookie jar end to end through
+//! the HTTP client (store from `Set-Cookie`, send on the wire,
+//! partitioned contexts).
+
+mod common;
+
+use common::{loopback_client, ok, start};
+use spiral_context::Origin;
+use spiral_network::Client;
+
+fn cookie_echo(req: &common::RecordedRequest) -> String {
+    match req.header("cookie") {
+        Some(value) => ok(value),
+        None => ok("none"),
+    }
+}
+
+#[tokio::test]
+async fn server_cookie_is_stored_and_sent_back() {
+    let server = start(|req| match req.path.as_str() {
+        "/set" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc123; Path=/\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    });
+    let client = loopback_client();
+    client
+        .get(&format!("{}/set", server.base()))
+        .await
+        .expect("set");
+    assert_eq!(client.cookie_count(), 1);
+    let echoed = client
+        .get(&format!("{}/echo", server.base()))
+        .await
+        .expect("echo");
+    assert_eq!(echoed.body, b"sid=abc123");
+    assert_eq!(server.requests()[1].header("cookie"), Some("sid=abc123"));
+}
+
+#[tokio::test]
+async fn expired_cookie_deletes_stored_value() {
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set" => "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/; Max-Age=3600\r\nContent-Length: 2\r\n\r\nok".to_string(),
+        "/clear" => "HTTP/1.1 200 OK\r\nSet-Cookie: sid=gone; Path=/; Max-Age=0\r\nContent-Length: 2\r\n\r\nok".to_string(),
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let client = loopback_client();
+    let base = server.base();
+    client.get(&format!("{base}/set")).await.unwrap();
+    assert_eq!(client.cookie_count(), 1);
+    client.get(&format!("{base}/clear")).await.unwrap();
+    assert_eq!(client.cookie_count(), 0);
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"none");
+}
+
+#[tokio::test]
+async fn secure_cookie_over_loopback_http_is_kept_and_sent() {
+    // Loopback http is a secure transport for cookies
+    // (potentially-trustworthy origin), so a Secure cookie set by
+    // the loopback server is stored — and sent back over the same
+    // loopback transport.
+    let server = start(|req| match req.path.as_str() {
+        "/set" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sec=1; Path=/; Secure\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    });
+    let client = loopback_client();
+    let base = server.base();
+    client.get(&format!("{base}/set")).await.unwrap();
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"sec=1");
+}
+
+#[tokio::test]
+async fn clear_cookies_empties_jar() {
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set" => "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 2\r\n\r\nok".to_string(),
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let client = loopback_client();
+    let base = server.base();
+    client.get(&format!("{base}/set")).await.unwrap();
+    // Two Set-Cookie headers on one response both land (the raw
+    // header list, not the collapsed map, feeds the jar).
+    assert_eq!(client.cookie_count(), 2);
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    let text = String::from_utf8_lossy(&echoed.body).into_owned();
+    assert!(text.contains("a=1") && text.contains("b=2"), "{text}");
+    client.clear_cookies();
+    assert_eq!(client.cookie_count(), 0);
+}
+
+#[tokio::test]
+async fn partitioned_context_isolates_cookies_by_top_site() {
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set-plain" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: plain=1; Path=/\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/set-chip" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+
+    // Third-party context under news.example: the unpartitioned
+    // cookie is blocked, the CHIPS cookie is stored partitioned.
+    let mut under_news: Client<common::FixedResolver> = loopback_client();
+    under_news.set_top_level_site(Some(Origin::parse("https://news.example/").expect("site")));
+    under_news.get(&format!("{base}/set-plain")).await.unwrap();
+    assert_eq!(
+        under_news.cookie_count(),
+        0,
+        "unpartitioned third-party cookie blocked"
+    );
+    under_news.get(&format!("{base}/set-chip")).await.unwrap();
+    assert_eq!(under_news.cookie_count(), 1);
+    let echoed = under_news.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"chip=1");
+
+    // The same origin under a different top site sees nothing.
+    let mut under_blog: Client<common::FixedResolver> = loopback_client();
+    under_blog.set_top_level_site(Some(Origin::parse("https://blog.example/").expect("site")));
+    let echoed = under_blog.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"none");
+
+    // First-party sees nothing of the partitioned cookie either.
+    let first_party = loopback_client();
+    let echoed = first_party.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"none");
+}

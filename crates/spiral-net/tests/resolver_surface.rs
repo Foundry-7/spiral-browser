@@ -10,6 +10,11 @@
 //! (`R: Resolver`) so the audit recognises the trait
 //! surface as wired.
 //!
+//! **M2-10:** `DnsResolver` drives hickory-resolver (0.26 train)
+//! behind the trait; the Phase 1 loopback stub is gone. These
+//! tests stay hermetic by resolving IP literals, which never
+//! touch the network.
+//!
 //! These tests live in `tests/` (not `src/`) so they
 //! compile as separate binaries that consume the lib's
 //! public surface — the audit's "external consumer"
@@ -23,7 +28,7 @@
 //! would force a workspace-level dep that is otherwise
 //! unneeded; the cleaner path is to take the resolver by
 //! generic bound. The `spiral-network` consumer
-//! (M4.5+ Item 11) will also take `R: Resolver` rather
+//! (M4.5+ Item 11) also takes `R: Resolver` rather
 //! than `Box<dyn Resolver>` for the same reason.
 //!
 //! This is a deliberate design choice, not a TODO. See
@@ -61,19 +66,15 @@ fn dns_resolver_implements_resolver_trait() {
 async fn dns_resolver_resolve_via_trait_bound() {
     // End-to-end: construct a DnsResolver, call
     // resolve through the trait bound. The return
-    // type is `Vec<IpAddr>` (the new M4.5 Item 8
-    // contract).
+    // type is `Vec<IpAddr>` (the M4.5 Item 8 contract).
     async fn call<R: Resolver>(r: &R, domain: &str) -> Result<Vec<IpAddr>> {
         r.resolve(domain).await
     }
 
     let mut resolver = DnsResolver::new();
     resolver.init().expect("init");
-    let ips: Vec<IpAddr> = call(&resolver, "example.com").await.expect("resolve");
-    // The Phase 1 stub returns 127.0.0.1; the assertion
-    // is that the resolve succeeds and the result is
-    // non-empty and parses as `IpAddr`.
-    assert!(!ips.is_empty());
+    let ips: Vec<IpAddr> = call(&resolver, "127.0.0.1").await.expect("resolve");
+    assert_eq!(ips, vec![IpAddr::from([127, 0, 0, 1])]);
     // Round-trip: each IP must parse back as `IpAddr`.
     for ip in &ips {
         let s = ip.to_string();
@@ -89,13 +90,18 @@ async fn resolver_returns_ip_addr_not_string() {
     // contract by checking the type at compile time.
     let mut resolver = DnsResolver::new();
     resolver.init().expect("init");
-    let ips: Vec<IpAddr> = Resolver::resolve(&resolver, "example.com")
+    let ips: Vec<IpAddr> = Resolver::resolve(&resolver, "127.0.0.1")
         .await
         .expect("resolve");
-    // `127.0.0.1` is the Phase 1 stub answer.
     assert!(
-        ips.iter().any(|ip| ip.is_loopback()),
-        "Phase 1 stub must return a loopback address, got {:?}",
+        ips.iter().all(IpAddr::is_loopback),
+        "loopback literal must resolve to itself, got {:?}",
         ips
     );
+}
+
+#[tokio::test]
+async fn resolver_uninitialised_errors() {
+    let resolver = DnsResolver::new();
+    assert!(Resolver::resolve(&resolver, "127.0.0.1").await.is_err());
 }

@@ -1,61 +1,78 @@
-//! Spiral Browser — DNS resolution
-//!
-//! The `DnsResolver` implementer for Spiral Browser.
+//! Spiral Browser — DNS resolution, TLS connection, egress policy.
 //!
 //! # ADR 0010 (2026-12-18, M2-01) — contracts in `spiral-core`
 //!
 //! The [`Resolver`] trait contract (ADR 0004's native-`async fn`
-//! shape) now lives in `spiral_core`, next to the `FilterHook`
+//! shape) lives in `spiral_core`, next to the `FilterHook`
 //! contract (ADR 0005): it is the shared boundary between this
 //! crate's implementers and `spiral-network`'s `Client<R:
 //! Resolver>`. This crate re-exports it as `spiral_net::Resolver`
-//! so existing import paths keep working. The dead `TlsConfig`
-//! type was retired with the move — no TLS code exists yet
-//! (`https://` is rejected explicitly in `spiral-network`), and
-//! the M2-10 rustls work will define its real configuration
-//! shape alongside its code.
+//! so existing import paths keep working.
 //!
-//! [`DnsResolver`] is the Phase 1 stub implementer: it returns
-//! loopback for every domain once initialised. Real DNS
-//! (hickory) arrives behind the same trait in M2-10.
+//! # M2-10 — real DNS, TLS, egress confinement
+//!
+//! - [`DnsResolver`] now drives hickory-resolver (0.26 train)
+//!   behind the same trait; the Phase 1 loopback stub is gone.
+//!   IP-literal hosts short-circuit to themselves (hickory does
+//!   the same internally; the explicit shortcut keeps loopback
+//!   hermetic tests free of any resolver configuration).
+//! - [`TlsConnector`] is the rustls client connector the HTTP
+//!   client dials `https://`/`wss://` through, verifying against
+//!   the Mozilla roots from `webpki-roots`.
+//! - [`EgressPolicy`] is the egress-confinement policy lifted
+//!   from Miton under ADR-0009 (see its module docs).
 
 use std::net::IpAddr;
 
 use spiral_core::{Error, Result};
+
+pub mod egress_policy;
+pub mod tls;
+
+pub use egress_policy::{AddressClass, EgressDeny, EgressPolicy};
+pub use tls::TlsConnector;
 
 /// The DNS resolution contract, re-exported from
 /// `spiral_core` (ADR 0010) so the `spiral_net::Resolver`
 /// import path keeps working for existing consumers.
 pub use spiral_core::Resolver;
 
-/// DNS resolver (Phase 1 stub).
+/// DNS resolver backed by hickory-resolver (0.26 train).
 ///
-/// The Phase 1 stub returns a single loopback address
-/// (`127.0.0.1`) for every domain. Real DNS (hickory)
-/// arrives behind the same trait in M2-10.
+/// Construct with [`DnsResolver::new`], then [`DnsResolver::init`]
+/// to load the system resolver configuration (`/etc/resolv.conf`
+/// on Unix). Resolution before init is an error rather than a
+/// silent stub answer — the Phase 1 loopback-for-everything stub
+/// this replaces hid exactly that class of wiring mistake.
 pub struct DnsResolver {
-    /// Resolver is initialized.
-    initialized: bool,
+    inner: Option<hickory_resolver::TokioResolver>,
 }
 
 impl DnsResolver {
-    /// Create a new DNS resolver.
+    /// Create an uninitialised DNS resolver.
     pub fn new() -> Self {
-        Self { initialized: false }
+        Self { inner: None }
     }
 
-    /// Initialize the resolver.
+    /// Initialise from the system resolver configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] when the system configuration
+    /// cannot be read or no name server can be built from it.
     pub fn init(&mut self) -> Result<()> {
-        // Phase 1: Basic setup
-        // Phase 2: hickory-dns integration
-        self.initialized = true;
-        log::info!("DNS resolver initialized");
+        let resolver = hickory_resolver::TokioResolver::builder_tokio()
+            .map_err(|e| Error::Network(format!("DNS system configuration unavailable: {e}")))?
+            .build()
+            .map_err(|e| Error::Network(format!("DNS resolver build failed: {e}")))?;
+        self.inner = Some(resolver);
+        log::info!("DNS resolver initialised (hickory)");
         Ok(())
     }
 
-    /// Check if resolver is initialized.
+    /// Check whether the resolver has been initialised.
     pub fn is_initialized(&self) -> bool {
-        self.initialized
+        self.inner.is_some()
     }
 
     /// Resolve a domain name (inherent method).
@@ -63,8 +80,8 @@ impl DnsResolver {
     /// This is a thin wrapper around the [`Resolver`]
     /// trait impl. The trait impl is the canonical
     /// API; this method exists for backward
-    /// compatibility with M4.4 call sites that used
-    /// the inherent method directly.
+    /// compatibility with call sites that used the inherent
+    /// method directly.
     pub async fn resolve(&self, domain: &str) -> Result<Vec<IpAddr>> {
         Resolver::resolve(self, domain).await
     }
@@ -75,17 +92,32 @@ impl Resolver for DnsResolver {
         &self,
         domain: &str,
     ) -> impl std::future::Future<Output = Result<Vec<IpAddr>>> + Send {
-        // Phase 1 stub: require init, then return a
-        // loopback address. Real DNS (hickory, M2-10)
-        // will replace this behind the same trait.
-        let initialized = self.initialized;
+        let inner = self.inner.clone();
         let domain = domain.to_string();
         async move {
-            if !initialized {
-                return Err(Error::Network("Resolver not initialized".to_string()));
+            let resolver =
+                inner.ok_or_else(|| Error::Network("Resolver not initialized".to_string()))?;
+            // IP literals resolve to themselves without touching
+            // the network (hickory does this too; spelling it out
+            // keeps the behaviour independent of resolver config
+            // such as search domains and `ndots`).
+            let host = domain.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Ok(vec![ip]);
             }
-            log::trace!("Resolving {}", domain);
-            Ok(vec![IpAddr::from([127, 0, 0, 1])])
+            if host.is_empty() {
+                return Err(Error::Network("empty domain name".to_string()));
+            }
+            log::trace!("Resolving {host}");
+            let lookup = resolver
+                .lookup_ip(host)
+                .await
+                .map_err(|e| Error::Network(format!("resolving {host} failed: {e}")))?;
+            let addresses: Vec<IpAddr> = lookup.iter().collect();
+            if addresses.is_empty() {
+                return Err(Error::Network(format!("no addresses resolved for {host}")));
+            }
+            Ok(addresses)
         }
     }
 }
@@ -106,8 +138,8 @@ mod tests {
         assert!(!resolver.is_initialized());
     }
 
-    #[tokio::test]
-    async fn test_init_resolver() {
+    #[test]
+    fn test_init_resolver() {
         let mut resolver = DnsResolver::new();
         resolver.init().unwrap();
         assert!(resolver.is_initialized());
@@ -117,14 +149,27 @@ mod tests {
     async fn test_resolve_before_init() {
         let resolver = DnsResolver::new();
         assert!(resolver.resolve("example.com").await.is_err());
+        // Even an IP literal requires init: the gate is uniform.
+        assert!(resolver.resolve("127.0.0.1").await.is_err());
     }
 
     #[tokio::test]
-    async fn test_resolve_after_init() {
+    async fn test_resolve_ip_literal_after_init() {
+        // Hermetic: IP literals never touch the network.
         let mut resolver = DnsResolver::new();
         resolver.init().unwrap();
-        let result = resolver.resolve("example.com").await.unwrap();
-        assert!(!result.is_empty());
+        let result = resolver.resolve("127.0.0.1").await.unwrap();
+        assert_eq!(result, vec![IpAddr::from([127, 0, 0, 1])]);
+        let v6 = resolver.resolve("[::1]").await.unwrap();
+        assert_eq!(v6, vec!["::1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_empty_domain_errors() {
+        let mut resolver = DnsResolver::new();
+        resolver.init().unwrap();
+        assert!(resolver.resolve("").await.is_err());
+        assert!(resolver.resolve("   ").await.is_err());
     }
 
     #[tokio::test]
@@ -140,8 +185,8 @@ mod tests {
 
         let mut resolver = DnsResolver::new();
         resolver.init().unwrap();
-        let ips: Vec<IpAddr> = call(&resolver, "example.com").await.unwrap();
-        assert!(!ips.is_empty());
+        let ips: Vec<IpAddr> = call(&resolver, "127.0.0.1").await.unwrap();
+        assert_eq!(ips, vec![IpAddr::from([127, 0, 0, 1])]);
         assert!(ips.iter().all(IpAddr::is_loopback));
     }
 

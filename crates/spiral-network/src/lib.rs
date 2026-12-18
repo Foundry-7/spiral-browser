@@ -1,4 +1,4 @@
-//! Spiral Browser — HTTP Client
+//! Spiral Browser — HTTP client
 //!
 //! HTTP client and networking for Spiral Browser.
 //!
@@ -6,113 +6,162 @@
 //!
 //! - [`Client`] — the HTTP client surface. Generic over a DNS
 //!   resolver (`R: spiral_core::Resolver`, ADR 0010) and exposes
-//!   `get` and `post` against a real `HttpResponse` shape. This
-//!   is the surface the renderer pipeline calls from M1-03.
+//!   `get`/`post` (buffered) plus streaming and WebSocket dials.
+//!   This is the surface the renderer pipeline calls from M1-03.
 //!
 //! ADR 0010 (M2-01) retired the legacy `HttpClient` duplicate
-//! surface (init-then-use; no consumer outside its own tests)
-//! and moved the `HttpResponse` value contract to
+//! surface and moved the `HttpResponse` value contract to
 //! `spiral_core`, re-exported below as
 //! `spiral_network::HttpResponse`.
 //!
-//! M1-03 wires a real `hyper` HTTP/1.1 exchange over TCP: every
-//! response comes from the wire (real status, headers and body —
-//! including non-200 statuses, passed through faithfully), and
-//! connect/DNS/timeout failures surface as errors. Plain `http://` is
-//! the slice requirement; `https://` is rejected with an explicit
-//! error until the rustls hand-off lands.
+//! # M2-10 completion
+//!
+//! - **Redirects**: 301/302/303/307/308 followed up to
+//!   [`Client::set_max_redirects`] (default 5) with RFC 9110
+//!   method rewriting (303 drops to GET; 301/302 drop POST to
+//!   GET; 307/308 replay method and body). Every hop re-runs the
+//!   egress policy, the filter hook, and the cookie jar, so a
+//!   redirect can never smuggle a request past confinement.
+//! - **Pooling**: HTTP/1.1 senders are pooled per origin
+//!   (see [`pool::ConnectionPool`]); a stale pooled sender is
+//!   retried once on a fresh connection for idempotent methods.
+//! - **TLS**: `https://` dials through `spiral_net::TlsConnector`
+//!   (rustls + webpki-roots, no plaintext fallback). ALPN
+//!   advertises `http/1.1` only — HTTP/2 is a spike-note item in
+//!   the M2-10 PR, HTTP/3 is deferred to M3.
+//! - **Cookies**: a partitioned jar (see [`cookies`]) keyed by
+//!   `spiral-context`'s `StorageKey`; the embedding top-level
+//!   site is installed with [`Client::set_top_level_site`].
+//! - **Streaming**: [`Client::get_streaming`] returns a
+//!   [`StreamingResponse`] whose body can be consumed chunk by
+//!   chunk; [`Client::post_chunks`] streams a multi-chunk request
+//!   body (held owned so redirects/retries can replay it).
+//! - **WebSockets**: [`Client::connect_websocket`] dials
+//!   `ws://`/`wss://` with the RFC 6455 handshake (see
+//!   [`websocket`]).
+//! - **Egress confinement**: an optional
+//!   [`spiral_net::EgressPolicy`] (Miton lift, ADR-0009) checked
+//!   on the canonical URL and on every resolved address, per hop.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
+use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
+use spiral_context::{Origin, StorageKey};
 use spiral_core::{Decision, Error, FilterHook, Host, Party, Resolver, Result, Url};
-
-/// HTTP response value (ADR 0010): the contract lives in
-/// `spiral_core` next to `Resolver`; re-exported here so the
-/// `spiral_network::HttpResponse` path keeps working.
-pub use spiral_core::HttpResponse;
+use spiral_net::egress_policy::EgressPolicy;
+use spiral_net::TlsConnector;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-/// Per-request deadline for connect + exchange. A request that does
-/// not complete within this window fails with [`Error::Network`].
+pub mod cookies;
+pub mod pool;
+pub mod websocket;
+
+pub use cookies::{CookieJar, SendContext};
+pub use pool::{ConnectionPool, PoolKey, RequestBody};
+pub use spiral_core::HttpResponse;
+pub use websocket::{WebSocket, WebSocketMessage};
+
+/// Per-request deadline for connect + exchange. A buffered
+/// request that does not complete within this window fails with
+/// [`Error::Network`]; streamed bodies get the same budget per
+/// chunk read.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default redirect budget (RFC 9110 §15.4 guidance; browsers
+/// commonly allow 20, M2-10 pins 5).
+pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+
 /// Parsed URL parts for the dialling path, taken from the
-/// single-owner `spiral_core::Url` parser (ADR 0012). `host` is
-/// the resolver-facing form (an unbracketed IPv6 literal stays
-/// unbracketed; brackets are re-added for the `Host` header).
-/// `canonical` is the parsed URL's serialisation, from which
-/// the filter-consultation string is derived (see
-/// `filter_consultation_url`): the filter never sees the raw
-/// input, so its host decision is made on the canonical host
-/// that will be dialled, whatever spelling (percent-encoded,
-/// backslash, tab-stripped, decimal-IP, IDNA) the caller used.
+/// single-owner `spiral_core::Url` parser (ADR 0012).
+#[derive(Debug, Clone)]
 struct ParsedUrl {
+    url: Url,
+    scheme: String,
+    secure: bool,
     host: String,
     port: u16,
     path: String,
     canonical: String,
 }
 
-/// Parse an `http://host[:port][/path]` URL through
-/// `spiral_core::Url`.
-///
-/// `https://` is rejected explicitly: TLS is not wired yet, and
-/// fabricating a plaintext exchange for an https resource would be
-/// dishonest. Any other scheme is rejected as malformed for this
-/// client. The request target is the parsed path plus query;
-/// fragments never reach the wire.
-fn parse_http_url(url: &str) -> Result<ParsedUrl> {
-    let parsed =
-        Url::parse(url).map_err(|e| Error::Network(format!("invalid URL {url:?}: {e}")))?;
-    parsed_url_from_url(&parsed, url)
-}
-
-/// The dialling parts of an already-parsed `Url`, rejecting
-/// non-`http` schemes. `url` is the caller's original input,
-/// kept only for error messages.
-fn parsed_url_from_url(parsed: &Url, url: &str) -> Result<ParsedUrl> {
-    match parsed.scheme() {
-        "http" => {}
-        "https" => {
-            return Err(Error::Network(format!(
-                "https:// is not supported yet (TLS wiring pending): {url:?}"
-            )));
-        }
+/// Parse a dialling-parts view of an already-parsed `Url`.
+/// Supports the four dialable schemes; the HTTP client entry
+/// points additionally restrict to `http`/`https` (WebSocket
+/// dials use `ws`/`wss`).
+fn parsed_url_from_url(parsed: &Url, original: &str) -> Result<ParsedUrl> {
+    let secure = match parsed.scheme() {
+        "http" | "ws" => false,
+        "https" | "wss" => true,
         other => {
             return Err(Error::Network(format!(
-                "URL must be http:// (got scheme {other:?} in {url:?})"
+                "unsupported scheme {other:?} in {original:?} (want http/https/ws/wss)"
             )));
         }
-    }
+    };
     let host = match parsed.host() {
         Some(Host::Domain(domain)) => domain.clone(),
         Some(Host::Ipv4(addr)) => addr.to_string(),
         Some(Host::Ipv6(addr)) => addr.to_string(),
-        _ => return Err(Error::Network(format!("URL has empty host: {url:?}"))),
+        Some(Host::Opaque(text)) => text.clone(),
+        _ => return Err(Error::Network(format!("URL has empty host: {original:?}"))),
     };
     if host.is_empty() {
-        return Err(Error::Network(format!("URL has empty host: {url:?}")));
+        return Err(Error::Network(format!("URL has empty host: {original:?}")));
     }
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let default_port = if secure { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
     let mut path = parsed.path();
+    if path.is_empty() {
+        path = "/".to_string();
+    }
     if let Some(query) = parsed.query() {
         path.push('?');
         path.push_str(query);
     }
     Ok(ParsedUrl {
+        url: parsed.clone(),
+        scheme: parsed.scheme().to_string(),
+        secure,
         host,
         port,
         path,
         canonical: parsed.to_string(),
     })
+}
+
+/// Parse an `http://`/`https://` URL for the HTTP client.
+fn parse_url(input: &str) -> Result<ParsedUrl> {
+    let parsed =
+        Url::parse(input).map_err(|e| Error::Network(format!("invalid URL {input:?}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::Network(format!(
+            "URL must be http:// or https:// (got scheme {:?} in {input:?})",
+            parsed.scheme()
+        )));
+    }
+    parsed_url_from_url(&parsed, input)
+}
+
+/// Parse a `ws://`/`wss://` URL for WebSocket dials.
+fn parse_ws_url(input: &str) -> Result<ParsedUrl> {
+    let parsed =
+        Url::parse(input).map_err(|e| Error::Network(format!("invalid URL {input:?}: {e}")))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        return Err(Error::Network(format!(
+            "URL must be ws:// or wss:// (got scheme {:?} in {input:?})",
+            parsed.scheme()
+        )));
+    }
+    parsed_url_from_url(&parsed, input)
 }
 
 /// The string handed to the filter hook for a dial.
@@ -122,13 +171,10 @@ fn parsed_url_from_url(parsed: &Url, url: &str) -> Result<ParsedUrl> {
 /// Filter implementations extract the host with a plain
 /// splitter that searches for the last `@` in the whole string
 /// (`spiral-filter`'s `extract_host` today), so a literal `@`
-/// in the path — as in the canonical form of
-/// `http://doubleclick.net\@example.com/`, whose path is
-/// `/@example.com/` — would make the splitter read the path
-/// segment as the host while the dial goes to the authority.
-/// Encoding post-authority `@`s keeps the parsed authority the
-/// one host the splitter can find, without changing the
-/// dialled URL.
+/// in the path would make the splitter read the path segment as
+/// the host while the dial goes to the authority. Encoding
+/// post-authority `@`s keeps the parsed authority the one host
+/// the splitter can find, without changing the dialled URL.
 fn filter_consultation_url(canonical: &str) -> String {
     let Some(authority_start) = canonical.find("://") else {
         return canonical.to_string();
@@ -152,16 +198,17 @@ fn filter_consultation_url(canonical: &str) -> String {
 
 /// Build the `Host` header value for a dial.
 ///
-/// Includes the port only when it is not the HTTP default (80), per
-/// RFC 9110 §7.2. IPv6 literals (given unbracketed, as the
+/// Includes the port only when it is not the scheme's default,
+/// per RFC 9110 §7.2. IPv6 literals (given unbracketed, as the
 /// resolver wants them) are bracketed here.
-fn host_header(host: &str, port: u16) -> String {
+fn host_header(host: &str, port: u16, secure: bool) -> String {
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    if port == 80 {
+    let default_port = if secure { 443 } else { 80 };
+    if port == default_port {
         host
     } else {
         format!("{host}:{port}")
@@ -175,140 +222,259 @@ fn header_value_to_string(value: &HeaderValue) -> String {
     value.to_str().unwrap_or("").to_string()
 }
 
-/// Perform one HTTP/1.1 exchange over TCP to `addr`.
-///
-/// Sends `method` with `path`, the `Host` header, `User-Agent`,
-/// `Connection: close`, and (for POST) the request body. Returns the
-/// wire response: real status, headers and body. Non-200 statuses are
-/// returned faithfully — error classification is the caller's job.
-async fn exchange(
-    addr: SocketAddr,
-    host: &str,
-    port: u16,
-    path: &str,
-    method: Method,
-    user_agent: &str,
-    body: &[u8],
-) -> Result<HttpResponse> {
-    let stream = TcpStream::connect(addr)
-        .await
-        .map_err(|e| Error::Network(format!("connect to {addr} failed: {e}")))?;
-
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|e| Error::Network(format!("HTTP handshake with {addr} failed: {e}")))?;
-
-    // Drive the connection future; it completes when the exchange
-    // finishes (the server closes after `Connection: close`, or the
-    // sender is dropped).
-    let connection_task = tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            log::debug!("HTTP connection closed with error: {e}");
-        }
-    });
-
-    // Origin-form request target (path only): the authority travels in
-    // the `Host` header. Sending the absolute-form URI instead would
-    // make path-based servers misroute the request.
-    let target = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    let uri: Uri = target.parse().map_err(|e: hyper::http::uri::InvalidUri| {
-        Error::Network(format!("invalid request URI: {e}"))
-    })?;
-
-    let mut builder = Request::builder()
-        .method(method.clone())
-        .uri(uri)
-        .version(Version::HTTP_11)
-        .header("host", host_header(host, port))
-        .header("user-agent", user_agent)
-        .header("connection", "close");
-    if method == Method::POST {
-        builder = builder.header("content-type", "application/octet-stream");
+/// Collapse raw `(name, value)` response headers into the
+/// `HttpResponse` map shape (later values win, matching the
+/// pre-M2-10 behaviour for duplicate singleton headers).
+fn headers_to_map(headers: &[(String, String)]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (name, value) in headers {
+        map.insert(name.clone(), value.clone());
     }
-    let request = builder
-        .body(Full::new(hyper::body::Bytes::copy_from_slice(body)))
-        .map_err(|e| Error::Network(format!("invalid HTTP request: {e}")))?;
-
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|e| Error::Network(format!("HTTP exchange with {addr} failed: {e}")))?;
-
-    let status = response.status().as_u16();
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for (name, value) in response.headers() {
-        let key: &HeaderName = name;
-        headers.insert(
-            key.as_str().to_ascii_lowercase(),
-            header_value_to_string(value),
-        );
-    }
-
-    let body_bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| Error::Network(format!("reading response body from {addr} failed: {e}")))?
-        .to_bytes();
-
-    connection_task.abort();
-
-    Ok(HttpResponse {
-        status,
-        headers,
-        body: body_bytes.to_vec(),
-    })
+    map
 }
 
-/// Generic-bound HTTP client (packet 1.6.3 surface).
+/// Extract every `set-cookie` value (duplicates preserved — the
+/// cookie jar needs all of them, the map shape cannot hold them).
+fn set_cookie_values(headers: &[(String, String)]) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(name, _)| name == "set-cookie")
+        .map(|(_, value)| value.clone())
+        .collect()
+}
+
+/// Whether `status` is a redirect the client follows when a
+/// `Location` header is present.
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Method/body rewriting for a redirect (RFC 9110 §15.4):
+/// 303 always drops to GET (HEAD stays HEAD); 301/302 drop POST
+/// to GET; 307/308 replay method and body verbatim.
+fn redirect_rewrite(status: u16, method: &Method, chunks: &[Bytes]) -> (Method, Vec<Bytes>) {
+    match status {
+        303 => {
+            if *method == Method::HEAD {
+                (Method::HEAD, chunks.to_vec())
+            } else {
+                (Method::GET, Vec::new())
+            }
+        }
+        301 | 302 if *method == Method::POST => (Method::GET, Vec::new()),
+        _ => (method.clone(), chunks.to_vec()),
+    }
+}
+
+/// Parse a method name for [`Client::request`]. Names are
+/// uppercased first (wire methods are case-sensitive tokens and
+/// the standard constants are uppercase; `Method::from_bytes`
+/// would otherwise read `post` as a distinct extension method).
+fn parse_method(method: &str) -> Result<Method> {
+    method
+        .to_ascii_uppercase()
+        .parse::<Method>()
+        .map_err(|e| Error::Network(format!("invalid HTTP method {method:?}: {e}")))
+}
+
+/// TLS connector state: ready, or the build failure to surface
+/// verbatim on the first https dial (construction is infallible
+/// for API compatibility; the failure is never swallowed, it is
+/// reported at dial time).
+enum TlsState {
+    Ready(TlsConnector),
+    Failed(String),
+}
+
+/// One wire exchange's response, before the redirect/streaming
+/// decision: raw headers (duplicates intact) plus the live body.
+struct RawHop {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Incoming,
+    sender: pool::Sender,
+    key: PoolKey,
+}
+
+/// Everything a hop needs, computed once per URL (initial or
+/// redirect target): egress + filter verdicts plus the cookie
+/// context for this exact origin/partition.
+struct Prepared {
+    parsed: ParsedUrl,
+    storage_key: StorageKey,
+    request_info: cookies::RequestInfo,
+    same_site: bool,
+    top_level: bool,
+}
+
+/// A streamed response: headers are final (redirects already
+/// followed), the body arrives chunk by chunk via
+/// [`StreamingResponse::next_chunk`]. Dropping the response
+/// mid-body abandons the connection (it is not pooled); reading
+/// to the end returns it to the pool when reusable.
+pub struct StreamingResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    final_url: String,
+    body: Option<Incoming>,
+    sender: Option<pool::Sender>,
+    pool: Arc<ConnectionPool>,
+    key: PoolKey,
+}
+
+impl StreamingResponse {
+    /// HTTP status of the final response.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Response headers (lowercased name → value, last wins).
+    #[must_use]
+    pub fn headers(&self) -> &HashMap<String, String> {
+        &self.headers
+    }
+
+    /// The final URL after redirects.
+    #[must_use]
+    pub fn final_url(&self) -> &str {
+        &self.final_url
+    }
+
+    /// Read the next body chunk, or `None` at end of body.
+    /// Each chunk read gets its own [`REQUEST_TIMEOUT`] budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] on transport failure or
+    /// timeout; the response is then dead (further calls return
+    /// `Ok(None)` only after a clean end).
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            let Some(body) = self.body.as_mut() else {
+                return Ok(None);
+            };
+            let frame = match timeout(REQUEST_TIMEOUT, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    self.body = None;
+                    self.sender = None;
+                    return Err(Error::Network("streamed body chunk timed out".to_string()));
+                }
+            };
+            match frame {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
+                    }
+                    // Trailers frame: loop for the following
+                    // data/end rather than ending early.
+                }
+                None => {
+                    self.body = None;
+                    if let Some(sender) = self.sender.take() {
+                        if !self.pool.checkin(self.key.clone(), sender) {
+                            log::debug!("streamed connection not pooled (closed or at cap)");
+                        }
+                    }
+                    return Ok(None);
+                }
+                Some(Err(e)) => {
+                    self.body = None;
+                    self.sender = None;
+                    return Err(Error::Network(format!("reading streamed body failed: {e}")));
+                }
+            }
+        }
+    }
+
+    /// Consume the whole body into an [`HttpResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`StreamingResponse::next_chunk`] failures.
+    pub async fn collect(mut self) -> Result<HttpResponse> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(HttpResponse {
+            status: self.status,
+            headers: std::mem::take(&mut self.headers),
+            body,
+        })
+    }
+}
+
+/// Generic-bound HTTP client.
 ///
-/// `Client<R: Resolver>` takes a DNS resolver by **generic bound**, not
-/// `Box<dyn Resolver>`. This matches the workspace-wide convention
-/// (ADR 0004): the `Resolver` trait uses native `async fn`, which
-/// returns `impl Future + Send` and is **not dyn-compatible**. Generic
-/// bounds sidestep the object-safety problem and avoid pulling in the
-/// `async-trait` crate workspace-wide.
+/// `Client<R: Resolver>` takes a DNS resolver by **generic
+/// bound**, not `Box<dyn Resolver>` (ADR 0004: the `Resolver`
+/// trait's native `async fn` is not dyn-compatible).
 ///
-/// M1-03: `get`/`post` resolve the host through `R`, then perform a
-/// real HTTP/1.1 exchange over TCP (hyper) to the first resolved
-/// address. Plain `http://` only; `https://` is rejected until the
-/// rustls hand-off lands.
+/// Every request path — buffered, streamed, WebSocket — runs:
+/// parse → egress policy (URL) → filter hook → DNS → egress
+/// policy (addresses) → cookie send → pooled exchange → cookie
+/// store → redirect decision (buffered/streaming entry points).
 ///
-/// # Filter hook (packet 1.6.4, Bet 3)
+/// # Filter hook
 ///
-/// `Client` holds an `Option<Box<dyn FilterHook>>`. The default is
-/// `None` — the no-op path. When set, every `get` / `post` consults
-/// the filter before doing DNS. A `Block` decision surfaces as
-/// `Err(Error::Network(...))`. First/third-party classification is
-/// `Party::Third` for the dialling path (real first-party detection
-/// from the document origin lands with subresource fetching).
+/// `Client` holds an `Option<Box<dyn FilterHook>>`, default
+/// `None` (no-op), matching the pre-M2-10 contract. A `Block`
+/// decision surfaces as `Err(Error::Network(...))`.
 pub struct Client<R: Resolver> {
     resolver: R,
     user_agent: String,
     filter: Option<Box<dyn FilterHook>>,
+    egress_policy: Option<EgressPolicy>,
+    pool: Arc<ConnectionPool>,
+    jar: Arc<Mutex<CookieJar>>,
+    tls: TlsState,
+    max_redirects: usize,
+    top_site: Option<Origin>,
 }
 
 impl<R: Resolver> Client<R> {
-    /// Construct a `Client` that uses the given resolver.
-    pub fn new(resolver: R) -> Self {
+    /// Shared construction: production TLS connector (webpki
+    /// roots), empty cookie jar, empty pool, 5 redirects.
+    fn with_defaults(resolver: R, user_agent: String) -> Self {
         Self {
             resolver,
-            user_agent: format!("SpiralBrowser/{}", env!("CARGO_PKG_VERSION")),
+            user_agent,
             filter: None,
+            egress_policy: None,
+            pool: Arc::new(ConnectionPool::new()),
+            jar: Arc::new(Mutex::new(CookieJar::new())),
+            tls: match TlsConnector::new() {
+                Ok(connector) => TlsState::Ready(connector),
+                Err(e) => TlsState::Failed(e.to_string()),
+            },
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            top_site: None,
         }
+    }
+
+    /// Construct a `Client` that uses the given resolver.
+    /// `https://` dials use the production webpki-roots connector.
+    pub fn new(resolver: R) -> Self {
+        Self::with_defaults(
+            resolver,
+            format!("SpiralBrowser/{}", env!("CARGO_PKG_VERSION")),
+        )
     }
 
     /// Construct a `Client` with a custom `User-Agent` string.
     pub fn with_user_agent(resolver: R, user_agent: impl Into<String>) -> Self {
-        Self {
-            resolver,
-            user_agent: user_agent.into(),
-            filter: None,
-        }
+        Self::with_defaults(resolver, user_agent.into())
+    }
+
+    /// Construct a `Client` dialling `https://`/`wss://` through
+    /// `connector` instead of the production roots (used by tests
+    /// with a private CA, and by embedders with their own store).
+    pub fn with_tls_connector(resolver: R, connector: TlsConnector) -> Self {
+        let mut client = Self::new(resolver);
+        client.tls = TlsState::Ready(connector);
+        client
     }
 
     /// The `User-Agent` string this client will send.
@@ -324,9 +490,6 @@ impl<R: Resolver> Client<R> {
     }
 
     /// Install (or replace) the filter hook.
-    ///
-    /// Pass `None` to remove the hook (return to the no-op path).
-    /// The default `Client::new` has no filter installed.
     pub fn set_filter(&mut self, filter: Option<Box<dyn FilterHook>>) {
         self.filter = filter;
     }
@@ -338,7 +501,7 @@ impl<R: Resolver> Client<R> {
     }
 
     /// The policy name advertised by the installed filter, or
-    /// `"none"` if no filter is installed. Used for logs.
+    /// `"none"` if no filter is installed.
     #[must_use]
     pub fn filter_policy_name(&self) -> &str {
         self.filter
@@ -347,13 +510,77 @@ impl<R: Resolver> Client<R> {
             .unwrap_or("none")
     }
 
-    /// Consult the filter (if installed) and decide whether this
-    /// URL is allowed. Returns the [`Decision`] for logging or
-    /// returns `Block` as an [`Error::Network`].
-    fn check_filter(&self, url: &str) -> Result<()> {
+    /// Install (or remove) the egress-confinement policy. Default
+    /// is none installed (pre-M2-10 behaviour); embedders serving
+    /// untrusted/agent-driven requests should install
+    /// [`EgressPolicy::confined`].
+    pub fn set_egress_policy(&mut self, policy: Option<EgressPolicy>) {
+        self.egress_policy = policy;
+    }
+
+    /// Borrow the installed egress policy, if any.
+    #[must_use]
+    pub fn egress_policy(&self) -> Option<&EgressPolicy> {
+        self.egress_policy.as_ref()
+    }
+
+    /// Set how many redirects a request may follow (default
+    /// [`DEFAULT_MAX_REDIRECTS`]). `0` disables following.
+    pub fn set_max_redirects(&mut self, max_redirects: usize) {
+        self.max_redirects = max_redirects;
+    }
+
+    /// The current redirect budget.
+    #[must_use]
+    pub fn max_redirects(&self) -> usize {
+        self.max_redirects
+    }
+
+    /// Set the embedding top-level site for cookie partitioning
+    /// (`Some`) or first-party operation (`None`, the default).
+    /// The site must already be reduced to scheme + registrable
+    /// domain by the caller (see `StorageKey`).
+    pub fn set_top_level_site(&mut self, site: Option<Origin>) {
+        self.top_site = site;
+    }
+
+    /// The shared connection pool (inspection and cap changes
+    /// happen through the returned `Arc`).
+    #[must_use]
+    pub fn connection_pool(&self) -> Arc<ConnectionPool> {
+        Arc::clone(&self.pool)
+    }
+
+    /// Replace the connection pool (e.g. a disabled pool via
+    /// `ConnectionPool::with_max_idle(0)` for dial-per-request
+    /// behaviour). Pooled senders in the old pool are dropped.
+    pub fn set_connection_pool(&mut self, pool: Arc<ConnectionPool>) {
+        self.pool = pool;
+    }
+
+    /// Number of cookies currently in the jar.
+    #[must_use]
+    pub fn cookie_count(&self) -> usize {
+        self.jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Empty the cookie jar.
+    pub fn clear_cookies(&self) {
+        self.jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Consult the filter (if installed) on the canonical URL.
+    fn check_filter(&self, canonical: &str) -> Result<()> {
         const PARTY: Party = Party::Third;
+        let url = filter_consultation_url(canonical);
         if let Some(f) = self.filter.as_deref() {
-            match f.should_block(url, PARTY) {
+            match f.should_block(&url, PARTY) {
                 Decision::Allow => Ok(()),
                 Decision::Block { rule_id, reason } => {
                     log::info!(
@@ -374,91 +601,567 @@ impl<R: Resolver> Client<R> {
         }
     }
 
-    /// Resolve `parsed.host` and pick the first address.
-    async fn resolve_first(&self, parsed: &ParsedUrl, url: &str) -> Result<SocketAddr> {
-        let ips = self.resolver.resolve(&parsed.host).await.map_err(|e| {
-            Error::Network(format!("resolving {} for {url} failed: {e}", parsed.host))
+    /// Parse + egress(URL) + filter + cookie-context for one hop.
+    fn prepare(&self, parsed: &ParsedUrl) -> Result<Prepared> {
+        if let Some(policy) = &self.egress_policy {
+            policy
+                .check_url(&parsed.url)
+                .map_err(|deny| Error::Network(format!("egress denied: {deny}")))?;
+        }
+        self.check_filter(&parsed.canonical)?;
+        let origin = Origin::parse(&parsed.canonical).ok_or_else(|| {
+            Error::Network(format!("URL has no tuple origin: {:?}", parsed.canonical))
         })?;
-        let ip = ips.into_iter().next().ok_or_else(|| {
-            Error::Network(format!(
-                "Resolver returned no addresses for {}",
-                parsed.host
-            ))
-        })?;
-        Ok(SocketAddr::new(ip, parsed.port))
+        let (storage_key, same_site, top_level) = match &self.top_site {
+            Some(top) if *top != origin => (
+                StorageKey::partitioned(origin, top.clone()),
+                cookies::is_same_site(&parsed.url, top),
+                false,
+            ),
+            _ => (StorageKey::first_party(origin), true, true),
+        };
+        Ok(Prepared {
+            request_info: cookies::RequestInfo::from_url(&parsed.url),
+            parsed: parsed.clone(),
+            storage_key,
+            same_site,
+            top_level,
+        })
+    }
+
+    /// Resolve `host` to every address, egress-checked as a set.
+    async fn resolve_addresses(&self, prepared: &Prepared, original: &str) -> Result<Vec<IpAddr>> {
+        let host = &prepared.parsed.host;
+        let addresses =
+            self.resolver.resolve(host).await.map_err(|e| {
+                Error::Network(format!("resolving {host} for {original} failed: {e}"))
+            })?;
+        if addresses.is_empty() {
+            return Err(Error::Network(format!(
+                "Resolver returned no addresses for {host}"
+            )));
+        }
+        if let Some(policy) = &self.egress_policy {
+            policy
+                .check_addresses(host, &addresses)
+                .map_err(|deny| Error::Network(format!("egress denied: {deny}")))?;
+        }
+        Ok(addresses)
+    }
+
+    /// Dial one address: TCP connect, TLS upgrade when secure,
+    /// hyper handshake, connection driver spawned.
+    async fn dial(&self, parsed: &ParsedUrl, addr: SocketAddr) -> Result<pool::Sender> {
+        let stream = timeout(REQUEST_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| Error::Network(format!("connect to {addr} timed out")))?
+            .map_err(|e| Error::Network(format!("connect to {addr} failed: {e}")))?;
+        if parsed.secure {
+            let connector = match &self.tls {
+                TlsState::Ready(connector) => connector,
+                TlsState::Failed(reason) => {
+                    return Err(Error::Network(format!(
+                        "https unavailable (TLS connector build failed): {reason}"
+                    )));
+                }
+            };
+            let tls_stream = connector.connect(stream, &parsed.host).await?;
+            handshake_sender(TokioIo::new(tls_stream), addr).await
+        } else {
+            handshake_sender(TokioIo::new(stream), addr).await
+        }
+    }
+
+    /// Dial the first address that accepts a connection +
+    /// handshake; the last error is returned when none do.
+    async fn dial_any(&self, prepared: &Prepared, addresses: &[IpAddr]) -> Result<pool::Sender> {
+        let parsed = &prepared.parsed;
+        let mut last_err: Option<Error> = None;
+        for ip in addresses {
+            let addr = SocketAddr::new(*ip, parsed.port);
+            match self.dial(parsed, addr).await {
+                Ok(sender) => return Ok(sender),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| Error::Network(format!("no addresses to dial for {}", parsed.host))))
+    }
+
+    /// One HTTP exchange (no redirect handling): pooled reuse
+    /// with a fresh-dial retry for idempotent methods on a stale
+    /// pooled connection.
+    async fn hop(
+        &self,
+        prepared: &Prepared,
+        method: &Method,
+        chunks: &[Bytes],
+        content_type: Option<&str>,
+        original: &str,
+    ) -> Result<RawHop> {
+        let parsed = &prepared.parsed;
+        let addresses = self.resolve_addresses(prepared, original).await?;
+        let key = PoolKey::new(&parsed.scheme, &parsed.host, parsed.port);
+
+        let cookie_header = {
+            let context = SendContext {
+                same_site: prepared.same_site,
+                top_level: prepared.top_level,
+                method_is_get: *method == Method::GET,
+            };
+            self.jar
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cookie_header(
+                    &prepared.request_info,
+                    &prepared.storage_key,
+                    context,
+                    SystemTime::now(),
+                )
+        };
+
+        let pooled = self.pool.checkout(&key);
+        let reused = pooled.is_some();
+        let mut sender = pooled;
+        let mut last_err: Option<Error> = None;
+        for attempt in 0..2 {
+            let mut active = match sender.take() {
+                Some(s) => s,
+                None => self.dial_any(prepared, &addresses).await?,
+            };
+            let request = build_request(
+                parsed,
+                method,
+                chunks,
+                content_type,
+                &self.user_agent,
+                &cookie_header,
+            )?;
+            match active.send_request(request).await {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let mut headers = Vec::new();
+                    for (name, value) in response.headers() {
+                        let key_name: &HeaderName = name;
+                        headers.push((
+                            key_name.as_str().to_ascii_lowercase(),
+                            header_value_to_string(value),
+                        ));
+                    }
+                    return Ok(RawHop {
+                        status,
+                        headers,
+                        body: response.into_body(),
+                        sender: active,
+                        key,
+                    });
+                }
+                Err(e) => {
+                    let err =
+                        Error::Network(format!("HTTP exchange with {} failed: {e}", parsed.host));
+                    if reused && attempt == 0 && method.is_idempotent() {
+                        log::debug!(
+                            "stale pooled connection for {}: retrying fresh: {e}",
+                            parsed.host
+                        );
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            Error::Network(format!("HTTP exchange with {} failed", parsed.host))
+        }))
+    }
+
+    /// Store a hop's `Set-Cookie` headers in the jar.
+    fn store_cookies(&self, prepared: &Prepared, headers: &[(String, String)]) {
+        let values = set_cookie_values(headers);
+        if values.is_empty() {
+            return;
+        }
+        let rejected = self
+            .jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .store_response_cookies(
+                &values,
+                &prepared.request_info,
+                &prepared.storage_key,
+                SystemTime::now(),
+            );
+        for reason in rejected {
+            log::debug!("cookie rejected for {}: {reason}", prepared.parsed.host);
+        }
+    }
+
+    /// The buffered request engine shared by `get`/`post`/
+    /// `request`/`post_chunks`: redirect loop with per-hop
+    /// preparation, cookie storage, and a fully-read final body.
+    async fn request_inner(
+        &self,
+        method: &Method,
+        url: &str,
+        chunks: Vec<Bytes>,
+        content_type: Option<&str>,
+    ) -> Result<HttpResponse> {
+        let mut method = method.clone();
+        let mut chunks = chunks;
+        let mut current = parse_url(url)?;
+        let mut redirects_done = 0usize;
+        loop {
+            let prepared = self.prepare(&current)?;
+            let original = current.canonical.clone();
+            let hop = self
+                .hop(&prepared, &method, &chunks, content_type, &original)
+                .await?;
+            self.store_cookies(&prepared, &hop.headers);
+
+            let location = hop
+                .headers
+                .iter()
+                .find(|(name, _)| name == "location")
+                .map(|(_, value)| value.clone());
+            // A zero redirect budget means "return redirect
+            // responses faithfully" (manual mode); a positive
+            // budget exceeded mid-chain is an error.
+            let follow =
+                is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
+            if follow {
+                if redirects_done >= self.max_redirects {
+                    return Err(Error::Network(format!(
+                        "too many redirects (max {}) for {url}",
+                        self.max_redirects
+                    )));
+                }
+                // Drain the redirect body so the connection can
+                // be pooled honestly, then rewrite and continue.
+                let RawHop {
+                    status,
+                    body,
+                    sender,
+                    key,
+                    ..
+                } = hop;
+                body.collect().await.map_err(|e| {
+                    Error::Network(format!(
+                        "reading redirect body from {} failed: {e}",
+                        key.host()
+                    ))
+                })?;
+                if !self.pool.checkin(key.clone(), sender) {
+                    log::debug!("redirect connection not pooled for {}", key.host());
+                }
+                let next_url = Url::parse_with_base(
+                    location.as_deref().expect("location checked"),
+                    &current.url,
+                )
+                .map_err(|e| {
+                    Error::Network(format!(
+                        "invalid redirect Location {:?}: {e}",
+                        location.expect("location checked")
+                    ))
+                })?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(Error::Network(format!(
+                        "redirect to unsupported scheme {:?}",
+                        next_url.scheme()
+                    )));
+                }
+                let (next_method, next_chunks) = redirect_rewrite(status, &method, &chunks);
+                method = next_method;
+                chunks = next_chunks;
+                redirects_done += 1;
+                current = parsed_url_from_url(&next_url, &next_url.to_string())?;
+                continue;
+            }
+
+            let status = hop.status;
+            let headers = hop.headers.clone();
+            let collected = hop.body.collect().await.map_err(|e| {
+                Error::Network(format!(
+                    "reading response body from {} failed: {e}",
+                    hop.key.host()
+                ))
+            })?;
+            let body = collected.to_bytes().to_vec();
+            if !self.pool.checkin(hop.key.clone(), hop.sender) {
+                log::debug!(
+                    "connection not pooled for {} (closed or at cap)",
+                    hop.key.host()
+                );
+            }
+            return Ok(HttpResponse {
+                status,
+                headers: headers_to_map(&headers),
+                body,
+            });
+        }
+    }
+
+    /// Perform a request with `method` and `body`, following
+    /// redirects. Non-redirect statuses (including 4xx/5xx) are
+    /// returned faithfully; connect/DNS/TLS/egress/timeout
+    /// failures are errors.
+    pub async fn request(&self, method: &str, url: &str, body: &[u8]) -> Result<HttpResponse> {
+        let parsed_method = parse_method(method)?;
+        let content_type = if body.is_empty() {
+            None
+        } else {
+            Some("application/octet-stream")
+        };
+        timeout(
+            REQUEST_TIMEOUT,
+            self.request_inner(
+                &parsed_method,
+                url,
+                vec![Bytes::copy_from_slice(body)],
+                content_type,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+    }
+
+    /// Perform a buffered `POST` (see [`Client::request`]).
+    pub async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
+        timeout(
+            REQUEST_TIMEOUT,
+            self.request_inner(
+                &Method::POST,
+                url,
+                vec![Bytes::copy_from_slice(body)],
+                Some("application/octet-stream"),
+            ),
+        )
+        .await
+        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+    }
+
+    /// Perform a buffered `POST` whose body is streamed as the
+    /// given chunks. Chunks are held owned, so 307/308 redirects
+    /// and stale-connection retries replay them identically.
+    pub async fn post_chunks(&self, url: &str, chunks: &[&[u8]]) -> Result<HttpResponse> {
+        let owned: Vec<Bytes> = chunks.iter().map(|c| Bytes::copy_from_slice(c)).collect();
+        timeout(
+            REQUEST_TIMEOUT,
+            self.request_inner(&Method::POST, url, owned, Some("application/octet-stream")),
+        )
+        .await
+        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
     }
 
     /// Perform a `GET` request.
     ///
-    /// Consults the filter hook (if installed), resolves the host,
-    /// then performs a real HTTP/1.1 exchange over TCP. Non-200
-    /// statuses are returned faithfully; connect/DNS/timeout failures
-    /// surface as errors.
+    /// Consults the egress policy and filter hook, resolves the
+    /// host, reuses a pooled connection when one is idle, follows
+    /// redirects (default max 5), stores response cookies, and
+    /// returns the final response faithfully.
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
-        // Parse first, filter second, dial third: the filter
-        // hook is consulted on a string derived from the
-        // parsed URL (see `filter_consultation_url`), so it
-        // decides on the same host that will be dialled (the
-        // raw input may spell that host with backslashes,
-        // percent-escapes, or stripped tabs that the filter's
-        // own splitter cannot see through).
-        let parsed = parse_http_url(url)?;
-        self.check_filter(&filter_consultation_url(&parsed.canonical))?;
-        let addr = self.resolve_first(&parsed, url).await?;
-        log::trace!(
-            "Client<R>::get url={} host={} addr={} ua={}",
-            url,
-            parsed.host,
-            addr,
-            self.user_agent
-        );
         timeout(
             REQUEST_TIMEOUT,
-            exchange(
-                addr,
-                &parsed.host,
-                parsed.port,
-                &parsed.path,
-                Method::GET,
-                &self.user_agent,
-                &[],
-            ),
+            self.request_inner(&Method::GET, url, Vec::new(), None),
         )
         .await
         .map_err(|_| Error::Network(format!("request to {url} timed out")))?
     }
 
-    /// Perform a `POST` request.
-    ///
-    /// Same wire path as [`get`](Self::get) with the given body bytes.
-    pub async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
-        // Parse first, filter second, dial third — see `get`.
-        let parsed = parse_http_url(url)?;
-        self.check_filter(&filter_consultation_url(&parsed.canonical))?;
-        let addr = self.resolve_first(&parsed, url).await?;
-        log::trace!(
-            "Client<R>::post url={} host={} addr={} body_len={} ua={}",
-            url,
-            parsed.host,
-            addr,
-            body.len(),
-            self.user_agent
-        );
-        timeout(
-            REQUEST_TIMEOUT,
-            exchange(
-                addr,
-                &parsed.host,
-                parsed.port,
-                &parsed.path,
-                Method::POST,
-                &self.user_agent,
-                body,
-            ),
-        )
-        .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+    /// Perform a `GET` and return the response with a streaming
+    /// body. Redirects are followed before the response is
+    /// returned (their bodies are drained); the final body is
+    /// consumed chunk by chunk via
+    /// [`StreamingResponse::next_chunk`].
+    pub async fn get_streaming(&self, url: &str) -> Result<StreamingResponse> {
+        timeout(REQUEST_TIMEOUT, self.get_streaming_inner(url))
+            .await
+            .map_err(|_| Error::Network(format!("request to {url} timed out")))?
     }
+
+    async fn get_streaming_inner(&self, url: &str) -> Result<StreamingResponse> {
+        let mut current = parse_url(url)?;
+        let mut redirects_done = 0usize;
+        loop {
+            let prepared = self.prepare(&current)?;
+            let original = current.canonical.clone();
+            let hop = self
+                .hop(&prepared, &Method::GET, &[], None, &original)
+                .await?;
+            self.store_cookies(&prepared, &hop.headers);
+            let location = hop
+                .headers
+                .iter()
+                .find(|(name, _)| name == "location")
+                .map(|(_, value)| value.clone());
+            // A zero redirect budget means "return redirect
+            // responses faithfully" (manual mode); a positive
+            // budget exceeded mid-chain is an error.
+            let follow =
+                is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
+            if follow {
+                if redirects_done >= self.max_redirects {
+                    return Err(Error::Network(format!(
+                        "too many redirects (max {}) for {url}",
+                        self.max_redirects
+                    )));
+                }
+                hop.body.collect().await.map_err(|e| {
+                    Error::Network(format!(
+                        "reading redirect body from {} failed: {e}",
+                        hop.key.host()
+                    ))
+                })?;
+                if !self.pool.checkin(hop.key.clone(), hop.sender) {
+                    log::debug!("redirect connection not pooled for {}", hop.key.host());
+                }
+                let location = location.expect("location checked");
+                let next_url = Url::parse_with_base(&location, &current.url).map_err(|e| {
+                    Error::Network(format!("invalid redirect Location {location:?}: {e}"))
+                })?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(Error::Network(format!(
+                        "redirect to unsupported scheme {:?}",
+                        next_url.scheme()
+                    )));
+                }
+                redirects_done += 1;
+                current = parsed_url_from_url(&next_url, &next_url.to_string())?;
+                continue;
+            }
+            let final_url = current.canonical.clone();
+            let headers = headers_to_map(&hop.headers);
+            return Ok(StreamingResponse {
+                status: hop.status,
+                headers,
+                final_url,
+                body: Some(hop.body),
+                sender: Some(hop.sender),
+                pool: Arc::clone(&self.pool),
+                key: hop.key,
+            });
+        }
+    }
+
+    /// Dial a WebSocket (`ws://` plain, `wss://` over rustls) and
+    /// complete the RFC 6455 handshake. Egress policy and the
+    /// filter hook are consulted exactly as for HTTP requests.
+    pub async fn connect_websocket(&self, url: &str) -> Result<websocket::WebSocket> {
+        let parsed = parse_ws_url(url)?;
+        if let Some(policy) = &self.egress_policy {
+            policy
+                .check_url(&parsed.url)
+                .map_err(|deny| Error::Network(format!("egress denied: {deny}")))?;
+        }
+        self.check_filter(&parsed.canonical)?;
+        let prepared_like = Prepared {
+            parsed: parsed.clone(),
+            storage_key: StorageKey::first_party(Origin::parse(&parsed.canonical).ok_or_else(
+                || Error::Network(format!("URL has no tuple origin: {:?}", parsed.canonical)),
+            )?),
+            request_info: cookies::RequestInfo::from_url(&parsed.url),
+            same_site: true,
+            top_level: true,
+        };
+        let addresses = self.resolve_addresses(&prepared_like, url).await?;
+        let host_header = host_header(&parsed.host, parsed.port, parsed.secure);
+        let mut last_err: Option<Error> = None;
+        for ip in addresses {
+            let addr = SocketAddr::new(ip, parsed.port);
+            let stream = match timeout(REQUEST_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    last_err = Some(Error::Network(format!("connect to {addr} failed: {e}")));
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(Error::Network(format!("connect to {addr} timed out")));
+                    continue;
+                }
+            };
+            let attempt = async {
+                if parsed.secure {
+                    let connector = match &self.tls {
+                        TlsState::Ready(connector) => connector,
+                        TlsState::Failed(reason) => {
+                            return Err(Error::Network(format!(
+                                "wss unavailable (TLS connector build failed): {reason}"
+                            )));
+                        }
+                    };
+                    let tls_stream = connector.connect(stream, &parsed.host).await?;
+                    websocket::perform_handshake(tls_stream, &host_header, &parsed.path, None).await
+                } else {
+                    websocket::perform_handshake(stream, &host_header, &parsed.path, None).await
+                }
+            };
+            match timeout(REQUEST_TIMEOUT, attempt).await {
+                Ok(Ok(socket)) => return Ok(socket),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {
+                    last_err = Some(Error::Network(format!("WebSocket dial to {url} timed out")));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            Error::Network(format!("WebSocket dial to {url} failed: no addresses"))
+        }))
+    }
+}
+
+/// Build one hyper request for a hop.
+fn build_request(
+    parsed: &ParsedUrl,
+    method: &Method,
+    chunks: &[Bytes],
+    content_type: Option<&str>,
+    user_agent: &str,
+    cookie_header: &str,
+) -> Result<Request<RequestBody>> {
+    let target = if parsed.path.starts_with('/') {
+        parsed.path.clone()
+    } else {
+        format!("/{}", parsed.path)
+    };
+    let uri: Uri = target.parse().map_err(|e: hyper::http::uri::InvalidUri| {
+        Error::Network(format!("invalid request URI: {e}"))
+    })?;
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(uri)
+        .version(Version::HTTP_11)
+        .header(
+            "host",
+            host_header(&parsed.host, parsed.port, parsed.secure),
+        )
+        .header("user-agent", user_agent);
+    if !cookie_header.is_empty() {
+        builder = builder.header("cookie", cookie_header);
+    }
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    let body = RequestBody::new(chunks.to_vec());
+    builder
+        .body(body)
+        .map_err(|e| Error::Network(format!("invalid HTTP request: {e}")))
+}
+
+/// Run the hyper HTTP/1.1 handshake over `io` and spawn the
+/// connection driver task.
+async fn handshake_sender<Io>(io: TokioIo<Io>, addr: SocketAddr) -> Result<pool::Sender>
+where
+    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) = http1::handshake(io)
+        .await
+        .map_err(|e| Error::Network(format!("HTTP handshake with {addr} failed: {e}")))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            log::debug!("HTTP connection to {addr} closed with error: {e}");
+        }
+    });
+    Ok(sender)
 }
 
 #[cfg(test)]
@@ -466,83 +1169,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_http_url_strips_scheme_and_path() {
+    fn parse_url_strips_scheme_and_path() {
         assert_eq!(
-            parse_http_url("http://example.com/foo").unwrap().host,
+            parse_url("http://example.com/foo").unwrap().host,
             "example.com"
         );
         assert_eq!(
-            parse_http_url("http://example.com:8080/x").unwrap().host,
+            parse_url("http://example.com:8080/x").unwrap().host,
             "example.com"
         );
         assert_eq!(
-            parse_http_url("http://user:pass@example.com/")
-                .unwrap()
-                .host,
+            parse_url("http://user:pass@example.com/").unwrap().host,
+            "example.com"
+        );
+        assert_eq!(
+            parse_url("https://example.com/foo").unwrap().host,
             "example.com"
         );
     }
 
     #[test]
-    fn parse_http_url_rejects_non_http() {
-        assert!(parse_http_url("ftp://example.com").is_err());
-        assert!(parse_http_url("not a url").is_err());
+    fn parse_url_rejects_non_dialable_schemes() {
+        assert!(parse_url("ftp://example.com").is_err());
+        assert!(parse_url("ws://example.com").is_err());
+        assert!(parse_url("not a url").is_err());
     }
 
     #[test]
-    fn parse_http_url_rejects_https_explicitly() {
-        let result = parse_http_url("https://example.com/");
-        assert!(result.is_err());
-        let err = result.err().expect("https must be rejected");
-        assert!(err.to_string().contains("not supported yet"), "got: {err}");
+    fn parse_url_accepts_https_with_tls_defaults() {
+        let parsed = parse_url("https://example.com/").unwrap();
+        assert!(parsed.secure);
+        assert_eq!(parsed.port, 443);
+        let explicit = parse_url("https://example.com:8443/x").unwrap();
+        assert_eq!(explicit.port, 8443);
     }
 
     #[test]
-    fn parse_http_url_rejects_empty_host() {
-        assert!(parse_http_url("http://").is_err());
-        assert!(parse_http_url("http://:8080/").is_err());
-        // Extra slashes are skipped by the WHATWG special
-        // authority ignore-slashes state, so this has a host.
-        assert_eq!(parse_http_url("http:///foo").unwrap().host, "foo");
+    fn parse_ws_url_schemes() {
+        let ws = parse_ws_url("ws://127.0.0.1:9000/chat").unwrap();
+        assert!(!ws.secure);
+        assert_eq!(ws.port, 9000);
+        let wss = parse_ws_url("wss://example.com/chat").unwrap();
+        assert!(wss.secure);
+        assert_eq!(wss.port, 443);
+        assert!(parse_ws_url("http://example.com/").is_err());
     }
 
     #[test]
-    fn parse_http_url_drops_fragment_and_keeps_query() {
-        let parsed = parse_http_url("http://example.com/p?q=1#frag").unwrap();
+    fn parse_url_rejects_empty_host() {
+        assert!(parse_url("http://").is_err());
+        assert!(parse_url("http://:8080/").is_err());
+        assert_eq!(parse_url("http:///foo").unwrap().host, "foo");
+    }
+
+    #[test]
+    fn parse_url_drops_fragment_and_keeps_query() {
+        let parsed = parse_url("http://example.com/p?q=1#frag").unwrap();
         assert_eq!(parsed.path, "/p?q=1");
     }
 
     #[test]
-    fn parse_http_url_idna_host_reaches_resolver_as_punycode() {
-        let parsed = parse_http_url("http://bücher.de/").unwrap();
+    fn parse_url_idna_host_reaches_resolver_as_punycode() {
+        let parsed = parse_url("http://bücher.de/").unwrap();
         assert_eq!(parsed.host, "xn--bcher-kva.de");
     }
 
     #[test]
-    fn parse_http_url_canonical_names_the_dialled_host() {
-        // The canonical serialisation the filter string is
-        // derived from: host spellings the filter's own
-        // splitter cannot see through are already
-        // canonicalised by `Url::parse`.
-        let parsed = parse_http_url("http://doubleclick.net\\@example.com/").unwrap();
+    fn parse_url_canonical_names_the_dialled_host() {
+        let parsed = parse_url("http://doubleclick.net\\@example.com/").unwrap();
         assert_eq!(parsed.host, "doubleclick.net");
         assert_eq!(parsed.canonical, "http://doubleclick.net/@example.com/");
-        let parsed = parse_http_url("http://doubleclick%2Enet/").unwrap();
+        let parsed = parse_url("http://doubleclick%2Enet/").unwrap();
         assert_eq!(parsed.host, "doubleclick.net");
         assert_eq!(parsed.canonical, "http://doubleclick.net/");
-        let parsed = parse_http_url("http://doubleclick.net\t/").unwrap();
+        let parsed = parse_url("http://doubleclick.net\t/").unwrap();
         assert_eq!(parsed.host, "doubleclick.net");
         assert_eq!(parsed.canonical, "http://doubleclick.net/");
-        let parsed = parse_http_url("http://2130706433/").unwrap();
+        let parsed = parse_url("http://2130706433/").unwrap();
         assert_eq!(parsed.host, "127.0.0.1");
         assert_eq!(parsed.canonical, "http://127.0.0.1/");
     }
 
     #[test]
     fn filter_consultation_url_encodes_only_post_authority_at_signs() {
-        // The authority `@` (userinfo delimiter) is untouched;
-        // `@`s in path/query are encoded so a last-`@` host
-        // splitter cannot mistake them for the authority.
         assert_eq!(
             filter_consultation_url("http://user:pass@doubleclick.net/@example.com/?x=a@b"),
             "http://user:pass@doubleclick.net/%40example.com/?x=a%40b"
@@ -558,38 +1267,105 @@ mod tests {
     }
 
     #[test]
-    fn parse_http_url_ipv6_host_is_unbracketed_for_resolver() {
-        let parsed = parse_http_url("http://[::1]:8080/x").unwrap();
+    fn parse_url_ipv6_host_is_unbracketed_for_resolver() {
+        let parsed = parse_url("http://[::1]:8080/x").unwrap();
         assert_eq!(parsed.host, "::1");
         assert_eq!(parsed.port, 8080);
     }
 
     #[test]
-    fn parse_http_url_extracts_port_and_path() {
-        let parsed = parse_http_url("http://127.0.0.1:8123/page?q=1").unwrap();
+    fn parse_url_extracts_port_and_path() {
+        let parsed = parse_url("http://127.0.0.1:8123/page?q=1").unwrap();
         assert_eq!(parsed.host, "127.0.0.1");
         assert_eq!(parsed.port, 8123);
         assert_eq!(parsed.path, "/page?q=1");
     }
 
     #[test]
-    fn parse_http_url_defaults_port_and_path() {
-        let parsed = parse_http_url("http://example.com").unwrap();
+    fn parse_url_defaults_port_and_path() {
+        let parsed = parse_url("http://example.com").unwrap();
         assert_eq!(parsed.port, 80);
         assert_eq!(parsed.path, "/");
     }
 
     #[test]
-    fn parse_http_url_rejects_bad_port() {
-        assert!(parse_http_url("http://example.com:notaport/").is_err());
+    fn parse_url_rejects_bad_port() {
+        assert!(parse_url("http://example.com:notaport/").is_err());
     }
 
     #[test]
     fn host_header_includes_non_default_port() {
-        assert_eq!(host_header("example.com", 80), "example.com");
-        assert_eq!(host_header("127.0.0.1", 8123), "127.0.0.1:8123");
-        assert_eq!(host_header("::1", 8080), "[::1]:8080");
-        assert_eq!(host_header("::1", 80), "[::1]");
+        assert_eq!(host_header("example.com", 80, false), "example.com");
+        assert_eq!(host_header("127.0.0.1", 8123, false), "127.0.0.1:8123");
+        assert_eq!(host_header("::1", 8080, false), "[::1]:8080");
+        assert_eq!(host_header("::1", 80, false), "[::1]");
+        assert_eq!(host_header("example.com", 443, true), "example.com");
+        assert_eq!(host_header("example.com", 8443, true), "example.com:8443");
+        // 443 is non-default for plain http and stays explicit.
+        assert_eq!(host_header("example.com", 443, false), "example.com:443");
+    }
+
+    #[test]
+    fn redirect_rewriting_matrix() {
+        let body = vec![Bytes::from_static(b"x")];
+        // 303: anything but HEAD drops to GET with no body.
+        assert_eq!(
+            redirect_rewrite(303, &Method::POST, &body),
+            (Method::GET, Vec::new())
+        );
+        assert_eq!(
+            redirect_rewrite(303, &Method::GET, &body),
+            (Method::GET, Vec::new())
+        );
+        assert_eq!(
+            redirect_rewrite(303, &Method::HEAD, &body),
+            (Method::HEAD, body.clone())
+        );
+        // 301/302: POST drops to GET; other methods replay.
+        assert_eq!(
+            redirect_rewrite(301, &Method::POST, &body),
+            (Method::GET, Vec::new())
+        );
+        assert_eq!(
+            redirect_rewrite(302, &Method::PUT, &body),
+            (Method::PUT, body.clone())
+        );
+        // 307/308 replay verbatim.
+        assert_eq!(
+            redirect_rewrite(307, &Method::POST, &body),
+            (Method::POST, body.clone())
+        );
+        assert_eq!(
+            redirect_rewrite(308, &Method::DELETE, &body),
+            (Method::DELETE, body.clone())
+        );
+        assert!(is_redirect_status(301) && is_redirect_status(308));
+        assert!(!is_redirect_status(300) && !is_redirect_status(304) && !is_redirect_status(200));
+    }
+
+    #[test]
+    fn headers_to_map_last_wins_and_cookies_preserved_raw() {
+        let headers = vec![
+            ("content-type".to_string(), "text/html".to_string()),
+            ("set-cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+            ("x-dup".to_string(), "first".to_string()),
+            ("x-dup".to_string(), "second".to_string()),
+        ];
+        let map = headers_to_map(&headers);
+        assert_eq!(map.get("x-dup").unwrap(), "second");
+        assert_eq!(
+            set_cookie_values(&headers),
+            vec!["a=1".to_string(), "b=2".to_string()]
+        );
+    }
+
+    #[test]
+    fn method_parsing() {
+        assert_eq!(parse_method("GET").unwrap(), Method::GET);
+        assert_eq!(parse_method("post").unwrap(), Method::POST);
+        assert!(parse_method("").is_err());
+        assert!(parse_method("GE T").is_err());
     }
 
     #[test]
