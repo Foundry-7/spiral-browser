@@ -15,14 +15,20 @@
 //!
 //! What this parser does NOT do (deferred to M5+):
 //!
-//! - The CSS cascade (priority / origin ordering).
 //! - The shorthand expansion of `margin`, `padding`, etc.
-//!   (we record the raw value list).
-//! - `var(--x)` and `calc(...)` resolution.
+//!   (we record the raw value list; expansion lives with
+//!   the cascade in `spiral-gyre`).
 //! - Selector matching against a DOM (the matcher
 //!   consumes the parsed `Stylesheet` and lives in
 //!   `spiral-gyre`).
 //! - Charset detection (we treat the input as UTF-8).
+//!
+//! `var(...)` and `calc(...)` are parsed into
+//! [`Value::Function`] trees (operators become
+//! `Value::Keyword` parts) but not resolved here:
+//! substitution and math folding need element context
+//! (custom properties, inheritance) and live in the
+//! cascade in `spiral-gyre`.
 
 use super::selector::{parse_selector_list, SelectorList};
 use super::tokenizer::{tokenize, Token};
@@ -108,7 +114,9 @@ pub struct AtBlock {
 /// A single `name: value [!important]?;` declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Declaration {
-    /// The property name. Lower-cased at parse time.
+    /// The property name. Lower-cased at parse time,
+    /// except custom property names (`--*`), which are
+    /// case-sensitive per CSS Variables and preserved.
     pub name: String,
     /// The value. The parser stores a `Value::List` if
     /// the value is more than one component, otherwise
@@ -116,6 +124,59 @@ pub struct Declaration {
     pub value: Value,
     /// Whether the declaration was marked `!important`.
     pub important: bool,
+}
+
+impl Declaration {
+    /// Parse a declaration-list string (the contents of
+    /// an inline `style="…"` attribute) into declarations.
+    ///
+    /// Unlike stylesheet parsing this is error-tolerant,
+    /// mirroring CSS declaration error recovery: a
+    /// malformed declaration is dropped and parsing
+    /// resumes at the next `;`, so one bad declaration
+    /// does not lose its valid neighbours. A tokenisation
+    /// failure (for example an unterminated string) drops
+    /// the whole list. Trailing `!important` flags are
+    /// honoured exactly as in a stylesheet block.
+    #[must_use]
+    pub fn parse_list(source: &str) -> Vec<Declaration> {
+        let Ok(tokens) = tokenize(source) else {
+            return Vec::new();
+        };
+        let mut parser = Parser { tokens, pos: 0 };
+        let mut out = Vec::new();
+        loop {
+            parser.skip_whitespace();
+            match parser.peek() {
+                None | Some(Token::Eof) | Some(Token::RBrace) => break,
+                Some(Token::Semicolon) => {
+                    parser.advance();
+                }
+                _ => match parser.parse_declaration() {
+                    Ok(decl) => out.push(decl),
+                    Err(_) => {
+                        // Recovery: skip this declaration
+                        // and resume after the next `;`.
+                        // `parse_declaration` may have
+                        // stopped mid-value; the skip
+                        // still guarantees progress
+                        // because the current token is
+                        // consumed here or by the `;`.
+                        while let Some(tok) = parser.peek() {
+                            if matches!(tok, Token::Semicolon | Token::Eof | Token::RBrace) {
+                                break;
+                            }
+                            parser.advance();
+                        }
+                        if matches!(parser.peek(), Some(Token::Semicolon)) {
+                            parser.advance();
+                        }
+                    }
+                },
+            }
+        }
+        out
+    }
 }
 
 // ------------------------------------------------------------
@@ -296,8 +357,17 @@ impl Parser {
 
     fn parse_declaration(&mut self) -> Result<Declaration, String> {
         // `name: value [!important]?;`
+        // Custom property names (`--*`) are case-sensitive
+        // and keep their spelling; every other property
+        // name is ASCII case-insensitive and lower-cased.
         let name = match self.peek() {
-            Some(Token::Ident(n)) => n.to_ascii_lowercase(),
+            Some(Token::Ident(n)) => {
+                if n.starts_with("--") {
+                    n.clone()
+                } else {
+                    n.to_ascii_lowercase()
+                }
+            }
             _ => return Err("expected property name".to_string()),
         };
         self.advance();
@@ -310,7 +380,15 @@ impl Parser {
             }
         }
         let value_tokens = self.read_value_tokens()?;
-        let value = parse_value(&value_tokens)?;
+        // An empty custom property value (`--x:;`) is a
+        // valid empty token stream, unlike an empty value
+        // for a standard property (which the value parser
+        // reports as the `initial` keyword sentinel).
+        let value = if name.starts_with("--") && value_tokens.is_empty() {
+            Value::List(Vec::new())
+        } else {
+            parse_value(&value_tokens)?
+        };
         // Check for `!important`.
         let mut important = false;
         if let Some(Token::Delim('!')) = self.peek() {
@@ -359,6 +437,9 @@ impl Parser {
 /// is the body of a declaration. Single tokens become
 /// single values; multiple tokens become a `Value::List`.
 /// `name(...)` patterns become a `Value::Function`.
+/// Math operators and the `/` separator become
+/// `Value::Keyword` parts; commas are dropped as
+/// separators (see the loop below).
 pub(crate) fn parse_value(tokens: &[Token]) -> Result<Value, String> {
     if tokens.is_empty() {
         return Ok(Value::Keyword("initial".to_string()));
@@ -374,6 +455,60 @@ pub(crate) fn parse_value(tokens: &[Token]) -> Result<Value, String> {
         if matches!(tokens[i], Token::Whitespace) {
             i += 1;
             continue;
+        }
+        // Commas separate function arguments (and list
+        // items). The flat `Value::Function(name, args)`
+        // shape consumers expect (grid `repeat()` /
+        // `minmax()`, `rgb()`, math functions) drops the
+        // separator itself; argument positions carry the
+        // meaning. `var()` keeps its fallback as the
+        // arguments after the custom property name.
+        if matches!(tokens[i], Token::Comma) {
+            i += 1;
+            continue;
+        }
+        // Math operators (`calc()`, `min()`, …) and the
+        // grid slash separator are recorded as keyword
+        // parts so the expression tree round-trips
+        // through `Value`. Resolution happens in the
+        // cascade (`spiral-gyre`), where element context
+        // is available.
+        if let Token::Delim(c) = tokens[i] {
+            if matches!(c, '+' | '-' | '*' | '/') {
+                values.push(Value::Keyword(c.to_string()));
+                i += 1;
+                continue;
+            }
+        }
+        if matches!(tokens[i], Token::LParen) {
+            // A bare parenthesised group, as in
+            // `calc((10px + 5px) * 2)`: parse the inside
+            // as a calc-sum node (a nested `calc` when it
+            // holds several parts, the single part
+            // otherwise) so math evaluation sees one
+            // operand.
+            let mut depth = 1;
+            let mut j = i + 1;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    Token::LParen => depth += 1,
+                    Token::ParenthesisClose => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner = parse_value(&tokens[i + 1..j])?;
+                values.push(match inner {
+                    Value::List(parts) => Value::Function("calc".to_string(), parts),
+                    other => other,
+                });
+                i = j + 1;
+                continue;
+            }
         }
         if let Token::Ident(name) = &tokens[i] {
             if let Some(Token::LParen) = tokens.get(i + 1) {
@@ -441,7 +576,12 @@ fn parse_single_value(tok: &Token) -> Result<Value, String> {
         }
         Token::String(s) => Ok(Value::String(s.clone())),
         Token::Ident(s) => {
-            // Colour or keyword.
+            // Custom property names are case-sensitive
+            // (they reach here as `var()` arguments);
+            // everything else is a colour or a keyword.
+            if s.starts_with("--") {
+                return Ok(Value::Keyword(s.clone()));
+            }
             if let Some(c) = named_color(s) {
                 return Ok(Value::Color(c));
             }
@@ -621,5 +761,136 @@ mod tests {
         };
         assert_eq!(q.declarations.len(), 2);
         assert_eq!(q.selector.specificity().ids, 1);
+    }
+
+    #[test]
+    fn calc_value_parses_as_function_with_operators() {
+        let d = parse_one("calc(100% - 10px + 2 * 3px)");
+        assert!(matches!(
+            &d.value,
+            Value::Function(ref name, ref args)
+                if name == "calc"
+                    && args.len() == 7
+                    && matches!(&args[0], Value::Percentage(p) if (*p - 100.0).abs() < 1e-6)
+                    && matches!(&args[1], Value::Keyword(k) if k == "-")
+                    && matches!(&args[3], Value::Keyword(k) if k == "+")
+                    && matches!(&args[5], Value::Keyword(k) if k == "*")
+        ));
+        assert_eq!(d.value.to_css(), "calc(100% - 10px + 2 * 3px)");
+
+        // A bare parenthesised group becomes one nested
+        // calc-sum operand.
+        let d = parse_one("calc((10px + 5px) * 2)");
+        assert!(matches!(
+            &d.value,
+            Value::Function(ref name, ref args)
+                if name == "calc"
+                    && args.len() == 3
+                    && matches!(&args[0], Value::Function(ref inner, _) if inner == "calc")
+        ));
+    }
+
+    #[test]
+    fn var_value_parses_with_fallback() {
+        let d = parse_one("var(--Gap, 12px)");
+        assert!(matches!(
+            &d.value,
+            Value::Function(ref name, ref args)
+                if name == "var"
+                    && args.len() == 2
+                    && matches!(&args[0], Value::Keyword(k) if k == "--Gap")
+                    && matches!(&args[1], Value::Length(n) if (*n - 12.0).abs() < 1e-6)
+        ));
+    }
+
+    #[test]
+    fn custom_property_name_is_case_sensitive() {
+        let s = parse(":root { --MyGap: 4px; WIDTH: 1px; }").expect("parse");
+        let q = match &s.rules[0] {
+            Rule::Qualified(q) => q,
+            _ => panic!(),
+        };
+        assert_eq!(q.declarations[0].name, "--MyGap");
+        assert_eq!(q.declarations[1].name, "width");
+    }
+
+    #[test]
+    fn custom_property_empty_value_is_empty_list() {
+        let s = parse(":root { --x:; }").expect("parse");
+        let q = match &s.rules[0] {
+            Rule::Qualified(q) => q,
+            _ => panic!(),
+        };
+        assert_eq!(q.declarations[0].value, Value::List(Vec::new()));
+    }
+
+    #[test]
+    fn function_commas_parse_as_flat_args() {
+        let d = parse_one("repeat(3, 1fr)");
+        assert!(matches!(
+            &d.value,
+            Value::Function(ref name, ref args)
+                if name == "repeat"
+                    && args.len() == 2
+                    && matches!(&args[0], Value::Number(n) if (*n - 3.0).abs() < 1e-6)
+        ));
+        let d = parse_one("rgb(255, 0, 0)");
+        assert!(matches!(
+            &d.value,
+            Value::Function(ref name, ref args) if name == "rgb" && args.len() == 3
+        ));
+    }
+
+    #[test]
+    fn slash_separator_parses_as_keyword() {
+        let d = parse_one("1 / 3");
+        assert_eq!(
+            d.value,
+            Value::List(vec![
+                Value::Number(1.0),
+                Value::Keyword("/".to_string()),
+                Value::Number(3.0),
+            ])
+        );
+    }
+
+    #[test]
+    fn vendor_prefixed_property_parses() {
+        let d = parse_one("-webkit-flex");
+        // parse_one wraps the value in `x: <value>;`, so
+        // this checks the ident value; the property-name
+        // form is checked through a stylesheet instead.
+        assert!(matches!(&d.value, Value::Keyword(k) if k == "-webkit-flex"));
+        let s = parse("div { -webkit-flex-direction: column; }").expect("parse");
+        let q = match &s.rules[0] {
+            Rule::Qualified(q) => q,
+            _ => panic!(),
+        };
+        assert_eq!(q.declarations[0].name, "-webkit-flex-direction");
+    }
+
+    #[test]
+    fn parse_list_reads_inline_style() {
+        let decls = Declaration::parse_list("width: 10px; --gap: 2px !important; color: red");
+        assert_eq!(decls.len(), 3);
+        assert_eq!(decls[0].name, "width");
+        assert_eq!(decls[1].name, "--gap");
+        assert!(decls[1].important);
+        assert_eq!(decls[2].name, "color");
+    }
+
+    #[test]
+    fn parse_list_recovers_from_bad_declaration() {
+        // The broken middle declaration is dropped; its
+        // valid neighbours survive (CSS error recovery).
+        let decls = Declaration::parse_list("width: 10px; : nonsense;; height: 5px");
+        let names: Vec<&str> = decls.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["width", "height"]);
+    }
+
+    #[test]
+    fn parse_list_unterminated_string_drops_list() {
+        let decls = Declaration::parse_list("width: \"oops");
+        assert!(decls.is_empty());
     }
 }

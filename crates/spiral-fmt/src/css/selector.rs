@@ -571,6 +571,7 @@ fn read_balanced(tokens: &[Token], open: char, close: char) -> Result<(String, u
     }
     let mut depth = 0;
     let mut s = String::new();
+    let mut prev: Option<&Token> = None;
     for (i, t) in tokens.iter().enumerate() {
         if *t == open_tok {
             depth += 1;
@@ -584,8 +585,33 @@ fn read_balanced(tokens: &[Token], open: char, close: char) -> Result<(String, u
             }
             s.push(close);
         } else {
+            // A `+`-signed number token (`2n+1` tokenises
+            // the `+1` as one number) prints without its
+            // sign. When such a number directly follows a
+            // value token with no separator, the sign was
+            // consumed by the tokeniser, so restore it:
+            // arguments like `2n+1` must survive the
+            // round trip through this string form.
+            let signed_piece = matches!(t, Token::Number(n) if *n >= 0.0)
+                && matches!(
+                    prev,
+                    Some(
+                        Token::Dimension(..)
+                            | Token::Ident(_)
+                            | Token::Number(_)
+                            | Token::Percentage(_)
+                            | Token::String(_)
+                            | Token::Hash(_)
+                            | Token::ParenthesisClose
+                            | Token::RBracket
+                    )
+                );
+            if signed_piece {
+                s.push('+');
+            }
             s.push_str(&t.to_string());
         }
+        prev = Some(t);
     }
     Err(format!("unbalanced '{}…{}' group", open, close))
 }
