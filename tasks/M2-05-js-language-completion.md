@@ -94,9 +94,10 @@ Worked in `crates/spiral-vortex/` only.
 ## Commands run and outcomes
 
 - `bash scripts/doctor.sh` — healthy.
-- `cargo test -p spiral-vortex` — **145 unit tests + 31
-  integration tests passed, 0 failed** (baseline at task start:
-  120 + 12). New coverage is colocated in the touched modules
+- `cargo test -p spiral-vortex` — **145 unit tests + 38
+  integration tests passed, 0 failed** at the merged head
+  (31 at hand-in; review rounds 1\u20132 added 7 regression tests;
+  baseline at task start: 120 + 12). New coverage is colocated in the touched modules
   (`vm/interpreter`, `value/object`, `builtins/{promise,proxy,
   reflect,structured_clone,json,wrappers,error,object,array,
   math,console}`) plus integration tests in
@@ -130,10 +131,9 @@ Worked in `crates/spiral-vortex/` only.
 ## Left open
 
 - `tests/test262-smoke/baseline.tsv` still records the M1-02
-  numbers; refreshing it is outside this task's `owns:` and is
-  left for the orchestrator/next owner (the harness already
-  passes against the old baseline, since every area is at or
-  above it).
+  numbers at merge time; refreshing it is outside this task's
+  `owns:` and landed in the M2-05 wave update (148/326,
+  independently reproduced).
 - Async suspension is statement-granular (the tree-walker has no
   continuation stack): resuming re-executes the suspended
   statement with memoised await operands, so a side effect
