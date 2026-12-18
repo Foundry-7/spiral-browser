@@ -198,3 +198,54 @@ Commands run (exact) and outcomes:
   `just check` — **exit 0, all green** (fmt, clippy, full workspace
   tests, build, orphan-exports + tool-coverage + doc-drift audits;
   captured via `.agent/run-check.mjs`).
+
+### Review fix round 2 (PR #56, `.agent/fix.md`)
+
+Cross-vendor review round 2 (REQUEST CHANGES) confirmed the
+round-1 egress fix and found one remaining blocking defect: the
+comment claiming no `aws-lc-rs` build was false because
+`tokio-rustls`'s default features enabled `aws_lc_rs`, re-enabling
+`rustls/aws-lc-rs` despite the explicit `ring` pin on `rustls`
+itself. Fixed inside `owns:` only (`Cargo.toml`/`Cargo.lock`),
+with no drive-by changes to the review's non-blocking notes:
+
+- **`Cargo.toml`**: `tokio-rustls` is now pinned the same way as
+  `rustls` —
+  `tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }` —
+  so the documented "no aws-lc-rs build" state is now true.
+- **`Cargo.lock`** (refreshed by Cargo): `aws-lc-rs 1.20.0` and
+  `aws-lc-sys 0.48.0` are gone, along with their now-orphaned
+  `cmake`, `dunce` and `jobserver` entries; `rustls` and
+  `rustls-webpki` no longer list `aws-lc-rs` as a dependency.
+
+Commands run (exact) and outcomes:
+
+- `bash scripts/doctor.sh` — healthy (all checks `ok`).
+- `cargo tree -e features -i tokio-rustls --locked` (before the
+  fix) — showed `tokio-rustls feature "aws_lc_rs"` via
+  `"default"` from `spiral-net`, confirming the finding.
+- `cargo tree -i aws-lc-sys` — `error: package ID specification
+  aws-lc-sys did not match any packages` (absent from the tree;
+  also refreshed `Cargo.lock`).
+- `cargo tree -e features -i tokio-rustls --locked` (after) —
+  only `logging`, `ring` and `tls12` features remain, all via
+  `spiral-net`. `cargo tree -e features -i rustls --locked` —
+  `ring`/`logging`/`std`/`tls12` only, no `aws-lc-rs` feature.
+  `cargo tree -i aws-lc-sys --locked` — same "did not match any
+  packages" error.
+- `cargo test -p spiral-net -p spiral-network` — **all passed**:
+  spiral-net 22 lib + 5 surface tests; spiral-network 53 lib +
+  cookies_client 5 + egress_client 6 + filter_hook 10 +
+  http_client 13 + redirects_pooling 13 + tls_client 4 +
+  websocket_client 3.
+- `cargo deny check` — **passed**: `advisories ok, bans ok,
+  licenses ok, sources ok` (duplicate-entry warnings for
+  pre-existing crates unchanged).
+- `test -f crates/spiral-net/src/egress_policy.rs && test -z "$(grep -L ADR-0009 crates/spiral-net/src/egress_policy.rs)"`
+  — passed (exit 0, no output).
+- `node .agent/run-check.mjs just check` — wrapper spawns
+  `just check` (captured because the direct output is truncated
+  by the harness) — **exit 0, all green** (fmt, clippy, full
+  workspace tests, build, orphan-exports + tool-coverage +
+  doc-drift audits). The wrapper and its log under `.agent/`
+  were deleted before hand-in.
