@@ -9,8 +9,10 @@
 //!   the whole unit.
 //! - `stack_vm` — the bytecode executor, delegating environment,
 //!   call, and property semantics to the interpreter.
-//! - Future: `jit` — Cranelift-based baseline JIT (M2-15 spike,
-//!   gated on the M2-06 profile corpus).
+//! - Future: `jit` — Cranelift-based baseline JIT, deferred by
+//!   ADR 0014 (M2-15 spike): local slots closed the measured
+//!   loop-shaped gap, so no JIT ships until a workload profiles
+//!   as codegen-bound again.
 
 pub mod bytecode;
 pub mod compiler;
