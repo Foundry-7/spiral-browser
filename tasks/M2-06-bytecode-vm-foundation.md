@@ -1,9 +1,9 @@
 ---
 id: M2-06
 title: Bytecode VM foundation — format, verifier, stack VM, inline caches
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-06
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-02
 owns:
