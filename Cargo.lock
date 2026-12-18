@@ -1670,6 +1670,7 @@ dependencies = [
 name = "spiral-context"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "spiral-core",
  "spiral-dom",
  "thiserror",
@@ -1829,6 +1830,16 @@ dependencies = [
  "log",
  "rustix",
  "spiral-core",
+ "thiserror",
+]
+
+[[package]]
+name = "spiral-storage"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "spiral-context",
  "thiserror",
 ]
 
