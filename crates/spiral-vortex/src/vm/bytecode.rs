@@ -135,7 +135,7 @@ pub enum Op {
     JumpIfFalse(u32),
     /// Pop the top; jump if it is truthy. −1.
     JumpIfTrue(u32),
-    /// Peek at the top; jump if it is *not* nullish. 0.
+    /// Pop the top; jump if it is *not* nullish. −1.
     JumpIfNotNullish(u32),
     /// Call with a plain `this`. Stack: callee, args… → result.
     Call(u8),
@@ -245,6 +245,7 @@ impl Op {
             | Op::Pop
             | Op::JumpIfFalse(_)
             | Op::JumpIfTrue(_)
+            | Op::JumpIfNotNullish(_)
             | Op::SetResult => -1,
             Op::Swap
             | Op::Negate
@@ -255,7 +256,6 @@ impl Op {
             | Op::ToString
             | Op::IsNullish
             | Op::Jump(_)
-            | Op::JumpIfNotNullish(_)
             | Op::GetProp(_)
             | Op::EnterBlock
             | Op::ExitBlock
@@ -289,7 +289,7 @@ impl Op {
             Op::ObjectLit(_, n) => *n as i32,
             Op::ArrayLit(n) => *n as i32,
             Op::SetComputed => 3,
-            Op::Swap | Op::Binary(_) | Op::GetComputed => 2,
+            Op::Swap | Op::Binary(_) | Op::GetComputed | Op::SetProp(_) => 2,
             Op::Return => 1,
             _ => 1,
         }

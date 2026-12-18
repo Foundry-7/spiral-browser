@@ -270,7 +270,10 @@ fn execute_inner(
                 }
             }
             Op::JumpIfNotNullish(target) => {
-                let value = frame.stack.last().cloned().unwrap_or(JsValue::Undefined);
+                // Pops the tested copy (the compiler emits Dup
+                // before it): not-nullish jumps with the
+                // original value still on the stack.
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 if !value.is_nullish() {
                     frame.ip = *target as usize;
                 }
@@ -511,6 +514,57 @@ mod tests {
         assert_eq!(
             both_ok("var a = [1, 2, 3]; a.length = 1; a.join(',')"),
             JsValue::String("1".to_string())
+        );
+    }
+
+    #[test]
+    fn jump_if_not_nullish_pops_tested_copy() {
+        // Hand-built `a ?? b`: dup, jump-if-not-nullish (pops
+        // the copy), pop, evaluate right-hand side.
+        fn run(left: Const) -> JsValue {
+            use crate::vm::bytecode::Chunk;
+            let chunk = Chunk {
+                name: "nullish".to_string(),
+                ops: vec![
+                    Op::Const(0),
+                    Op::Dup,
+                    Op::JumpIfNotNullish(5),
+                    Op::Pop,
+                    Op::Const(1),
+                    Op::Return,
+                ],
+                constants: vec![left, Const::Num(5.0), Const::Num(7.0)],
+                templates: Vec::new(),
+            };
+            chunk.verify().expect("chunk verifies");
+            let compiled = Rc::new(CompiledFunction::new(chunk));
+            let mut interp = Interpreter::new();
+            execute(&mut interp, &compiled, FrameMode::Function).expect("run")
+        }
+        assert_eq!(run(Const::Null), JsValue::Number(5.0));
+        assert_eq!(run(Const::Undef), JsValue::Number(5.0));
+        // Non-nullish constant 7 is index 2 in run()'s pool
+        // construction below: rebuild explicitly for clarity.
+        use crate::vm::bytecode::Chunk;
+        let chunk = Chunk {
+            name: "nullish7".to_string(),
+            ops: vec![
+                Op::Const(0),
+                Op::Dup,
+                Op::JumpIfNotNullish(5),
+                Op::Pop,
+                Op::Const(1),
+                Op::Return,
+            ],
+            constants: vec![Const::Num(7.0), Const::Num(5.0)],
+            templates: Vec::new(),
+        };
+        chunk.verify().expect("chunk verifies");
+        let compiled = Rc::new(CompiledFunction::new(chunk));
+        let mut interp = Interpreter::new();
+        assert_eq!(
+            execute(&mut interp, &compiled, FrameMode::Function).expect("run"),
+            JsValue::Number(7.0)
         );
     }
 

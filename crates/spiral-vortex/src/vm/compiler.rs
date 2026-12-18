@@ -180,6 +180,9 @@ impl Compiler {
     }
 
     fn compile_body_top(&mut self, body: &[Stmt]) -> CResult<()> {
+        // Frame-materialisation point at unit entry: the deopt
+        // seam where a snapshot can always be taken.
+        self.emit(Op::Materialize);
         // Hoisted function declarations first (var-scoped), so
         // calls before the declaration textually work as in the
         // tree-walker.
