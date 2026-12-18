@@ -71,9 +71,10 @@ the diff item by item.
    compliance percentages; vendor-reported figures labelled as such;
    novelty claims scoped and dated (ADR 0008).
 5. **Security (must)**: no secrets committed; no `unsafe` added to
-   engine crates; self-hosted runner safety intact (fork PRs never
-   execute `spiral-macos`; workflow permissions stay `contents:
-   read` unless a task says otherwise); no new network installs.
+   engine crates; runner safety intact (no self-hosted runners in
+   workflows — fork PRs execute only on ephemeral GitHub-hosted
+   runners; workflow permissions stay `contents: read` unless a
+   task says otherwise); no new network installs.
 6. **Privacy by default (must)**: no telemetry or phone-home added;
    new storage is origin-partitioned; agent egress, if touched, is
    grant-checked and ledgered (ADR 0008 Pillar 1/3 gates).

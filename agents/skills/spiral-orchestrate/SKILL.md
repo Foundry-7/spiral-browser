@@ -104,9 +104,11 @@ result line.
 
 ## Rules per pull-request type
 
-CI runs the same two jobs on every same-repo PR (`check`, `deny` on
-`spiral-macos`); there is no docs-only fast path yet, and fork PRs
-never execute. The strictest review tier among changed files wins
+CI runs the same required jobs on every PR (`check` on macOS,
+`deny` on Linux, GitHub-hosted; `test-linux`/`test-windows` are
+informational platform coverage); fork PRs execute safely on the
+ephemeral runners. There is no docs-only fast path yet. The
+strictest review tier among changed files wins
 (see `spiral-review`).
 
 | Type | Files | Review | Owner sign-off | Ship |
@@ -140,11 +142,11 @@ to raise) · **spend** (`agent.sh spend` per merged task) ·
 as a yes/no or a choice) · **headroom** (`usage` output) ·
 **next wave** proposal. Then wait for the owner's go.
 
-## Known problems (owner Mac, self-hosted runner)
+## Known problems (owner Mac)
 | Symptom | Fix |
 |---|---|
-| `git` fails with a fallback-binary error | An agent `bin/` shim shadows system git. Doctor checks this; export `PATH=/usr/bin:$PATH`. CI puts `/usr/bin` first. |
-| CI job queued for a long time | `spiral-macos` is single-runner and offline when the Mac sleeps or the service stops. Check `svc.sh status` in `~/actions-runner-spiral`. |
+| `git` fails with a fallback-binary error | An agent `bin/` shim shadows system git. Doctor checks this; export `PATH=/usr/bin:$PATH`. |
+| CI job queued for a long time | CI is GitHub-hosted (no local runner since PR #48); a long queue is GitHub capacity — wait or re-run, there is nothing local to restart. |
 | A stopped background script keeps running | Kill it by PID. |
 | A reviewer can't read paths outside the repo | Expected (sandbox). Put evidence in the PR body. |
 | An `agy` run exits 0 but the runner calls it failed | A tool call was soft-denied or the envelope status isn't SUCCESS: read the run log; never retry in a loop (Google doesn't support unattended consumer-login loops). |

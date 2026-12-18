@@ -67,9 +67,9 @@ The full canonical mapping is archived at [`archive/2026-06-pre-consolidation/do
 
 ## Status
 
-**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes; measured WPT baseline 43.2% in M1-01); Vortex is a tree-walking interpreter with a small builtin set; Gyre does box-model/block layout only; networking performs real hyper HTTP/1.1 exchanges; and the binary's default path is the M1-03 vertical slice. The end-to-end fetch → parse → layout → paint path now exists (loopback-proven) — see [`STATE.md`](STATE.md).
+**Pre-alpha research engine, not yet a usable browser.** As of the December 2026 consolidation: the Fmt HTML/CSS parsers are the most substantial crates (a strict subset of the WHATWG insertion modes; measured WPT baseline 43.2% in M1-01); Vortex is a tree-walking interpreter plus a bytecode VM for a core subset (M2-06; measured Test262 smoke baseline 45.4% at M2-05); Gyre does block, inline, flex, grid, float and positioning layout (M2-07) with a completing CSS cascade (M2-08); networking performs real hyper HTTP/1.1 exchanges; and the binary's default path is the M1-03 vertical slice. The end-to-end fetch → parse → layout → paint path now exists (loopback-proven) — see [`STATE.md`](STATE.md).
 
-The repository moved to the `Foundry-7` org in December 2026 and CI now runs on the owner's self-hosted `spiral-macos` runner (the same fleet pattern as Last Light and Miton). The previous agent-workflow apparatus (progress ledger, implementation tracker, `.spiral/rules/`, bot workflows) is archived under [`archive/2026-06-pre-consolidation/`](archive/2026-06-pre-consolidation/); the live process is `AGENTS.md` + `STATE.md` + `tasks/`.
+The repository moved to the `Foundry-7` org in December 2026 and CI runs on GitHub-hosted runners (free for public repositories; migrated from the self-hosted `spiral-macos` runner on 2026-12-18). The previous agent-workflow apparatus (progress ledger, implementation tracker, `.spiral/rules/`, bot workflows) is archived under [`archive/2026-06-pre-consolidation/`](archive/2026-06-pre-consolidation/); the live process is `AGENTS.md` + `STATE.md` + `tasks/`.
 
 ---
 
@@ -93,7 +93,7 @@ cargo clippy --workspace -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The canonical gate is `just check` (fmt + clippy + test + build + audits), the same commands CI runs on the `spiral-macos` runner. See `AGENTS.md` for the task loop.
+The canonical gate is `just check` (fmt + clippy + test + build + audits), the same commands CI runs on GitHub-hosted runners. See `AGENTS.md` for the task loop.
 
 Detailed build instructions: [`BUILD.md`](archive/2026-06-pre-consolidation/root/BUILD.md).
 Test strategy and conventions: [`TESTING.md`](archive/2026-06-pre-consolidation/root/TESTING.md).
@@ -125,7 +125,7 @@ Work follows the Last Light task loop: pick a task in `tasks/`, claim it with a 
 | `./scripts/audit-orphan-exports.sh` | Confirms capitalised `pub` items in each `lib.rs` are named by a consumer outside its home crate (scope limits tracked in M1-04). | Part of `just check`. |
 | `./scripts/audit-doc-drift.sh` | Checks the live SSOT invariants (AGENTS size, task frontmatter, org URL, no tracked `node_modules`, relative-link resolution). | Part of `just check`. |
 
-CI runs two jobs (`check`, `deny`) on the owner's self-hosted `spiral-macos` runner — the same fleet pattern as Last Light (`ll-macos`) and Miton (`miton-macos`). The workflow is at [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and never runs on fork PRs.
+CI runs on GitHub-hosted standard runners (free for public repositories): required jobs `check` (macOS) and `deny` (Linux), plus informational `test-linux` and `test-windows` platform jobs. The workflow is at [`.github/workflows/ci.yml`](.github/workflows/ci.yml); a weekly scheduled workflow (`.github/workflows/scheduled.yml`) re-runs the compliance harnesses and `cargo deny`. CodeQL code scanning and secret scanning/push protection are enabled.
 
 ---
 
@@ -153,7 +153,7 @@ Everything from the June 2026 process (ledger, tracker, rules, agent contracts, 
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md) for the task loop. The short version: claim a task with a `task/<id>` branch and draft PR, work in a worktree, run `just check`, and land only with every `accept:` command passing and a cross-vendor review posted. CI runs the same commands on `spiral-macos`.
+Read [`AGENTS.md`](AGENTS.md) for the task loop. The short version: claim a task with a `task/<id>` branch and draft PR, work in a worktree, run `just check`, and land only with every `accept:` command passing and a cross-vendor review posted. CI runs the same commands on GitHub-hosted runners.
 
 If you are an AI agent landing work, start with [`AGENTS.md`](AGENTS.md), then [`STATE.md`](STATE.md), then `bash scripts/doctor.sh`.
 

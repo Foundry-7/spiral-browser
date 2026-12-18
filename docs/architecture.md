@@ -74,8 +74,12 @@ in its `src/`.)
 - `spiral-sandbox` enforces nothing. `spiral-context` capabilities are
   compile-time types with no runtime enforcement. Neither must be
   presented as a security boundary (see the hybrid-isolation adjustment in `PLAN.md` / ADR 0008).
-- CI runs on the owner's self-hosted `spiral-macos` runner and **never**
-  executes fork-PR code (workflow guard, same-repo events only).
+- CI runs on GitHub-hosted standard runners (free for public
+  repositories since 2026-12-18, PR #48/#52), never on a self-hosted
+  runner: fork-PR code executes only on ephemeral GitHub VMs, with
+  `contents: read` permissions and no persisted credentials. CodeQL
+  code scanning and secret scanning/push protection are enabled
+  (free public-repo tier, PR #53 settings batch).
 
 ## Process architecture
 
