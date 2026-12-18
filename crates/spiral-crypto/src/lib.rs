@@ -28,7 +28,7 @@
 //! - Ed25519 signatures (for Subresource Integrity and DevTools
 //!   authenticator handshakes).
 
-use getrandom::getrandom;
+use getrandom::fill;
 use sha2::{Digest, Sha256};
 use spiral_core::{Error, Result};
 
@@ -52,13 +52,13 @@ impl Crypto {
 
     /// Fill a buffer with cryptographically secure random bytes.
     ///
-    /// Wraps [`getrandom::getrandom`]. The call is infallible on every
+    /// Wraps [`getrandom::fill`]. The call is infallible on every
     /// platform Spiral targets in normal operation. The only failure
     /// mode is the OS refusing to provide entropy (extremely rare;
     /// on Linux it means the `getrandom(2)` syscall returned
     /// `ENOSYS` or was interrupted past the retry limit).
     pub fn fill_random(&self, buf: &mut [u8]) -> Result<()> {
-        getrandom(buf).map_err(|e| Error::Crypto(format!("CSPRNG unavailable: {e}")))
+        fill(buf).map_err(|e| Error::Crypto(format!("CSPRNG unavailable: {e}")))
     }
 
     /// Generate a freshly allocated `Vec<u8>` of CSPRNG bytes.
