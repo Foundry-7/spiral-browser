@@ -1,9 +1,9 @@
 ---
 id: M2-08
 title: CSS cascade completion — origins, inheritance, var() and calc()
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-08
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-01
 owns:
