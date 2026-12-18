@@ -10,12 +10,14 @@
 //!    parsed with [`spiral_fmt::parse_html`].
 //! 3. **Layout** — Gyre computes block layout for the DOM at the tab
 //!    viewport size.
-//! 4. **Paint** — [`spiral_paint::PaintEngine`] builds a display list
-//!    from the layout tree, then [`build_text_ops`] walks the DOM and
-//!    appends text runs at their layout positions (the paint engine
-//!    currently emits backgrounds only; text is the slice's bridge).
-//! 5. **Render** — `SoftwareRenderer` rasterises the display list and
-//!    the PNG bytes are returned (and written to disk by the caller).
+//! 4. **Paint** — [`spiral_paint::PaintEngine`] builds a
+//!    retained display list from the layout tree, the DOM
+//!    and the stylesheet (backgrounds, borders, text runs
+//!    at their Gyre positions, opacity layers; M2-14).
+//! 5. **Render** — the tile cache above the software
+//!    renderer rasterises the display list tile by tile
+//!    and the PNG bytes are returned (and written to disk
+//!    by the caller).
 //!
 //! JavaScript execution is out of scope (Vortex binds in M2); the
 //! slice proves fetch/parse/layout/paint/render with real bytes.
@@ -26,12 +28,11 @@ use log::info;
 use thiserror::Error;
 
 use spiral_core::BrowserConfig;
-use spiral_dom::{Dom, Node};
 use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::Client;
-use spiral_paint::{PaintEngine, RenderOp};
-use spiral_render::{encode_png, SoftwareRenderer};
+use spiral_paint::{DirtyRegion, PaintEngine, PaintRect};
+use spiral_render::{encode_png, TileCache};
 
 use crate::tab::TabState;
 
@@ -111,8 +112,9 @@ pub fn render_html(html: &str, _url: &str) -> SliceResult<SliceOutput> {
         .map_err(SliceError::Layout)?;
 
     let paint = PaintEngine::new();
-    let mut list = paint.paint(&layout).map_err(SliceError::Paint)?;
-    build_text_ops(&dom, &layout, &mut list.ops);
+    let list = paint
+        .paint(&dom, &layout, &stylesheet)
+        .map_err(SliceError::Paint)?;
 
     let bg = spiral_core::Color {
         r: 255,
@@ -120,9 +122,16 @@ pub fn render_html(html: &str, _url: &str) -> SliceResult<SliceOutput> {
         b: 255,
         a: 1.0,
     };
-    let mut renderer = SoftwareRenderer::new(vw as u32, vh as u32, [bg.r, bg.g, bg.b, 255])
+    // Single-shot render: a fresh tile cache and a fully
+    // dirty viewport. Every tile rasterises through the
+    // same filtered-sublist path a retained frame reuses.
+    let mut cache = TileCache::new(TileCache::DEFAULT_TILE_SIZE, TileCache::DEFAULT_CAPACITY)
         .map_err(SliceError::Renderer)?;
-    renderer.draw(&list).map_err(SliceError::Renderer)?;
+    let mut dirty = DirtyRegion::new();
+    dirty.mark(PaintRect::new(0.0, 0.0, vw, vh));
+    let renderer = cache
+        .render(&list, vw as u32, vh as u32, [bg.r, bg.g, bg.b, 255], &dirty)
+        .map_err(SliceError::Renderer)?;
     let png = encode_png(&renderer).map_err(SliceError::Png)?;
 
     Ok(SliceOutput {
@@ -130,35 +139,6 @@ pub fn render_html(html: &str, _url: &str) -> SliceResult<SliceOutput> {
         png,
         status: 200,
     })
-}
-
-/// Walk the layout tree alongside the DOM and append a `DrawText` op
-/// for every text node, at the position Gyre computed for it.
-///
-/// `spiral_paint::PaintEngine` emits backgrounds from layout boxes;
-/// the slice adds the text runs here so fetched content is visible in
-/// the PNG. Text nodes render in the default text colour at 16px.
-fn build_text_ops(dom: &Dom, layout: &spiral_gyre::LayoutNode, ops: &mut Vec<RenderOp>) {
-    let _ = dom;
-    collect_text_ops(dom, layout, ops);
-}
-
-fn collect_text_ops(dom: &Dom, layout: &spiral_gyre::LayoutNode, ops: &mut Vec<RenderOp>) {
-    if let Some(Node::Text(text)) = dom.get_node(layout.node_id) {
-        let content = text.content.trim();
-        if !content.is_empty() {
-            ops.push(RenderOp::DrawText {
-                x: layout.box_model.content.x,
-                y: layout.box_model.content.y,
-                text: content.to_string(),
-                font_size: 16.0,
-                color: spiral_core::Color::BLACK,
-            });
-        }
-    }
-    for child in &layout.children {
-        collect_text_ops(dom, child, ops);
-    }
 }
 
 /// Render `url` and write the PNG to `path`, creating parent
@@ -192,21 +172,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_text_ops_emits_text_for_text_nodes() {
-        let dom = spiral_fmt::parse_html("<p>Hello slice</p>").expect("parse");
-        let stylesheet = spiral_fmt::Stylesheet { rules: Vec::new() };
-        let engine = LayoutEngine::new(800.0, 600.0);
-        let layout = engine.layout(&dom, &stylesheet).expect("layout");
-        let mut ops = Vec::new();
-        build_text_ops(&dom, &layout, &mut ops);
-        assert!(!ops.is_empty(), "text nodes must produce DrawText ops");
-        let has_text = ops.iter().any(
-            |op| matches!(op, RenderOp::DrawText { text, .. } if text.contains("Hello slice")),
-        );
-        assert!(
-            has_text,
-            "expected DrawText carrying the page text, got {ops:?}"
-        );
+    fn styled_background_reaches_the_pixels() {
+        // End-to-end style glue: an author background on
+        // <body> must survive parse → layout → paint →
+        // tile render into the PNG pixels.
+        let output = render_html(
+            "<body style=\"background-color: #ff0000\"><p>Hi</p></body>",
+            "http://fixture/",
+        )
+        .expect("render styled page");
+        let decoded = spiral_imagedecoder::ImageDecoder::new()
+            .decode(&output.png)
+            .expect("PNG decodes");
+        let has_red = decoded
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] == 255 && px[1] == 0 && px[2] == 0);
+        assert!(has_red, "expected red background pixels in the render");
     }
 
     #[test]

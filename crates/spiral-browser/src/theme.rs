@@ -58,6 +58,7 @@ fn parse_hex(s: &str) -> Color {
 mod tests {
     use super::*;
     use spiral_core::{AccentColor, BrowserConfig};
+    use spiral_theme::{SystemPreference, ThemeMode};
 
     fn engine() -> ThemeEngine {
         let cfg = BrowserConfig {
@@ -88,5 +89,31 @@ mod tests {
     fn malformed_hex_falls_back_to_black() {
         let c = parse_hex("not a colour");
         assert_eq!((c.r, c.g, c.b), (0, 0, 0));
+    }
+
+    #[test]
+    fn system_mode_resolves_through_injected_preference() {
+        // M2-14: `System` is a real resolution now, so
+        // the shell bridge sees dark tokens when the
+        // (injected) system preference is dark.
+        let cfg = BrowserConfig {
+            accent_color: AccentColor::Indigo,
+            ..Default::default()
+        };
+        let mut engine = ThemeEngine::with_system_preference(&cfg, SystemPreference::Dark);
+        engine.set_mode(ThemeMode::System);
+        let t = BrowserTheme::from_engine(&engine);
+        // Dark bg_primary is #1a1b26.
+        assert_eq!(
+            (t.bg_primary.r, t.bg_primary.g, t.bg_primary.b),
+            (0x1a, 0x1b, 0x26)
+        );
+
+        engine.set_system_preference(SystemPreference::Light);
+        let t = BrowserTheme::from_engine(&engine);
+        assert_eq!(
+            (t.bg_primary.r, t.bg_primary.g, t.bg_primary.b),
+            (255, 255, 255)
+        );
     }
 }

@@ -40,6 +40,12 @@
 //!   without a containing block or viewport, which style
 //!   resolution does not have; they are invalid at
 //!   computed-value time and behave as `unset`.
+//! - **Colours and opacity for painting** (M2-14):
+//!   `color` (inherited), `background-color`, per-side
+//!   `border-*-color` (also via the `border-color` and
+//!   `border` shorthands), and `opacity`. The
+//!   `background` shorthand and the `border-<side>`
+//!   shorthands are not expanded.
 //! - **Vendor prefixes, minimal**: a prefixed property
 //!   name whose remainder is a property this engine
 //!   knows (`-webkit-flex-direction`, `-moz-box-sizing`,
@@ -60,6 +66,7 @@
 //! statically, and pseudo-elements never match a real
 //! element (Gyre generates no pseudo boxes).
 
+use spiral_core::Color;
 use spiral_dom::{Dom, NodeId};
 use spiral_fmt::{
     AttributeCase, AttributeMatcher, Combinator, ComplexSelector, ComplexSelectorStep,
@@ -68,6 +75,20 @@ use spiral_fmt::{
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+/// One side of a box, for per-side border colour
+/// lookups (M2-14 paint glue).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderSide {
+    /// Top border.
+    Top,
+    /// Right border.
+    Right,
+    /// Bottom border.
+    Bottom,
+    /// Left border.
+    Left,
+}
 
 /// Resolved CSS properties for a layout node.
 #[derive(Debug, Clone)]
@@ -136,6 +157,26 @@ pub struct ResolvedStyle {
     /// `vertical-align` keyword (`baseline` when unspecified);
     /// length/percentage offsets are not retained.
     pub vertical_align: String,
+    /// `color` value. Inherited; `None` is the initial
+    /// value, which painting renders as black.
+    pub color: Option<Value>,
+    /// `background-color` value. Not inherited; `None`
+    /// initial is transparent.
+    pub background_color: Option<Value>,
+    /// `border-top-color` value. Not inherited; `None`
+    /// initial is `currentColor`.
+    pub border_top_color: Option<Value>,
+    /// `border-right-color` value. Not inherited; `None`
+    /// initial is `currentColor`.
+    pub border_right_color: Option<Value>,
+    /// `border-bottom-color` value. Not inherited; `None`
+    /// initial is `currentColor`.
+    pub border_bottom_color: Option<Value>,
+    /// `border-left-color` value. Not inherited; `None`
+    /// initial is `currentColor`.
+    pub border_left_color: Option<Value>,
+    /// `opacity` (not inherited; 1.0 is fully opaque).
+    pub opacity: f32,
 }
 
 impl Default for ResolvedStyle {
@@ -197,6 +238,13 @@ impl Default for ResolvedStyle {
             line_height: None,
             text_align: String::new(),
             vertical_align: "baseline".to_string(),
+            color: None,
+            background_color: None,
+            border_top_color: None,
+            border_right_color: None,
+            border_bottom_color: None,
+            border_left_color: None,
+            opacity: 1.0,
         }
     }
 }
@@ -245,6 +293,31 @@ impl ResolvedStyle {
     #[must_use]
     pub fn is_positioned(&self) -> bool {
         self.position != "static"
+    }
+
+    /// Border colour value for one side, cloned.
+    /// `None` when the side uses its initial value
+    /// (`currentColor`); painting substitutes the
+    /// element's text colour in that case.
+    #[must_use]
+    pub fn border_color(&self, side: BorderSide) -> Option<Value> {
+        match side {
+            BorderSide::Top => self.border_top_color.clone(),
+            BorderSide::Right => self.border_right_color.clone(),
+            BorderSide::Bottom => self.border_bottom_color.clone(),
+            BorderSide::Left => self.border_left_color.clone(),
+        }
+    }
+
+    /// Font size in pixels: the computed `font-size`
+    /// when it is a length/number, else the 16px
+    /// initial size. Percentage font sizes were
+    /// computed to absolute lengths against the parent
+    /// during resolution, so they arrive here as
+    /// lengths.
+    #[must_use]
+    pub fn font_size_px(&self) -> f32 {
+        font_size_px(self.font_size.as_ref())
     }
 
     /// Resolve style for a given DOM node against a single author
@@ -594,6 +667,14 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "border-right-width",
     "border-bottom-width",
     "border-left-width",
+    "border-color",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "color",
+    "background-color",
+    "opacity",
     "position",
     "top",
     "right",
@@ -688,12 +769,28 @@ fn shorthand_longhands(name: &str) -> Option<Vec<String>> {
             "padding-bottom",
             "padding-left",
         )),
-        "border-width" | "border" => Some(four(
+        "border-width" => Some(four(
             "border-top-width",
             "border-right-width",
             "border-bottom-width",
             "border-left-width",
         )),
+        "border-color" => Some(four(
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        )),
+        "border" => Some(vec![
+            "border-top-width".to_string(),
+            "border-right-width".to_string(),
+            "border-bottom-width".to_string(),
+            "border-left-width".to_string(),
+            "border-top-color".to_string(),
+            "border-right-color".to_string(),
+            "border-bottom-color".to_string(),
+            "border-left-color".to_string(),
+        ]),
         "overflow" => Some(vec!["overflow-x".to_string(), "overflow-y".to_string()]),
         "flex-flow" => Some(vec!["flex-direction".to_string(), "flex-wrap".to_string()]),
         "flex" => Some(vec![
@@ -763,13 +860,31 @@ fn expand_declaration(name: &str, value: &Value) -> Vec<(String, Value)> {
                 ("border-left-width".to_string(), l),
             ]
         }
+        "border-color" => {
+            let (t, r, b, l) = expand_four_sides(value);
+            vec![
+                ("border-top-color".to_string(), t),
+                ("border-right-color".to_string(), r),
+                ("border-bottom-color".to_string(), b),
+                ("border-left-color".to_string(), l),
+            ]
+        }
         "border" => {
             let width = extract_border_width(value);
+            // The shorthand resets each side's colour:
+            // the colour token when present, else the
+            // initial `currentColor` (painting resolves
+            // that against the text colour).
+            let colour = extract_border_color(value);
             vec![
                 ("border-top-width".to_string(), width.clone()),
                 ("border-right-width".to_string(), width.clone()),
                 ("border-bottom-width".to_string(), width.clone()),
                 ("border-left-width".to_string(), width),
+                ("border-top-color".to_string(), colour.clone()),
+                ("border-right-color".to_string(), colour.clone()),
+                ("border-bottom-color".to_string(), colour.clone()),
+                ("border-left-color".to_string(), colour),
             ]
         }
         "overflow" => {
@@ -2050,6 +2165,47 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
         &defaults.vertical_align,
     );
 
+    // Painting properties (M2-14). `color` inherits;
+    // background, border colours and opacity do not
+    // (an explicit `inherit` still honours the parent
+    // through `option_value`/`number_field`).
+    style.color = option_value(
+        effective_folded(pool, "color", true),
+        parent.color.clone(),
+        None,
+    );
+    style.background_color = option_value(
+        effective_folded(pool, "background-color", false),
+        parent.background_color.clone(),
+        None,
+    );
+    style.border_top_color = option_value(
+        effective_folded(pool, "border-top-color", false),
+        parent.border_top_color.clone(),
+        None,
+    );
+    style.border_right_color = option_value(
+        effective_folded(pool, "border-right-color", false),
+        parent.border_right_color.clone(),
+        None,
+    );
+    style.border_bottom_color = option_value(
+        effective_folded(pool, "border-bottom-color", false),
+        parent.border_bottom_color.clone(),
+        None,
+    );
+    style.border_left_color = option_value(
+        effective_folded(pool, "border-left-color", false),
+        parent.border_left_color.clone(),
+        None,
+    );
+    style.opacity = number_field(
+        effective_folded(pool, "opacity", false),
+        parent.opacity,
+        defaults.opacity,
+    )
+    .clamp(0.0, 1.0);
+
     style
 }
 
@@ -2108,6 +2264,76 @@ fn extract_border_width(val: &Value) -> Value {
         }
         single @ (Value::Length(_) | Value::Number(_)) => single.clone(),
         _ => Value::Length(0.0),
+    }
+}
+
+/// The colour component of a `border` shorthand value:
+/// the first colour token (`#hex`/named colours arrive
+/// as `Value::Color`, `rgb()` as a function,
+/// `currentColor` as a keyword), or the initial
+/// `currentColor` keyword when the shorthand carries
+/// no colour.
+fn extract_border_color(val: &Value) -> Value {
+    for part in value_parts(val) {
+        match &part {
+            Value::Color(_) => return part,
+            Value::Function(name, _)
+                if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") =>
+            {
+                return part;
+            }
+            Value::Keyword(kw) if kw.eq_ignore_ascii_case("currentcolor") => return part,
+            _ => {}
+        }
+    }
+    Value::Keyword("currentColor".to_string())
+}
+
+/// Convert a CSS colour value to a painting colour.
+///
+/// Handles `Value::Color` (hex and named colours,
+/// resolved by the parser) and `rgb()`/`rgba()`
+/// functions whose components are numbers or
+/// percentages, clamped to range. Returns `None` for
+/// `currentColor`, other keywords and unsupported
+/// shapes; callers supply the fallback (the text
+/// colour for borders, black for text, transparent
+/// for backgrounds).
+#[must_use]
+pub fn css_color(value: &Value) -> Option<Color> {
+    fn channel(value: &Value) -> Option<u8> {
+        match value {
+            Value::Number(n) => Some(n.round().clamp(0.0, 255.0) as u8),
+            Value::Percentage(p) => Some((p / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8),
+            Value::Length(n) => Some(n.round().clamp(0.0, 255.0) as u8),
+            _ => None,
+        }
+    }
+    fn alpha(value: &Value) -> Option<f32> {
+        match value {
+            Value::Number(n) => Some(n.clamp(0.0, 1.0)),
+            Value::Percentage(p) => Some((p / 100.0).clamp(0.0, 1.0)),
+            _ => None,
+        }
+    }
+    match value {
+        Value::Color(c) => Some(*c),
+        Value::Function(name, args)
+            if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") =>
+        {
+            if args.len() < 3 {
+                return None;
+            }
+            let r = channel(&args[0])?;
+            let g = channel(&args[1])?;
+            let b = channel(&args[2])?;
+            let a = match args.get(3) {
+                Some(v) => alpha(v)?,
+                None => 1.0,
+            };
+            Some(Color { r, g, b, a })
+        }
+        _ => None,
     }
 }
 
@@ -3090,5 +3316,177 @@ mod tests {
         assert_eq!(style.flex_direction, "column");
         assert_eq!(style.display, "flex");
         assert_eq!(style.position, "sticky");
+    }
+
+    #[test]
+    fn colours_and_opacity_resolve() {
+        let (_, _, style) =
+            styled("div { color: #ff0000; background-color: rgb(0, 128, 255); opacity: 0.5; }");
+        assert_eq!(
+            style.color.as_ref().and_then(css_color),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 1.0
+            })
+        );
+        assert_eq!(
+            style.background_color.as_ref().and_then(css_color),
+            Some(Color {
+                r: 0,
+                g: 128,
+                b: 255,
+                a: 1.0
+            })
+        );
+        assert_eq!(style.opacity, 0.5);
+    }
+
+    #[test]
+    fn color_inherits_background_does_not() {
+        let (dom, _, child, sheet) = two_elements(
+            "div { color: red; background-color: blue; opacity: 0.25; }",
+            "div",
+            "p",
+        );
+        let style = ResolvedStyle::resolve(&dom, child, &sheet);
+        // `color` inherits; `background-color` and
+        // `opacity` take their initial values.
+        assert_eq!(
+            style.color.as_ref().and_then(css_color),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 1.0
+            })
+        );
+        assert_eq!(style.background_color, None);
+        assert_eq!(style.opacity, 1.0);
+    }
+
+    #[test]
+    fn border_colour_from_shorthands() {
+        let (_, _, style) = styled("div { border: 2px solid #00ff00; }");
+        assert_eq!(style.border_top_width, Value::Length(2.0));
+        for side in [
+            BorderSide::Top,
+            BorderSide::Right,
+            BorderSide::Bottom,
+            BorderSide::Left,
+        ] {
+            assert_eq!(
+                style.border_color(side).as_ref().and_then(css_color),
+                Some(Color {
+                    r: 0,
+                    g: 255,
+                    b: 0,
+                    a: 1.0
+                }),
+                "side {side:?}"
+            );
+        }
+
+        let (_, _, style) = styled("div { border-color: red blue; }");
+        assert_eq!(
+            style
+                .border_color(BorderSide::Top)
+                .as_ref()
+                .and_then(css_color),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 1.0
+            })
+        );
+        assert_eq!(
+            style
+                .border_color(BorderSide::Right)
+                .as_ref()
+                .and_then(css_color),
+            Some(Color {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 1.0
+            })
+        );
+
+        // A later `border` shorthand without a colour
+        // token resets the colour to `currentColor`,
+        // which `css_color` reports as unresolved.
+        let (_, _, style) = styled("div { border-top-color: red; } div { border: 3px solid; }");
+        assert_eq!(style.border_top_width, Value::Length(3.0));
+        assert_eq!(
+            style
+                .border_color(BorderSide::Top)
+                .as_ref()
+                .and_then(css_color),
+            None
+        );
+    }
+
+    #[test]
+    fn opacity_is_clamped() {
+        let (_, _, style) = styled("div { opacity: 2; }");
+        assert_eq!(style.opacity, 1.0);
+        let (_, _, style) = styled("div { opacity: -1; }");
+        assert_eq!(style.opacity, 0.0);
+    }
+
+    #[test]
+    fn css_color_conversions() {
+        assert_eq!(
+            css_color(&Value::Function(
+                "rgb".to_string(),
+                vec![
+                    Value::Percentage(100.0),
+                    Value::Number(0.0),
+                    Value::Number(128.0),
+                ]
+            )),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 128,
+                a: 1.0
+            })
+        );
+        assert_eq!(
+            css_color(&Value::Function(
+                "rgba".to_string(),
+                vec![
+                    Value::Number(300.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Percentage(50.0),
+                ]
+            )),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 0.5
+            })
+        );
+        assert_eq!(css_color(&Value::Keyword("currentColor".to_string())), None);
+        assert_eq!(css_color(&Value::Keyword("solid".to_string())), None);
+        assert_eq!(
+            css_color(&Value::Function(
+                "rgb".to_string(),
+                vec![Value::Number(1.0)]
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn font_size_px_defaults_and_lengths() {
+        let (_, _, style) = styled("");
+        assert_eq!(style.font_size_px(), 16.0);
+        let (_, _, style) = styled("div { font-size: 20px; }");
+        assert_eq!(style.font_size_px(), 20.0);
     }
 }

@@ -20,10 +20,15 @@ pub mod text;
 
 use spiral_core::Result;
 use spiral_dom::{Dom, NodeId};
-use spiral_fmt::Stylesheet;
+
+/// The stylesheet type layout resolves against,
+/// re-exported so paint (which already depends on
+/// Gyre) can name it without a direct `spiral-fmt`
+/// edge of its own.
+pub use spiral_fmt::Stylesheet;
 
 pub use box_model::{BoxModel, EdgeSizes, LayoutDimensions};
-pub use style::{CascadeStylesheets, ResolvedStyle};
+pub use style::{css_color, BorderSide, CascadeStylesheets, ResolvedStyle};
 
 /// Layout node.
 #[derive(Debug, Clone)]

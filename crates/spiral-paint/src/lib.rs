@@ -1,13 +1,41 @@
 //! Spiral Browser — Paint Engine
 //!
-//! Display list construction for the Spiral Browser.
+//! Display-list construction for the Spiral Browser (M2-14).
+//!
+//! [`PaintEngine`] walks a Gyre layout tree alongside the DOM
+//! and its stylesheet, emitting a retained [`DisplayList`]:
+//! for each element, its background (when `background-color`
+//! resolves to a non-transparent colour), its border strips
+//! (sized from the used border widths, coloured from
+//! `border-*-color` or the text colour for `currentColor`),
+//! and — for text nodes — a [`RenderOp::DrawText`] at the
+//! position Gyre computed, in the inherited text colour and
+//! font size. An element with `opacity` below 1 wraps its
+//! subtree in a `PushLayer`/`PopLayer` pair.
+//!
+//! Painting order is tree order: an element's background
+//! and borders first, then its children's painting in
+//! document order. That is the simplification this engine
+//! has always made (no stacking contexts); in-flow boxes
+//! do not overlap, so the order is exact for them.
+//!
+//! The retained list supports the tiled renderer above the
+//! software rasteriser: [`RenderOp::bounds`] gives each
+//! op's covered rectangle, [`DisplayList::sublist_for_rect`]
+//! filters a list to the ops intersecting a tile (keeping
+//! `Clip`/`Transform` structure and layer pairs intact),
+//! [`DisplayList::diff_bounds`] reports the region that
+//! changed since a previous list, and [`DirtyRegion`]
+//! accumulates invalidation rectangles between frames.
 
 pub use spiral_core::Color;
+
 use spiral_core::Result;
-use spiral_gyre::LayoutNode;
+use spiral_dom::{Dom, Node};
+use spiral_gyre::{css_color, BorderSide, LayoutNode, ResolvedStyle, Stylesheet};
 
 /// Render operations for the display list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RenderOp {
     /// Fill a rectangle with a color.
     FillRect {
@@ -63,10 +91,487 @@ pub enum RenderOp {
     PopLayer,
 }
 
-/// Display list.
+impl RenderOp {
+    /// The rectangle this op can paint into, or `None`
+    /// when it paints nothing by itself (`PushLayer` /
+    /// `PopLayer`, empty scopes, degenerate geometry).
+    ///
+    /// Bounds are conservative where the paint engine
+    /// cannot know exact coverage: text assumes every
+    /// byte advances a full `font_size` (the software
+    /// renderer's bitmap advance is `6/7` of that) plus
+    /// a pixel of slack, and strokes expand by half
+    /// their width, matching how the renderer draws
+    /// them centred on the path.
+    #[must_use]
+    pub fn bounds(&self) -> Option<PaintRect> {
+        fn non_empty(rect: PaintRect) -> Option<PaintRect> {
+            if rect.is_empty() {
+                None
+            } else {
+                Some(rect)
+            }
+        }
+        fn union_of(ops: &[RenderOp]) -> Option<PaintRect> {
+            let mut acc: Option<PaintRect> = None;
+            for op in ops {
+                if let Some(b) = op.bounds() {
+                    acc = Some(match acc {
+                        None => b,
+                        Some(prev) => prev.union(b),
+                    });
+                }
+            }
+            acc
+        }
+        match self {
+            RenderOp::FillRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => non_empty(PaintRect::new(*x, *y, *width, *height)),
+            RenderOp::StrokeRect {
+                x,
+                y,
+                width,
+                height,
+                stroke_width,
+                ..
+            } => {
+                let half = (stroke_width.max(0.0)) * 0.5;
+                non_empty(PaintRect::new(
+                    x - half,
+                    y - half,
+                    width + stroke_width.max(0.0),
+                    height + stroke_width.max(0.0),
+                ))
+            }
+            RenderOp::DrawText {
+                x,
+                y,
+                text,
+                font_size,
+                ..
+            } => {
+                let size = font_size.max(0.0);
+                non_empty(PaintRect::new(
+                    *x,
+                    *y,
+                    text.len() as f32 * size + 1.0,
+                    size + 1.0,
+                ))
+            }
+            RenderOp::DrawImage {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => non_empty(PaintRect::new(*x, *y, *width, *height)),
+            RenderOp::Clip {
+                x,
+                y,
+                width,
+                height,
+                ops,
+            } => union_of(ops)
+                .and_then(|inner| inner.intersection(PaintRect::new(*x, *y, *width, *height)))
+                .and_then(non_empty),
+            RenderOp::Transform { matrix, ops } => union_of(ops).and_then(|inner| {
+                let [a, b, c, d, e, f] = *matrix;
+                let corners = [
+                    (inner.x, inner.y),
+                    (inner.right(), inner.y),
+                    (inner.x, inner.bottom()),
+                    (inner.right(), inner.bottom()),
+                ];
+                let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+                let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for (cx, cy) in corners {
+                    let px = a * cx + c * cy + e;
+                    let py = b * cx + d * cy + f;
+                    if !px.is_finite() || !py.is_finite() {
+                        return None;
+                    }
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                non_empty(PaintRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+            }),
+            RenderOp::PushLayer { .. } | RenderOp::PopLayer => None,
+        }
+    }
+}
+
+/// Retained display list: the ops a frame paints, kept
+/// between frames so the tile cache can diff and
+/// invalidate against the previous frame's list.
 #[derive(Debug, Clone)]
 pub struct DisplayList {
     pub ops: Vec<RenderOp>,
+}
+
+impl DisplayList {
+    /// Wrap ops in a retained display list.
+    #[must_use]
+    pub fn new(ops: Vec<RenderOp>) -> Self {
+        Self { ops }
+    }
+
+    /// Whether the list carries no ops.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Union of every op's bounds, or `None` when no op
+    /// paints anything.
+    #[must_use]
+    pub fn bounds(&self) -> Option<PaintRect> {
+        let mut acc: Option<PaintRect> = None;
+        for op in &self.ops {
+            if let Some(b) = op.bounds() {
+                acc = Some(match acc {
+                    None => b,
+                    Some(prev) => prev.union(b),
+                });
+            }
+        }
+        acc
+    }
+
+    /// The sub-list painting into `rect`: leaf ops whose
+    /// bounds intersect `rect`, with `Clip`/`Transform`
+    /// scopes kept (their children filtered) whenever
+    /// anything inside them survives. `PushLayer` and
+    /// `PopLayer` are always kept as a pair-preserving
+    /// sequence, because dropping one side would break
+    /// layer compositing in the rasteriser; the ops
+    /// between them are still filtered individually.
+    ///
+    /// This is the tile rasteriser's input: filtering is
+    /// conservative (bounds overestimate where noted on
+    /// [`RenderOp::bounds`]), so a filtered tile renders
+    /// pixel-identically to the same region of the full
+    /// list.
+    #[must_use]
+    pub fn sublist_for_rect(&self, rect: PaintRect) -> DisplayList {
+        DisplayList {
+            ops: filter_ops(&self.ops, rect),
+        }
+    }
+
+    /// Bounds of the region that differs from `previous`:
+    /// the union of both lists' op bounds from the first
+    /// differing op onward (a prefix diff — ops before
+    /// the first difference are identical and cannot
+    /// have changed the picture). `None` when the lists
+    /// are identical or the differing ops paint nothing.
+    #[must_use]
+    pub fn diff_bounds(&self, previous: &DisplayList) -> Option<PaintRect> {
+        let mut split = 0;
+        while split < self.ops.len()
+            && split < previous.ops.len()
+            && self.ops[split] == previous.ops[split]
+        {
+            split += 1;
+        }
+        if split == self.ops.len() && split == previous.ops.len() {
+            return None;
+        }
+        let mut acc: Option<PaintRect> = None;
+        for op in self.ops[split..].iter().chain(&previous.ops[split..]) {
+            if let Some(b) = op.bounds() {
+                acc = Some(match acc {
+                    None => b,
+                    Some(prev) => prev.union(b),
+                });
+            }
+        }
+        acc
+    }
+}
+
+/// Map `rect` from transformed space back into a
+/// `Transform` op's child space: the axis-aligned
+/// bounding box of the inverse-mapped corners, or
+/// `None` for a singular/non-finite matrix.
+fn inverse_transformed_rect(rect: PaintRect, matrix: [f32; 6]) -> Option<PaintRect> {
+    let [a, b, c, d, e, f] = matrix;
+    let det = a * d - b * c;
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let corners = [
+        (rect.x, rect.y),
+        (rect.right(), rect.y),
+        (rect.x, rect.bottom()),
+        (rect.right(), rect.bottom()),
+    ];
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (px, py) in corners {
+        let dx = px - e;
+        let dy = py - f;
+        let cx = (d * dx - c * dy) / det;
+        let cy = (-b * dx + a * dy) / det;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+    }
+    Some(PaintRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+fn filter_ops(ops: &[RenderOp], rect: PaintRect) -> Vec<RenderOp> {
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            RenderOp::PushLayer { .. } | RenderOp::PopLayer => out.push(op.clone()),
+            RenderOp::Clip {
+                x,
+                y,
+                width,
+                height,
+                ops: inner,
+            } => {
+                let kept = filter_ops(inner, rect);
+                if !kept.is_empty() {
+                    out.push(RenderOp::Clip {
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        height: *height,
+                        ops: kept,
+                    });
+                }
+            }
+            RenderOp::Transform { matrix, ops: inner } => {
+                // Children live in the transformed
+                // space: test them against the tile
+                // rect mapped back through the inverse
+                // transform (its axis-aligned bounding
+                // box, a conservative overestimate).
+                // A singular matrix keeps every child.
+                let kept = match inverse_transformed_rect(rect, *matrix) {
+                    Some(child_rect) => filter_ops(inner, child_rect),
+                    None => inner.clone(),
+                };
+                if !kept.is_empty() {
+                    out.push(RenderOp::Transform {
+                        matrix: *matrix,
+                        ops: kept,
+                    });
+                }
+            }
+            leaf => {
+                if leaf.bounds().is_some_and(|b| b.intersects(rect)) {
+                    out.push(leaf.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Axis-aligned rectangle in paint coordinates (logical
+/// pixels, origin at the viewport's top-left).
+///
+/// Construction normalises negative sizes (swapping the
+/// origin corner, mirroring how the software rasteriser
+/// fills between two corners) and collapses non-finite
+/// geometry to the empty rectangle, so downstream
+/// intersection and union tests never see NaN poison.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaintRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PaintRect {
+    /// Normalised rectangle from origin and size.
+    #[must_use]
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+            return Self {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            };
+        }
+        let (x, width) = if width < 0.0 {
+            (x + width, -width)
+        } else {
+            (x, width)
+        };
+        let (y, height) = if height < 0.0 {
+            (y + height, -height)
+        } else {
+            (y, height)
+        };
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Whether the rectangle covers no area.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+
+    /// Right edge (`x + width`).
+    #[must_use]
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    /// Bottom edge (`y + height`).
+    #[must_use]
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Whether the two rectangles overlap with positive
+    /// area (edge-touching does not count).
+    #[must_use]
+    pub fn intersects(&self, other: PaintRect) -> bool {
+        self.intersection(other).is_some()
+    }
+
+    /// The overlapping region, or `None` when the
+    /// rectangles touch at most at an edge.
+    #[must_use]
+    pub fn intersection(&self, other: PaintRect) -> Option<PaintRect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        if right <= x || bottom <= y {
+            None
+        } else {
+            Some(PaintRect::new(x, y, right - x, bottom - y))
+        }
+    }
+
+    /// Smallest rectangle covering both inputs. The
+    /// union with an empty rectangle is the other input.
+    #[must_use]
+    pub fn union(&self, other: PaintRect) -> PaintRect {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        PaintRect::new(x, y, right - x, bottom - y)
+    }
+}
+
+/// Accumulates dirty rectangles between frames.
+///
+/// Callers mark the regions they know changed (or the
+/// [`DisplayList::diff_bounds`] of the new list against
+/// the retained one) and hand the region to the tile
+/// cache, which re-rasters only tiles intersecting it.
+#[derive(Debug, Clone, Default)]
+pub struct DirtyRegion {
+    rects: Vec<PaintRect>,
+}
+
+impl DirtyRegion {
+    /// An empty region: nothing dirty.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark a rectangle dirty. Empty rectangles are
+    /// ignored.
+    pub fn mark(&mut self, rect: PaintRect) {
+        if !rect.is_empty() {
+            self.rects.push(rect);
+        }
+    }
+
+    /// The marked rectangles, in marking order.
+    #[must_use]
+    pub fn rects(&self) -> &[PaintRect] {
+        &self.rects
+    }
+
+    /// Whether nothing is marked dirty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    /// Drop every mark (e.g. after the cache consumed
+    /// the region).
+    pub fn clear(&mut self) {
+        self.rects.clear();
+    }
+
+    /// Take the marked rectangles, leaving the region
+    /// empty.
+    pub fn take(&mut self) -> Vec<PaintRect> {
+        std::mem::take(&mut self.rects)
+    }
+
+    /// Whether any marked rectangle intersects `rect`.
+    #[must_use]
+    pub fn intersects(&self, rect: PaintRect) -> bool {
+        self.rects.iter().any(|r| r.intersects(rect))
+    }
+
+    /// Union of every marked rectangle, or `None` when
+    /// nothing is dirty.
+    #[must_use]
+    pub fn bounds(&self) -> Option<PaintRect> {
+        let mut acc: Option<PaintRect> = None;
+        for rect in &self.rects {
+            acc = Some(match acc {
+                None => *rect,
+                Some(prev) => prev.union(*rect),
+            });
+        }
+        acc
+    }
+}
+
+/// Inherited text style threaded down the paint walk:
+/// text nodes carry no style of their own, so colour
+/// and font size come from the nearest styled ancestor.
+#[derive(Debug, Clone, Copy)]
+struct TextStyle {
+    color: Option<Color>,
+    font_size_px: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            color: None,
+            font_size_px: 16.0,
+        }
+    }
 }
 
 /// Paint engine that builds display lists from layout trees.
@@ -74,44 +579,192 @@ pub struct PaintEngine;
 
 impl PaintEngine {
     /// Create a new paint engine.
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
 
-    /// Build a display list from a layout tree.
-    pub fn paint(&self, layout: &LayoutNode) -> Result<DisplayList> {
+    /// Build a retained display list from a layout tree,
+    /// the DOM it was laid out from, and the stylesheet
+    /// the layout resolved against.
+    ///
+    /// The walk never fails on well-formed input today
+    /// (layout errors surface from Gyre, not paint); the
+    /// `Result` keeps the original seam for future
+    /// fallible paint inputs such as image decoding.
+    pub fn paint(
+        &self,
+        dom: &Dom,
+        layout: &LayoutNode,
+        stylesheet: &Stylesheet,
+    ) -> Result<DisplayList> {
         let mut ops = Vec::new();
-        self.paint_node(layout, &mut ops)?;
+        self.paint_node(dom, layout, stylesheet, TextStyle::default(), &mut ops);
         Ok(DisplayList { ops })
     }
 
-    /// Paint a single layout node.
-    fn paint_node(&self, node: &LayoutNode, ops: &mut Vec<RenderOp>) -> Result<()> {
-        let bm = &node.box_model;
-
-        // Draw background (simplified - white for now)
-        if bm.content.width > 0.0 && bm.content.height > 0.0 {
-            ops.push(RenderOp::FillRect {
-                x: bm.content.x,
-                y: bm.content.y,
-                width: bm.content.width,
-                height: bm.content.height,
-                color: Color {
-                    r: 255,
-                    g: 255,
-                    b: 255,
-                    a: 1.0,
-                },
-            });
+    fn paint_node(
+        &self,
+        dom: &Dom,
+        node: &LayoutNode,
+        stylesheet: &Stylesheet,
+        inherited: TextStyle,
+        ops: &mut Vec<RenderOp>,
+    ) {
+        match dom.get_node(node.node_id) {
+            Some(Node::Text(text)) => {
+                let content = text.content.trim();
+                if content.is_empty() {
+                    return;
+                }
+                let color = inherited.color.unwrap_or(Color::BLACK);
+                if color.a <= 0.0 {
+                    return;
+                }
+                ops.push(RenderOp::DrawText {
+                    x: node.box_model.content.x,
+                    y: node.box_model.content.y,
+                    text: content.to_string(),
+                    font_size: inherited.font_size_px,
+                    color,
+                });
+            }
+            Some(Node::Element(_)) => {
+                let style = ResolvedStyle::resolve(dom, node.node_id, stylesheet);
+                if style.display == "none" {
+                    return;
+                }
+                let own_color = style.color.as_ref().and_then(css_color);
+                let text_color = own_color.or(inherited.color);
+                let effective = text_color.unwrap_or(Color::BLACK);
+                let layer = style.opacity < 1.0;
+                if layer {
+                    ops.push(RenderOp::PushLayer {
+                        opacity: style.opacity,
+                    });
+                }
+                self.paint_background(&node.box_model, &style, ops);
+                self.paint_borders(&node.box_model, &style, effective, ops);
+                let child_style = TextStyle {
+                    color: text_color,
+                    font_size_px: style.font_size_px(),
+                };
+                for child in &node.children {
+                    self.paint_node(dom, child, stylesheet, child_style, ops);
+                }
+                if layer {
+                    ops.push(RenderOp::PopLayer);
+                }
+            }
+            _ => {
+                // Document, comment and unresolvable
+                // nodes paint nothing themselves; their
+                // laid-out children still paint.
+                for child in &node.children {
+                    self.paint_node(dom, child, stylesheet, inherited, ops);
+                }
+            }
         }
-
-        // Paint children
-        for child in &node.children {
-            self.paint_node(child, ops)?;
-        }
-
-        Ok(())
     }
+
+    fn paint_background(
+        &self,
+        bm: &spiral_gyre::BoxModel,
+        style: &ResolvedStyle,
+        ops: &mut Vec<RenderOp>,
+    ) {
+        let Some(color) = style.background_color.as_ref().and_then(css_color) else {
+            return;
+        };
+        if color.a <= 0.0 {
+            return;
+        }
+        let rect = border_box(bm);
+        if rect.is_empty() {
+            return;
+        }
+        ops.push(RenderOp::FillRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            color,
+        });
+    }
+
+    fn paint_borders(
+        &self,
+        bm: &spiral_gyre::BoxModel,
+        style: &ResolvedStyle,
+        current_color: Color,
+        ops: &mut Vec<RenderOp>,
+    ) {
+        let border = bm.border;
+        if border.top <= 0.0 && border.right <= 0.0 && border.bottom <= 0.0 && border.left <= 0.0 {
+            return;
+        }
+        let bb = border_box(bm);
+        if bb.is_empty() {
+            return;
+        }
+        let strip =
+            |side: BorderSide, x: f32, y: f32, width: f32, height: f32, ops: &mut Vec<RenderOp>| {
+                let color = style
+                    .border_color(side)
+                    .as_ref()
+                    .and_then(css_color)
+                    .filter(|c| c.a > 0.0)
+                    .unwrap_or(current_color);
+                if color.a <= 0.0 || width <= 0.0 || height <= 0.0 {
+                    return;
+                }
+                ops.push(RenderOp::FillRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color,
+                });
+            };
+        strip(BorderSide::Top, bb.x, bb.y, bb.width, border.top, ops);
+        strip(
+            BorderSide::Bottom,
+            bb.x,
+            bb.bottom() - border.bottom,
+            bb.width,
+            border.bottom,
+            ops,
+        );
+        strip(
+            BorderSide::Left,
+            bb.x,
+            bb.y + border.top,
+            border.left,
+            bb.height - border.top - border.bottom,
+            ops,
+        );
+        strip(
+            BorderSide::Right,
+            bb.right() - border.right,
+            bb.y + border.top,
+            border.right,
+            bb.height - border.top - border.bottom,
+            ops,
+        );
+    }
+}
+
+/// Border box of a laid-out box: the content box grown
+/// by padding and borders. Backgrounds paint to this
+/// rectangle (the CSS default `background-clip:
+/// border-box`), and border strips cover its edges.
+fn border_box(bm: &spiral_gyre::BoxModel) -> PaintRect {
+    PaintRect::new(
+        bm.content.x - bm.padding.left - bm.border.left,
+        bm.content.y - bm.padding.top - bm.border.top,
+        bm.content.width + bm.padding.left + bm.padding.right + bm.border.left + bm.border.right,
+        bm.content.height + bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom,
+    )
 }
 
 impl Default for PaintEngine {
@@ -123,37 +776,464 @@ impl Default for PaintEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spiral_gyre::BoxModel;
+    use spiral_gyre::{BoxModel, EdgeSizes, LayoutDimensions};
 
-    #[test]
-    fn test_paint_empty_layout() {
-        let engine = PaintEngine::new();
+    fn dims(x: f32, y: f32, width: f32, height: f32) -> LayoutDimensions {
+        LayoutDimensions {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn edges(all: f32) -> EdgeSizes {
+        EdgeSizes {
+            top: all,
+            right: all,
+            bottom: all,
+            left: all,
+        }
+    }
+
+    /// DOM `div(style) > text(content)` plus a matching
+    /// hand-laid-out layout tree, for paint tests that
+    /// do not need Gyre itself. Returns the layout root.
+    fn styled_tree(
+        style_attr: &str,
+        text: &str,
+        div_box: BoxModel,
+        text_box: BoxModel,
+    ) -> (Dom, LayoutNode, Stylesheet) {
+        let mut dom = Dom::new();
+        let root = dom.root;
+        let div = dom.create_element("div");
+        dom.append_child(root, div).unwrap();
+        if !style_attr.is_empty() {
+            dom.set_attribute(div, "style", style_attr).unwrap();
+        }
+        let text_id = dom.create_text(text);
+        dom.append_child(div, text_id).unwrap();
         let layout = LayoutNode {
-            node_id: 0,
+            node_id: root,
             box_model: BoxModel::default(),
-            children: Vec::new(),
+            children: vec![LayoutNode {
+                node_id: div,
+                box_model: div_box,
+                children: vec![LayoutNode {
+                    node_id: text_id,
+                    box_model: text_box,
+                    children: Vec::new(),
+                }],
+            }],
         };
-        let display_list = engine.paint(&layout).unwrap();
-        assert!(display_list.ops.is_empty());
+        (dom, layout, Stylesheet { rules: Vec::new() })
     }
 
     #[test]
-    fn test_paint_with_content() {
-        let engine = PaintEngine::new();
+    fn paint_empty_layout() {
+        let dom = Dom::new();
         let layout = LayoutNode {
-            node_id: 0,
-            box_model: BoxModel {
-                content: spiral_gyre::LayoutDimensions {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 100.0,
-                    height: 100.0,
-                },
-                ..Default::default()
-            },
+            node_id: dom.root,
+            box_model: BoxModel::default(),
             children: Vec::new(),
         };
-        let display_list = engine.paint(&layout).unwrap();
-        assert_eq!(display_list.ops.len(), 1);
+        let list = PaintEngine::new()
+            .paint(&dom, &layout, &Stylesheet { rules: Vec::new() })
+            .unwrap();
+        assert!(list.ops.is_empty());
+    }
+
+    #[test]
+    fn background_and_text_from_styles() {
+        let (dom, layout, sheet) = styled_tree(
+            "background-color: #ff0000; color: #0000ff; font-size: 20px",
+            "Hi",
+            BoxModel {
+                content: dims(5.0, 6.0, 50.0, 20.0),
+                padding: edges(2.0),
+                border: edges(1.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(8.0, 9.0, 30.0, 20.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        // Background covers the border box:
+        // (5-2-1, 6-2-1) with size 50+4+2 x 20+4+2.
+        assert_eq!(
+            list.ops[0],
+            RenderOp::FillRect {
+                x: 2.0,
+                y: 3.0,
+                width: 56.0,
+                height: 26.0,
+                color: Color {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 1.0
+                },
+            }
+        );
+        // Border widths are 1 but no border colour was
+        // declared, so strips use currentColor (blue).
+        let blue_strips = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, RenderOp::FillRect { color, .. } if color.b == 255))
+            .count();
+        assert_eq!(blue_strips, 4);
+        // Text inherits the div's colour and font size.
+        assert_eq!(
+            list.ops.last(),
+            Some(&RenderOp::DrawText {
+                x: 8.0,
+                y: 9.0,
+                text: "Hi".to_string(),
+                font_size: 20.0,
+                color: Color {
+                    r: 0,
+                    g: 0,
+                    b: 255,
+                    a: 1.0
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn border_strips_use_shorthand_colour() {
+        let (dom, layout, sheet) = styled_tree(
+            "border: 3px solid #00ff00",
+            "",
+            BoxModel {
+                content: dims(10.0, 10.0, 20.0, 20.0),
+                border: edges(3.0),
+                ..BoxModel::default()
+            },
+            BoxModel::default(),
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert_eq!(list.ops.len(), 4);
+        assert_eq!(
+            list.ops[0],
+            RenderOp::FillRect {
+                x: 7.0,
+                y: 7.0,
+                width: 26.0,
+                height: 3.0,
+                color: Color {
+                    r: 0,
+                    g: 255,
+                    b: 0,
+                    a: 1.0
+                },
+            }
+        );
+        assert_eq!(
+            list.ops[1],
+            RenderOp::FillRect {
+                x: 7.0,
+                y: 30.0,
+                width: 26.0,
+                height: 3.0,
+                color: Color {
+                    r: 0,
+                    g: 255,
+                    b: 0,
+                    a: 1.0
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn border_defaults_to_text_colour() {
+        let (dom, layout, sheet) = styled_tree(
+            "color: #ff0000; border: 2px solid",
+            "",
+            BoxModel {
+                content: dims(0.0, 0.0, 10.0, 10.0),
+                border: edges(2.0),
+                ..BoxModel::default()
+            },
+            BoxModel::default(),
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert_eq!(list.ops.len(), 4);
+        assert!(list.ops.iter().all(|op| matches!(
+            op,
+            RenderOp::FillRect { color, .. } if color.r == 255 && color.g == 0 && color.b == 0
+        )));
+    }
+
+    #[test]
+    fn opacity_wraps_subtree_in_layer() {
+        let (dom, layout, sheet) = styled_tree(
+            "opacity: 0.5",
+            "Faded",
+            BoxModel {
+                content: dims(0.0, 0.0, 50.0, 20.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(0.0, 0.0, 50.0, 16.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert_eq!(list.ops[0], RenderOp::PushLayer { opacity: 0.5 });
+        assert_eq!(list.ops.last(), Some(&RenderOp::PopLayer));
+        assert!(matches!(
+            &list.ops[1],
+            RenderOp::DrawText { text, .. } if text == "Faded"
+        ));
+    }
+
+    #[test]
+    fn whitespace_only_text_is_skipped() {
+        let (dom, layout, sheet) = styled_tree(
+            "",
+            "   ",
+            BoxModel {
+                content: dims(0.0, 0.0, 50.0, 20.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(0.0, 0.0, 50.0, 16.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert!(list.ops.is_empty(), "got {:?}", list.ops);
+    }
+
+    #[test]
+    fn display_none_subtree_is_skipped() {
+        let (dom, layout, sheet) = styled_tree(
+            "display: none",
+            "Hidden",
+            BoxModel {
+                content: dims(0.0, 0.0, 50.0, 20.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(0.0, 0.0, 50.0, 16.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert!(list.ops.is_empty(), "got {:?}", list.ops);
+    }
+
+    #[test]
+    fn text_is_trimmed_like_the_slice_bridge() {
+        let (dom, layout, sheet) = styled_tree(
+            "",
+            "  Hello paint  ",
+            BoxModel {
+                content: dims(0.0, 0.0, 100.0, 20.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(3.0, 4.0, 90.0, 16.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert_eq!(
+            list.ops.last(),
+            Some(&RenderOp::DrawText {
+                x: 3.0,
+                y: 4.0,
+                text: "Hello paint".to_string(),
+                font_size: 16.0,
+                color: Color::BLACK,
+            })
+        );
+    }
+
+    #[test]
+    fn paint_rect_normalises_and_rejects_non_finite() {
+        let r = PaintRect::new(10.0, 10.0, -4.0, -2.0);
+        assert_eq!((r.x, r.y, r.width, r.height), (6.0, 8.0, 4.0, 2.0));
+        assert!(PaintRect::new(f32::NAN, 0.0, 5.0, 5.0).is_empty());
+        assert!(PaintRect::new(0.0, 0.0, f32::INFINITY, 5.0).is_empty());
+    }
+
+    #[test]
+    fn paint_rect_geometry() {
+        let a = PaintRect::new(0.0, 0.0, 10.0, 10.0);
+        let b = PaintRect::new(5.0, 5.0, 10.0, 10.0);
+        assert!(a.intersects(b));
+        assert_eq!(a.intersection(b), Some(PaintRect::new(5.0, 5.0, 5.0, 5.0)));
+        assert_eq!(a.union(b), PaintRect::new(0.0, 0.0, 15.0, 15.0));
+        // Edge-touching is not intersection.
+        assert!(!a.intersects(PaintRect::new(10.0, 0.0, 5.0, 10.0)));
+        // Union with empty is identity.
+        assert_eq!(a.union(PaintRect::new(0.0, 0.0, 0.0, 0.0)), a);
+    }
+
+    fn fill(x: f32, y: f32, w: f32, h: f32, r: u8) -> RenderOp {
+        RenderOp::FillRect {
+            x,
+            y,
+            width: w,
+            height: h,
+            color: Color {
+                r,
+                g: 0,
+                b: 0,
+                a: 1.0,
+            },
+        }
+    }
+
+    #[test]
+    fn op_bounds_cover_painters() {
+        assert_eq!(
+            fill(1.0, 2.0, 3.0, 4.0, 9).bounds(),
+            Some(PaintRect::new(1.0, 2.0, 3.0, 4.0))
+        );
+        assert_eq!(fill(0.0, 0.0, 0.0, 4.0, 9).bounds(), None);
+        let stroke = RenderOp::StrokeRect {
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: 10.0,
+            color: Color::BLACK,
+            stroke_width: 4.0,
+        };
+        assert_eq!(stroke.bounds(), Some(PaintRect::new(8.0, 8.0, 24.0, 14.0)));
+        let text = RenderOp::DrawText {
+            x: 0.0,
+            y: 0.0,
+            text: "abc".to_string(),
+            font_size: 10.0,
+            color: Color::BLACK,
+        };
+        let b = text.bounds().unwrap();
+        assert!(b.width >= 3.0 * 6.0 / 7.0 * 10.0, "width {b:?}");
+        let moved = RenderOp::Transform {
+            matrix: [1.0, 0.0, 0.0, 1.0, 100.0, 50.0],
+            ops: vec![fill(0.0, 0.0, 10.0, 10.0, 1)],
+        };
+        assert_eq!(
+            moved.bounds(),
+            Some(PaintRect::new(100.0, 50.0, 10.0, 10.0))
+        );
+        assert_eq!(RenderOp::PushLayer { opacity: 1.0 }.bounds(), None);
+        assert_eq!(RenderOp::PopLayer.bounds(), None);
+    }
+
+    #[test]
+    fn display_list_bounds_union_ops() {
+        let list = DisplayList::new(vec![
+            fill(0.0, 0.0, 10.0, 10.0, 1),
+            fill(20.0, 5.0, 10.0, 10.0, 2),
+        ]);
+        assert_eq!(list.bounds(), Some(PaintRect::new(0.0, 0.0, 30.0, 15.0)));
+        assert!(DisplayList::new(Vec::new()).bounds().is_none());
+        assert!(DisplayList::new(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn sublist_filters_by_tile_and_keeps_layers() {
+        let list = DisplayList::new(vec![
+            fill(0.0, 0.0, 10.0, 10.0, 1),
+            fill(100.0, 100.0, 10.0, 10.0, 2),
+            RenderOp::PushLayer { opacity: 0.5 },
+            fill(200.0, 200.0, 10.0, 10.0, 3),
+            RenderOp::PopLayer,
+            RenderOp::Clip {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0,
+                ops: vec![fill(300.0, 300.0, 10.0, 10.0, 4)],
+            },
+        ]);
+        let tile = list.sublist_for_rect(PaintRect::new(0.0, 0.0, 50.0, 50.0));
+        // Only the first fill paints into this tile; the
+        // layer pair survives (its content is elsewhere),
+        // and the clip drops because its only child is
+        // outside the tile.
+        assert_eq!(
+            tile.ops,
+            vec![
+                fill(0.0, 0.0, 10.0, 10.0, 1),
+                RenderOp::PushLayer { opacity: 0.5 },
+                RenderOp::PopLayer,
+            ]
+        );
+        let inner = list.sublist_for_rect(PaintRect::new(200.0, 200.0, 50.0, 50.0));
+        assert!(inner
+            .ops
+            .iter()
+            .any(|op| matches!(op, RenderOp::FillRect { x: 200.0, .. })));
+    }
+
+    #[test]
+    fn sublist_filters_transform_children_in_child_space() {
+        // Child paints at (0,0) in its own space; the
+        // transform moves it to (100,100). A tile at
+        // the destination must keep the child even
+        // though the child-space rect misses the tile.
+        let list = DisplayList::new(vec![RenderOp::Transform {
+            matrix: [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+            ops: vec![fill(0.0, 0.0, 20.0, 20.0, 7)],
+        }]);
+        let kept = list.sublist_for_rect(PaintRect::new(110.0, 110.0, 10.0, 10.0));
+        assert_eq!(kept.ops, list.ops);
+        let dropped = list.sublist_for_rect(PaintRect::new(0.0, 0.0, 10.0, 10.0));
+        assert!(dropped.ops.is_empty(), "got {:?}", dropped.ops);
+    }
+
+    #[test]
+    fn diff_bounds_reports_changed_suffix() {
+        let a = DisplayList::new(vec![
+            fill(0.0, 0.0, 10.0, 10.0, 1),
+            fill(20.0, 0.0, 10.0, 10.0, 2),
+        ]);
+        assert_eq!(a.diff_bounds(&a.clone()), None);
+        let b = DisplayList::new(vec![
+            fill(0.0, 0.0, 10.0, 10.0, 1),
+            fill(20.0, 0.0, 10.0, 10.0, 9),
+        ]);
+        // The first op is identical, so only the changed
+        // second op's bounds are dirty.
+        assert_eq!(
+            a.diff_bounds(&b),
+            Some(PaintRect::new(20.0, 0.0, 10.0, 10.0))
+        );
+        // Appending ops dirties exactly the appended ops.
+        let mut c = a.clone();
+        c.ops.push(fill(100.0, 100.0, 5.0, 5.0, 3));
+        assert_eq!(
+            c.diff_bounds(&a),
+            Some(PaintRect::new(100.0, 100.0, 5.0, 5.0))
+        );
+    }
+
+    #[test]
+    fn dirty_region_accumulates() {
+        let mut region = DirtyRegion::new();
+        assert!(region.is_empty());
+        region.mark(PaintRect::new(0.0, 0.0, 0.0, 0.0));
+        assert!(region.is_empty(), "empty rects must be ignored");
+        region.mark(PaintRect::new(0.0, 0.0, 10.0, 10.0));
+        region.mark(PaintRect::new(20.0, 20.0, 10.0, 10.0));
+        assert!(region.intersects(PaintRect::new(5.0, 5.0, 2.0, 2.0)));
+        assert!(!region.intersects(PaintRect::new(40.0, 40.0, 2.0, 2.0)));
+        assert_eq!(region.bounds(), Some(PaintRect::new(0.0, 0.0, 30.0, 30.0)));
+        let taken = region.take();
+        assert_eq!(taken.len(), 2);
+        assert!(region.is_empty());
+        region.mark(PaintRect::new(1.0, 1.0, 1.0, 1.0));
+        region.clear();
+        assert!(region.is_empty());
     }
 }

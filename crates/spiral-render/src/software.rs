@@ -19,6 +19,12 @@ pub enum RenderError {
     InvalidSize { width: u32, height: u32 },
     #[error("layer stack underflow (PopLayer without PushLayer)")]
     LayerUnderflow,
+    #[error("pixel buffer length {actual} does not match {width}x{height}")]
+    PixelBufferSize {
+        width: u32,
+        height: u32,
+        actual: usize,
+    },
 }
 
 /// 32-bit RGBA8 pixel.
@@ -138,6 +144,37 @@ impl SoftwareRenderer {
             return Err(RenderError::InvalidSize { width, height });
         }
         let pixels = vec![bg; (width as usize) * (height as usize)];
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            layer_stack: Vec::new(),
+        })
+    }
+
+    /// Adopt an existing pixel buffer as the framebuffer,
+    /// validating its length against the dimensions.
+    /// Used by the tile cache to hand back a composited
+    /// frame.
+    pub fn from_pixels(width: u32, height: u32, pixels: Vec<Rgba>) -> Result<Self, RenderError> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidSize { width, height });
+        }
+        let expected =
+            (width as usize)
+                .checked_mul(height as usize)
+                .ok_or(RenderError::PixelBufferSize {
+                    width,
+                    height,
+                    actual: pixels.len(),
+                })?;
+        if pixels.len() != expected {
+            return Err(RenderError::PixelBufferSize {
+                width,
+                height,
+                actual: pixels.len(),
+            });
+        }
         Ok(Self {
             width,
             height,
@@ -515,8 +552,14 @@ impl SoftwareRenderer {
     ) {
         let gw = (font::GLYPH_WIDTH as f32 * scale).ceil() as i32;
         let gh = (font::GLYPH_HEIGHT as f32 * scale).ceil() as i32;
-        let base_x = x as i32;
-        let base_y = y as i32;
+        // Floor, not truncation: `as i32` rounds toward
+        // zero, which is not translation-invariant for
+        // negative coordinates — a glyph at x=251.4 in
+        // the full frame and x=-4.6 in tile space must
+        // land on relative pixels differing by exactly
+        // the tile origin (M2-14 tile cache).
+        let base_x = x.floor() as i32;
+        let base_y = y.floor() as i32;
         for py in 0..gh {
             let src_y = ((py as f32) / scale) as usize;
             if src_y >= font::GLYPH_HEIGHT as usize {
@@ -722,5 +765,19 @@ mod tests {
         r.draw(&list).unwrap();
         // After pop, the layer is composited back at full opacity.
         assert_eq!(r.pixels()[0], [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn from_pixels_validates_buffer() {
+        let r = SoftwareRenderer::from_pixels(2, 2, vec![[1, 2, 3, 255]; 4]).unwrap();
+        assert_eq!(r.pixels().len(), 4);
+        assert!(matches!(
+            SoftwareRenderer::from_pixels(2, 2, vec![[0, 0, 0, 255]; 3]),
+            Err(RenderError::PixelBufferSize { .. })
+        ));
+        assert!(matches!(
+            SoftwareRenderer::from_pixels(0, 2, Vec::new()),
+            Err(RenderError::InvalidSize { .. })
+        ));
     }
 }
