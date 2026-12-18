@@ -128,11 +128,18 @@ async fn client_rejects_non_http_scheme() {
 }
 
 #[tokio::test]
-async fn client_rejects_https_explicitly() {
+async fn client_https_dials_tls_and_fails_without_server() {
+    // M2-10: https is supported (rustls). With the fixed resolver
+    // the dial targets 127.0.0.1:443, where nothing listens (the
+    // probe port above is not 443, but no test server binds 443
+    // either), so the failure must be a connect/TLS error — never
+    // the pre-M2-10 "not supported yet" rejection, and never a
+    // plaintext fallback. The dedicated TLS loopback test lives
+    // in tests/tls_client.rs.
     let client = loopback_client();
     let result = client.get("https://example.com/").await;
-    let msg = result.err().expect("https must be rejected").to_string();
-    assert!(msg.contains("not supported yet"), "got: {msg}");
+    let msg = result.err().expect("nothing listens on 443").to_string();
+    assert!(!msg.contains("not supported yet"), "got: {msg}");
 }
 
 #[tokio::test]

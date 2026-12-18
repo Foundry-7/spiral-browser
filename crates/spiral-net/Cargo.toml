@@ -11,3 +11,15 @@ spiral-core.workspace = true
 tokio.workspace = true
 log.workspace = true
 thiserror.workspace = true
+# M2-10: real DNS behind the `Resolver` trait (hickory 0.26 train)
+# and the rustls client connector (`TlsConnector`) the HTTP client
+# dials https/wss through. `webpki-roots` supplies the Mozilla root
+# store for production verification.
+hickory-resolver.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+# Self-signed loopback certificates for the colocated TLS tests.
+rcgen.workspace = true

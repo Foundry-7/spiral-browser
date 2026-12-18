@@ -24,16 +24,30 @@ spiral-net.workspace = true
 # `filter -> core <- network`, which respects the down-only dependency
 # rule in AGENTS.md section 6.
 #
-# M1-03: the client performs a real HTTP/1.1 exchange (hyper over TCP)
-# against the workspace dependency entries. Plain http is the slice
-# requirement; https is rejected explicitly (TLS arrives with the
-# rustls wiring) rather than fabricated.
+# M1-03/M2-10: the client performs real HTTP/1.1 exchanges (hyper
+# over TCP, pooled) and rustls TLS for https/wss via `spiral-net`'s
+# connector. No plaintext fallback for either scheme.
 tokio.workspace = true
 log.workspace = true
 thiserror.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
+# M2-10: the cookie jar is partitioned by `spiral-context`'s
+# `StorageKey`/`Origin` (the shared storage identity M2-09 defines),
+# so partitioned cookies and partitioned web storage cannot drift
+# apart. `spiral-context` depends only on `spiral-core`/`spiral-dom`,
+# keeping the dep arrow downward.
+spiral-context.workspace = true
+# M2-10: WebSocket client handshake (SHA-1 accept key, base64) and
+# unpredictable frame masks / handshake nonces.
+sha1.workspace = true
+base64.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 spiral-filter.workspace = true
+# Loopback TLS tests (M2-10): server-side rustls + self-signed certs.
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true

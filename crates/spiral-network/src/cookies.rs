@@ -1,0 +1,1458 @@
+//! The cookie jar: RFC 6265bis storage and sending, partitioned
+//! by [`StorageKey`].
+//!
+//! Partitioning follows the shared storage identity from
+//! `spiral-context` (M2-09): a first-party key scopes cookies to
+//! an origin alone, while a partitioned key additionally scopes
+//! them to the embedding top-level site, so the same third-party
+//! origin has unrelated cookie state under unrelated sites.
+//! CHIPS partitioned cookies (the `Partitioned` attribute, which
+//! requires `Secure`) live only in partitioned keys; unpartitioned
+//! cookies presented in a partitioned (third-party) context are
+//! rejected, matching modern third-party-cookie blocking.
+//!
+//! Sending rules implemented here:
+//!
+//! - `Domain` suffix matching with host-only cookies, and the
+//!   RFC 6265 §5.1.4 default-path computation + path match.
+//! - `Secure` cookies are stored only over secure transport
+//!   (`https`/`wss`, or http to a loopback host) and sent only
+//!   over secure transport. The `__Secure-`/`__Host-` prefixes
+//!   are enforced at store time.
+//! - `SameSite=Strict` sends only same-site; `Lax` (and the
+//!   absent-attribute default) sends same-site, top-level
+//!   cross-site GETs, and — for two minutes after storage —
+//!   top-level cross-site POSTs (Lax-Allow-Unsafe); `None`
+//!   requires `Secure` and sends everywhere.
+//! - `HttpOnly` cookies are sent on the wire but never appear in
+//!   script-visible listings ([`CookieJar::script_visible`]).
+//! - `Max-Age` beats `Expires`; all three HTTP-date formats
+//!   (IMF-fixdate, RFC 850, asctime) parse; an already-expired
+//!   cookie deletes its stored twin instead of being kept.
+//!
+//! Site computation itself (registrable domain via the public
+//! suffix list) is the navigation layer's input, per
+//! `StorageKey`'s contract: callers pass the already-reduced
+//! top-level site, and this module only compares hosts for the
+//! same-site test. A per-partition cap of 180 cookies (the
+//! RFC 6265bis recommendation) bounds growth, oldest first.
+
+use std::time::{Duration, SystemTime};
+
+use spiral_context::{Origin, StorageKey};
+use spiral_core::Url;
+use spiral_net::egress_policy::is_loopback_host_name;
+
+/// Maximum cookies kept per storage partition (RFC 6265bis
+/// recommends 180); the oldest are evicted first.
+const MAX_PER_PARTITION: usize = 180;
+
+/// Lax-Allow-Unsafe window: a `Lax` cookie stored within this
+/// long is still sent on a cross-site top-level POST.
+const LAX_POST_ALLOWANCE: Duration = Duration::from_secs(120);
+
+/// `SameSite` attribute value of a cookie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SameSite {
+    /// Sent only on same-site requests.
+    Strict,
+    /// Sent same-site and on top-level cross-site GETs (plus the
+    /// two-minute Lax-Allow-Unsafe POST window).
+    Lax,
+    /// Sent everywhere; requires `Secure`.
+    None,
+    /// Attribute absent (or unrecognised): modern default is
+    /// `Lax` behaviour.
+    Default,
+}
+
+impl SameSite {
+    /// Parse a `SameSite` attribute value, case-insensitively.
+    /// Returns `None` for an unrecognised value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "lax" => Some(Self::Lax),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// One stored cookie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    same_site: SameSite,
+    partitioned: bool,
+    expires: Option<SystemTime>,
+    created: SystemTime,
+    partition: String,
+}
+
+impl Cookie {
+    /// The cookie name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The cookie value.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The domain the cookie is scoped to.
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Whether the cookie is host-only (no `Domain` attribute).
+    #[must_use]
+    pub fn is_host_only(&self) -> bool {
+        self.host_only
+    }
+
+    /// The cookie path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether the `Secure` attribute is set.
+    #[must_use]
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
+    /// Whether the `HttpOnly` attribute is set (script-invisible).
+    #[must_use]
+    pub fn is_http_only(&self) -> bool {
+        self.http_only
+    }
+
+    /// The cookie's `SameSite` mode.
+    #[must_use]
+    pub fn same_site(&self) -> SameSite {
+        self.same_site
+    }
+
+    /// Whether this is a CHIPS partitioned cookie.
+    #[must_use]
+    pub fn is_partitioned(&self) -> bool {
+        self.partitioned
+    }
+
+    /// When the cookie expires; `None` for a session cookie.
+    #[must_use]
+    pub fn expires_at(&self) -> Option<SystemTime> {
+        self.expires
+    }
+
+    /// The serialised storage partition the cookie lives in.
+    #[must_use]
+    pub fn partition(&self) -> &str {
+        &self.partition
+    }
+}
+
+/// Why a `Set-Cookie` header was refused. Refusals are returned
+/// to the caller for logging; a refused cookie never enters the
+/// jar and never aborts the surrounding response handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieReject {
+    /// The header did not contain a usable `name=value` pair.
+    Malformed,
+    /// The `Domain` attribute does not cover the request host.
+    DomainMismatch,
+    /// A `Secure` cookie arrived over insecure transport (or an
+    /// insecure origin), or `SameSite=None`/`Partitioned` was
+    /// used without `Secure`.
+    SecureRequired,
+    /// A `Partitioned` cookie arrived in a first-party context.
+    PartitionedRequiresPartition,
+    /// An unpartitioned cookie arrived in a partitioned
+    /// (third-party) context.
+    ThirdPartyUnpartitionedBlocked,
+    /// A `__Host-`/`__Secure-` prefixed name broke its prefix
+    /// contract.
+    PrefixViolation,
+}
+
+impl std::fmt::Display for CookieReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Malformed => "malformed Set-Cookie header",
+            Self::DomainMismatch => "cookie Domain does not cover the request host",
+            Self::SecureRequired => "cookie requires Secure on a secure transport",
+            Self::PartitionedRequiresPartition => {
+                "Partitioned cookie outside a partitioned context"
+            }
+            Self::ThirdPartyUnpartitionedBlocked => "unpartitioned cookie in a third-party context",
+            Self::PrefixViolation => "cookie name prefix contract violated",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for CookieReject {}
+
+/// The request a cookie is being stored from or sent to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestInfo {
+    scheme: String,
+    host: String,
+    path: String,
+    secure_transport: bool,
+}
+
+impl RequestInfo {
+    /// Build from parts. `secure_transport` is true for
+    /// `https`/`wss` (see [`RequestInfo::from_url`] for loopback
+    /// http handling).
+    #[must_use]
+    pub fn new(
+        scheme: impl Into<String>,
+        host: impl Into<String>,
+        path: impl Into<String>,
+        secure_transport: bool,
+    ) -> Self {
+        Self {
+            scheme: scheme.into().to_ascii_lowercase(),
+            host: normalise_host(&host.into()),
+            path: path.into(),
+            secure_transport,
+        }
+    }
+
+    /// Build from a parsed URL. Transport counts as secure for
+    /// `https`/`wss`, and also for http to a loopback host
+    /// (potentially-trustworthy origin semantics: `Secure`
+    /// cookies for localhost development must work).
+    #[must_use]
+    pub fn from_url(url: &Url) -> Self {
+        let host = normalise_host(&url.host_str().unwrap_or_default());
+        let secure_transport =
+            matches!(url.scheme(), "https" | "wss") || is_loopback_host_name(&host);
+        Self {
+            scheme: url.scheme().to_string(),
+            host,
+            path: url.path(),
+            secure_transport,
+        }
+    }
+
+    /// The request scheme.
+    #[must_use]
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    /// The request host (lowercased, unbracketed).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The request path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether the transport counts as secure for cookies.
+    #[must_use]
+    pub fn is_secure_transport(&self) -> bool {
+        self.secure_transport
+    }
+}
+
+/// Sending context for SameSite decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendContext {
+    /// The request is same-site with the top-level site.
+    pub same_site: bool,
+    /// The request is a top-level navigation/fetch.
+    pub top_level: bool,
+    /// The request method is GET.
+    pub method_is_get: bool,
+}
+
+impl SendContext {
+    /// A same-site request (e.g. first-party fetch).
+    #[must_use]
+    pub fn same_site() -> Self {
+        Self {
+            same_site: true,
+            top_level: true,
+            method_is_get: true,
+        }
+    }
+
+    /// A cross-site subresource request with the given method.
+    #[must_use]
+    pub fn cross_site_subresource(method_is_get: bool) -> Self {
+        Self {
+            same_site: false,
+            top_level: false,
+            method_is_get,
+        }
+    }
+
+    /// A cross-site top-level request with the given method.
+    #[must_use]
+    pub fn cross_site_top_level(method_is_get: bool) -> Self {
+        Self {
+            same_site: false,
+            top_level: true,
+            method_is_get,
+        }
+    }
+}
+
+/// The cookie jar: every partition's cookies in insertion order.
+#[derive(Debug, Clone, Default)]
+pub struct CookieJar {
+    cookies: Vec<Cookie>,
+}
+
+impl CookieJar {
+    /// An empty jar.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of stored cookies (including expired-not-yet-purged
+    /// ones; call [`CookieJar::clear_expired`] or any send to
+    /// purge).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cookies.len()
+    }
+
+    /// Whether the jar holds no cookies.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+    }
+
+    /// Drop every cookie expired at `now`.
+    pub fn clear_expired(&mut self, now: SystemTime) {
+        self.cookies
+            .retain(|c| c.expires.is_none_or(|exp| exp > now));
+    }
+
+    /// Drop every stored cookie (all partitions).
+    pub fn clear(&mut self) {
+        self.cookies.clear();
+    }
+
+    /// Store one `Set-Cookie` header value received on `request`
+    /// within partition `key`.
+    ///
+    /// Replacement follows RFC 6265: an existing cookie with the
+    /// same (partition, name, domain, path) is replaced, keeping
+    /// its original creation time. Storing an already-expired
+    /// cookie deletes the stored twin and is `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CookieReject`] when the cookie must not be
+    /// stored; the jar is unchanged in that case.
+    pub fn set_from_header(
+        &mut self,
+        header: &str,
+        request: &RequestInfo,
+        key: &StorageKey,
+        now: SystemTime,
+    ) -> Result<(), CookieReject> {
+        let parsed = parse_set_cookie(header, request, key, now)?;
+        let partition = key.serialise();
+        // Replacement keeps the original creation time (RFC
+        // 6265bis store step), which the Lax-Allow-Unsafe window
+        // and send ordering depend on.
+        let prior_created = self
+            .cookies
+            .iter()
+            .find(|c| {
+                c.partition == partition
+                    && c.name == parsed.name
+                    && c.domain == parsed.domain
+                    && c.path == parsed.path
+            })
+            .map(|c| c.created);
+        self.cookies.retain(|c| {
+            !(c.partition == partition
+                && c.name == parsed.name
+                && c.domain == parsed.domain
+                && c.path == parsed.path)
+        });
+        match parsed.expires {
+            Some(exp) if exp <= now => Ok(()),
+            expires => {
+                let mut cookie = parsed;
+                cookie.expires = expires;
+                cookie.created = prior_created.unwrap_or(cookie.created);
+                cookie.partition = partition.clone();
+                self.cookies.push(cookie);
+                self.evict_overflow(&partition);
+                Ok(())
+            }
+        }
+    }
+
+    /// Store every `Set-Cookie` value from a response, returning
+    /// how many were accepted. Rejections are returned alongside
+    /// for logging by the caller (the network client logs them at
+    /// debug level; they are a normal server misbehaviour, not a
+    /// request failure).
+    #[must_use]
+    pub fn store_response_cookies(
+        &mut self,
+        headers: &[String],
+        request: &RequestInfo,
+        key: &StorageKey,
+        now: SystemTime,
+    ) -> Vec<CookieReject> {
+        let mut rejected = Vec::new();
+        for header in headers {
+            if let Err(reason) = self.set_from_header(header, request, key, now) {
+                rejected.push(reason);
+            }
+        }
+        rejected
+    }
+
+    /// The `Cookie` header value for a request in partition
+    /// `key`, or an empty string when no cookie may be sent.
+    /// Expired cookies are purged first.
+    #[must_use]
+    pub fn cookie_header(
+        &mut self,
+        request: &RequestInfo,
+        key: &StorageKey,
+        context: SendContext,
+        now: SystemTime,
+    ) -> String {
+        self.clear_expired(now);
+        let partition = key.serialise();
+        let mut matched: Vec<&Cookie> = self
+            .cookies
+            .iter()
+            .filter(|c| {
+                c.partition == partition
+                    && domain_matches(c, &request.host)
+                    && path_matches(&c.path, &request.path)
+                    && (!c.secure || request.secure_transport)
+                    && (!c.partitioned || key.is_partitioned())
+                    && same_site_allows(c, context, now)
+            })
+            .collect();
+        // RFC 6265bis ordering: longer paths first, then earlier
+        // creation. Stable sort keeps insertion order within a
+        // path length.
+        matched.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then_with(|| a.created.cmp(&b.created))
+        });
+        matched
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Cookies a script may see for this request/partition
+    /// (`document.cookie` semantics): everything
+    /// [`CookieJar::cookie_header`] would consider except
+    /// `HttpOnly` cookies, which are excluded. Secure cookies
+    /// require secure transport here too.
+    #[must_use]
+    pub fn script_visible(
+        &mut self,
+        request: &RequestInfo,
+        key: &StorageKey,
+        now: SystemTime,
+    ) -> Vec<Cookie> {
+        self.clear_expired(now);
+        let partition = key.serialise();
+        self.cookies
+            .iter()
+            .filter(|c| {
+                !c.http_only
+                    && c.partition == partition
+                    && domain_matches(c, &request.host)
+                    && path_matches(&c.path, &request.path)
+                    && (!c.secure || request.secure_transport)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Evict the oldest cookies of `partition` beyond the cap.
+    fn evict_overflow(&mut self, partition: &str) {
+        let mut in_partition: Vec<usize> = self
+            .cookies
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.partition == partition)
+            .map(|(i, _)| i)
+            .collect();
+        while in_partition.len() > MAX_PER_PARTITION {
+            let oldest_position = in_partition.remove(0);
+            self.cookies.remove(oldest_position);
+            in_partition = in_partition.into_iter().map(|i| i - 1).collect();
+        }
+    }
+}
+
+/// Whether a request to `request_url` is same-site with the
+/// embedding top-level `site`.
+///
+/// The site is the already-reduced registrable site the caller
+/// supplies (see [`StorageKey`]); this helper only compares: the
+/// hosts are equal or one is a subdomain of the other, and both
+/// schemes are in the same security class (secure `https`/`wss`
+/// vs plain `http`/`ws`). IP-literal hosts compare by equality
+/// only (subdomain suffixes do not apply to literals).
+#[must_use]
+pub fn is_same_site(request_url: &Url, site: &Origin) -> bool {
+    let request_host = normalise_host(&request_url.host_str().unwrap_or_default());
+    let site_host = normalise_host(site.host());
+    if request_host.is_empty() || site_host.is_empty() {
+        return false;
+    }
+    if secure_class(request_url.scheme()) != secure_class(site.scheme()) {
+        return false;
+    }
+    let request_is_ip = request_host.parse::<std::net::IpAddr>().is_ok();
+    let site_is_ip = site_host.parse::<std::net::IpAddr>().is_ok();
+    if request_is_ip || site_is_ip {
+        return request_host == site_host;
+    }
+    request_host == site_host
+        || request_host.ends_with(&format!(".{site_host}"))
+        || site_host.ends_with(&format!(".{request_host}"))
+}
+
+/// True for the secure scheme class (`https`, `wss`).
+fn secure_class(scheme: &str) -> bool {
+    matches!(scheme, "https" | "wss")
+}
+
+/// Lowercase a host and strip IPv6 brackets / trailing dot.
+fn normalise_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host.strip_prefix('[').unwrap_or(host);
+    let host = host.strip_suffix(']').unwrap_or(host);
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether `cookie` may be sent to `request_host`.
+fn domain_matches(cookie: &Cookie, request_host: &str) -> bool {
+    if cookie.host_only {
+        request_host == cookie.domain
+    } else {
+        request_host == cookie.domain || request_host.ends_with(&format!(".{}", cookie.domain))
+    }
+}
+
+/// RFC 6265 §5.1.4 path-match.
+fn path_matches(cookie_path: &str, request_path: &str) -> bool {
+    if request_path == cookie_path {
+        return true;
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false;
+    }
+    if cookie_path.ends_with('/') {
+        return true;
+    }
+    request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+/// The RFC 6265 §5.1.4 default path for a request path.
+fn default_path(request_path: &str) -> String {
+    if request_path.is_empty() || !request_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => request_path[..idx].to_string(),
+    }
+}
+
+/// SameSite sending decision for one cookie.
+fn same_site_allows(cookie: &Cookie, context: SendContext, now: SystemTime) -> bool {
+    match cookie.same_site {
+        SameSite::Strict => context.same_site,
+        SameSite::None => true,
+        SameSite::Lax | SameSite::Default => {
+            context.same_site
+                || (context.top_level
+                    && (context.method_is_get
+                        || now
+                            .duration_since(cookie.created)
+                            .is_ok_and(|age| age <= LAX_POST_ALLOWANCE)))
+        }
+    }
+}
+
+/// Parse and validate one `Set-Cookie` header. The returned
+/// cookie has an empty `partition` (the jar stamps it) and
+/// `created == now` (the jar substitutes the prior creation
+/// time when replacing).
+fn parse_set_cookie(
+    header: &str,
+    request: &RequestInfo,
+    key: &StorageKey,
+    now: SystemTime,
+) -> Result<Cookie, CookieReject> {
+    let mut segments = header.split(';');
+    let first = segments.next().ok_or(CookieReject::Malformed)?;
+    let (name, value) = first.split_once('=').ok_or(CookieReject::Malformed)?;
+    let name = name.trim();
+    let value = value.trim().trim_matches('"');
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| b <= b' ' || b == b'=' || b == b';' || b == 0x7f)
+        || value.bytes().any(|b| b < b' ' || b == 0x7f)
+    {
+        return Err(CookieReject::Malformed);
+    }
+
+    let mut domain = request.host.clone();
+    let mut host_only = true;
+    let mut path: Option<String> = None;
+    let mut secure = false;
+    let mut http_only = false;
+    let mut same_site = SameSite::Default;
+    let mut partitioned = false;
+    let mut max_age: Option<i64> = None;
+    let mut expires_attr: Option<SystemTime> = None;
+
+    for segment in segments {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (attr_name, attr_value) = match segment.split_once('=') {
+            Some((n, v)) => (n.trim().to_ascii_lowercase(), v.trim().to_string()),
+            None => (segment.to_ascii_lowercase(), String::new()),
+        };
+        match attr_name.as_str() {
+            "expires" => {
+                if let Some(parsed) = parse_http_date(&attr_value) {
+                    expires_attr = Some(parsed);
+                }
+            }
+            "max-age" => {
+                if let Ok(seconds) = attr_value.parse::<i64>() {
+                    max_age = Some(seconds);
+                }
+            }
+            "domain" => {
+                let candidate = normalise_host(attr_value.trim_start_matches('.'));
+                if !candidate.is_empty() {
+                    // A Domain covering the request host (exact
+                    // or suffix) is the only storable kind.
+                    let suffix = format!(".{candidate}");
+                    if request.host == candidate || request.host.ends_with(&suffix) {
+                        domain = candidate;
+                        host_only = false;
+                    } else {
+                        return Err(CookieReject::DomainMismatch);
+                    }
+                }
+            }
+            "path" => {
+                if attr_value.starts_with('/') {
+                    path = Some(attr_value);
+                }
+            }
+            "secure" => secure = true,
+            "httponly" => http_only = true,
+            "partitioned" => partitioned = true,
+            "samesite" => {
+                same_site = SameSite::parse(&attr_value).unwrap_or(SameSite::Default);
+            }
+            _ => {}
+        }
+    }
+
+    let expires = match max_age {
+        Some(seconds) if seconds <= 0 => Some(now),
+        Some(seconds) => now
+            .checked_add(Duration::from_secs(seconds as u64))
+            .or(expires_attr),
+        None => expires_attr,
+    };
+
+    // Prefix contracts are checked before generic Secure rules
+    // so a `__Host-` violation reports as what it is.
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.starts_with("__host-") {
+        if !(secure && host_only && path.as_deref() == Some("/") && request.secure_transport) {
+            return Err(CookieReject::PrefixViolation);
+        }
+    } else if lower_name.starts_with("__secure-") && !secure {
+        return Err(CookieReject::PrefixViolation);
+    }
+
+    if secure && !request.secure_transport {
+        return Err(CookieReject::SecureRequired);
+    }
+    if same_site == SameSite::None && !secure {
+        return Err(CookieReject::SecureRequired);
+    }
+    if partitioned {
+        if !secure {
+            return Err(CookieReject::SecureRequired);
+        }
+        if !key.is_partitioned() {
+            return Err(CookieReject::PartitionedRequiresPartition);
+        }
+    } else if key.is_partitioned() {
+        return Err(CookieReject::ThirdPartyUnpartitionedBlocked);
+    }
+
+    Ok(Cookie {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain,
+        host_only,
+        path: path.unwrap_or_else(|| default_path(&request.path)),
+        secure,
+        http_only,
+        same_site,
+        partitioned,
+        expires,
+        created: now,
+        partition: String::new(),
+    })
+}
+
+/// Parse an HTTP-date in any of the three RFC 9110 formats
+/// (IMF-fixdate, RFC 850, asctime).
+///
+/// Returns `None` for anything unparseable. Dates before the
+/// Unix epoch clamp to the epoch (already expired for any real
+/// caller).
+#[must_use]
+pub fn parse_http_date(text: &str) -> Option<SystemTime> {
+    let parts = parse_http_date_parts(text)?;
+    let days = days_from_civil(parts.year, parts.month, parts.day);
+    let secs = days * 86_400 + parts.hour * 3_600 + parts.minute * 60 + parts.second;
+    if secs <= 0 {
+        return Some(SystemTime::UNIX_EPOCH);
+    }
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(secs as u64))
+        .or(Some(SystemTime::UNIX_EPOCH))
+}
+
+/// The fields of one parsed HTTP-date.
+struct HttpDateParts {
+    day: i64,
+    month: i64,
+    year: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+}
+
+fn parse_http_date_parts(text: &str) -> Option<HttpDateParts> {
+    let months = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let text = text.trim();
+    // Normalise the three shapes to [day, month, year, time]:
+    //   IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+    //   RFC 850:     Sunday, 06-Nov-94 08:49:37 GMT
+    //   asctime:     Sun Nov  6 08:49:37 1994
+    let tokens: Vec<String> = text
+        .replace([',', '-'], " ")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    // Find the month token; the day may precede it (IMF/RFC850)
+    // or follow the weekday (asctime).
+    let month_index = tokens
+        .iter()
+        .position(|t| months.contains(&t.to_ascii_lowercase().as_str()))?;
+    let month = (months
+        .iter()
+        .position(|m| *m == tokens[month_index].to_ascii_lowercase())
+        .expect("month token found")
+        + 1) as i64;
+    let find_time = |toks: &[String]| -> Option<(i64, i64, i64)> {
+        for tok in toks {
+            if let Some((h, rest)) = tok.split_once(':') {
+                if let Some((m, s)) = rest.split_once(':') {
+                    if let (Ok(h), Ok(m), Ok(s)) =
+                        (h.parse::<i64>(), m.parse::<i64>(), s.parse::<i64>())
+                    {
+                        if (0..24).contains(&h) && (0..60).contains(&m) && (0..61).contains(&s) {
+                            return Some((h, m, s));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+    let time = find_time(&tokens)?;
+    // Day sits immediately before the month (IMF-fixdate,
+    // RFC 850) or immediately after it (asctime). Anything else
+    // is not a date we accept.
+    let day_token: Option<i64> = tokens
+        .get(month_index.wrapping_sub(1))
+        .and_then(|t| t.parse().ok())
+        .or_else(|| tokens.get(month_index + 1).and_then(|t| t.parse().ok()));
+    let day = day_token.filter(|d| (1..=31).contains(d))?;
+    // The year is the remaining plausible 2- or 4-digit number
+    // that is not the day or a time component. Prefer a 4-digit
+    // token; fall back to a 2-digit RFC 850 year.
+    let mut year: Option<i64> = None;
+    for tok in &tokens {
+        if let Ok(n) = tok.parse::<i64>() {
+            if tok.len() == 4 && (1970..=9999).contains(&n) {
+                year = Some(n);
+                break;
+            }
+        }
+    }
+    if year.is_none() {
+        for tok in &tokens {
+            if let Ok(n) = tok.parse::<i64>() {
+                if tok.len() == 2 && n != day {
+                    year = Some(if n >= 70 { 1900 + n } else { 2000 + n });
+                    break;
+                }
+            }
+        }
+    }
+    let _ = month_index;
+    let (hour, minute, second) = time;
+    Some(HttpDateParts {
+        day,
+        month,
+        year: year?,
+        hour,
+        minute,
+        second,
+    })
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
+    fn first_party(url: &str) -> StorageKey {
+        StorageKey::first_party(Origin::parse(url).expect("origin"))
+    }
+
+    fn partitioned(origin_url: &str, top_url: &str) -> StorageKey {
+        StorageKey::partitioned(
+            Origin::parse(origin_url).expect("origin"),
+            Origin::parse(top_url).expect("site"),
+        )
+    }
+
+    fn req(url: &str) -> RequestInfo {
+        RequestInfo::from_url(&Url::parse(url).expect("url"))
+    }
+
+    #[test]
+    fn stores_and_sends_basic_cookie() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header("sid=abc; Path=/", &req("https://example.com/"), &key, now())
+            .expect("stored");
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://example.com/page"),
+                &key,
+                SendContext::same_site(),
+                now()
+            ),
+            "sid=abc"
+        );
+    }
+
+    #[test]
+    fn malformed_headers_rejected() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        for bad in ["no-equals", "=value", "bad name=x", ""] {
+            assert_eq!(
+                jar.set_from_header(bad, &req("https://example.com/"), &key, now()),
+                Err(CookieReject::Malformed),
+                "{bad:?}"
+            );
+        }
+        assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn max_age_beats_expires_and_zero_deletes() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header(
+            "a=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=3600; Path=/",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        // Still alive an hour-ish later despite the 1994 Expires.
+        let later = now() + Duration::from_secs(1800);
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://example.com/"),
+                &key,
+                SendContext::same_site(),
+                later
+            ),
+            "a=1"
+        );
+        // Max-Age=0 deletes the stored twin.
+        jar.set_from_header(
+            "a=gone; Max-Age=0; Path=/",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn domain_and_path_rules() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://sub.example.com/");
+        // Domain covering the request host: sent to siblings.
+        jar.set_from_header(
+            "d=1; Domain=example.com; Path=/",
+            &req("https://sub.example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        let sibling_key = first_party("https://other.example.com/");
+        // The wide cookie lives in the sub partition, so read it
+        // there against a sibling host name for the matcher:
+        // store under the same key but query with sibling host.
+        let sibling_req = RequestInfo::new("https", "other.example.com", "/", true);
+        assert_eq!(
+            jar.cookie_header(&sibling_req, &key, SendContext::same_site(), now()),
+            "d=1"
+        );
+        let _ = sibling_key;
+        // Domain not covering the setter is rejected.
+        assert_eq!(
+            jar.set_from_header(
+                "x=1; Domain=unrelated.test; Path=/",
+                &req("https://sub.example.com/"),
+                &key,
+                now()
+            ),
+            Err(CookieReject::DomainMismatch)
+        );
+        // Host-only cookie is not sent to the parent domain.
+        let mut jar2 = CookieJar::new();
+        jar2.set_from_header("h=1; Path=/", &req("https://sub.example.com/"), &key, now())
+            .unwrap();
+        let parent_req = RequestInfo::new("https", "example.com", "/", true);
+        assert_eq!(
+            jar2.cookie_header(&parent_req, &key, SendContext::same_site(), now()),
+            ""
+        );
+        // Path match: /app cookie not sent to /other, sent to /app/x.
+        let mut jar3 = CookieJar::new();
+        jar3.set_from_header(
+            "p=1; Path=/app",
+            &req("https://example.com/app/page"),
+            &first_party("https://example.com/"),
+            now(),
+        )
+        .unwrap();
+        let k = first_party("https://example.com/");
+        assert_eq!(
+            jar3.cookie_header(
+                &req("https://example.com/other"),
+                &k,
+                SendContext::same_site(),
+                now()
+            ),
+            ""
+        );
+        assert_eq!(
+            jar3.cookie_header(
+                &req("https://example.com/application"),
+                &k,
+                SendContext::same_site(),
+                now()
+            ),
+            ""
+        );
+        assert_eq!(
+            jar3.cookie_header(
+                &req("https://example.com/app/x"),
+                &k,
+                SendContext::same_site(),
+                now()
+            ),
+            "p=1"
+        );
+    }
+
+    #[test]
+    fn default_path_computation() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header("a=1", &req("https://example.com/dir/page"), &key, now())
+            .unwrap();
+        assert_eq!(jar.cookies[0].path(), "/dir");
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://example.com/dir/other"),
+                &key,
+                SendContext::same_site(),
+                now()
+            ),
+            "a=1"
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://example.com/"),
+                &key,
+                SendContext::same_site(),
+                now()
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn secure_rules() {
+        let mut jar = CookieJar::new();
+        let key = first_party("http://example.com/");
+        // Secure over plain http to a public host: rejected.
+        assert_eq!(
+            jar.set_from_header(
+                "s=1; Secure; Path=/",
+                &req("http://example.com/"),
+                &key,
+                now()
+            ),
+            Err(CookieReject::SecureRequired)
+        );
+        // Secure over https: stored, and not sent over http.
+        let https_key = first_party("https://example.com/");
+        jar.set_from_header(
+            "s=1; Secure; Path=/",
+            &req("https://example.com/"),
+            &https_key,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://example.com/"),
+                &https_key,
+                SendContext::same_site(),
+                now()
+            ),
+            "s=1"
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &req("http://example.com/"),
+                &https_key,
+                SendContext::same_site(),
+                now()
+            ),
+            ""
+        );
+        // Loopback http is a secure transport (dev).
+        let local_key = first_party("http://127.0.0.1:8080/");
+        jar.set_from_header(
+            "l=1; Secure; Path=/",
+            &req("http://127.0.0.1:8080/"),
+            &local_key,
+            now(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn same_site_matrix() {
+        let t0 = now();
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header(
+            "strict=1; Path=/; SameSite=Strict",
+            &req("https://example.com/"),
+            &key,
+            t0,
+        )
+        .unwrap();
+        jar.set_from_header(
+            "lax=1; Path=/; SameSite=Lax",
+            &req("https://example.com/"),
+            &key,
+            t0,
+        )
+        .unwrap();
+        jar.set_from_header("def=1; Path=/", &req("https://example.com/"), &key, t0)
+            .unwrap();
+        jar.set_from_header(
+            "none=1; Path=/; SameSite=None; Secure",
+            &req("https://example.com/"),
+            &key,
+            t0,
+        )
+        .unwrap();
+
+        let cross_post = jar.cookie_header(
+            &req("https://example.com/"),
+            &key,
+            SendContext::cross_site_top_level(false),
+            t0 + Duration::from_secs(30),
+        );
+        // Within two minutes Lax-Allow-Unsafe sends Lax+Default on
+        // a cross-site top-level POST; Strict stays behind.
+        assert!(cross_post.contains("lax=1"), "{cross_post}");
+        assert!(cross_post.contains("def=1"), "{cross_post}");
+        assert!(cross_post.contains("none=1"), "{cross_post}");
+        assert!(!cross_post.contains("strict=1"), "{cross_post}");
+
+        // After the allowance window, cross-site POST keeps only None.
+        let late = jar.cookie_header(
+            &req("https://example.com/"),
+            &key,
+            SendContext::cross_site_top_level(false),
+            t0 + Duration::from_secs(3600),
+        );
+        assert_eq!(late, "none=1");
+
+        // Cross-site GET top-level: Lax sends, Strict does not.
+        let cross_get = jar.cookie_header(
+            &req("https://example.com/"),
+            &key,
+            SendContext::cross_site_top_level(true),
+            t0 + Duration::from_secs(3600),
+        );
+        assert!(
+            cross_get.contains("lax=1") && !cross_get.contains("strict=1"),
+            "{cross_get}"
+        );
+
+        // Cross-site subresource GET: only None sends.
+        let sub = jar.cookie_header(
+            &req("https://example.com/"),
+            &key,
+            SendContext::cross_site_subresource(true),
+            t0,
+        );
+        assert_eq!(sub, "none=1");
+    }
+
+    #[test]
+    fn same_site_none_requires_secure() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        assert_eq!(
+            jar.set_from_header(
+                "n=1; Path=/; SameSite=None",
+                &req("https://example.com/"),
+                &key,
+                now()
+            ),
+            Err(CookieReject::SecureRequired)
+        );
+    }
+
+    #[test]
+    fn http_only_hidden_from_script_but_sent() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header("pub=1; Path=/", &req("https://example.com/"), &key, now())
+            .unwrap();
+        jar.set_from_header(
+            "secret=2; Path=/; HttpOnly",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        let header = jar.cookie_header(
+            &req("https://example.com/"),
+            &key,
+            SendContext::same_site(),
+            now(),
+        );
+        assert!(
+            header.contains("secret=2") && header.contains("pub=1"),
+            "{header}"
+        );
+        let visible = jar.script_visible(&req("https://example.com/"), &key, now());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name(), "pub");
+        assert!(!visible[0].is_http_only());
+    }
+
+    #[test]
+    fn partitioned_chips_isolation() {
+        let t0 = now();
+        let mut jar = CookieJar::new();
+        let news = partitioned("https://tracker.example/", "https://news.example/");
+        let blog = partitioned("https://tracker.example/", "https://blog.example/");
+        let first = first_party("https://tracker.example/");
+
+        // Partitioned + Secure in a partitioned context: stored.
+        jar.set_from_header(
+            "chip=1; Path=/; Secure; Partitioned; SameSite=None",
+            &req("https://tracker.example/"),
+            &news,
+            t0,
+        )
+        .unwrap();
+        // The same cookie without Partitioned in third-party context: blocked.
+        assert_eq!(
+            jar.set_from_header(
+                "plain=1; Path=/",
+                &req("https://tracker.example/"),
+                &news,
+                t0
+            ),
+            Err(CookieReject::ThirdPartyUnpartitionedBlocked)
+        );
+        // Partitioned in a first-party context: blocked.
+        assert_eq!(
+            jar.set_from_header(
+                "chip2=1; Path=/; Secure; Partitioned",
+                &req("https://tracker.example/"),
+                &first,
+                t0
+            ),
+            Err(CookieReject::PartitionedRequiresPartition)
+        );
+        // Partitioned without Secure: blocked.
+        assert_eq!(
+            jar.set_from_header(
+                "chip3=1; Path=/; Partitioned",
+                &req("https://tracker.example/"),
+                &news,
+                t0
+            ),
+            Err(CookieReject::SecureRequired)
+        );
+
+        // Sent only under its own partition.
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://tracker.example/"),
+                &news,
+                SendContext::cross_site_subresource(false),
+                t0
+            ),
+            "chip=1"
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://tracker.example/"),
+                &blog,
+                SendContext::cross_site_subresource(false),
+                t0
+            ),
+            ""
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://tracker.example/"),
+                &first,
+                SendContext::same_site(),
+                t0
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn name_prefix_contracts() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        // __Host- needs Secure + no Domain + Path=/.
+        assert_eq!(
+            jar.set_from_header(
+                "__Host-a=1; Path=/",
+                &req("https://example.com/"),
+                &key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
+        assert_eq!(
+            jar.set_from_header(
+                "__Host-a=1; Secure; Path=/sub",
+                &req("https://example.com/"),
+                &key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
+        jar.set_from_header(
+            "__Host-a=1; Secure; Path=/",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        // __Secure- needs Secure.
+        assert_eq!(
+            jar.set_from_header(
+                "__Secure-b=1; Path=/",
+                &req("https://example.com/"),
+                &key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
+        jar.set_from_header(
+            "__Secure-b=1; Secure; Path=/",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn http_date_all_three_formats() {
+        // RFC 9110 example instant: Sun, 06 Nov 1994 08:49:37 GMT
+        // = 784111777 seconds since the epoch.
+        let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(expected)
+        );
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(expected));
+        assert_eq!(parse_http_date("not a date"), None);
+        assert_eq!(parse_http_date("Sun, 32 Nov 1994 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Foo 1994 08:49:37 GMT"), None);
+    }
+
+    #[test]
+    fn same_site_host_comparison() {
+        let top = Origin::parse("https://news.example.com/").unwrap();
+        assert!(is_same_site(
+            &Url::parse("https://example.com/x").unwrap(),
+            &top
+        ));
+        assert!(is_same_site(
+            &Url::parse("https://a.news.example.com/").unwrap(),
+            &top
+        ));
+        assert!(!is_same_site(
+            &Url::parse("https://other.test/").unwrap(),
+            &top
+        ));
+        // Scheme class differs: http request is not same-site
+        // with an https site.
+        assert!(!is_same_site(
+            &Url::parse("http://example.com/").unwrap(),
+            &top
+        ));
+        // IP literals compare by equality only.
+        let ip_top = Origin::parse("http://127.0.0.1:9000/").unwrap();
+        assert!(is_same_site(
+            &Url::parse("http://127.0.0.1:8000/").unwrap(),
+            &ip_top
+        ));
+        assert!(!is_same_site(
+            &Url::parse("http://127.0.0.2/").unwrap(),
+            &ip_top
+        ));
+    }
+
+    #[test]
+    fn longer_paths_sort_first() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header("root=1; Path=/", &req("https://example.com/"), &key, now())
+            .unwrap();
+        jar.set_from_header(
+            "deep=1; Path=/a/b",
+            &req("https://example.com/a/b/c"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        let header = jar.cookie_header(
+            &req("https://example.com/a/b/c"),
+            &key,
+            SendContext::same_site(),
+            now(),
+        );
+        assert_eq!(header, "deep=1; root=1");
+    }
+
+    #[test]
+    fn replacement_keeps_single_cookie() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header("a=1; Path=/", &req("https://example.com/"), &key, now())
+            .unwrap();
+        jar.set_from_header(
+            "a=2; Path=/",
+            &req("https://example.com/"),
+            &key,
+            now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(jar.len(), 1);
+        assert_eq!(
+            jar.cookie_header(
+                &req("https://example.com/"),
+                &key,
+                SendContext::same_site(),
+                now()
+            ),
+            "a=2"
+        );
+    }
+}
