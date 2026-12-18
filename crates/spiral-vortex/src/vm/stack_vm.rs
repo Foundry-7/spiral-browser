@@ -373,8 +373,9 @@ fn execute_inner(
                 frame.last_result = frame.stack.pop().unwrap_or(JsValue::Undefined);
             }
             Op::Materialize => {
+                // Count the point; snapshots are taken on demand
+                // via VmFrame::materialize, not cloned per hit.
                 frame.materializations += 1;
-                let _snapshot = frame.materialize(&chunk.name, &interp.env, &interp.this);
             }
         }
     }
@@ -642,6 +643,10 @@ mod tests {
             "var i = 0; while (i < 3) { i++; break; }",
             "1; var i = 0; while (i < 3) { i++; 8; break; }",
             "if (true) {} else { 3; }",
+            "var s = 0; for (var i = 0; i < 3; i++) { s += i; if (i === 2) { continue; } }",
+            "var i = 0; while (i < 3) { i++; i; if (i === 3) continue; }",
+            "var i = 0; do { i++; i; if (i === 3) continue; } while (i < 3);",
+            "var i = 0; while (i < 3) { i++; if (i === 2) continue; i; }",
         ] {
             let (tree, vm) = eval_differential(src);
             match (&tree, &vm) {

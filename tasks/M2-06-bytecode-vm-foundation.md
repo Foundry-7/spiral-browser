@@ -102,7 +102,7 @@ Recorded deviations / deferred items:
 
 Verification (all run on this head):
 
-- `cargo test -p spiral-vortex` — 163 unit + 38 integration
+- `cargo test -p spiral-vortex` — 164 unit + 38 integration
   passed, 1 ignored (profile bench). New tests: wire
   roundtrip + verifier rejections, compiler subset/
   unsupported matrix, differential corpus (arithmetic,
@@ -121,7 +121,16 @@ compiler panicked (subtract overflow) on break/continue
 inside blocks. Functions are now compiled once at creation
 (`UserFunction.compiled`) instead of keyed per call, which
 also fixed a per-call `Debug`-format cache key that made
-`fib(18)` ~2× slower than the tree-walker.
+`fib(18)` ~2× slower than the tree-walker. Round 2 fixed the
+reviewer's three notes (`JumpIfNotNullish` pops its tested
+copy — currently unreachable because the lexer never emits
+`QuestionQuestion`, a pre-existing parser gap worth its own
+fix — verifier `SetProp` depth, `Materialize` emitted at unit
+entry). Round 3 caught `continue` not resetting the script
+completion slot on the final iteration; fixed like `break`
+(with differential tests for for/while/do-while final-touch
+continues). The `??` nullish path stays unreachable until
+the lexer learns the token.
 - Test262 smoke gate (scratch harness copy, deleted after):
   **148/326 = 45.4%**, identical per-area to the M2-05
   numbers — holds, no regression. (The tracked

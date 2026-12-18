@@ -420,6 +420,12 @@ impl Compiler {
                 }
                 let depth = self.loops.last().expect("loop").block_depth;
                 self.exit_blocks_to(depth);
+                // Continue completion is undefined in the
+                // tree-walker (and V8): if the continue is the
+                // last statement executed, the loop's
+                // completion is undefined, not the previous
+                // body statement's value.
+                self.emit_undef_result();
                 let at = self.emit(Op::Jump(0));
                 self.loops
                     .last_mut()
