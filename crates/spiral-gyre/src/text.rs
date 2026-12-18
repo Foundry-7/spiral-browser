@@ -104,14 +104,17 @@ pub fn break_segments(text: &str) -> Vec<String> {
 }
 
 /// One shaped glyph: font glyph id, its cluster (byte offset in
-/// the logical text), and its advance in font units.
+/// the logical text), and its advance in the scaled space
+/// selected by [`shape`]'s `scale_font_units` (font units when
+/// the scale equals the font's units-per-em) — not CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShapedGlyph {
     /// Glyph id in the shaping font.
     pub glyph_id: u32,
     /// Byte offset of the source cluster in the input text.
     pub cluster: usize,
-    /// Advance in font units (the font's units-per-em space).
+    /// Advance in scaled font units (see the struct docs);
+    /// convert to pixels with the font's units-per-em.
     pub advance_x: i32,
 }
 
@@ -120,15 +123,21 @@ pub struct ShapedGlyph {
 /// character (skrifa coverage check) — script-aware fallback,
 /// never an error. Runs no font covers shape with the first
 /// font (`.notdef` glyphs). Empty `fonts` or empty `text`
-/// yields no glyphs. `point_size` is the em size in font units
-/// the caller measures against (0 → the font's default scale).
-pub fn shape(text: &str, fonts: &[&[u8]], point_size: f32) -> Vec<ShapedGlyph> {
+/// yields no glyphs. `scale_font_units` is the harfrust scale
+/// in font units, passed verbatim to `ShaperFont::set_scale` —
+/// it is not a CSS pixel or point size. `0` leaves harfrust's
+/// default scale (the font's units-per-em, so advances come
+/// back in font units); any other value scales advances
+/// proportionally to `scale_font_units / units_per_em`.
+/// Converting a shaped advance to pixels is the caller's job:
+/// `advance_px = advance_x * pixel_size / scale_font_units`.
+pub fn shape(text: &str, fonts: &[&[u8]], scale_font_units: i32) -> Vec<ShapedGlyph> {
     if text.is_empty() || fonts.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     for run in coverage_runs(text, fonts) {
-        shape_run(run.text, run.font_index, fonts, point_size, &mut out);
+        shape_run(run.text, run.font_index, fonts, scale_font_units, &mut out);
     }
     out
 }
@@ -193,7 +202,7 @@ fn shape_run(
     text: &str,
     font_index: usize,
     fonts: &[&[u8]],
-    point_size: f32,
+    scale_font_units: i32,
     out: &mut Vec<ShapedGlyph>,
 ) {
     // harfrust's `Font` owns its source (`Blob`); the borrowed
@@ -203,8 +212,8 @@ fn shape_run(
         return;
     };
     let mut shaper_font = harfrust::ShaperFont::new(&font);
-    if point_size > 0.0 {
-        shaper_font.set_scale(point_size as i32);
+    if scale_font_units > 0 {
+        shaper_font.set_scale(scale_font_units);
     }
     let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
@@ -301,10 +310,10 @@ mod tests {
 
     #[test]
     fn shape_without_fonts_is_empty_not_error() {
-        assert!(shape("hello", &[], 16.0).is_empty());
-        assert!(shape("", &[b"not a font"], 16.0).is_empty());
+        assert!(shape("hello", &[], 0).is_empty());
+        assert!(shape("", &[b"not a font"], 0).is_empty());
         // Unparseable font bytes: no glyphs, no panic.
-        assert!(shape("hello", &[b"not a font"], 16.0).is_empty());
+        assert!(shape("hello", &[b"not a font"], 0).is_empty());
     }
 
     /// Minimal valid TrueType font with one `.notdef` glyph and
@@ -412,12 +421,15 @@ mod tests {
         let font = tiny_font();
         assert!(font_covers(&font, 'A'));
         assert!(!font_covers(&font, 'B'));
-        let glyphs = shape("A", &[&font[..]], 16.0);
+        // Scale 1000 = the tiny font's units-per-em, so the
+        // advance comes back in font units (hmtx advance 500).
+        let glyphs = shape("A", &[&font[..]], 1000);
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].glyph_id, 1);
         assert_eq!(glyphs[0].cluster, 0);
+        assert_eq!(glyphs[0].advance_x, 500);
         // Uncovered text still shapes (notdef) — never an error.
-        let glyphs = shape("B", &[&font[..]], 16.0);
+        let glyphs = shape("B", &[&font[..]], 1000);
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].glyph_id, 0);
     }
@@ -428,7 +440,7 @@ mod tests {
         // Second font covers 'B' instead: same builder, remap via delta trick
         // is overkill — assert the run splitter picks font 0 for 'A' and that
         // mixed text produces glyphs from both fonts without error.
-        let glyphs = shape("AB", &[&font_a[..], &tiny_font()], 16.0);
+        let glyphs = shape("AB", &[&font_a[..], &tiny_font()], 1000);
         assert_eq!(glyphs.len(), 2);
     }
 }

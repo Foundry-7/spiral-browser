@@ -2,8 +2,9 @@
 //!
 //! The snapshot shape matches the other DOM builders in
 //! [`crate::builtins::dom`]: a plain `Navigator` object whose
-//! `languages` property is a frozen array of BCP 47 tags and
-//! whose `language` is the first of them. The engine has no
+//! `languages` property is a frozen array of BCP 47 tags
+//! (non-writable, non-configurable indices and `length`, and
+//! non-extensible) and whose `language` is the first of them. The engine has no
 //! user-locale source yet, so the default preference list is
 //! `["en-AU"]` ([`DEFAULT_LANGUAGES`]) — Australian English per
 //! this project's convention — overridable by any future locale
@@ -37,17 +38,26 @@ pub fn create_navigator_object(languages: &[&str]) -> JsObject {
     );
     let list = JsObject::new("Array");
     for (index, tag) in effective.iter().enumerate() {
-        list.set(index.to_string(), JsValue::String((*tag).to_string()));
+        list.define_descriptor(
+            &index.to_string(),
+            crate::value::object::PropDesc::data_attrs(
+                JsValue::String((*tag).to_string()),
+                false,
+                true,
+                false,
+            ),
+        );
     }
     list.define_descriptor(
         "length",
         crate::value::object::PropDesc::data_attrs(
             JsValue::Number(effective.len() as f64),
-            true,
             false,
-            true,
+            false,
+            false,
         ),
     );
+    list.set_extensible(false);
     obj.set("languages", JsValue::Object(list));
     obj
 }
@@ -70,6 +80,17 @@ mod tests {
         };
         assert_eq!(prop(&languages, "length"), JsValue::Number(1.0));
         assert_eq!(prop(&languages, "0"), JsValue::String("en-AU".to_string()));
+        // The array is frozen: writable/configurable attributes
+        // are off and the object is non-extensible.
+        let length_desc = languages
+            .own_descriptor("length")
+            .expect("length descriptor");
+        assert!(!length_desc.is_writable());
+        assert!(!length_desc.is_configurable());
+        let index_desc = languages.own_descriptor("0").expect("index descriptor");
+        assert!(!index_desc.is_writable());
+        assert!(!index_desc.is_configurable());
+        assert!(!languages.is_extensible());
     }
 
     #[test]

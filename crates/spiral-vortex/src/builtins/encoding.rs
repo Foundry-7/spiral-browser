@@ -8,13 +8,19 @@
 //! Supported labels: UTF-8 (always) and the windows-1252 family
 //! (including `iso-8859-1`, which the Encoding Standard maps to
 //! windows-1252, and single-byte European labels). Other known
-//! labels raise a `TypeError` naming the gap rather than
-//! silently mis-decoding; unknown labels raise a `TypeError`
-//! as the standard requires. UTF-16 labels decode as UTF-8
-//! (the standard's TextDecoder rule when no BOM is present).
-//! Invalid sequences become U+FFFD unless `fatal: true`.
-//! Label resolution for the full Encoding Standard table lands
-//! with `encoding_rs` when `spiral-vortex` gains it.
+//! labels — including UTF-16, which this engine does not decode
+//! yet — raise a `TypeError` naming the gap rather than silently
+//! mis-decoding (UTF-16 bytes are never decoded as UTF-8).
+//! Unknown labels raise a `RangeError`, as the Encoding
+//! Standard's `TextDecoder` constructor requires for an
+//! unrecognised label. Invalid sequences become U+FFFD unless
+//! `fatal: true` (read from the `decode()` options argument in
+//! this subset; the constructor-option form and the
+//! `TextDecoderCommon` `fatal`/`ignoreBOM` getters are not
+//! implemented yet — only `decode` and the `encoding` getter
+//! are defined on the prototype). Label resolution for the
+//! full Encoding Standard table lands with `encoding_rs` when
+//! `spiral-vortex` gains it.
 //!
 //! Registration into `Interpreter::install_globals` lands with
 //! the task that owns `vm/interpreter.rs`; until then the items
@@ -30,6 +36,10 @@ use crate::vm::interpreter::{first_arg, FlowError, Interpreter};
 
 fn type_error(message: impl Into<String>) -> FlowError {
     FlowError::Engine(VortexError::TypeError(message.into()))
+}
+
+fn range_error(message: impl Into<String>) -> FlowError {
+    FlowError::Engine(VortexError::RangeError(message.into()))
 }
 
 /// The decoders this subset implements.
@@ -48,9 +58,6 @@ fn decoder_kind(label: &str) -> Result<DecoderKind, FlowError> {
     match lower.as_str() {
         "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8"
         | "x-unicode20utf8" => Ok(DecoderKind::Utf8),
-        // UTF-16 labels: TextDecoder treats them as UTF-8.
-        "utf-16" | "utf-16le" | "ucs-2" | "iso-10646-ucs-2" | "unicode" | "unicodefeff"
-        | "utf-16be" | "unicodefffe" => Ok(DecoderKind::Utf8),
         "windows-1252" | "iso-8859-1" | "latin1" | "l1" | "ascii" | "us-ascii" | "iso-ir-100"
         | "csisolatin1" | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "cp819"
         | "ibm819" => Ok(DecoderKind::Windows1252),
@@ -58,6 +65,18 @@ fn decoder_kind(label: &str) -> Result<DecoderKind, FlowError> {
             // Known-standard labels outside this subset: name the
             // gap loudly instead of mis-decoding.
             const UNSUPPORTED: &[&str] = &[
+                // UTF-16 labels: recognised by the Encoding
+                // Standard, but not decoded by this subset yet.
+                // They take the named-gap path below instead of
+                // silently decoding UTF-16 bytes as UTF-8.
+                "utf-16",
+                "utf-16le",
+                "utf-16be",
+                "ucs-2",
+                "iso-10646-ucs-2",
+                "unicode",
+                "unicodefeff",
+                "unicodefffe",
                 "shift_jis",
                 "sjis",
                 "euc-jp",
@@ -98,7 +117,9 @@ fn decoder_kind(label: &str) -> Result<DecoderKind, FlowError> {
                     "The encoding label '{label}' is not supported by this engine yet"
                 )))
             } else {
-                Err(type_error(format!(
+                // Unrecognised label: the Encoding Standard's
+                // TextDecoder constructor throws a RangeError.
+                Err(range_error(format!(
                     "The encoding label '{label}' is invalid"
                 )))
             }
@@ -238,6 +259,22 @@ pub(crate) fn install(interp: &mut Interpreter) {
         Ok(JsValue::String(text))
     });
     decoder_proto.define_descriptor("decode", PropDesc::data_attrs(decode, true, false, true));
+    // `TextDecoderCommon.encoding`: the instance carries its
+    // canonical label as its primitive value (see above); a bare
+    // access without a TextDecoder `this` defaults to UTF-8,
+    // mirroring `decode`. `fatal`/`ignoreBOM` getters are not
+    // implemented in this subset (see module docs).
+    let decoder_encoding_getter = interp.make_native("encoding", 0, |_i, this, _a, _n| {
+        let label = match this.as_object().and_then(|o| o.primitive_value()) {
+            Some(JsValue::String(s)) => s,
+            _ => "utf-8".to_string(),
+        };
+        Ok(JsValue::String(label))
+    });
+    decoder_proto.define_descriptor(
+        "encoding",
+        PropDesc::accessor(Some(decoder_encoding_getter), None, true, true),
+    );
     let decoder_ctor = interp.make_native("TextDecoder", 1, move |interp, _t, args, _n| {
         let label_value = first_arg(&args);
         let label = match label_value {
@@ -295,13 +332,39 @@ mod tests {
         let result = eval_with_encoding("new TextDecoder('bogus-enc')");
         assert!(matches!(
             result,
-            Err(FlowError::Engine(VortexError::TypeError(_)))
+            Err(FlowError::Engine(VortexError::RangeError(_)))
         ));
         let result = eval_with_encoding("new TextDecoder('shift_jis')");
         assert!(matches!(
             result,
             Err(FlowError::Engine(VortexError::TypeError(_)))
         ));
+        // Canonical `encoding` getter (TextDecoderCommon subset).
+        let result = eval_with_encoding("new TextDecoder().encoding").expect("encoding attr");
+        assert_eq!(result, JsValue::String("utf-8".to_string()));
+        let result =
+            eval_with_encoding("new TextDecoder('iso-8859-1').encoding").expect("encoding attr");
+        assert_eq!(result, JsValue::String("windows-1252".to_string()));
+    }
+
+    #[test]
+    fn decoder_rejects_utf16_labels_instead_of_misdecoding() {
+        // Regression (PR #64 review): UTF-16 labels must not
+        // decode UTF-16 bytes as UTF-8. This subset raises a
+        // named-gap TypeError at construction instead.
+        for label in ["utf-16", "utf-16le", "utf-16be", "ucs-2", "unicode"] {
+            let script = format!("new TextDecoder('{label}')");
+            let result = eval_with_encoding(&script);
+            assert!(
+                matches!(result, Err(FlowError::Engine(VortexError::TypeError(_)))),
+                "label {label} must raise a named-gap TypeError, got {result:?}"
+            );
+        }
+        let result = eval_with_encoding("new TextDecoder('utf-16le').decode([65, 0, 66, 0])");
+        assert!(
+            matches!(result, Err(FlowError::Engine(VortexError::TypeError(_)))),
+            "UTF-16LE bytes must not decode as UTF-8, got {result:?}"
+        );
     }
 
     #[test]

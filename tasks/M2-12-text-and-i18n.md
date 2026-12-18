@@ -73,17 +73,22 @@ change — all new deps pass the existing policy).
     with script-aware fallback: text splits into runs by
     first-covering-font (skrifa charmap), uncovered runs shape
     with the first font (`.notdef`), unparseable fonts yield
-    no glyphs — never an error, never a panic. Tested with a
-    hand-built minimal TrueType fixture (cmap coverage, mixed
-    runs, empty/invalid inputs).
+    no glyphs — never an error, never a panic. The scale
+    parameter is `scale_font_units: i32` (font units, not
+    pixels — renamed in the review fix round below). Tested
+    with a hand-built minimal TrueType fixture (cmap coverage,
+    mixed runs, empty/invalid inputs).
 - **Vortex builtins (`crates/spiral-vortex/src/builtins/`)**:
   - `encoding.rs` (new): `TextEncoder.encode()` → plain Array
     of byte values (no ArrayBuffer surface exists yet,
     documented); `TextDecoder.decode(input, options)` with
     UTF-8 and windows-1252 (incl. the iso-8859-1 alias) —
     other known labels raise a named-gap `TypeError` rather
-    than mis-decoding silently; UTF-16 labels decode as UTF-8
-    per the standard; `fatal: true` rejects invalid sequences.
+    than mis-decoding silently; UTF-16 labels raise the
+    named-gap `TypeError` too (an earlier version of this
+    task decoded them as UTF-8, which was wrong — see the
+    review fix round below); `fatal: true` rejects invalid
+    sequences.
     Registration into `install_globals` is one line for the
     task owning `vm/interpreter.rs` (outside this task's
     `owns:`); the module is exercised end-to-end through the
@@ -183,4 +188,71 @@ change — all new deps pass the existing policy).
   Vortex (needs `spiral-vortex/Cargo.toml`, outside `owns:`).
 - Complex-script (dictionary/LSTM) line breaking; bidi
   Unicode 18 data when unicode-bidi next releases.
+
+### Review fix round (PR #64)
+
+Cross-vendor review (REQUEST CHANGES) blocked on one item,
+with four non-blocking suggestions. All addressed, inside
+`owns:` only (`crates/spiral-vortex/src/builtins/`,
+`crates/spiral-gyre/`, `crates/spiral-fmt/`, this file):
+
+- **Blocking — `TextDecoder` UTF-16 silent mis-decode**
+  (`crates/spiral-vortex/src/builtins/encoding.rs`): UTF-16
+  labels (`utf-16`, `utf-16le`, `utf-16be`, `ucs-2`,
+  `iso-10646-ucs-2`, `unicode`, `unicodefeff`,
+  `unicodefffe`) previously mapped to the UTF-8 decoder, so
+  `new TextDecoder('utf-16le').decode([65,0,66,0])` returned
+  `"A\0B\0"`. They now take the named-gap `TypeError` path
+  at construction (same as other unsupported known labels),
+  and the module doc's incorrect standard claim is deleted.
+  Regression test
+  `decoder_rejects_utf16_labels_instead_of_misdecoding`
+  pins the sampled labels plus the reviewer's probe bytes.
+  The PR-body sentence claiming UTF-16-as-UTF-8 was the
+  standard's rule is withdrawn.
+- Suggestion (`encoding.rs`): unknown `TextDecoder` labels
+  now raise `RangeError` (the Encoding Standard constructor
+  behaviour for an unrecognised label) instead of
+  `TypeError`; a `TextDecoderCommon.encoding` getter was
+  added on the prototype (canonical label from the instance
+  primitive value); the absent `fatal`/`ignoreBOM` getters
+  and the decode-options placement of `fatal` are now
+  documented as subset gaps rather than overstated wording.
+- Suggestion (`crates/spiral-gyre/src/text.rs`): the
+  `shape()` scale parameter is renamed
+  `point_size: f32` → `scale_font_units: i32`, with
+  font-units documentation on the parameter and on
+  `ShapedGlyph.advance_x` (not pixels; the pixel conversion
+  formula is given). Tests pass the tiny font's
+  units-per-em (1000) and pin `advance_x == 500`.
+- Suggestion (`crates/spiral-vortex/src/builtins/navigator.rs`):
+  `navigator.languages` is now actually frozen
+  (non-writable, non-configurable indices and `length`,
+  non-extensible), with descriptor assertions in the
+  colocated test, matching the "frozen array" doc wording.
+- Suggestion (`crates/spiral-fmt/src/encoding.rs`):
+  `decode_html_bytes` now documents the deliberate
+  transport-vs-prescan UTF-16 distinction (a transport
+  `charset=utf-16le` is honoured as UTF-16LE; the prescan
+  remap to UTF-8 is unchanged), pinned by the new test
+  `transport_utf16_decodes_as_utf16_unlike_prescan`.
+
+Fix-round commands (exact) and outcomes:
+
+- `bash scripts/doctor.sh` — healthy (all checks `ok`).
+- `cargo test -p spiral-fmt -p spiral-gyre -p spiral-vortex`
+  — **all passed**: spiral-fmt 129 lib tests (incl. 1 new
+  transport-UTF-16 test) plus integration suites; spiral-gyre
+  59 lib tests plus integration suites; spiral-vortex 172
+  passed / 1 ignored (incl. 1 new UTF-16 regression test)
+  plus 38 surface tests.
+- `cargo deny check` — **passed**: `advisories ok, bans ok,
+  licenses ok, sources ok` (duplicate-entry warnings are
+  pre-existing and unchanged).
+- `just check` — first run failed only `cargo fmt --check`
+  on one long line in the new navigator test assertion
+  (fixed; whitespace only). Re-run — **ALL GREEN**
+  (`=== just check: ALL GREEN ===`: fmt, clippy
+  `-D warnings`, full workspace tests, build, orphan-exports
+  + tool-coverage + doc-drift audits).
 

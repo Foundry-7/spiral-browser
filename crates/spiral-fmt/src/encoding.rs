@@ -58,6 +58,14 @@ pub fn prescan_encoding(bytes: &[u8]) -> Option<DetectedEncoding> {
 /// matching), then UTF-8. Returns the decoded text with the
 /// detected encoding and whether any replacement characters
 /// were produced.
+///
+/// Unlike the prescan, the transport path does not remap a
+/// UTF-16 label to UTF-8: a `Content-Type` charset is the
+/// server's authoritative declaration for the full byte
+/// stream, so `charset=utf-16le` there decodes as UTF-16LE
+/// (`encoding_rs`). The prescan-only UTF-16→UTF-8 remap
+/// exists because prescanned bytes are ASCII-compatible by
+/// construction (see the module docs).
 pub fn decode_html_bytes(
     bytes: &[u8],
     transport_encoding: Option<&str>,
@@ -338,6 +346,20 @@ mod tests {
         // ISO-8859-1 labels resolve to windows-1252 per the Encoding Standard.
         assert_eq!(detected.name, "windows-1252");
         assert!(text.contains('é'), "decoded: {text:?}");
+    }
+
+    #[test]
+    fn transport_utf16_decodes_as_utf16_unlike_prescan() {
+        // "café" in UTF-16LE without a BOM; no meta declares an
+        // encoding, so the transport label decides — unlike the
+        // prescan path, it is honoured as UTF-16LE.
+        let bytes: Vec<u8> = "café"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let (text, detected, _) = decode_html_bytes(&bytes, Some("utf-16le"));
+        assert_eq!(detected.name, "UTF-16LE");
+        assert_eq!(text, "café");
     }
 
     #[test]
