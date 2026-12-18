@@ -57,6 +57,16 @@ owner says go before the next wave).
 | Fix | `bash scripts/agent.sh fix <pr> --agent auto` | Goes to the PR's own maker. Input is the latest REQUEST CHANGES on the head, failed CI, or `../spiral-wt/_verify/<sha>.md`. |
 | Merge | `bash scripts/agent.sh ship <pr> [--wait]` | Refuses a draft, a conflicted PR, or one without an approving review on the head or a task at `status: done`. Merges directly once required checks are green; `--wait` waits. GitHub auto-merge may be armed instead — same gates apply. A behind/conflicted PR is updated from main and needs a fresh review on the new head before shipping again. Full reviews are for changes to the PR's own content. |
 
+**Local Qwen Tier-0 in the loop:** scoped fixer iterations and
+reviewer first-passes may go to local Qwen4 (`litert/qwen4-q2`)
+via `bin/spiral-dispatch-local.sh` — only under the prompt-spec
+discipline in `spiral-task-loop` § "Local Qwen Tier-0" (exact
+location/change given, diff embedded, named verification, one
+attempt, then escalate). Gate on `litert-qwen4 doctor` and an
+idle server first; the final review verdict stays with the paid
+cross-vendor reviewer. A Tier-0 timeout is an escalation signal,
+not a retry prompt.
+
 Run long steps in the background and wait on the **process id**
 (never `ps | grep` your own command line). Only your end-of-wave
 glue PR edits `STATE.md`; merge it after the wave's task PRs.
@@ -139,6 +149,10 @@ as a yes/no or a choice) · **headroom** (`usage` output) ·
 | A reviewer can't read paths outside the repo | Expected (sandbox). Put evidence in the PR body. |
 | An `agy` run exits 0 but the runner calls it failed | A tool call was soft-denied or the envelope status isn't SUCCESS: read the run log; never retry in a loop (Google doesn't support unattended consumer-login loops). |
 | OpenCode review dies on a permission prompt | Give it a narrower job or use another reviewer of a different maker. |
+| Local Qwen dispatch refused as unhealthy though `litert-qwen4 doctor` passes | The single-threaded LiteRT server intermittently takes >10s to accept; the wrapper now retries preflight 3×15s. Check `litert-qwen4 status` for load/other sessions before retrying. |
+| Local Qwen server wedged after a dispatch timeout (API unresponsive, no client) | The wrapper kills the client but the server keeps generating the orphan. `litert-qwen4 restart` — only when no other session is using it. |
+| Two sessions slow/bad on local Qwen | Single-threaded server: one session at a time. Check `litert-qwen4 status` / other `opencode run` processes before dispatching Tier-0. |
+| Headless opencode dies on managed-config/V2 permissions | The desktop app's `OPENCODE_CONFIG` leaks into shells. Dispatch with `env -u OPENCODE_CONFIG` (the local wrapper now unsets it itself). |
 
 Never touch `~/.local/share/opencode`, the OpenChamber app, or the
 desktop apps' processes.

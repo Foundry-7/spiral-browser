@@ -49,6 +49,66 @@ among near ties); a named agent over its cap is refused unless
 points and the first-review pass rate per harness/model/tier, so
 trim tiers from data.
 
+**Local Qwen Tier-0 — carefully scoped dispatches only** (added
+2026-12-18 after capability evals; see evidence below). Local
+Qwen4-35B-A3B Q2 (`litert/qwen4-q2` via LiteRT-LM) is free and
+private, but slow per turn (thinking budget 768, output budgets
+need ≥4K tokens) with a single-threaded server. It earns its
+keep **only** when the prompt does the thinking up front:
+
+Gate first, every time: `litert-qwen4 doctor` (server up,
+`iogpu.wired_limit_mb=12288`) **and** confirm no other session is
+using the server (`litert-qwen4 status` + no other `opencode run`
+against litert). Two sessions sharing it starve each other. If
+unhealthy, skip the tier — never debug the server mid-wave.
+
+Suitable shapes (pick these for Tier-0):
+- Mechanical fixer iterations: root cause already diagnosed,
+  exact file + line anchor + exact change (or a failing test that
+  names the gap) given in the prompt.
+- Reviewer first-pass on a **small** diff, with the diff embedded
+  in the prompt (not "go explore the repo").
+- Template-bound additions (test from an existing pattern,
+  rename, docs replacement with both texts supplied).
+
+Unsuitable — send straight to Ember/DeepSeek: open-ended
+exploration or root-cause hunts across multiple/large files,
+implementation tasks, synthesis-heavy reviews, anything needing
+multi-step chains or judgement calls. Measured 2026-12-18:
+a scoped review over `compiler.rs` + the 5,153-line
+`interpreter.rs` used the full 20 min exploring and produced
+**no report**; a symptom-only fixer run likewise timed out;
+an exact-instruction one-line edit + named test passed in
+~7 min with a byte-correct diff.
+
+Prompt spec (all required, or don't dispatch Tier-0):
+1. Exact files and line anchors to touch/read — at most 2 files,
+   and flag any file over ~1,000 lines with the specific range.
+2. The exact change, or the diff/text to embed. Never "find the
+   bug" without a symptom, a failing example, or a named suspect.
+3. Forbidden actions: no commits, pushes, `gh`, or edits outside
+   the named files.
+4. The exact verification command(s) to run, verbatim.
+5. Output cap: a short structured report (≤600 words: root
+   cause / files changed / test output), no essays.
+6. `--timeout-min` sized to the job (10 micro, 20 ceiling) and
+   one attempt only: on timeout, no-edit, or no-verdict,
+   escalate the same unit to the paid tier once. Never retry the
+   same prompt at Tier-0; record the outcome in Result/spend.
+
+Dispatch (always through the wrapper so spend logging and the
+health gate apply; it unsets the desktop app's managed config,
+which otherwise breaks headless runs):
+```
+env -u OPENCODE_CONFIG bin/spiral-dispatch-local.sh \
+  --dir <worktree> --prompt-file <file> \
+  --tier review --cmd review --timeout-min 20
+```
+Timeouts kill only the client; the server may keep generating
+the orphaned request and wedge the tier — check
+`litert-qwen4 status` before the next dispatch and restart
+(`litert-qwen4 restart`) only when idle.
+
 **Headless hand-in:** under `bash scripts/agent.sh run` don't commit,
 push or use `gh`. Write `.agent/commit.md` (first line
 `type(scope): summary`, at most 100 characters, no full stop, then a

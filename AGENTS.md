@@ -106,6 +106,17 @@ three tasks' listed `owns:` (which overlap on `rust-toolchain.toml`
 and `README.md`, also part of this exception). Normal one-task-one-PR
 discipline starts at M1.
 
+## Model routing (live)
+
+Dispatcher-driven (`opencode run --model <provider/model>` in detached
+worktrees; every run logged to `spiral-wt/_logs/spend.jsonl`): implement/
+orchestrate Ember 1.1, review DeepSeek V4.1 Flash (GLM 5.3 Flash fallback),
+tiers in `agents/toolchain.toml`. A local Tier-0 worker (Qwen4-35B-A3B Q2 via
+LiteRT-LM, `bin/spiral-dispatch-local.sh`) takes **carefully scoped** fixer
+iterations and reviewer first-passes only — gate on `litert-qwen4 doctor`,
+one session at a time; rules in `agents/skills/spiral-task-loop/SKILL.md`.
+Dormant bot-workflow model pins are not live routing.
+
 ## 5. Commands
 
 | Command | What |
