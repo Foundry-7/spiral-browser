@@ -17,7 +17,8 @@ bot-architecture ADR (0010) was drafted on the archived
 `feature/bot-infra-step-2.13` branch and never landed on `main`;
 0008–0011 are now in use on `main` (pillars; Miton salvage;
 crate consolidation; Bet-1/Bet-4 measurement results), 0012 is
-single-owner URL/IDNA in `spiral-core`, so 0013 onward is free (the archived bot
+single-owner URL/IDNA in `spiral-core`, 0013 advisory-copilot architecture,
+so 0014 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

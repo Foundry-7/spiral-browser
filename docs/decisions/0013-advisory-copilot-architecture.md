@@ -40,7 +40,8 @@ Foundry Local), at zero bundle weight.
 
 ## Decision
 
-Adopt a three-tier advisory architecture. The tiers are
+Adopt a tiered advisory architecture (four tiers, escalating
+only by explicit user choice). The tiers are
 substitutable voices over one deterministic core; **authority
 never moves tiers**.
 

@@ -16,16 +16,19 @@ Last wave: 2026-12-18 (M2-06 bytecode VM merged via PR #43; Qwen Tier-0 scoping 
   `spiral-fmt` (8,832 lines) and `spiral-vortex` (5,275) are the only
   substantial crates; eight crates are under 350 lines.
 - **Honest capability status:** networking performs real hyper HTTP/1.1 exchanges (https/rustls
-  wiring pending); Gyre has block layout only (no flex/grid code
-  exists); Vortex is a tree-walking interpreter (no bytecode VM
-  yet); rendering is a software PNG path with a 5×7 bitmap font;
+  wiring pending); Gyre has block, inline, flex, grid, float and
+  positioning layout (M2-07; no WPT layout-harness number yet);
+  Vortex is a tree-walking interpreter plus the M2-06 bytecode
+  VM for a core subset (whole-unit fallback otherwise);
+  rendering is a software PNG path with a 5×7 bitmap font;
   the binary's default path now runs the M1-03 slice (fetch →
   filter → parse → layout → paint → PNG) and directly depends on
   network/fmt/gyre/filter (the hello-world frame remains as the
   explicit `--hello` non-default mode). Vortex is still not
   invoked by the binary. Both harnesses have now landed
-  (WPT parser in M1-01 at 43.2%, Test262 smoke in M1-02 at 11.3%;
-  see below), but no compliance percentage in any older doc was
+  (WPT parser in M1-01 at 43.2%, Test262 smoke refreshed at
+  M2-05 to 148/326 = 45.4%);
+  see below, but no compliance percentage in any older doc was
   measured at the time it was written. Detail:
   `docs/architecture.md`.
 - **Old CI never ran.** The pre-consolidation workflow triggered only on
