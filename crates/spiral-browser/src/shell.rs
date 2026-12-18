@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use spiral_core::{BrowserConfig, TabId};
 use spiral_ipc::IpcTransport;
-use spiral_paint::DisplayList;
-use spiral_render::{encode_png, SoftwareRenderer};
+use spiral_paint::{DirtyRegion, DisplayList, PaintRect};
+use spiral_render::{encode_png, TileCache};
 use spiral_theme::ThemeEngine;
 
 use crate::display_list::build_hello_display_list;
@@ -36,6 +36,12 @@ pub struct BrowserShell {
     config: BrowserConfig,
     theme_engine: ThemeEngine,
     registry: TabRegistry,
+    /// Retained picture cache for the active tab's
+    /// frames (M2-14): tiles survive between renders,
+    /// and `last_list` diffs against the new list to
+    /// dirty only what changed.
+    tile_cache: TileCache,
+    last_list: Option<DisplayList>,
 }
 
 impl BrowserShell {
@@ -47,6 +53,11 @@ impl BrowserShell {
             config,
             theme_engine,
             registry,
+            // The default constants are valid by
+            // construction (non-zero size and capacity).
+            tile_cache: TileCache::new(TileCache::DEFAULT_TILE_SIZE, TileCache::DEFAULT_CAPACITY)
+                .expect("default tile size and capacity are valid"),
+            last_list: None,
         }
     }
 
@@ -98,20 +109,37 @@ impl BrowserShell {
         Ok(build_hello_display_list(tab, &self.theme()))
     }
 
-    pub fn render_active_tab(&self) -> RenderResult<(u32, u32, Vec<u8>)> {
+    pub fn render_active_tab(&mut self) -> RenderResult<(u32, u32, Vec<u8>)> {
         let list = self.display_list()?;
         let tab = self.registry.active().ok_or(RenderError::NoActiveTab)?;
         let w = tab.viewport_width.max(1.0) as u32;
         let h = tab.viewport_height.max(1.0) as u32;
         let bg = self.theme().bg_primary;
         let bg_rgba = [bg.r, bg.g, bg.b, (bg.a.clamp(0.0, 1.0) * 255.0) as u8];
-        let mut renderer = SoftwareRenderer::new(w, h, bg_rgba)?;
-        renderer.draw(&list)?;
+
+        // Retained-frame invalidation: first frame is
+        // fully dirty; later frames dirty only the
+        // region the display-list diff reports (the
+        // tile fingerprints catch anything the diff
+        // bounds miss).
+        let mut dirty = DirtyRegion::new();
+        match &self.last_list {
+            Some(previous) => {
+                if let Some(rect) = list.diff_bounds(previous) {
+                    dirty.mark(rect);
+                }
+            }
+            None => {
+                dirty.mark(PaintRect::new(0.0, 0.0, w as f32, h as f32));
+            }
+        }
+        let renderer = self.tile_cache.render(&list, w, h, bg_rgba, &dirty)?;
         let png = encode_png(&renderer)?;
+        self.last_list = Some(list);
         Ok((w, h, png))
     }
 
-    pub fn render_active_tab_to(&self, path: impl AsRef<Path>) -> RenderResult<PathBuf> {
+    pub fn render_active_tab_to(&mut self, path: impl AsRef<Path>) -> RenderResult<PathBuf> {
         let (w, h, png) = self.render_active_tab()?;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -170,7 +198,7 @@ mod tests {
 
     #[test]
     fn render_active_tab_produces_png_matching_viewport() {
-        let shell = BrowserShell::new(config());
+        let mut shell = BrowserShell::new(config());
         let (w, h, png) = shell.render_active_tab().unwrap();
         let (vw, vh) = TabState::DEFAULT_VIEWPORT;
         assert_eq!(w, vw as u32);
@@ -182,8 +210,29 @@ mod tests {
     }
 
     #[test]
+    fn second_render_reuses_cached_tiles() {
+        // Retained frame: rendering the same active tab
+        // again must serve tiles from the picture cache
+        // (no dirty region, identical list) and produce
+        // byte-identical PNG output.
+        let mut shell = BrowserShell::new(config());
+        let (_, _, first) = shell.render_active_tab().unwrap();
+        let tiles = shell.tile_cache.cached_tile_count();
+        assert!(tiles > 0, "first render must populate the tile cache");
+        let misses = shell.tile_cache.cache_misses();
+        let (_, _, second) = shell.render_active_tab().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            shell.tile_cache.cache_misses(),
+            misses,
+            "identical second frame must not re-rasterise any tile"
+        );
+        assert!(shell.tile_cache.cache_hits() > 0);
+    }
+
+    #[test]
     fn render_active_tab_writes_file() {
-        let shell = BrowserShell::new(config());
+        let mut shell = BrowserShell::new(config());
         let path = std::env::temp_dir().join("spiral-hello-test.png");
         let _ = std::fs::remove_file(&path);
         let returned = shell.render_active_tab_to(&path).unwrap();

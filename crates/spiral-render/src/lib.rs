@@ -8,6 +8,8 @@
 pub mod font;
 pub mod png;
 pub mod software;
+pub mod tile;
 
 pub use png::{encode_png, PngError};
 pub use software::{RenderError, Rgba, SoftwareRenderer, Transform};
+pub use tile::{TileCache, TileCoord};
