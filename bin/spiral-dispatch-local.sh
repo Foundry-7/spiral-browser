@@ -88,7 +88,10 @@ if [ ! -f "$PROMPT_FILE" ]; then
 fi
 
 # --- preflight: local server health + wired limit (the anti-thrash gate) ---
-WIRED="$(sysctl -n iogpu.wired_limit_mb 2>/dev/null | tr -d ' ')"
+# sysctl lives in /usr/sbin, which the headless runner's PATH
+# (scripts/agent/env.mjs) does not include — resolve absolutely.
+SYSCTL_BIN="$(command -v sysctl 2>/dev/null || echo /usr/sbin/sysctl)"
+WIRED="$("$SYSCTL_BIN" -n iogpu.wired_limit_mb 2>/dev/null | tr -d ' ')"
 SERVER_OK=0
 # The LiteRT server is single-threaded and intermittently slow to
 # accept (>10s observed 2026-12-18 while doctor/curl by hand pass);
