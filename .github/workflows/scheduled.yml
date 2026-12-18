@@ -1,0 +1,135 @@
+# Scheduled checks on GitHub-hosted standard runners (free for public
+# repositories, like the PR CI in ci.yml).
+#
+# Standard runners on public repos are free and unlimited, so spare
+# compute that PR gating does not need still earns its keep here:
+#   - `compliance`: the dev-only WPT parser harness and Test262 smoke
+#     harness, which sit outside the workspace/CI gate and otherwise
+#     only run by hand. Each harness exits non-zero on a regression
+#     against its committed baseline (pass-count drop or total-count
+#     change), so a weekly run turns occasional snapshots into a
+#     trend and catches silent drift on main between PRs. Full output
+#     is uploaded as a run artifact and the TOTAL lines land in the
+#     run summary.
+#   - `deny-scheduled`: the same `cargo deny check` as the CI `deny`
+#     job, so advisories published between PRs surface within a week
+#     instead of at the next dependency-touching PR.
+#
+# Both jobs are informational: they run on a schedule (and manual
+# dispatch), never gate a PR, and their names deliberately differ from
+# the required `check`/`deny` checks. Actions are pinned to commit
+# SHAs (repo policy requires full-length pins); bump deliberately.
+name: Scheduled checks
+
+on:
+  schedule:
+    # Mondays 03:23 UTC — off-peak minute, weekly is enough cadence
+    # for trend/drift signals without noisy failure mail.
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+# A scheduled run must never cancel another in flight; dispatch
+# trials queue behind it instead.
+concurrency:
+  group: scheduled-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  compliance:
+    name: compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool caches (rustup, cargo registry)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            tools-${{ runner.os }}-
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+          cargo --version
+      - name: Test262 smoke harness (vs committed baseline)
+        run: |
+          mkdir -p compliance-results
+          set +e
+          cargo run --quiet --manifest-path tests/test262-smoke/Cargo.toml \
+            > compliance-results/test262.txt 2> compliance-results/test262.stderr.txt
+          rc=$?
+          set -e
+          cat compliance-results/test262.txt compliance-results/test262.stderr.txt
+          { echo "### Test262 smoke"; grep '^TOTAL' compliance-results/test262.txt || true; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: WPT parser harness (vs committed baseline)
+        run: |
+          mkdir -p compliance-results
+          set +e
+          cargo run --quiet --manifest-path tests/parser-wpt/Cargo.toml \
+            > compliance-results/parser-wpt.txt 2> compliance-results/parser-wpt.stderr.txt
+          rc=$?
+          set -e
+          cat compliance-results/parser-wpt.txt compliance-results/parser-wpt.stderr.txt
+          { echo "### WPT parser"; grep '^TOTAL' compliance-results/parser-wpt.txt || true; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Upload compliance results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compliance-results
+          path: compliance-results/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deny-scheduled:
+    name: deny-scheduled
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool caches (rustup, cargo registry)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            tools-${{ runner.os }}-
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+      - name: Install cargo-deny if absent
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --version 0.22.3 --root "$HOME/.cargo"
+          cargo deny --version
+      - run: cargo deny check

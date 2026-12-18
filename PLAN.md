@@ -81,7 +81,8 @@ invented in planning docs — the June 2026 documents contained
 invented targets with no harness capable of measuring them.
 
 - **M0 — Foundation (complete; live dispatcher proof on M1-01).** Org
-  move, self-hosted CI green on `main`, process consolidated, M0-05
+  move, CI green on `main` (then self-hosted; GitHub-hosted since
+  2026-12-18), process consolidated, M0-05
   agent dispatcher adopted; live end-to-end proof landed with
   M1-01 (PR #16; see `STATE.md`).
   _Exit: dispatcher runs a wave end-to-end (dispatch → cross-vendor
@@ -106,7 +107,7 @@ invented targets with no harness capable of measuring them.
   regressions; JS-driven pages render; Speedometer baseline recorded
   against Ladybird/Chrome references on the same machine._
 - **M3 — Windowed browser.** `winit` shell (macOS first, screenshot
-  gate on `spiral-macos`), real browsing plumbing (history,
+  gate on the GitHub-hosted macOS runner), real browsing plumbing (history,
   downloads, find-in-page), workers/service workers, media stack
   evaluation, WebDriver support.
   _Exit: a windowed alpha rendering a named corpus of real sites

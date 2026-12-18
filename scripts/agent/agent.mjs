@@ -3,7 +3,7 @@
 // Headless agent runner. Wrapped by scripts/agent.sh (macOS/Linux).
 // Guide: agents/skills/spiral-orchestrate + spiral-task-loop. Ported from the Last Light runner via
 // Miton; Spiral specifics: ../spiral-wt worktrees, the .agent/ hand-in, the Spiral commit-header and
-// task-Result checks, and CI (just check on spiral-macos) as the full gate.
+// task-Result checks, and CI (just check on GitHub-hosted runners) as the full gate.
 //
 //   node scripts/agent/agent.mjs run <task-id> --agent claude|codex|opencode|antigravity [--effort light|standard|heavy] [--reasoning <level>] [--model <id>] [--timeout 90] [--dry-run [--ref <git-ref>]] [--no-verify-run]
 //   node scripts/agent/agent.mjs fix <pr> --agent claude|codex|opencode|antigravity [--effort light|standard|heavy] [--reasoning <level>] [--model <id>] [--timeout 90] [--dry-run] [--no-verify-run]
