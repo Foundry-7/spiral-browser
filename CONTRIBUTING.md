@@ -1,103 +1,53 @@
-# Spiral Browser — Contributing Guide
+# Build the fourth engine with us
 
-> The workflow contract is [`AGENTS.md`](AGENTS.md). This file is the
-> human-friendly entry point; where the two disagree, `AGENTS.md` wins.
-> The June 2026 packet workflow this file used to describe is archived
-> under `archive/2026-06-pre-consolidation/`.
+Spiral is an independent browser engine in safe Rust — parsers, layout, JavaScript, storage, networking — written from scratch, from the specs, in the open. There's no legacy codebase to fight and no inherited architecture to be polite about: if you want to implement a piece of the web platform properly, cite the spec section, prove it against the standard test suites, and land it, this is a unusually good place to do it.
 
-## The shape of the work
+**Where the interesting work is right now:**
 
-Spiral is a principled, independent browser engine in safe Rust
-(ethos and the three pillars are in [`PLAN.md`](PLAN.md) — read them
-before proposing engine work; pillars are claimed only as far as
-harness measurements support them). Custom engines bear the Spiral
-brand: Fmt (HTML/CSS parsers, `spiral-fmt`), Vortex (JavaScript,
-`spiral-vortex`), Gyre (layout, `spiral-gyre`), Filter (content
-policy, `spiral-filter`), and Context (capability types,
-`spiral-context` — internal discipline only, not a security boundary,
-per ADR 0008). Everything else — including the origin-partitioned
-storage suite (`spiral-storage`) — is plumbing, and should stay boring
-and small. Current reality per crate, including known stubs, is in
-[`docs/architecture.md`](docs/architecture.md); live status in
-[`STATE.md`](STATE.md).
+- **Parsers vs. the Web Platform Tests** — Fmt's measured baseline is 43.2% on the WPT parser harness, with tree construction the known frontier. Pick a failing cluster, fix the spec divergence, watch the number move.
+- **JavaScript vs. Test262** — Vortex sits at 45.4% on the smoke subset and climbing by failure cluster: language completion, builtins, the bytecode VM's next tier.
+- **Layout** — flex, grid, floats, positioning, and the cascade are in behind a green test suite; the WPT layout harness is the next measurement to earn, and layout fixes are wanted with it.
+- **Networking** — HTTP/1.1 dialling works; TLS, real DNS, cookies, redirects, pooling, and WebSockets are the active frontier.
+- **Storage, text, and measurement** — hardening the partitioned storage suite, internationalisation, and the memory/performance harnesses that gate our architectural bets.
 
-## Landing a change (the task loop)
+(Scoped work items live in [`tasks/`](tasks/); [`PLAN.md`](PLAN.md) explains the ethos and the three technical pillars behind them, and [`docs/architecture.md`](docs/architecture.md) is the honest current map, stubs included.)
 
-Engine work is organised as tasks in [`tasks/`](tasks/): one task =
-one branch (`task/<id>`) = one worktree = one agent.
-
-1. Pick a `tasks/*.md` file with `status: todo` whose `depends_on` are
-   all `done`, and whose `owns:` paths don't overlap a claimed task.
-2. Claim it: check no `task/<id>` branch or PR exists, set
-   `status: claimed` + `branch:` + `agent:` in the task file, push the
-   branch, open a draft PR. First branch pushed wins.
-3. Work in `../spiral-wt/<id>`, touching only the task's `owns:` paths.
-   If you must go outside them, stop and record why in the task file.
-4. Verify: every `accept:` command passes and `just check` is green.
-   Never claim a check you didn't run.
-5. Record outcomes in the task's Result section (exact commands and
-   outcomes). Don't edit `STATE.md` in a task PR — the orchestrator
-   updates it once per wave.
-6. A different maker's model reviews the PR and posts the
-   `review/cross-vendor` status on the exact head;
-   `bash scripts/agent.sh review <pr> --agent auto` runs that review
-   headlessly and posts the verdict for you (the PR needs a
-   `vendor:<maker>` label so the runner can pick a different maker).
-   Every new head — including an update from `main` — needs a fresh
-   review; a cheap reviewer suffices for update-only heads.
-7. Merge only when the required checks (`check`, `deny`,
-   `review/cross-vendor`) are green:
-   `bash scripts/agent.sh ship <pr> --wait` re-runs every gate against
-   the live head and merges the exact reviewed commit. Agents never
-   merge red required checks; nobody force-pushes `main`.
-
-**Non-task track.** Maintenance that is not engine work — CI and
-tooling fixes, documentation refreshes, dependency bumps (including
-Dependabot PRs, which sometimes need a code fix commit when an API
-moves) — lands the same way minus the task file: a plain branch
-(e.g. `docs/<topic>`, `orchestrator/<topic>`), the same required
-checks, and the same cross-vendor review. If a change turns out to
-need engine behaviour, stop and pick up or file a task instead.
-
-## Local setup
+## Get set up
 
 ```bash
-bash scripts/doctor.sh   # environment + repo invariants; fix what it names
-just check               # fmt + clippy + test + build + audits (the CI gate)
-just test-fast spiral-fmt parse   # one crate mid-task
+git clone https://github.com/Foundry-7/spiral-browser.git
+cd spiral-browser
+
+bash scripts/doctor.sh            # environment check; fix what it names
+just check                        # fmt + clippy + tests + build + audits (the CI gate)
+just test-fast spiral-fmt parse   # one crate mid-work, no full build
+cargo run -p spiral-browser -- --hello   # render the demo frame to a PNG
 ```
 
-Requirements: Rust stable (pinned by `rust-toolchain.toml`), `just`,
-`gh`. The headless agent runner (`scripts/agent.sh`) additionally
-needs `node`; building and testing the browser does not. Doctor also
-checks that `git` resolves to the system binary rather than an agent
-`bin/` shim ahead of it on `PATH`.
+You need Rust (pinned by `rust-toolchain.toml`), `just`, and `gh`. `node` is only needed for the agent-runner scripts, not for building the browser. CI runs on GitHub-hosted runners — `check` on macOS, `deny`/`test-linux` on Linux, `test-windows` on Windows — so fork PRs are safe and run the same gate you'll run locally.
 
-CI runs on GitHub-hosted standard runners (free for public
-repositories): `check` on macOS, `deny`/`test-linux` on Linux,
-`test-windows` on Windows. Fork PRs run safely on the ephemeral VMs.
-See `.github/workflows/ci.yml`.
+## Making a change
 
-## Code conventions
+1. **Pick a scoped slice.** One engine, one behaviour, one spec section is a good size. If it needs to sprawl, that's a design conversation first — open an issue.
+2. **Branch and build in the open.** Work on a branch, keep the diff focused, and touch only what the change needs.
+3. **Prove it.** Tests that fail without your change and pass with it. If you touch conformance, include the harness numbers (WPT, Test262, a bench) with how you measured them — *never claim a check you didn't run.* We hold every number in this repo to that standard, including our own.
+4. **Run the gate.** `just check` green locally, then CI green on the PR.
+5. **Independent review before merge.** Every PR is reviewed by someone other than its author (maintainer or a different-maker reviewer) and merged only when the required checks — `check`, `deny`, and the cross-vendor review status — are green. Expect a few rounds on anything subtle; that's the process working, and probe-style reviews ("here's the input that breaks it") are the norm.
 
-- AU English in code, docs, and commits. `snake_case` / `PascalCase`.
-- Prefer `?` over `.unwrap()` in library code.
-- No `unsafe` in engine crates. Never hand-roll cryptography.
-- A `pub` symbol needs a consumer outside its crate, not just a test
-  that names it.
-- Compliance/performance/memory/security claims need a harness number
-  (WPT/Test262/benches) with method and date attached. No invented
-  targets; vendor numbers are labelled as vendor numbers. Novelty
-  claims ("first", "no shipped browser does this") must be scoped and
-  dated against prior art (ADR 0008) — when in doubt, downgrade the
-  claim.
-- Dependencies point down-only toward `spiral-core` (with
-  `spiral-dom` beneath the engines). An upward edge needs an ADR in
-  `docs/decisions/` first.
-- Commits: `type(scope): description` (`feat`, `fix`, `refactor`,
-  `test`, `docs`, `chore` × crate short-name or `workflow`).
+AI-assisted contributions are welcome and normal here — much of Spiral is agent-built under human direction. Disclose the tool/model in the PR, and you own the verification either way: run the checks yourself and describe what you actually ran.
+
+Maintenance work — CI/tooling fixes, documentation, dependency bumps — follows the same path minus the task file: focused branch, green checks, independent review.
+
+## House rules (the short version)
+
+- **AU English** in code, docs, and commits (`initialise`, `behaviour`, `organisation`). `snake_case` functions, `PascalCase` types.
+- **No `unsafe` in engine crates.** Prefer `?` over `.unwrap()` in library code (tests exempt).
+- **Never hand-roll cryptography.** Wrap a vetted crate behind `spiral-crypto`.
+- **Cite the spec.** If the code implements a standard, the comment names the section. Oracles (real browsers, upstream suites) are for testing against, not for copying.
+- **A `pub` symbol needs a consumer** outside its crate, not just a test that names it — dead public surface is a wiring bug, and an audit fails the build on it.
+- **Dependencies point down** toward `spiral-core`; an upward edge needs a short ADR in `docs/decisions/` first. New dependencies go through `cargo deny` (licences/advisories/bans) in CI.
+- **Commits:** `type(scope): description` — `feat`, `fix`, `refactor`, `test`, `docs`, `chore` × crate short-name or `workflow`. Example: `fix(vortex): honour block-function completion values in constructors`.
 
 ## Security reports
 
-See [`SECURITY.md`](SECURITY.md). Do not open public issues for
-vulnerabilities.
+Please don't open public issues for vulnerabilities — use the private process in [`SECURITY.md`](SECURITY.md). Everything else (bugs, spec divergences, harness results that contradict our baselines) is a welcome public issue or PR.
