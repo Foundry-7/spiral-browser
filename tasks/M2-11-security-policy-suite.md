@@ -1,9 +1,9 @@
 ---
 id: M2-11
 title: Security policy suite — SOP, CSP, HSTS, CORS family, mixed content
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-11
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-10
 owns:
