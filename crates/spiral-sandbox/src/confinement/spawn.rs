@@ -249,7 +249,11 @@ mod tests {
     #[test]
     fn spawn_confined_fails_closed_off_macos() {
         let temp = std::env::temp_dir();
-        let profile = ConfinementProfile::renderer(&temp, "/bin/sh");
+        // `current_exe()` is absolute on every platform, so
+        // validation passes and the refusal is the missing
+        // applicator alone (a literal `/bin/sh` also reads as a
+        // relative path on Windows and would mask it).
+        let profile = ConfinementProfile::renderer(&temp, std::env::current_exe().unwrap());
         let result = spawn_confined(&profile, "/bin/sh", &["-c", "true"]);
         assert!(
             matches!(result, Err(Error::Sandbox(_))),

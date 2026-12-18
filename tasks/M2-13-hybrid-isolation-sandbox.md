@@ -152,3 +152,51 @@ Left open (recorded, not silently dropped):
   the Windows named-pipe spawn path: M3 windowed shell.
 - **Persisted IPC frames** from protocol v1 do not decode under
   v2 by design (loud refusal at handshake/frame layer).
+
+### Fix round (CI 50315988230, test-windows)
+
+The eight `spiral-sandbox` failures on the Windows runner were
+test-only: the confinement tests hard-coded Unix-absolute program
+and scratch paths (`/bin/sh`, `/usr/bin/spiral-renderer`,
+`/tmp/...`, `/nonexistent-spiral-scratch`), which
+`Path::is_absolute` rejects on Windows (a leading `/` alone is
+root-relative without a drive), so `validate()` refused the
+profiles before the behaviour under test ran. Production
+validation behaviour is unchanged — it is correct to refuse
+those literals on Windows; only the test inputs were wrong.
+Fix, confined to `crates/spiral-sandbox/` test code:
+`temp_dir()`-derived scratch paths and `std::env::current_exe()`
+as the named program (both absolute on every platform) in
+`confinement/mod.rs`, `confinement/seatbelt.rs`,
+`confinement/linux.rs`, the off-macOS
+`spawn.rs` fail-closed test, and `tests/sandbox_surface.rs`;
+the Seatbelt literal and escaper assertions now derive their
+expected text from the actual program path instead of a literal.
+The macOS-gated `spawn.rs` tests keep `/bin/sh`/`/bin/bash`
+verbatim (they only compile and run on macOS, where those
+paths are absolute and real).
+
+Commands run (fix round, exact, with outcomes):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-sandbox -p spiral-browser -p spiral-ipc`
+  (accept) — passed: sandbox 24 unit + 2 surface, ipc 21 unit +
+  1 surface, browser 28 unit + 1 surface + 1 spawn + 7 slice.
+- Provenance accept command (`find … confinement …
+  path_policy.rs … grep -L ADR-0009`) — `PROVENANCE-OK`.
+- `rustup target list --installed` — `x86_64-pc-windows-msvc`
+  present.
+- `cargo check --locked --target x86_64-pc-windows-msvc -p
+  spiral-sandbox -p spiral-ipc -p spiral-core --all-targets` —
+  finished clean (compiles the Windows test code paths that
+  failed in CI; the actual Windows test run is `test-windows`
+  in CI).
+- `cargo fmt --all` — applied (fmt drift from the fix edits);
+  needed before `just check` would pass.
+- `just check` (accept) — first run failed at the `fmt` step on
+  the four edited files; after `cargo fmt --all`, ALL GREEN
+  (fmt + clippy `-D warnings` + full workspace tests + build +
+  both audits; sandbox 24 + surface 2 green inside it).
+- `git status --porcelain` — modifications only under
+  `crates/spiral-sandbox/` (five test files) plus this task
+  file; no lockfile change.

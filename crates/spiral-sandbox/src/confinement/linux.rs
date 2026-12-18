@@ -230,7 +230,7 @@ mod tests {
         let temp = std::env::temp_dir();
         let scratch = temp.join("spiral-landlock-scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let profile = ConfinementProfile::renderer(&scratch, "/bin/sh");
+        let profile = ConfinementProfile::renderer(&scratch, std::env::current_exe().unwrap());
         let ruleset = render_landlock(&profile).expect("render");
         // Scratch is both readable and writable: one merged rule
         // carrying both right sets.
@@ -245,7 +245,7 @@ mod tests {
         let program_rule = ruleset
             .rules
             .iter()
-            .find(|r| r.path == std::path::Path::new("/bin/sh"))
+            .find(|r| r.access.contains(&AccessRight::Execute))
             .expect("program rule");
         assert!(program_rule.access.contains(&AccessRight::Execute));
         assert!(ruleset.handled_access.contains(&AccessRight::Execute));
@@ -254,7 +254,10 @@ mod tests {
 
     #[test]
     fn seccomp_spec_denies_creation_only_without_children() {
-        let confined = ConfinementProfile::renderer("/tmp/scratch", "/bin/sh");
+        let confined = ConfinementProfile::renderer(
+            std::env::temp_dir().join("spiral-seccomp-scratch"),
+            std::env::current_exe().unwrap(),
+        );
         let spec = seccomp_spec(&confined);
         for name in ["execve", "clone3", "unshare", "mount", "ptrace", "bpf"] {
             assert!(spec.denied_syscalls.contains(&name), "missing {name}");

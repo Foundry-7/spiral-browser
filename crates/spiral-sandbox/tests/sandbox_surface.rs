@@ -9,7 +9,10 @@ use spiral_sandbox::{ConfinementProfile, NetworkAccess};
 #[test]
 fn renderer_profile_renders_seatbelt_with_denies() {
     let scratch = std::env::temp_dir();
-    let profile = ConfinementProfile::renderer(&scratch, "/usr/bin/spiral-renderer")
+    // `current_exe()` is absolute on every platform (a literal
+    // `/usr/bin/...` is not on Windows, where validation would
+    // refuse it before rendering).
+    let profile = ConfinementProfile::renderer(&scratch, std::env::current_exe().unwrap())
         .with_ipc_socket(scratch.join("ipc.sock"));
     assert_eq!(profile.network, NetworkAccess::Deny);
     let rendered = render_seatbelt(&profile).unwrap();

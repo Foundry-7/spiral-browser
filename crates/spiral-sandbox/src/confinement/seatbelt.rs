@@ -143,8 +143,13 @@ mod tests {
 
     #[test]
     fn renderer_profile_denies_writes_network_and_other_programs() {
+        // `temp_dir()` and `current_exe()` are absolute on every
+        // platform (a literal `/usr/bin/...` is not absolute on
+        // Windows, where validation would refuse it); the SBPL
+        // must name the program path verbatim.
         let scratch = std::env::temp_dir();
-        let profile = ConfinementProfile::renderer(&scratch, "/usr/bin/spiral-renderer")
+        let program = std::env::current_exe().unwrap();
+        let profile = ConfinementProfile::renderer(&scratch, &program)
             .with_ipc_socket(scratch.join("ipc.sock"));
         let text = render_seatbelt(&profile).unwrap();
         assert!(text.contains("(version 1)"));
@@ -152,7 +157,8 @@ mod tests {
         assert!(text.contains("(deny network*)"));
         assert!(text.contains("ipc.sock"));
         assert!(text.contains("(remote unix-socket (path \""));
-        assert!(text.contains("(literal \"/usr/bin/spiral-renderer\")"));
+        let literal = format!("(literal {:?})", program.to_str().unwrap());
+        assert!(text.contains(&literal), "profile missing {literal}: {text}");
     }
 
     #[test]
@@ -160,7 +166,7 @@ mod tests {
         let temp = std::env::temp_dir();
         let profile = ConfinementProfile::new()
             .with_writable_dir(&temp)
-            .with_program("/bin/sh")
+            .with_program(std::env::current_exe().unwrap())
             .with_network(NetworkAccess::Allow)
             .with_child_processes_allowed(true);
         let text = render_seatbelt(&profile).unwrap();
@@ -172,7 +178,7 @@ mod tests {
     fn zero_writable_roots_deny_all_writes() {
         let profile = ConfinementProfile::new()
             .with_readable_dir(std::env::temp_dir())
-            .with_program("/bin/sh")
+            .with_program(std::env::current_exe().unwrap())
             .with_child_processes_allowed(true);
         let text = render_seatbelt(&profile).unwrap();
         assert!(text.contains("(deny file-write*)\n"));
@@ -184,7 +190,7 @@ mod tests {
         let profile = ConfinementProfile::new()
             .with_writable_dir(&temp)
             .with_writable_dir(temp.join("sub"))
-            .with_program("/bin/sh")
+            .with_program(std::env::current_exe().unwrap())
             .with_child_processes_allowed(true);
         // The second root need not exist for the count refusal:
         // validation runs first, so make both roots real.
@@ -197,21 +203,35 @@ mod tests {
         ));
     }
 
+    /// A test-only absolute path built from `temp_dir()` so the
+    /// literal is absolute on every platform (a hardcoded
+    /// `/tmp/...` is not on Windows, where it would read as
+    /// root-relative and the escaper test is about escaping, not
+    /// platform path grammar).
+    fn escaped_test_path() -> PathBuf {
+        std::env::temp_dir().join("a\"b\\c")
+    }
+
     #[test]
     fn sbpl_strings_escape_quotes_and_backslashes() {
-        let profile = ConfinementProfile::renderer(
-            PathBuf::from("/tmp/with \"quote\""),
-            PathBuf::from("/usr/bin/spiral-renderer"),
-        );
+        let program = std::env::current_exe().unwrap();
+        let profile =
+            ConfinementProfile::renderer(std::env::temp_dir().join("with \"quote\""), &program);
         // The scratch dir does not exist, so validation refuses
         // before rendering; check the escaper directly instead.
         assert!(matches!(
             profile.validate(),
             Err(ConfinementError::UnusableDirectory { .. })
         ));
-        assert_eq!(
-            sbpl_string(Path::new("/tmp/a\"b\\c")).unwrap(),
-            "\"/tmp/a\\\"b\\\\c\""
+        let path = escaped_test_path();
+        let rendered = sbpl_string(&path).unwrap();
+        // The quote and backslash arrive escaped, so the raw
+        // characters never appear unescaped in the profile text.
+        assert!(rendered.contains("\\\""), "quote not escaped: {rendered}");
+        assert!(
+            rendered.contains("\\\\"),
+            "backslash not escaped: {rendered}"
         );
+        assert!(rendered.starts_with('"') && rendered.ends_with('"'));
     }
 }

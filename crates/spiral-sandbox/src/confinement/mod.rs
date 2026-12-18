@@ -252,20 +252,22 @@ mod tests {
 
     #[test]
     fn renderer_preset_is_confined() {
-        let profile = ConfinementProfile::renderer("/tmp/scratch", "/usr/bin/spiral-renderer");
-        assert_eq!(profile.writable_dirs, vec![PathBuf::from("/tmp/scratch")]);
-        assert_eq!(profile.readable_dirs, vec![PathBuf::from("/tmp/scratch")]);
+        // `temp_dir()` and `current_exe()` are absolute on every
+        // platform (a literal `/tmp/...` is not absolute on
+        // Windows); the preset must store them verbatim.
+        let scratch = std::env::temp_dir().join("spiral-renderer-preset-scratch");
+        let program = std::env::current_exe().unwrap();
+        let profile = ConfinementProfile::renderer(&scratch, &program);
+        assert_eq!(profile.writable_dirs, vec![scratch.clone()]);
+        assert_eq!(profile.readable_dirs, vec![scratch]);
         assert_eq!(profile.network, NetworkAccess::Deny);
         assert!(!profile.allow_child_processes);
-        assert_eq!(
-            profile.program,
-            Some(PathBuf::from("/usr/bin/spiral-renderer"))
-        );
+        assert_eq!(profile.program, Some(program));
     }
 
     #[test]
     fn validate_rejects_relative_directories() {
-        let profile = ConfinementProfile::renderer("scratch", "/usr/bin/spiral-renderer");
+        let profile = ConfinementProfile::renderer("scratch", std::env::current_exe().unwrap());
         assert!(matches!(
             profile.validate(),
             Err(ConfinementError::RelativeDirectory { .. })
@@ -274,7 +276,10 @@ mod tests {
 
     #[test]
     fn validate_rejects_missing_directories_and_programless_profiles() {
-        let missing = ConfinementProfile::renderer("/nonexistent-spiral-scratch", "/bin/sh");
+        let missing = ConfinementProfile::renderer(
+            std::env::temp_dir().join("spiral-nonexistent-scratch-dir"),
+            std::env::current_exe().unwrap(),
+        );
         assert!(matches!(
             missing.validate(),
             Err(ConfinementError::UnusableDirectory { .. })
@@ -296,7 +301,7 @@ mod tests {
         let socket = temp.join("ipc.sock");
         let profile = ConfinementProfile::new()
             .with_readable_dir(&temp)
-            .with_program("/bin/sh")
+            .with_program(std::env::current_exe().unwrap())
             .with_network(NetworkAccess::Allow)
             .with_child_processes_allowed(true)
             .with_ipc_socket(&socket);
