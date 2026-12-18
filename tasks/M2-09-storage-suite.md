@@ -1,7 +1,7 @@
 ---
 id: M2-09
 title: Storage suite and spiral-storage crate
-status: claimed
+status: done
 branch: task/M2-09
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -19,3 +19,110 @@ accept:
 # M2-09 — Storage suite and spiral-storage crate
 
 New spiral-storage crate: origin-keyed storage with partitioning, quota and eviction, LocalStorage/SessionStorage, IndexedDB, OPFS (Cache Storage/Service Workers deferred until workers exist). Ephemeral/disposable-tab semantics from June packet 5.3.1 land here as a profile mode. Cookie jar proper lives in M2-10; durable-storage policy is defined here and consumed there.
+
+## Result
+
+New `spiral-storage` crate (`crates/spiral-storage/`) plus the shared
+storage identity and durable-storage policy in `spiral-context`
+(`crates/spiral-context/src/storage_key.rs`), wired into the workspace
+(`Cargo.toml`, `Cargo.lock`).
+
+What changed:
+
+- `spiral-context`: `StorageKey` (origin plus optional top-level-site
+  partition; first-party vs third-party keys never collide; serialise/
+  parse round-trip) and `StorageDurability` (`Ephemeral` / `BestEffort`
+  (default) / `Persistent`, with `allows_durable_storage`, `is_evictable`,
+  `is_session_scoped`). This is the durable-storage policy M2-10's cookie
+  jar consumes — it lives in `spiral-context` next to `Origin` so the jar
+  and the storage engine share one definition. The navigation layer
+  supplies the top-level site; no eTLD+1 approximation is baked in.
+- `spiral-storage` engine (`src/engine.rs`): one partition per storage
+  key with Local Storage + IndexedDB + OPFS under a unified quota pool
+  (per-partition and total limits, `QuotaConfig` defaults 10 MiB /
+  250 MiB / 5 MiB session area). Writes grow a partition atomically —
+  a write that cannot fit after planned LRU eviction of whole
+  best-effort partitions fails leaving prior data and other partitions
+  untouched; persistent partitions are eviction-exempt. Recency uses a
+  logical tick (deterministic, no wall clock). Session Storage is scoped
+  by `(SessionId, StorageKey)` with its own quota, tab-duplication
+  cloning (`duplicate_session`), and `estimate`/`usage_for` reporting.
+- Profiles (`src/config.rs`): `Persistent` scopes the pool by storage
+  key alone; `Ephemeral` (the disposable-tab profile) additionally
+  scopes every area by session, refuses persistent durability and
+  snapshots, and `end_session` destroys the session's data everywhere.
+  Mis-scoped calls (session under persistent profile, none under
+  ephemeral) are `InvalidState` errors, never silent.
+- Web Storage: get/set/remove/clear/length/key(n) with WHATWG insertion
+  order for both local and session areas, quota-atomic `set`.
+- IndexedDB subset (`src/idb.rs`): databases with version open rules,
+  out-of-line-keyed object stores, auto-increment generation (skips
+  keys in use), spec key ordering (numbers < strings by UTF-16 code
+  unit < arrays), key ranges, atomic `idb_put_many` batches, and
+  `StorageError` variants carrying DOM exception names.
+- OPFS subset (`src/opfs.rs`): per-partition directory/file tree,
+  single-level and recursive directory creation, quota-atomic file
+  writes, listing/stat, kind-checked removals, and path normalisation
+  that rejects escaping the root or NUL bytes.
+- Persistence is snapshot-based: `snapshot()` (postcard, format
+  version 1) serialises the durable pool excluding ephemeral-classified
+  partitions and session areas; `restore_snapshot()` validates version,
+  keys, invariants, and quotas before replacing anything, so corrupt or
+  oversized snapshots leave the engine unchanged. The ephemeral profile
+  refuses both directions.
+- Tests: 45 unit tests colocated in the storage modules, 6 colocated
+  tests for the new `spiral-context` types, and 2 public-API integration
+  tests in `crates/spiral-storage/tests/suite.rs`.
+
+Commands run (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-storage` — first run: 45 unit tests passed,
+  2 integration tests passed. Re-run after all fixes/formatting: again
+  45 passed + 2 passed, 0 failed.
+- `cargo fmt --all` — applied formatting to the new code.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` —
+  first run failed (derivable `Default` impl in `spiral-context`, then
+  `unnecessary_map_or` and `useless_vec` in the new code); fixed each in
+  place and re-ran to green (only pre-existing manifest warnings from
+  other crates remain).
+- `cargo fmt --all -- --check` — initially showed two formatting diffs
+  in `opfs.rs`; fixed via `cargo fmt --all`.
+- `just check` — ALL GREEN: fmt check, clippy `-D warnings`, full
+  workspace test suite, workspace build, orphan-exports audit (20
+  crates audited, `spiral-storage` OK with 14 symbols all wired,
+  `spiral-context` OK), tool-coverage, and doc-drift (0 findings).
+
+Decisions:
+
+- Storage key + durability policy live in `spiral-context` (with
+  `Origin`) rather than in `spiral-storage`, so M2-10's cookie jar can
+  consume them without a new dependency direction; `spiral-storage`
+  depends on `spiral-context` down-only.
+- Unified per-partition quota across Local Storage / IndexedDB / OPFS
+  (Storage Standard pool) instead of per-technology quotas; usage is
+  accounted in stored bytes (UTF-8 lengths for strings), documented in
+  the crate — browsers accounting UTF-16 code units is a recorded
+  divergence, not a silent one.
+- Eviction is whole-partition LRU and planned-before-applied: an
+  unfittable write evicts nobody and writes nothing.
+- Persistence is snapshot bytes, not file I/O: the browser process owns
+  atomic on-disk writes; this crate owns the format, validation, and
+  the ephemeral-profile refusal.
+
+Left open (recorded, not claimed):
+
+- JavaScript bindings (Vortex) for all areas: `localStorage`,
+  `sessionStorage`, `indexedDB`, OPFS handles/streams are not yet
+  reachable from script; the engine API above is their substrate.
+- IndexedDB indexes, cursors, inline (`keyPath`) keys, and
+  multi-request transaction objects are deferred; single ops are
+  auto-commit units and `idb_put_many` is the atomic batch.
+- Cache Storage and Service Workers storage remain deferred until
+  workers exist, per the task text. The cookie jar proper is M2-10; it
+  consumes `StorageKey`/`StorageDurability` from `spiral-context`.
+- No WPT storage harness was run; no compliance percentage is claimed.
+- Registrable-domain (public suffix) computation for the top-level site
+  belongs to the navigation layer; `StorageKey::partitioned` takes the
+  already-reduced site origin.
+
