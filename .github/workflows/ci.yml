@@ -14,7 +14,8 @@
 #     and permissions stay `contents: read`
 # Required checks for branch protection on main: `check`, `deny`
 # (plus the `review/cross-vendor` status posted by a different-maker agent).
-# `test-linux` is informational platform coverage, not a required check.
+# `test-linux`/`test-windows` are informational platform coverage, not
+# required checks (until proven green over time).
 name: CI
 
 on:
@@ -111,6 +112,38 @@ jobs:
     name: test-linux
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool caches (rustup, cargo registry)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: tools-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            tools-${{ runner.os }}-
+      - name: Toolchain (rustup, per rust-toolchain.toml)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null 2>&1 || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          }
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+          cargo --version
+      - run: cargo test --locked --workspace
+
+  test-windows:
+    name: test-windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
