@@ -1,15 +1,18 @@
 //! Execution engines for the Vortex JavaScript engine.
 //!
-//! Today ships a **tree-walking interpreter** over the AST.
-//! M2 adds a **bytecode compiler** + **stack-based VM** that
-//! compiles AST to bytecode and interprets it — roughly 5-10× faster
-//! than tree-walking, and the foundation for a future baseline JIT.
-//!
-//! The module structure:
-//!
-//! - `interpreter` — today's tree-walking evaluator.
-//! - Future: `bytecode` — bytecode instruction set + compiler.
-//! - Future: `stack_vm` — the bytecode interpreter.
-//! - Future: `jit` — Cranelift-based baseline JIT.
+//! - `interpreter` — the tree-walking evaluator (fallback and
+//!   `ExecMode::TreeOnly` differential reference).
+//! - `bytecode` — the M2-06 chunk format: register-style op
+//!   encoding, wire encode/decode, verifier, per-site feedback.
+//! - `compiler` — AST → bytecode for the supported subset;
+//!   unsupported constructs fall back to the tree-walker for
+//!   the whole unit.
+//! - `stack_vm` — the bytecode executor, delegating environment,
+//!   call, and property semantics to the interpreter.
+//! - Future: `jit` — Cranelift-based baseline JIT (M2-15 spike,
+//!   gated on the M2-06 profile corpus).
 
+pub mod bytecode;
+pub mod compiler;
 pub mod interpreter;
+pub mod stack_vm;
