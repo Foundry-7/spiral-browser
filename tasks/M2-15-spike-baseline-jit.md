@@ -1,9 +1,9 @@
 ---
 id: M2-15
 title: "SPIKE: Cranelift baseline JIT with differential fuzzing"
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-15
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-06
 owns:
