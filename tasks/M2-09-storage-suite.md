@@ -1,9 +1,9 @@
 ---
 id: M2-09
 title: Storage suite and spiral-storage crate
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-09
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-03
 owns:
