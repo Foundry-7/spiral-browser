@@ -191,6 +191,11 @@ pub(crate) struct UserFunction {
     /// (visible only inside the function), as opposed to a
     /// declaration or method name.
     pub self_name: bool,
+    /// Bytecode-compiled form of this function, when the M2-06
+    /// compiler accepts the body. Set once at function-value
+    /// creation; shared across calls (and clones) so per-site
+    /// feedback/inline caches persist.
+    pub compiled: Option<std::rc::Rc<crate::vm::bytecode::CompiledFunction>>,
 }
 
 /// The executable body of a user function.
@@ -336,7 +341,8 @@ impl JsObject {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
 
-    /// Stable identity of the shared record, for clone memoisation.
+    /// Stable identity of the shared record, for clone memoisation
+    /// and inline-cache holder checks.
     pub(crate) fn identity_id(&self) -> usize {
         Rc::as_ptr(&self.inner) as usize
     }
