@@ -3,9 +3,18 @@
 //! Supports ASCII 0x20 (space) through 0x7E (`~`) — 95 glyphs. Each glyph is
 //! stored as 7 rows of 5 bits, least significant bit on the left.
 //!
-//! This is the only text path today. M2 will swap in
-//! `swash`/`cosmic-text` for shaped text, but every existing call site
-//! continues to use the `DrawText` op unchanged.
+//! This is the only text path today. Script-aware shaping with
+//! real fonts lives behind Gyre's text module
+//! (`spiral_gyre::text::shape`, harfrust over skrifa fonts with
+//! per-run coverage fallback); the paint path that will consume
+//! shaped glyphs is owned by the rendering tasks. This bitmap
+//! font remains the ASCII software fallback: [`glyph_for_char`]
+//! maps any non-ASCII character to the space glyph so callers
+//! never need byte-level surgery, and wide (CJK) characters
+//! render as a single space-width cell here — their double
+//! advance is Gyre's measurement concern ([`display_columns`]
+//! equivalent in `spiral-gyre::text`), recorded rather than
+//! silently wrong.
 
 /// Width of every glyph bitmap in pixels.
 pub const GLYPH_WIDTH: u32 = 5;
@@ -29,6 +38,18 @@ pub fn glyph(c: u8) -> Option<[u8; GLYPH_HEIGHT as usize]> {
 #[must_use]
 pub fn space_glyph() -> [u8; GLYPH_HEIGHT as usize] {
     [0; GLYPH_HEIGHT as usize]
+}
+
+/// Glyph bitmap for a `char`: the ASCII glyph when covered,
+/// otherwise the space glyph (script-aware coverage and wide
+/// advances are the shaped-text path's concern — see the module
+/// docs). Total function: never panics.
+#[must_use]
+pub fn glyph_for_char(ch: char) -> [u8; GLYPH_HEIGHT as usize] {
+    match u8::try_from(ch as u32) {
+        Ok(byte) => glyph(byte).unwrap_or_else(space_glyph),
+        Err(_) => space_glyph(),
+    }
 }
 
 /// Measure the pixel width of `text` at the default advance.
@@ -179,5 +200,15 @@ mod tests {
         assert_eq!(text_width("Hi"), 11);
         // "A" -> 6 - 1 = 5
         assert_eq!(text_width("A"), 5);
+    }
+
+    #[test]
+    fn glyph_for_char_falls_back_to_space() {
+        assert_eq!(glyph_for_char('A'), glyph(b'A').expect("A glyph"));
+        assert_eq!(glyph_for_char(' '), space_glyph());
+        // Non-ASCII and wide characters: space glyph, never a panic.
+        assert_eq!(glyph_for_char('é'), space_glyph());
+        assert_eq!(glyph_for_char('ア'), space_glyph());
+        assert_eq!(glyph_for_char('\u{1F600}'), space_glyph());
     }
 }

@@ -28,11 +28,13 @@
 #![allow(clippy::must_use_candidate)]
 
 pub mod cursor;
+pub mod encoding;
 pub mod error;
 pub mod html;
 pub mod meta_policy;
 pub mod token;
 
+pub use encoding::{decode_html_bytes, DetectedEncoding};
 pub use error::FormatError;
 pub use meta_policy::{extract_meta_policies, MetaPolicyExtraction};
 
@@ -46,6 +48,19 @@ pub use meta_policy::{extract_meta_policies, MetaPolicyExtraction};
 /// See [`html`] for the implementation and the current scope.
 pub fn parse_html(source: &str) -> Result<spiral_dom::Dom, FormatError> {
     html::parse(source)
+}
+
+/// Parse `bytes` as HTML5, detecting the encoding first
+/// (BOM → `<meta>` prescan → `transport_encoding` →
+/// UTF-8; see [`encoding`]) and decoding to text for
+/// [`parse_html`]. `transport_encoding` is the response
+/// `Content-Type` charset label, if any.
+pub fn parse_html_bytes(
+    bytes: &[u8],
+    transport_encoding: Option<&str>,
+) -> Result<spiral_dom::Dom, FormatError> {
+    let (text, _, _) = encoding::decode_html_bytes(bytes, transport_encoding);
+    html::parse(&text)
 }
 
 /// The output of [`parse_html_fragment`]: a self-contained DOM
@@ -94,6 +109,19 @@ pub fn parse_html_fragment(
     source: &str,
 ) -> Result<Fragment, FormatError> {
     html::fragment::parse(context, context_id, source)
+}
+
+/// Parse an HTML fragment from `bytes`, decoding with the
+/// detected encoding (BOM → meta prescan → `transport_encoding`
+/// → UTF-8) first. See [`parse_html_fragment`].
+pub fn parse_html_fragment_bytes(
+    context: &spiral_dom::Dom,
+    context_id: spiral_dom::NodeId,
+    bytes: &[u8],
+    transport_encoding: Option<&str>,
+) -> Result<Fragment, FormatError> {
+    let (text, _, _) = encoding::decode_html_bytes(bytes, transport_encoding);
+    html::fragment::parse(context, context_id, &text)
 }
 
 /// Parse `source` as a CSS stylesheet.

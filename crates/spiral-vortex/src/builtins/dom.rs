@@ -139,8 +139,8 @@ pub fn create_node_object(id: NodeId, dom: &Dom) -> Option<JsValue> {
 
 /// Build an `Element` object with reflected global attributes
 /// (WHATWG HTML §3.2): `id`, `className`, `title`, `hidden`,
-/// `tabIndex`, `contentEditable`, `inert`, `popover`, plus
-/// `tagName` (uppercased), `localName`, `classList`,
+/// `tabIndex`, `contentEditable`, `inert`, `popover`, `lang`,
+/// `dir`, plus `tagName` (uppercased), `localName`, `classList`,
 /// `attributes`, `dataset`, `childNodes`, and `children`.
 /// Returns `None` when `id` is not an element.
 pub fn create_element_object(id: NodeId, dom: &Dom) -> Option<JsObject> {
@@ -171,6 +171,21 @@ pub fn create_element_object(id: NodeId, dom: &Dom) -> Option<JsObject> {
         } else {
             JsValue::Null
         },
+    );
+    // `lang` / `xml:lang` / `dir` reflection (M2-12): reflected
+    // strings read straight from the content attributes (true
+    // IDL reflection methods on `Dom` land with the DOM task).
+    // `dir` is enumerated (limited to known values): "ltr" for
+    // "ltr", "rtl" for "rtl", "auto" for "auto", "ltr" otherwise
+    // (invalid-value default; absent attribute also "ltr").
+    obj.set("lang", JsValue::String(dom.reflected_string(id, "lang")));
+    obj.set(
+        "dir",
+        JsValue::String(match dom.get_attribute(id, "dir") {
+            Some(v) if v.eq_ignore_ascii_case("rtl") => "rtl".to_string(),
+            Some(v) if v.eq_ignore_ascii_case("auto") => "auto".to_string(),
+            _ => "ltr".to_string(),
+        }),
     );
     let class_list = dom.class_token_list(id);
     obj.set(
@@ -262,6 +277,8 @@ mod tests {
         );
         assert_eq!(prop(&el, "inert"), JsValue::Bool(false));
         assert_eq!(prop(&el, "popover"), JsValue::Null);
+        assert_eq!(prop(&el, "lang"), JsValue::String("".into()));
+        assert_eq!(prop(&el, "dir"), JsValue::String("ltr".into()));
         // classList snapshot
         let JsValue::Object(class_list) = prop(&el, "classList") else {
             panic!("classList must be an object");
@@ -290,6 +307,27 @@ mod tests {
         };
         assert_eq!(id_attr.class, "Attr");
         assert_eq!(prop(&id_attr, "value"), JsValue::String("main".into()));
+    }
+
+    #[test]
+    fn test_lang_dir_reflection() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.set_attribute(div, "lang", "en-AU").unwrap();
+        dom.set_attribute(div, "dir", "rtl").unwrap();
+        dom.append_child(dom.root, div).unwrap();
+        let el = create_element_object(div, &dom).expect("element object");
+        assert_eq!(prop(&el, "lang"), JsValue::String("en-AU".into()));
+        assert_eq!(prop(&el, "dir"), JsValue::String("rtl".into()));
+
+        let mut dom2 = Dom::new();
+        let span = dom2.create_element("span");
+        dom2.set_attribute(span, "dir", "bogus").unwrap();
+        dom2.append_child(dom2.root, span).unwrap();
+        let el2 = create_element_object(span, &dom2).expect("element object");
+        assert_eq!(prop(&el2, "lang"), JsValue::String("".into()));
+        // Invalid dir value takes the invalid-value default.
+        assert_eq!(prop(&el2, "dir"), JsValue::String("ltr".into()));
     }
 
     #[test]

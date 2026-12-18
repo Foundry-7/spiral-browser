@@ -13,6 +13,10 @@ pub mod grid;
 pub mod inline;
 pub mod measure;
 pub mod style;
+/// Text processing (M2-12): NFC normalisation, East Asian Width,
+/// UAX #14 line-break segmentation, UAX #9 bidi levels, and
+/// harfrust shaping with script-aware font fallback.
+pub mod text;
 
 use spiral_core::Result;
 use spiral_dom::{Dom, NodeId};

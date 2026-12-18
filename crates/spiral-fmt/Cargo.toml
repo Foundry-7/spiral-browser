@@ -11,3 +11,4 @@ spiral-core.workspace = true
 spiral-dom.workspace = true
 log.workspace = true
 thiserror.workspace = true
+encoding_rs.workspace = true

@@ -119,8 +119,19 @@ base64 = "0.22"
 # (dev-dependencies of spiral-net and spiral-network).
 rcgen = "0.14"
 
-# Text
-harfrust = "0.8"
+# Text (M2-12, Dec-2026 pins per the differentiator audit §6):
+# encoding_rs for BOM/meta/Content-Type detection, ICU4X 2.4 for
+# normalisation (UAX #15), segmentation (UAX #14) and properties
+# (UAX #11 East Asian Width), unicode-bidi for UAX #9 (embedded
+# Unicode 16.0.0 verified at pin time), harfrust + skrifa for
+# shaping. rustybuzz is archived upstream and is not adopted.
+encoding_rs = "0.8"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data", "utf8_iter"] }
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
+unicode-bidi = "0.3"
+harfrust = "0.16"
+skrifa = "0.42"
 swash = "0.2"
 cosmic-text = "0.19"
 

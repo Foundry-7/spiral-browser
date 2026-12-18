@@ -95,18 +95,28 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
 
 /// Whitespace-collapsed words of a text run (`white-space: normal`
 /// collapsing: every whitespace sequence is one space, ends trim).
+///
+/// M2-12: segmentation is UAX #14 ([`crate::text::break_segments`])
+/// rather than a whitespace split, so CJK text with no spaces
+/// still breaks between ideographs. Whitespace-only segments are
+/// dropped (collapsing), and remaining segments are trimmed of
+/// surrounding whitespace; joining the result with single spaces
+/// gives the collapsed text, as before.
 #[must_use]
 pub fn collapsed_words(content: &str) -> Vec<String> {
-    content
-        .split_whitespace()
-        .map(ToString::to_string)
+    crate::text::break_segments(content)
+        .into_iter()
+        .map(|segment| segment.trim().to_string())
+        .filter(|word| !word.is_empty())
         .collect()
 }
 
-/// Width of one word under `metrics`.
+/// Width of one word under `metrics`: East Asian Width columns
+/// (M2-12) times the character advance, so wide/fullwidth
+/// characters measure double-width instead of single-width.
 #[must_use]
 pub fn word_width(word: &str, metrics: TextMetrics) -> f32 {
-    word.chars().count() as f32 * metrics.char_width
+    crate::text::display_columns(word) as f32 * metrics.char_width
 }
 
 /// Horizontal border-plus-padding extras of a style, and the
