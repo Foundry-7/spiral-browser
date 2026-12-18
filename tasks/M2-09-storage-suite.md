@@ -174,3 +174,58 @@ Fix round (PR #55 cross-vendor review, REQUEST CHANGES):
   `expect` style notes) were left unchanged in this fix round;
   only the blocking hang was in scope.
 
+Fix round 2 (PR #55 cross-vendor re-review, REQUEST CHANGES):
+
+- Blocking issue 1 fixed (`idb_put` quota delta in
+  `crates/spiral-storage/src/idb.rs`): overwriting an existing
+  record now charges only the value-length delta
+  (`new - old`); the record's key size is charged only for a
+  new record, matching `ObjectStore::usage()` and the
+  whole-usage diffing in `idb_put_many`. A same-size overwrite
+  therefore grows usage by zero: it no longer fails spuriously
+  at a full per-partition quota and no longer evicts another
+  partition from a full pool.
+- Blocking issue 2 fixed (auto-increment generator, same
+  file): `counter_after_key` now follows IndexedDB 3.0 §2.11 —
+  `value = min(key, 2^53)`, floored, and if `value` is at or
+  beyond the current counter the counter becomes `value + 1`.
+  Fractional explicit keys therefore advance the generator
+  (2.5 parks it at 3), non-finite keys leave it alone (stored
+  keys are validated finite on write), `MAX_AUTO_INCREMENT_KEY`
+  is corrected from 2^53 - 1 to 2^53 (the highest key the
+  generator may produce; the counter may then sit at the
+  2^53 + 1 exhausted sentinel), and the constant's doc comment
+  is corrected accordingly (review nit). This supersedes the
+  generator maximum stated in the fix round above: the
+  existing `auto_increment_generates_up_to_the_generator_maximum`
+  test now stores 2^53 - 1 explicitly, generates 2^53, and
+  the next keyless put is exhausted. The huge-key hang fixes
+  from the previous round are unchanged in behaviour (keys
+  beyond 2^53 still park the counter at the sentinel).
+- Regression tests colocated in `idb.rs`:
+  `same_size_overwrite_fits_a_full_partition` (12-byte quota
+  filled exactly; same-size overwrite succeeds with usage
+  unchanged),
+  `same_size_overwrite_in_full_pool_evicts_nobody` (per-partition
+  and total quotas 24, two 12-byte partitions; overwriting A
+  leaves B's usage and record intact), and
+  `auto_increment_follows_spec_for_fractional_and_top_of_range_keys`
+  (explicit 2.5 then keyless generates 3; explicit 2^53 - 1
+  then keyless generates 2^53, then exhaustion). Counts are
+  now 51 unit tests + 2 integration tests for the crate.
+- Commands run in this fix round (each as its own call):
+  `bash scripts/doctor.sh` — healthy.
+  `cargo test -p spiral-storage` — first run: 49 passed,
+  2 failed (the new pool/partition quota tests asserted 14
+  accounted bytes; the correct figure is 12 — store name +
+  key + value — so the test quotas were corrected to 12/24).
+  Re-run after that correction: 51 unit tests passed,
+  2 integration tests passed, 0 failed.
+  `cargo fmt --all` — applied; only
+  `crates/spiral-storage/src/idb.rs` changed.
+  `just check` — ALL GREEN: fmt check, clippy `-D warnings`,
+  full workspace test suite (including the 51 + 2 storage
+  tests), workspace build, orphan-exports audit (20 crates
+  audited, `spiral-storage` OK with 14 symbols all wired),
+  tool-coverage, and doc-drift (0 findings).
+

@@ -201,11 +201,14 @@ pub struct IdbStoreOptions {
 }
 
 /// Largest key the auto-increment generator may produce: the
-/// IndexedDB key-generator maximum, 2^53 - 1. Every integer up
-/// to this value is exact in `f64`, so generated keys never
-/// collide through float rounding; anything beyond it is
+/// IndexedDB key-generator maximum, 2^53. Per IndexedDB 3.0
+/// §2.11 the generator fails only when its current number is
+/// greater than 2^53, so 2^53 is the highest key it can
+/// generate (and the counter may then sit at 2^53 + 1). Every
+/// integer up to this value is exact in `f64`, so generated keys
+/// never collide through float rounding; anything beyond it is
 /// reported as generator exhaustion rather than generated.
-const MAX_AUTO_INCREMENT_KEY: u64 = (1 << 53) - 1;
+const MAX_AUTO_INCREMENT_KEY: u64 = 1 << 53;
 
 /// One object store: out-of-line keyed byte records.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,25 +273,28 @@ impl ObjectStore {
         }
     }
 
-    /// The counter value after `key` has been stored: past the
-    /// key when it is a non-negative integer at or beyond the
-    /// counter, and past the generator maximum when the key lies
-    /// beyond it (the exhausted sentinel `auto_key_from`
-    /// rejects). Non-integer and negative keys leave the counter
-    /// alone.
+    /// The counter value after `key` has been stored, following
+    /// IndexedDB 3.0 §2.11 ("possibly update the key
+    /// generator"): `value = min(key, 2^53)`, floored; if
+    /// `value` is at or beyond the counter the counter becomes
+    /// `value + 1`. Keys beyond 2^53 therefore park the counter
+    /// at the exhausted sentinel 2^53 + 1 that `auto_key_from`
+    /// rejects. Negative keys floor below every counter (which
+    /// starts at 1), so they never advance it.
     fn counter_after_key(current: u64, key: &IdbKey) -> u64 {
         let IdbKey::Number(generated) = key else {
             return current;
         };
-        if generated.fract() != 0.0 || *generated < 0.0 {
+        if !generated.is_finite() {
             return current;
         }
-        if *generated > MAX_AUTO_INCREMENT_KEY as f64 {
-            return current.max(MAX_AUTO_INCREMENT_KEY + 1);
+        let floored = generated.min(MAX_AUTO_INCREMENT_KEY as f64).floor();
+        if floored < 0.0 {
+            return current;
         }
-        let generated_int = *generated as u64;
-        if generated_int >= current {
-            generated_int + 1
+        let value = floored as u64;
+        if value >= current {
+            value + 1
         } else {
             current
         }
@@ -528,12 +534,10 @@ impl StorageEngine {
                     object_store.peek_auto_key()?
                 }
             };
-            let old = object_store
-                .records
-                .get(&resolved)
-                .map(|old_value| -(old_value.len() as i128))
-                .unwrap_or(0);
-            let delta = resolved.size() as i128 + value.len() as i128 + old;
+            let delta = match object_store.records.get(&resolved) {
+                Some(old_value) => value.len() as i128 - old_value.len() as i128,
+                None => resolved.size() as i128 + value.len() as i128,
+            };
             (resolved, delta)
         };
         self.ensure_capacity(&pool_key, delta)?;
@@ -1040,6 +1044,67 @@ mod tests {
     }
 
     #[test]
+    fn auto_increment_follows_spec_for_fractional_and_top_of_range_keys() {
+        let mut engine = engine();
+        let key = origin_key("https://example.com");
+        engine.idb_open(None, &key, "db", 1).unwrap();
+        for store_name in ["fractional", "top"] {
+            engine
+                .idb_create_store(
+                    None,
+                    &key,
+                    "db",
+                    store_name,
+                    IdbStoreOptions {
+                        auto_increment: true,
+                    },
+                )
+                .unwrap();
+        }
+        // IndexedDB 3.0 §2.11 floors the explicit key before
+        // advancing: 2.5 parks the counter at 3, so the next
+        // keyless put generates 3, not 1.
+        engine
+            .idb_put(
+                None,
+                &key,
+                "db",
+                "fractional",
+                Some(IdbKey::Number(2.5)),
+                b"a".to_vec(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .idb_put(None, &key, "db", "fractional", None, b"b".to_vec())
+                .unwrap(),
+            IdbKey::Number(3.0)
+        );
+        // The generator may still produce 2^53: storing
+        // 2^53 - 1 explicitly advances the counter to 2^53.
+        engine
+            .idb_put(
+                None,
+                &key,
+                "db",
+                "top",
+                Some(IdbKey::Number((MAX_AUTO_INCREMENT_KEY - 1) as f64)),
+                b"a".to_vec(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .idb_put(None, &key, "db", "top", None, b"b".to_vec())
+                .unwrap(),
+            IdbKey::Number(MAX_AUTO_INCREMENT_KEY as f64)
+        );
+        assert!(matches!(
+            engine.idb_put(None, &key, "db", "top", None, b"c".to_vec()),
+            Err(StorageError::Constraint(_))
+        ));
+    }
+
+    #[test]
     fn put_without_key_on_manual_store_is_a_data_error() {
         let mut engine = engine();
         let key = origin_key("https://example.com");
@@ -1085,6 +1150,109 @@ mod tests {
         );
         assert!(matches!(result, Err(StorageError::Data(_))));
         assert_eq!(engine.idb_count(None, &key, "db", "s").unwrap(), 0);
+    }
+
+    #[test]
+    fn same_size_overwrite_fits_a_full_partition() {
+        // Accounting: store name "s" (1) + key "k" (1) + a
+        // 10-byte value = 12, exactly the per-partition quota.
+        // An overwrite with a same-size value grows usage by
+        // nothing and must fit; charging the key size again
+        // would spuriously fail with QuotaExceeded.
+        let mut engine = Quota::new(12, 1024, 12).engine();
+        let key = origin_key("https://example.com");
+        engine.idb_open(None, &key, "db", 1).unwrap();
+        engine
+            .idb_create_store(None, &key, "db", "s", IdbStoreOptions::default())
+            .unwrap();
+        engine
+            .idb_put(
+                None,
+                &key,
+                "db",
+                "s",
+                Some(IdbKey::Text("k".into())),
+                vec![b'a'; 10],
+            )
+            .unwrap();
+        assert_eq!(engine.usage_for(None, &key).unwrap(), 12);
+        assert_eq!(
+            engine
+                .idb_put(
+                    None,
+                    &key,
+                    "db",
+                    "s",
+                    Some(IdbKey::Text("k".into())),
+                    vec![b'b'; 10],
+                )
+                .unwrap(),
+            IdbKey::Text("k".into())
+        );
+        assert_eq!(engine.usage_for(None, &key).unwrap(), 12);
+        assert_eq!(
+            engine
+                .idb_get(None, &key, "db", "s", &IdbKey::Text("k".into()))
+                .unwrap(),
+            Some(vec![b'b'; 10])
+        );
+    }
+
+    #[test]
+    fn same_size_overwrite_in_full_pool_evicts_nobody() {
+        // Each partition accounts 12 bytes (see the per-partition
+        // test above); two partitions fill the 24-byte pool
+        // exactly. A same-size overwrite in A grows nothing, so
+        // it must succeed and leave B untouched — charging the
+        // key size again would evict B despite the write fitting.
+        let mut engine = Quota::new(24, 24, 24).engine();
+        let a = origin_key("https://a.example.com");
+        let b = origin_key("https://b.example.com");
+        for site in [&a, &b] {
+            engine.idb_open(None, site, "db", 1).unwrap();
+            engine
+                .idb_create_store(None, site, "db", "s", IdbStoreOptions::default())
+                .unwrap();
+            engine
+                .idb_put(
+                    None,
+                    site,
+                    "db",
+                    "s",
+                    Some(IdbKey::Text("k".into())),
+                    vec![b'a'; 10],
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.usage_for(None, &a).unwrap(), 12);
+        assert_eq!(engine.usage_for(None, &b).unwrap(), 12);
+        assert_eq!(
+            engine
+                .idb_put(
+                    None,
+                    &a,
+                    "db",
+                    "s",
+                    Some(IdbKey::Text("k".into())),
+                    vec![b'b'; 10],
+                )
+                .unwrap(),
+            IdbKey::Text("k".into())
+        );
+        assert_eq!(engine.usage_for(None, &a).unwrap(), 12);
+        assert_eq!(engine.usage_for(None, &b).unwrap(), 12);
+        assert_eq!(
+            engine
+                .idb_get(None, &b, "db", "s", &IdbKey::Text("k".into()))
+                .unwrap(),
+            Some(vec![b'a'; 10])
+        );
+        assert_eq!(
+            engine
+                .idb_get(None, &a, "db", "s", &IdbKey::Text("k".into()))
+                .unwrap(),
+            Some(vec![b'b'; 10])
+        );
     }
 
     #[test]
