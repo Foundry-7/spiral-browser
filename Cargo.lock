@@ -2431,6 +2431,7 @@ dependencies = [
  "sha1",
  "spiral-context",
  "spiral-core",
+ "spiral-crypto",
  "spiral-filter",
  "spiral-net",
  "thiserror",

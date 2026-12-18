@@ -44,6 +44,10 @@ spiral-context.workspace = true
 sha1.workspace = true
 base64.workspace = true
 getrandom.workspace = true
+# M2-11: the security policy suite hashes CSP/SRI inline content
+# through `spiral-crypto` (the single Spiral entry point for vetted
+# digests; AGENTS.md §6) rather than importing `sha2` directly.
+spiral-crypto.workspace = true
 
 [dev-dependencies]
 spiral-filter.workspace = true

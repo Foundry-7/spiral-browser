@@ -80,6 +80,27 @@ impl Origin {
             None => format!("{}://{}", self.scheme, self.host),
         }
     }
+
+    /// Whether `other` is the same origin as this one (M2-11
+    /// SOP spelling): scheme, host, and port all equal, with
+    /// the scheme-default port normalised away by the parser
+    /// (`https://example.com:443` and `https://example.com`
+    /// parse to equal origins). The `Url`-level test
+    /// (`spiral_network::policy::is_same_origin`) additionally
+    /// refuses opaque origins (`'null'`), which this type
+    /// cannot represent — every `Origin` here is a tuple origin.
+    #[must_use]
+    pub fn is_same_origin(&self, other: &Origin) -> bool {
+        self == other
+    }
+
+    /// Whether this origin is a secure-context origin
+    /// (`https`/`wss`): the mixed-content and downgrade surface
+    /// (M2-11) keys off this classification.
+    #[must_use]
+    pub fn is_secure(&self) -> bool {
+        matches!(self.scheme.as_str(), "https" | "wss")
+    }
 }
 
 impl fmt::Display for Origin {
@@ -203,5 +224,19 @@ mod tests {
             assert_eq!(origin.scheme(), scheme);
             assert_eq!(origin.host(), "h");
         }
+    }
+
+    #[test]
+    fn same_origin_and_secure_classification() {
+        // M2-11: default-port normalisation is the parser's, so
+        // equality already encodes it.
+        let a = Origin::parse("https://example.com:443/x").unwrap();
+        let b = Origin::parse("https://example.com/y").unwrap();
+        assert!(a.is_same_origin(&b));
+        assert!(a.is_secure());
+        assert!(!Origin::parse("http://example.com/").unwrap().is_secure());
+        assert!(Origin::parse("wss://example.com/").unwrap().is_secure());
+        assert!(!Origin::parse("ws://example.com/").unwrap().is_secure());
+        assert!(!a.is_same_origin(&Origin::parse("https://example.com:8443/").unwrap()));
     }
 }

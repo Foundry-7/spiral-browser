@@ -30,9 +30,11 @@
 pub mod cursor;
 pub mod error;
 pub mod html;
+pub mod meta_policy;
 pub mod token;
 
 pub use error::FormatError;
+pub use meta_policy::{extract_meta_policies, MetaPolicyExtraction};
 
 /// Parse `source` as HTML5 and return a `spiral_dom::Dom`.
 ///
