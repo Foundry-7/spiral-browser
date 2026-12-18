@@ -1,9 +1,9 @@
 ---
 id: M2-12
 title: Text and i18n — encoding, bidi/linebreak, shaping
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-12
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-03
 owns:
