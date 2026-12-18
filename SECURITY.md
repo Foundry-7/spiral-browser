@@ -1,121 +1,70 @@
-# Security Policy
+# Security at Spiral
 
-> **Spiral is a web browser.** An unpatched browser vulnerability can put every user at risk before a fix ships. We take security reports seriously, and we keep the disclosure process private until a fix is ready.
+> **Spiral is a web browser — the trust boundary between you and the web.** We build it in safe Rust, we keep it private by default (no telemetry, no phone-home, origin-partitioned storage), and we would rather tell you exactly what is and isn't enforced today than sell you a security story. This page is that honest version.
+
+If you've found a vulnerability, please report it privately using the process below — never as a public issue. A public issue is a roadmap for attackers before a fix ships.
 
 ---
+
+## Report a vulnerability
+
+**GitHub private vulnerability reporting** is the channel: open a draft advisory on this repository (Security tab → *Report a vulnerability*). It scopes the conversation to you, the maintainers, and any coordinated disclosure partners. (No dedicated security address exists yet; this is the only channel.)
+
+Include, please:
+
+- A clear description of the issue and its security impact.
+- A reproducer — failing test, proof of concept, or step-by-step instructions.
+- The commit hash or version where you observed it.
+- Your name/affiliation, or "anonymous", for the acknowledgement.
+
+**What to expect.** We aim to acknowledge within **3 business days**, triage within **10 business days**, and ship a fix for confirmed high-priority issues within **90 days** (landed on `main`, then the next tagged release). Disclosure is coordinated with you; the default is *ship the fix, then publish the advisory 14 days later*. Published advisories live at <https://github.com/Foundry-7/spiral-browser/security/advisories> — subscribe to the repository's Security tab for notifications. We may deviate when upstream coordination is required (a bug in a dependency such as rustls or hyper), and we'll keep you informed.
 
 ## Supported versions
 
-The current alpha line is supported with security updates. Once a stable release ships, only the latest minor version of the latest major version will receive security patches.
+Until `1.0.0` ships, security fixes land on `main` only; pre-1.0 tags are reference points, not supported versions. After a stable release, the latest minor of the latest major receives patches.
 
-| Version | Supported          |
-|---------|--------------------|
-| `main` (latest) | :white_check_mark: |
-| Tagged releases at `>= 1.0.0` | :white_check_mark: (latest minor only) |
-| Tagged releases at `< 1.0.0` | :x: |
+| Version | Supported |
+|---|---|
+| `main` (latest) | ✅ |
+| Tagged releases `>= 1.0.0` | ✅ (latest minor only) |
+| Tagged releases `< 1.0.0` | ❌ |
 
-> **Until Spiral ships a `1.0.0` release, security support is for the `main` branch only.** Pre-1.0 tags are reference points, not supported versions. Phasing is described in [`PLAN.md`](PLAN.md).
+## How Spiral is built to be safe
 
----
+- **Safe Rust, end to end.** Engine code carries no `unsafe` — verified by audit in December 2026 and kept that way by rule; CI runs clippy with warnings denied plus the full test suite on every change.
+- **No hand-rolled cryptography.** One small wrapper crate fronts the vetted `sha2` and `getrandom` libraries; nothing else in the tree touches crypto primitives directly.
+- **Bounds-checked IPC.** Browser↔renderer messages use length-prefixed framing that checks lengths before deserialisation and rejects oversized frames (64 MiB cap) — peer-supplied bytes never reach a decoder unchecked.
+- **Storage that respects partitions.** Web storage is keyed by origin, and third-party storage additionally by embedding top-level site, under unified per-partition quotas — one tracker's data can't correlate across unrelated sites, and one site can't exhaust another's quota.
+- **A supply chain we can show you.** `cargo deny` gates licences, advisories, and banned crates as a required check; GitHub Actions are pinned to commit SHAs; CI runs only on ephemeral GitHub-hosted runners (fork-PR code executes on disposable VMs with read-only permissions and no persisted credentials — never on a self-hosted machine); there are no secrets in workflows; secret scanning with push protection and CodeQL are enabled; and every merge lands only after independent review.
+- **One URL parser everywhere.** Network dialling, origin identity, and content policy share a single WHATWG URL implementation. The filter/dial parsing divergence this replaced was exactly the kind of bug where policy and enforcement quietly disagree — that class is designed out.
 
-## In-scope vulnerabilities
+**Not enforced yet — please don't mistake the labels for protection.** Spiral is pre-alpha, and candour is part of the pitch: the OS sandbox profiles are not applied yet (per-site process isolation is the direction for untrusted content), capability types in `spiral-context` are compile-time discipline with no runtime enforcement, and the agent-safety grants and advisory copilot described in the README are in design, not shipped. When agent features land, enforcement will be deterministic and browser-side, model output will be treated as untrusted input, and release notes will say precisely what is enforced.
 
-We are interested in reports against the following surfaces, ordered by user-impact:
+## Scope
 
-### High priority
+We want reports against these surfaces, roughly in impact order:
 
-1. **Memory safety bugs in the parser path** — Fmt (`spiral-fmt`), Gyre (`spiral-gyre`), Vortex (`spiral-vortex`).
-2. **Memory safety bugs in the IPC layer** — `spiral-ipc`, including deserialisation buffer overflows and the `IPCMessage` enum handling.
-3. **Sandbox escape** — `spiral-sandbox` (currently a placeholder that enforces nothing; Linux Landlock/seccomp-bpf and macOS Seatbelt are the planned design — see `docs/architecture.md`).
-4. **Same-origin policy bypass** — any cross-origin data leak across the Browser Process ↔ Renderer boundary.
-5. **TLS / certificate validation bypass** — `spiral-crypto`, `spiral-net`, `spiral-network`.
+**High priority**
 
-### Medium priority
+- Memory-safety bugs in the parser/layout/JS path (Fmt, Gyre, Vortex) — the engines that chew on hostile input all day.
+- IPC framing/deserialisation bugs, including any transport path that skips the length checks.
+- Sandbox escape, once profiles exist; same-origin policy bypasses and cross-origin leaks; any filter/dial or origin-parsing divergence.
+- TLS/certificate validation bypasses. (HTTPS wiring is still landing — today this covers the design and any path that quietly accepts plaintext.)
+- CI/runner safety: anything that would run untrusted code on a self-hosted runner, widen workflow permissions, persist credentials, or unpin an action.
 
-6. **Vortex correctness issues** — engine conformance failures that lead to security-relevant behaviour (e.g. prototype pollution that escapes the `Object` model).
-7. **CSS selector parser correctness** — selector injection that bypasses the Filter policy.
-8. **Capability-type unsoundness** — ways for a page with `Mode = NoNetwork` to call `fetch()`. Later-milestone work (see `PLAN.md`); we want reports before integration.
-9. **Cookie / storage handling** — leak, persistence, or scope error.
-10. **Navigation race conditions** — races that let a renderer read resources it should not.
+**Medium priority**
 
-### Low priority
+- JS engine correctness failures with security impact (e.g. prototype pollution escaping the object model); selector/parser injection that bypasses content policy on the fetch path.
+- Cookie/storage partition, quota, persistence, or scope errors.
+- Navigation races that let a renderer read what it shouldn't.
+- Authority crossings by design: anything — in current code or proposed designs — that lets model output (agent *or* adviser) permit, block, or cause an action, or lets agent egress escape the grant-and-ledger model. Early reports here shape the design; they're genuinely valuable.
 
-11. **Information disclosure in error paths** — non-crashing leaks via panic messages, log lines, or crash dumps.
-12. **Performance regressions with security implications** — slow paths that suggest algorithmic weaknesses.
+**Low priority**
 
----
+- Information disclosure through error paths (panics, logs, crash dumps); performance regressions that hint at algorithmic weaknesses.
 
-## Out-of-scope
-
-- **Vulnerabilities in vendored dependencies** that are not reachable from Spiral's code. We run `cargo deny` in CI; report upstream.
-- **Speculative academic attacks** with no demonstrated impact. We track the academic literature (e.g. Spectre, Rowhammer) but a paper is not a vulnerability report.
-- **Denial of service** via unbounded tab count or memory consumption. Spiral is pre-alpha with no shipped tab surface; bounds land with the windowed browser (M3 in `PLAN.md`).
-- **Phishing / social engineering.** Spiral ships no anti-phishing features in the engine.
-
----
-
-## Reporting a vulnerability
-
-**Please do not file a public GitHub issue for suspected security vulnerabilities.** A public issue gives attackers a roadmap before a fix ships.
-
-Report privately via one of the following channels:
-
-1. **GitHub private vulnerability reporting:** open a draft advisory on this repository (Security tab → Report a vulnerability). This is the only channel until a dedicated security address exists; it scopes the conversation to the reporter, the maintainers, and any co-ordinated disclosure partners.
-
-Please include:
-
-- A clear description of the issue and the security impact.
-- A reproducer (failing test, proof-of-concept, or step-by-step instructions).
-- The commit hash or version tag where you observed the issue.
-- Your name and affiliation (or "anonymous") for the acknowledgement in the security advisory.
-
----
-
-## Response timeline
-
-We aim to:
-
-- **Acknowledge** new reports within **3 business days**.
-- **Triage** (confirm / decline / ask for more info) within **10 business days**.
-- **Ship a fix** for confirmed issues within **90 days** for high-priority reports. The fix lands on `main` and is included in the next tagged release.
-- **Co-ordinate disclosure** with the reporter on the public advisory timing. The default is "ship the fix, then publish the advisory 14 days later."
-
-We may deviate from this timeline for issues that require upstream co-ordination (e.g. a bug in rustls, hyper, or Vello). We will keep the reporter informed.
-
----
-
-## Security advisories
-
-Published security advisories live at `https://github.com/Foundry-7/spiral-browser/security/advisories`. Subscribe to the repository's "Security" tab to get notifications for new advisories.
-
----
-
-## Security-related ADRs and design documents
-
-Pre-consolidation ADRs are archived under `archive/2026-06-pre-consolidation/docs/decisions/`:
-
-- `0002-vortex-from-scratch.md` — Vortex is a from-scratch JS engine, with the safe-Rust constraint as a first-class design property.
-- `0005-filter-hook-architecture.md` — Filter policy runtime; the compile-time policy integration design.
-- `0006-browser-image-decoder-dep.md` — Image-decoder dependency decision.
-- `archive/2026-06-pre-consolidation/root/ARCHITECTURE.md` § 7 — Security model (process isolation, IPC framing, TLS, capability-typed context).
-- `archive/2026-06-pre-consolidation/spiral-rules/rules/unsafe-standards.md` — The `unsafe` rule for the codebase. Every `unsafe` block has a safety comment.
-- `archive/2026-06-pre-consolidation/spiral-rules/rules/coding-standards.md` — The general coding standards (live summary in `AGENTS.md` §6).
-
----
-
-## Security tooling in CI
-
-- `cargo deny check` — licence, advisory, ban, and source policy (the `deny` CI job).
-- `scripts/audit-orphan-exports.sh` — every `pub` symbol has a consumer outside its crate (part of the `check` CI job, incl. `--tool-coverage`: every `scripts/` tool is named in the live SSOT).
-- `scripts/audit-doc-drift.sh` — live-SSOT invariants (part of the `check` CI job).
-- `cargo clippy -- -D warnings` and the full test suite run in the `check` job on every push to `main` and every same-repo PR.
-
-GitHub secret scanning operates at the org level for `Foundry-7` repositories; there is no separate secret-scanning CI job.
-
-The full pipeline is at [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-
----
+**Out of scope:** unreachable vulnerabilities in dependencies (report upstream; `cargo deny` tracks advisories in CI); speculative academic attacks with no demonstrated impact; resource-exhaustion DoS via unbounded tabs/memory (pre-alpha, no shipped tab surface yet); phishing/social engineering (we ship no anti-phishing features to bypass). And one that matters to our design: merely prompt-injecting the future adviser into *saying* something foolish is not, by itself, a vulnerability — the adviser holds no authority. Show us words crossing into *action* — a permission granted, a block imposed, egress unledgered — and that's a report we'll drop everything for.
 
 ## Acknowledgements
 
-We thank the reporters who help us keep Spiral safe. Reporters who consent to acknowledgement are listed in the relevant security advisory.
+Reporters who consent are thanked in the relevant advisory. Responsible disclosure makes the fourth engine possible — thank you.

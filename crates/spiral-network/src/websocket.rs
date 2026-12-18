@@ -46,7 +46,7 @@ pub fn compute_accept_key(client_key: &str) -> String {
 /// Returns [`Error::Network`] when the OS random source fails.
 pub fn generate_client_key() -> Result<String> {
     let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce)
+    getrandom::fill(&mut nonce)
         .map_err(|e| Error::Network(format!("WebSocket nonce generation failed: {e}")))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(nonce))
 }
@@ -264,7 +264,7 @@ impl WebSocket {
             frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
         let mut mask = [0u8; 4];
-        getrandom::getrandom(&mut mask)
+        getrandom::fill(&mut mask)
             .map_err(|e| Error::Network(format!("WebSocket mask generation failed: {e}")))?;
         frame.extend_from_slice(&mask);
         frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
