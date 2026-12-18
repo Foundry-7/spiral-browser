@@ -217,8 +217,16 @@ export function stripComment(line) {
   return line;
 }
 
-/** Strip one pair of surrounding quotes (`trail: 'Step 62.x'` reads as Step 62.x). */
-const unquote = (v) => v.replace(/^(["'])(.*)\1$/, '$2');
+/** Strip one pair of surrounding quotes (`trail: 'Step 62.x'` reads as Step 62.x).
+ *  In double-quoted values, `\"` and `\\` are YAML escapes and are
+ *  unescaped (single-quoted values are literal, per YAML). Without
+ *  this an accept command like `test -z \"$(grep ...)\"` reached the
+ *  shell with literal backslashes and failed verification (M2-10). */
+const unquote = (v) => {
+  const m = /^(["'])(.*)\1$/.exec(v);
+  if (!m) return v;
+  return m[1] === '"' ? m[2].replace(/\\(["\\])/g, '$1') : m[2];
+};
 
 /** Parse `key: value` frontmatter; `[a, b]` and indented `- item` block lists become arrays. */
 export function frontmatter(text) {

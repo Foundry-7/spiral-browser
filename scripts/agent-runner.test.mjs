@@ -56,9 +56,24 @@ describe('task frontmatter', () => {
       readFileSync(join(ROOT, 'tasks', 'M1-01-wpt-parser-harness.md'), 'utf8'),
     );
     assert.equal(seed.id, 'M1-01');
-    assert.equal(seed.status, 'todo');
+    // Status moves as the task progresses; pinning one value made
+    // this fixture rot (the task is done).
+    assert.ok(['todo', 'claimed', 'blocked', 'done'].includes(seed.status));
     assert.ok(seed.owns.length > 0);
     assert.ok(seed.accept.length > 0);
+  });
+
+  it('unescapes double-quoted escapes in block-list items', () => {
+    const fm = frontmatter(
+      '---\n' +
+        'id: TEST\n' +
+        'accept:\n' +
+        '  - "test -z \\"$(grep -L ADR-0009 crates/spiral-net/src/egress_policy.rs)\\""\n' +
+        '---\n',
+    );
+    assert.deepEqual(fm.accept, [
+      'test -z "$(grep -L ADR-0009 crates/spiral-net/src/egress_policy.rs)"',
+    ]);
   });
 });
 
