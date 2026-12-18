@@ -6,6 +6,7 @@
 
 pub mod display_list;
 pub mod event_loop;
+pub mod renderer_host;
 pub mod shell;
 pub mod slice;
 pub mod tab;
@@ -13,6 +14,10 @@ pub mod theme;
 
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
+pub use renderer_host::{
+    classify_url, site_key, EnsureOutcome, IsolationClass, RendererHost, HANDSHAKE_TIMEOUT,
+    OUTBOUND_CAPACITY,
+};
 pub use shell::DEFAULT_RENDER_PATH;
 pub use shell::{BrowserShell, RenderError, RenderResult};
 pub use slice::DEFAULT_SLICE_RENDER_PATH;

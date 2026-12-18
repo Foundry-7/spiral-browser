@@ -1,0 +1,308 @@
+//! OS confinement profiles for renderer processes.
+//!
+//! Provenance (ADR-0009): ported from Miton
+//! `apps/desktop/src-tauri/src/shell_confinement/` (owner grant —
+//! `docs/decisions/0009-miton-salvage.md`), recast for Spiral's
+//! per-site renderer processes (ADR 0008: isolated processes are
+//! the default for untrusted web content). One platform-neutral
+//! [`ConfinementProfile`] describes what a confined process may do;
+//! the submodules render it to each operating system's mechanism:
+//!
+//! - [`seatbelt`] — macOS Seatbelt (SBPL) text, applied for real at
+//!   spawn time by [`spawn::spawn_confined`] through
+//!   `/usr/bin/sandbox-exec`;
+//! - [`linux`] — Landlock ruleset and seccomp-bpf syscall spec as
+//!   data, ready for a kernel applicator;
+//! - [`windows`] — Job Object limits and restricted-token spec as
+//!   data, ready for a Win32 applicator;
+//! - [`spawn`] — the fail-closed spawn entry point: it applies the
+//!   profile where an applicator exists (macOS today) and returns
+//!   an error everywhere else rather than running the child
+//!   unconfined.
+//!
+//! Nothing in this module logs and continues: a profile that
+//! cannot be rendered or applied is an error the caller surfaces,
+//! and a child that cannot be confined is never spawned at all.
+
+pub mod linux;
+pub mod seatbelt;
+pub mod spawn;
+pub mod windows;
+
+use std::path::{Path, PathBuf};
+
+/// Whether a confined process may reach the network at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkAccess {
+    /// No network access (the renderer default: the browser
+    /// process owns networking; renderers talk only over the IPC
+    /// channel).
+    Deny,
+    /// Network access is permitted (trusted helper processes
+    /// only; never the untrusted-web renderer preset).
+    Allow,
+}
+
+/// Why a confinement profile was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfinementError {
+    /// A profile directory was relative; confinement roots must be
+    /// absolute so the kernel rules name exactly one place.
+    #[error("confinement directory {path:?} is relative; an absolute directory is required")]
+    RelativeDirectory {
+        /// The refused directory.
+        path: PathBuf,
+    },
+    /// A directory named by the profile does not exist or cannot
+    /// be inspected.
+    #[error("confinement directory {path:?} cannot be used: {reason}")]
+    UnusableDirectory {
+        /// The refused directory.
+        path: PathBuf,
+        /// The underlying OS error text.
+        reason: String,
+    },
+    /// A Seatbelt profile can express the write confinement for at
+    /// most one writable root (the `require-not` filter takes a
+    /// single subpath); the renderer preset has exactly one
+    /// scratch root by construction.
+    #[error("Seatbelt rendering needs exactly one writable root, got {count}")]
+    SeatbeltWritableRoots {
+        /// The number of writable roots requested.
+        count: usize,
+    },
+    /// A profile that forbids child processes must name the one
+    /// program it confines (the exec deny needs a literal path).
+    #[error("profile forbids child processes but names no program to confine")]
+    ProgramRequired,
+    /// A path carried a character Seatbelt string syntax cannot
+    /// represent safely.
+    #[error("path {path:?} contains a character confinement profiles cannot represent")]
+    UnrepresentablePath {
+        /// The refused path.
+        path: PathBuf,
+    },
+}
+
+/// What a confined process may do: the platform-neutral profile
+/// every renderer (`linux::render_landlock`,
+/// `seatbelt::render_seatbelt`, `windows::windows_job_spec`) is
+/// rendered from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinementProfile {
+    /// Directories the process may read.
+    pub readable_dirs: Vec<PathBuf>,
+    /// Directories the process may write. The renderer preset has
+    /// exactly one: its scratch directory.
+    pub writable_dirs: Vec<PathBuf>,
+    /// Whether the process may reach the network.
+    pub network: NetworkAccess,
+    /// Whether the confined program may execute other programs.
+    pub allow_child_processes: bool,
+    /// The program being confined, when it is a single named
+    /// binary (required when `allow_child_processes` is false so
+    /// the exec deny can name it literally).
+    pub program: Option<PathBuf>,
+    /// The browser IPC unix socket a confined renderer may connect
+    /// to even when `network` is [`NetworkAccess::Deny`] (macOS
+    /// Seatbelt renders a unix-socket exception for exactly this
+    /// path; rendered profiles must never widen TCP/IP).
+    pub ipc_socket: Option<PathBuf>,
+}
+
+impl ConfinementProfile {
+    /// A profile with no permissions beyond what the builders add.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            readable_dirs: Vec::new(),
+            writable_dirs: Vec::new(),
+            network: NetworkAccess::Deny,
+            allow_child_processes: false,
+            program: None,
+            ipc_socket: None,
+        }
+    }
+
+    /// The renderer preset: read and write only `scratch_dir`, no
+    /// network, no child processes, confined to `program`.
+    ///
+    /// This is the profile ADR 0008's hybrid isolation applies to
+    /// every per-site renderer process for untrusted content.
+    #[must_use]
+    pub fn renderer(scratch_dir: impl AsRef<Path>, program: impl AsRef<Path>) -> Self {
+        let scratch = scratch_dir.as_ref().to_path_buf();
+        Self {
+            readable_dirs: vec![scratch.clone()],
+            writable_dirs: vec![scratch],
+            network: NetworkAccess::Deny,
+            allow_child_processes: false,
+            program: Some(program.as_ref().to_path_buf()),
+            ipc_socket: None,
+        }
+    }
+
+    /// Add a readable directory.
+    #[must_use]
+    pub fn with_readable_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.readable_dirs.push(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Add a writable directory.
+    #[must_use]
+    pub fn with_writable_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.writable_dirs.push(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Set the network access.
+    #[must_use]
+    pub fn with_network(mut self, network: NetworkAccess) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Allow (or forbid) the confined program executing others.
+    #[must_use]
+    pub fn with_child_processes_allowed(mut self, allowed: bool) -> Self {
+        self.allow_child_processes = allowed;
+        self
+    }
+
+    /// Name the confined program (required when child processes
+    /// are forbidden).
+    #[must_use]
+    pub fn with_program(mut self, program: impl AsRef<Path>) -> Self {
+        self.program = Some(program.as_ref().to_path_buf());
+        self
+    }
+
+    /// Name the one IPC unix socket the confined process may
+    /// connect to while the network is denied.
+    #[must_use]
+    pub fn with_ipc_socket(mut self, socket: impl AsRef<Path>) -> Self {
+        self.ipc_socket = Some(socket.as_ref().to_path_buf());
+        self
+    }
+
+    /// Check the profile is renderable: every directory is an
+    /// absolute, existing directory, and a child-process-free
+    /// profile names a program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ConfinementError`] found.
+    pub fn validate(&self) -> Result<(), ConfinementError> {
+        for dir in self
+            .readable_dirs
+            .iter()
+            .chain(self.writable_dirs.iter())
+            .chain(self.program.iter())
+            .chain(self.ipc_socket.iter())
+        {
+            validate_absolute_dir(dir, &self.readable_dirs, &self.writable_dirs)?;
+        }
+        if !self.allow_child_processes && self.program.is_none() {
+            return Err(ConfinementError::ProgramRequired);
+        }
+        Ok(())
+    }
+}
+
+impl Default for ConfinementProfile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Validate one path in any role: directories that name profile
+/// roots must exist; the program and IPC socket are files, so
+/// they only need to be absolute here (existence is the spawn
+/// call's business, and a socket path's file comes and goes).
+fn validate_absolute_dir(
+    path: &Path,
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+) -> Result<(), ConfinementError> {
+    if !path.is_absolute() {
+        return Err(ConfinementError::RelativeDirectory {
+            path: path.to_path_buf(),
+        });
+    }
+    if readable.contains(&path.to_path_buf()) || writable.contains(&path.to_path_buf()) {
+        let metadata =
+            std::fs::metadata(path).map_err(|e| ConfinementError::UnusableDirectory {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+        if !metadata.is_dir() {
+            return Err(ConfinementError::UnusableDirectory {
+                path: path.to_path_buf(),
+                reason: "exists but is not a directory".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_preset_is_confined() {
+        let profile = ConfinementProfile::renderer("/tmp/scratch", "/usr/bin/spiral-renderer");
+        assert_eq!(profile.writable_dirs, vec![PathBuf::from("/tmp/scratch")]);
+        assert_eq!(profile.readable_dirs, vec![PathBuf::from("/tmp/scratch")]);
+        assert_eq!(profile.network, NetworkAccess::Deny);
+        assert!(!profile.allow_child_processes);
+        assert_eq!(
+            profile.program,
+            Some(PathBuf::from("/usr/bin/spiral-renderer"))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_relative_directories() {
+        let profile = ConfinementProfile::renderer("scratch", "/usr/bin/spiral-renderer");
+        assert!(matches!(
+            profile.validate(),
+            Err(ConfinementError::RelativeDirectory { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_missing_directories_and_programless_profiles() {
+        let missing = ConfinementProfile::renderer("/nonexistent-spiral-scratch", "/bin/sh");
+        assert!(matches!(
+            missing.validate(),
+            Err(ConfinementError::UnusableDirectory { .. })
+        ));
+
+        let temp = std::env::temp_dir();
+        let programless = ConfinementProfile::new()
+            .with_readable_dir(&temp)
+            .with_writable_dir(&temp);
+        assert!(matches!(
+            programless.validate(),
+            Err(ConfinementError::ProgramRequired)
+        ));
+    }
+
+    #[test]
+    fn builders_accumulate() {
+        let temp = std::env::temp_dir();
+        let socket = temp.join("ipc.sock");
+        let profile = ConfinementProfile::new()
+            .with_readable_dir(&temp)
+            .with_program("/bin/sh")
+            .with_network(NetworkAccess::Allow)
+            .with_child_processes_allowed(true)
+            .with_ipc_socket(&socket);
+        assert_eq!(profile.network, NetworkAccess::Allow);
+        assert!(profile.allow_child_processes);
+        assert_eq!(profile.ipc_socket, Some(socket));
+        assert!(profile.validate().is_ok());
+    }
+}
