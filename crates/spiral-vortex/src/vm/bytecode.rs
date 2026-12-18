@@ -179,6 +179,8 @@ pub enum Op {
     /// Push a named binding, or `undefined` when undeclared
     /// (for `typeof x` where `x` may not exist). +1.
     LoadNameOrUndef(u32),
+    /// Bitwise NOT of the top (ToInt32 then invert). 0.
+    BitNot,
 }
 
 impl Op {
@@ -223,6 +225,7 @@ impl Op {
             Op::Materialize => 0x22,
             Op::CallWithThis(_) => 0x23,
             Op::LoadNameOrUndef(_) => 0x24,
+            Op::BitNot => 0x25,
         }
     }
 
@@ -246,6 +249,7 @@ impl Op {
             Op::Swap
             | Op::Negate
             | Op::Not
+            | Op::BitNot
             | Op::Typeof
             | Op::Void
             | Op::ToString
@@ -787,6 +791,7 @@ impl Chunk {
                 0x22 => Op::Materialize,
                 0x23 => Op::CallWithThis(reader.u8()?),
                 0x24 => Op::LoadNameOrUndef(reader.u32()?),
+                0x25 => Op::BitNot,
                 other => {
                     return Err(FormatError::BadOpcode {
                         offset,

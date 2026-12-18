@@ -102,12 +102,26 @@ Recorded deviations / deferred items:
 
 Verification (all run on this head):
 
-- `cargo test -p spiral-vortex` — 159 unit + 38 integration
+- `cargo test -p spiral-vortex` — 163 unit + 38 integration
   passed, 1 ignored (profile bench). New tests: wire
   roundtrip + verifier rejections, compiler subset/
   unsupported matrix, differential corpus (arithmetic,
   loops, recursion, objects/methods, closures, completion
   semantics) asserting VM == tree-walker.
+
+Cross-vendor review round 1 (DeepSeek) died pre-verdict on a
+permission reject, but its scratch differential probes found
+five defects before dying — all fixed and regression-tested
+here: plain calls passed the caller's `this` instead of
+`undefined`; `~` used arithmetic negation instead of ToInt32;
+let/const globals were mirrored onto `globalThis`; script
+completion values went stale after non-expression statements
+(declarations, blocks, untaken branches, breaks); and the
+compiler panicked (subtract overflow) on break/continue
+inside blocks. Functions are now compiled once at creation
+(`UserFunction.compiled`) instead of keyed per call, which
+also fixed a per-call `Debug`-format cache key that made
+`fib(18)` ~2× slower than the tree-walker.
 - Test262 smoke gate (scratch harness copy, deleted after):
   **148/326 = 45.4%**, identical per-area to the M2-05
   numbers — holds, no regression. (The tracked

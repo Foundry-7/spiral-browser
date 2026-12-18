@@ -3773,10 +3773,10 @@ impl Interpreter {
     /// in the current environment, mirroring to `globalThis`
     /// when the current (or var-scope) environment is global.
     pub(crate) fn define_name_vm(&mut self, name: &str, value: JsValue, mutable: bool) {
-        self.env.define_binding(name, value.clone(), mutable);
-        if self.env.is_same(&self.global_env) {
-            self.mirror_global(name, &value);
-        }
+        // let/const bindings live only in the declarative
+        // environment — even at top level they are NOT mirrored
+        // onto globalThis (unlike var/function declarations).
+        self.env.define_binding(name, value, mutable);
     }
 
     pub(crate) fn define_var_vm(&mut self, name: &str, value: JsValue) {

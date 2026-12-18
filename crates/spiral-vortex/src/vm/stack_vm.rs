@@ -226,6 +226,15 @@ fn execute_inner(
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 frame.stack.push(JsValue::Bool(!value.to_boolean()));
             }
+            Op::BitNot => {
+                let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
+                let n = interp.to_number_value(&value)?;
+                frame
+                    .stack
+                    .push(JsValue::Number(f64::from(!crate::value::number::to_int32(
+                        n,
+                    ))));
+            }
             Op::Typeof => {
                 let value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 frame
@@ -269,8 +278,11 @@ fn execute_inner(
             Op::Call(nargs) => {
                 let args = pop_n(&mut frame.stack, *nargs as usize);
                 let callee = frame.stack.pop().unwrap_or(JsValue::Undefined);
-                let this = interp.this.clone();
-                let value = interp.call_value(callee, this, args)?;
+                // Plain calls pass `undefined` as `this`
+                // (substituted per callee strictness by
+                // resolve_this in the interpreter), matching
+                // the tree-walker's eval_callee.
+                let value = interp.call_value(callee, JsValue::Undefined, args)?;
                 frame.stack.push(value);
             }
             Op::CallWithThis(nargs) => {
@@ -518,6 +530,96 @@ mod tests {
         assert_eq!(snap.last_result, JsValue::Number(9.0));
         frame.materializations += 1;
         assert_eq!(frame.materializations, 1);
+    }
+
+    #[test]
+    fn differential_this_and_bitnot() {
+        // Plain calls substitute undefined `this` (never the
+        // caller's), whether the callee runs on the VM or not.
+        assert_eq!(
+            both_ok(
+                "function outer() { function inner() { return this === globalThis; } \
+                 return inner(); } outer.call({x: 1})"
+            ),
+            JsValue::Bool(true)
+        );
+        assert_eq!(
+            both_ok("function f() { return this === globalThis; } f()"),
+            JsValue::Bool(true)
+        );
+        // Bitwise NOT goes through ToInt32 (no string concat,
+        // no truncation shortcuts).
+        assert_eq!(both_ok("~5.5"), JsValue::Number(-6.0));
+        assert_eq!(both_ok("~'5'"), JsValue::Number(-6.0));
+        assert_eq!(both_ok("~undefined"), JsValue::Number(-1.0));
+        assert_eq!(both_ok("~null"), JsValue::Number(-1.0));
+    }
+
+    #[test]
+    fn differential_let_const_global_mirroring() {
+        // let/const globals are declarative-only; var mirrors
+        // onto globalThis. Both engines must agree.
+        assert_eq!(both_ok("let x = 1; globalThis.x"), JsValue::Undefined);
+        assert_eq!(both_ok("const y = 2; globalThis.y"), JsValue::Undefined);
+        assert_eq!(both_ok("var z = 3; globalThis.z"), JsValue::Number(3.0));
+    }
+
+    #[test]
+    fn differential_script_completion_values() {
+        for src in [
+            "if (true) { 5; }",
+            "if (true) 5;",
+            "if (false) 5;",
+            "if (false) { 5; } else { 6; }",
+            "var i = 0; while (i < 1) { i++; 5; }",
+            "while (false) { 5; }",
+            "for (var i = 0; i < 3; i++) {}",
+            "for (var i = 0; i < 3; i++) { 9; }",
+            "1; function f() {}",
+            "{ 5; }",
+            "1; { 5; }",
+            "1; var x = 2;",
+            "1; var x;",
+            "1; if (true) {}",
+            "1; {}",
+            "1; ;",
+            "do { 7; } while (false)",
+            "1; do { 7; } while (false)",
+            "var i = 0; while (i < 3) { i++; break; }",
+            "1; var i = 0; while (i < 3) { i++; 8; break; }",
+            "if (true) {} else { 3; }",
+        ] {
+            let (tree, vm) = eval_differential(src);
+            match (&tree, &vm) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "completion mismatch for {src:?}"),
+                (Err(a), Err(b)) => assert_eq!(
+                    format!("{a:?}"),
+                    format!("{b:?}"),
+                    "completion error mismatch for {src:?}"
+                ),
+                _ => panic!("completion outcome mismatch for {src:?}: tree={tree:?} vm={vm:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn differential_break_continue_in_blocks() {
+        // Regression: compiler block-depth accounting panicked
+        // (subtract overflow) on continue/break inside a block.
+        assert_eq!(
+            both_ok("for (var i = 0; i < 3; i++) { continue; } i"),
+            JsValue::Number(3.0)
+        );
+        assert_eq!(
+            both_ok("var i = 0; while (true) { i++; if (i > 2) { break; } } i"),
+            JsValue::Number(3.0)
+        );
+        assert_eq!(
+            both_ok(
+                "var s = 0; for (var i = 0; i < 5; i++) { if (i === 2) { continue; } s += i; } s"
+            ),
+            JsValue::Number(8.0)
+        );
     }
 
     #[test]

@@ -151,11 +151,31 @@ impl Compiler {
         self.ops.len()
     }
 
-    /// Close blocks down to `depth` (for break/continue exits).
+    /// Emit `ExitBlock`s closing blocks down to `depth` (for
+    /// break/continue exits). Deliberately does **not** mutate
+    /// `block_depth`: that tracks lexical nesting for the
+    /// statements that follow in the same block (dead after a
+    /// jump, but still compiled), and the enclosing block's
+    /// own `ExitBlock` emission balances the runtime env stack
+    /// on the non-jump path.
     fn exit_blocks_to(&mut self, depth: usize) {
-        while self.block_depth > depth {
+        let mut remaining = self.block_depth;
+        while remaining > depth {
             self.emit(Op::ExitBlock);
-            self.block_depth -= 1;
+            remaining -= 1;
+        }
+    }
+
+    /// Script-mode completion: record `undefined` as the last
+    /// statement value (declarations, empty statements, breaks,
+    /// untaken branches — mirroring the tree-walker's
+    /// per-statement completion replacement). No-op in
+    /// function mode.
+    fn emit_undef_result(&mut self) {
+        if self.script {
+            let c = self.const_undef();
+            self.emit(Op::Const(c));
+            self.emit(Op::SetResult);
         }
     }
 
@@ -188,6 +208,10 @@ impl Compiler {
         }
         for stmt in body {
             if matches!(stmt.kind, StmtKind::FunctionDecl { .. }) {
+                // Already defined by the hoisting prologue; the
+                // declaration statement's own completion is
+                // undefined.
+                self.emit_undef_result();
                 continue;
             }
             self.compile_stmt(stmt)?;
@@ -198,6 +222,10 @@ impl Compiler {
     fn compile_block_stmts(&mut self, body: &[Stmt]) -> CResult<()> {
         self.emit(Op::EnterBlock);
         self.block_depth += 1;
+        if body.is_empty() {
+            // Empty block completion is undefined.
+            self.emit_undef_result();
+        }
         let mut result = Ok(());
         for stmt in body {
             result = self.compile_stmt(stmt);
@@ -244,7 +272,10 @@ impl Compiler {
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> CResult<()> {
         match &stmt.kind {
-            StmtKind::Empty | StmtKind::Directive { .. } => Ok(()),
+            StmtKind::Empty | StmtKind::Directive { .. } => {
+                self.emit_undef_result();
+                Ok(())
+            }
             StmtKind::Expr(expr) => {
                 self.compile_expr(expr)?;
                 if self.script {
@@ -255,13 +286,19 @@ impl Compiler {
                 Ok(())
             }
             StmtKind::Var { declarations } => {
-                self.compile_declarators(declarations, DefineKind::Var)
+                self.compile_declarators(declarations, DefineKind::Var)?;
+                self.emit_undef_result();
+                Ok(())
             }
             StmtKind::Let { declarations } => {
-                self.compile_declarators(declarations, DefineKind::Let)
+                self.compile_declarators(declarations, DefineKind::Let)?;
+                self.emit_undef_result();
+                Ok(())
             }
             StmtKind::Const { declarations } => {
-                self.compile_declarators(declarations, DefineKind::Const)
+                self.compile_declarators(declarations, DefineKind::Const)?;
+                self.emit_undef_result();
+                Ok(())
             }
             StmtKind::Block(body) => self.compile_block_stmts(body),
             StmtKind::If {
@@ -282,13 +319,20 @@ impl Compiler {
                         self.patch_jump(jump_end, end);
                     }
                     None => {
+                        let jump_end = self.emit(Op::Jump(0));
+                        let else_start = self.here();
+                        self.patch_jump(jump_false, else_start);
+                        self.emit_undef_result();
                         let end = self.here();
-                        self.patch_jump(jump_false, end);
+                        self.patch_jump(jump_end, end);
                     }
                 }
                 Ok(())
             }
             StmtKind::While { test, body } => {
+                // Zero-iteration completion is undefined; the
+                // body overwrites it per iteration.
+                self.emit_undef_result();
                 let start = self.here();
                 self.compile_expr(test)?;
                 let jump_false = self.emit(Op::JumpIfFalse(0));
@@ -312,6 +356,7 @@ impl Compiler {
                 Ok(())
             }
             StmtKind::DoWhile { body, test } => {
+                self.emit_undef_result();
                 let start = self.here();
                 self.loops.push(LoopCtx {
                     break_patches: Vec::new(),
@@ -359,6 +404,9 @@ impl Compiler {
                 }
                 let depth = self.loops.last().expect("loop").block_depth;
                 self.exit_blocks_to(depth);
+                // Break completion is undefined in the
+                // tree-walker (even after valued body statements).
+                self.emit_undef_result();
                 let at = self.emit(Op::Jump(0));
                 self.loops.last_mut().expect("loop").break_patches.push(at);
                 Ok(())
@@ -411,6 +459,7 @@ impl Compiler {
             }
             None => {}
         }
+        self.emit_undef_result();
         let start = self.here();
         let jump_false = match test {
             Some(expr) => {
@@ -605,12 +654,8 @@ impl Compiler {
                 self.emit(Op::Not);
             }
             UnaryOp::BitNot => {
-                // ~x == -(x + 1) for the ToInt32 result.
                 self.compile_expr(operand)?;
-                let one = self.const_num(1.0);
-                self.emit(Op::Const(one));
-                self.emit(Op::Binary(BinKind::Add));
-                self.emit(Op::Negate);
+                self.emit(Op::BitNot);
             }
             UnaryOp::Typeof => self.compile_typeof(operand)?,
             UnaryOp::Void => {
