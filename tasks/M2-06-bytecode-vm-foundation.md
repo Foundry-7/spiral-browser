@@ -102,7 +102,7 @@ Recorded deviations / deferred items:
 
 Verification (all run on this head):
 
-- `cargo test -p spiral-vortex` — 164 unit + 38 integration
+- `cargo test -p spiral-vortex` — 165 unit + 38 integration
   passed, 1 ignored (profile bench). New tests: wire
   roundtrip + verifier rejections, compiler subset/
   unsupported matrix, differential corpus (arithmetic,
