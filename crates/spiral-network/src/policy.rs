@@ -33,6 +33,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::Engine as _;
 use spiral_core::Url;
 use spiral_crypto::Crypto;
 
@@ -71,94 +72,28 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Decode standard base64 (with padding) per RFC 4648. Returns
-/// `None` on any malformed input. Hand-rolled here so the
-/// policy module carries no extra dependency: the alphabet size
-/// is small and the decoder rejects everything else
-/// (whitespace, URL-safe alphabet, missing padding) rather than
-/// guessing.
+/// Decode standard base64 (with padding) per RFC 4648 via the
+/// vetted `base64` crate (already a `spiral-network`
+/// dependency for WebSocket keys). Returns `None` on any
+/// malformed input: the length/emptiness guard keeps the
+/// strict padded-shape contract (whitespace, URL-safe
+/// alphabet and missing padding are rejected rather than
+/// guessed at), and the crate validates the alphabet and
+/// padding placement.
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    const TABLE: [i16; 128] = {
-        let mut t = [-1i16; 128];
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut i = 0;
-        while i < alphabet.len() {
-            t[alphabet[i] as usize] = i as i16;
-            i += 1;
-        }
-        t
-    };
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+    if text.is_empty() || !text.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let is_last = chunk.as_ptr() == bytes[bytes.len() - 4..].as_ptr();
-        let mut vals = [0i16; 4];
-        let mut padding = 0usize;
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                padding += 1;
-                vals[i] = 0;
-            } else if padding > 0 {
-                return None;
-            } else {
-                let v = TABLE.get(b as usize).copied().unwrap_or(-1);
-                if v < 0 {
-                    return None;
-                }
-                vals[i] = v;
-            }
-        }
-        if padding > 0 && !is_last {
-            return None;
-        }
-        if padding > 2 {
-            return None;
-        }
-        let triple = ((vals[0] as u32) << 18)
-            | ((vals[1] as u32) << 12)
-            | ((vals[2] as u32) << 6)
-            | (vals[3] as u32);
-        out.push((triple >> 16) as u8);
-        if padding < 2 {
-            out.push((triple >> 8) as u8);
-        }
-        if padding < 1 {
-            out.push(triple as u8);
-        }
-    }
-    Some(out)
+    base64::engine::general_purpose::STANDARD.decode(text).ok()
 }
 
-/// Encode bytes as standard base64 with padding (RFC 4648 §4).
-/// Used by the test fixtures to build hash expressions; the
-/// production hash path decodes the policy's digest and
-/// compares bytes.
+/// Encode bytes as standard base64 with padding (RFC 4648 §4)
+/// via the vetted `base64` crate. Used by the test fixtures to
+/// build hash expressions; the production hash path decodes
+/// the policy's digest and compares bytes.
 #[cfg(test)]
 fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(triple >> 6) as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[triple as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
 /// The normalised host used by site/origin comparisons:
@@ -173,8 +108,6 @@ fn normalise_host(host: &str) -> String {
 /// Whether a host is an IP literal (v4 or v6).
 fn is_ip_host(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
-        || host.parse::<std::net::Ipv4Addr>().is_ok()
-        || host.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -254,8 +187,9 @@ pub fn is_same_site(a: &Url, b: &Url) -> bool {
 ///   surface to protect).
 /// - **Blocked**: a secure-context document (`https`/`wss`)
 ///   fetching a plain scheme — `http`/`ws` blocked outright
-///   (`websocket` handshake to `ws:` from an `https:` page is
-///   the blocked case of the M2-10 dial guards).
+///   (a `ws:` handshake from an `https:` page is refused by
+///   the WebSocket dial's security-context check, and by the
+///   HTTP dial guards of M2-10).
 ///
 /// `Optionally`-blockable is folded into Blocked here because
 /// Spiral does not yet implement auto-upgrade; the honest
@@ -415,12 +349,22 @@ impl HstsStore {
     /// sub-domains (the exact-host match is checked first; the
     /// sub-domain walk only consults entries whose
     /// `includeSubDomains` was set).
+    ///
+    /// An expired exact-host entry is treated as absent
+    /// (RFC 6797: an expired policy is ignored), so the
+    /// sub-domain walk still runs — a stale short-lived host
+    /// policy must never shadow a live ancestor
+    /// `includeSubDomains` policy. `prune_expired` is hygiene
+    /// only; consult never depends on it.
     #[must_use]
     pub fn should_upgrade(&self, host: &str, now: Duration) -> bool {
         let h = normalise_host(host);
         // Exact host first (including its own includeSubDomains).
+        // Expired entries fall through: ignored, not shadowing.
         if let Some((policy, established)) = self.entries.get(&h) {
-            return now.saturating_sub(*established) < policy.max_age;
+            if now.saturating_sub(*established) < policy.max_age {
+                return true;
+            }
         }
         if is_ip_host(&h) {
             return false;
@@ -430,9 +374,6 @@ impl HstsStore {
         // never match a sub-domain entry (they have no
         // sub-domains), and an IP policy host never covers
         // anything but itself.
-        if is_ip_host(&h) {
-            return false;
-        }
         let mut ancestor = h.clone();
         while let Some(dot) = ancestor.find('.') {
             ancestor = ancestor[dot + 1..].to_string();
@@ -1103,12 +1044,11 @@ pub fn is_safelisted_content_type(content_type: &str) -> bool {
 }
 
 /// Whether a request is a CORS "simple request" (no preflight):
-/// safelisted method, only safelisted request headers
+/// safelisted method and only safelisted request headers
 /// (`accept`, `accept-language`, `content-language`,
 /// `content-type` with a safelisted value — range headers are
-/// handled by the caller, none exist in the M1 slice), and
-/// `mode` is not `no-cors`-opaque. Headers supplied as
-/// `(name, value)` pairs.
+/// handled by the caller, none exist in the M1 slice).
+/// Headers supplied as `(name, value)` pairs.
 #[must_use]
 pub fn is_simple_request(method: &str, headers: &[(String, String)]) -> bool {
     if !is_safelisted_method(method) {
@@ -1487,9 +1427,13 @@ fn parse_host_source(token: &str) -> CspSourceExpression {
     if hostport.is_empty() {
         return CspSourceExpression::Raw(token.to_string());
     }
+    // Normalise through `normalise_host` so an IPv6 literal
+    // host source (`[::1]`, optionally `[::1]:8443`) compares
+    // equal to the bracket-stripped request host (`::1`):
+    // keeping the brackets would make the source unmatchable.
     let (wildcard_subdomain, host) = match hostport.strip_prefix("*.") {
-        Some(stripped) => (true, stripped.to_ascii_lowercase()),
-        None => (false, hostport.to_ascii_lowercase()),
+        Some(stripped) => (true, normalise_host(stripped)),
+        None => (false, normalise_host(hostport)),
     };
     if host.is_empty() || host.contains(char::is_whitespace) {
         return CspSourceExpression::Raw(token.to_string());
@@ -1816,9 +1760,17 @@ fn hash_matches(list: &[CspSourceExpression], content: &[u8]) -> bool {
 /// `'unsafe-eval'` authorisation for `eval()`/code generation:
 /// granted iff the effective script directive carries it.
 /// (`'strict-dynamic'` does not imply eval.)
+///
+/// The fallback chain here is deliberately *not* the
+/// `script-src-elem` chain: CSP Level 3 §6.1.10 makes
+/// `'unsafe-eval'` a global page flag, and `script-src-elem` /
+/// `script-src-attr` are not consulted for this check — only
+/// `script-src` (or its `default-src` fallback) decides. A
+/// policy of `script-src 'self'; script-src-elem 'unsafe-eval'`
+/// therefore still blocks `eval()`.
 #[must_use]
 pub fn csp_allows_eval(policy: &CspPolicy) -> bool {
-    let Some(effective) = policy.effective_sources(fallback_chain(CspFetchKind::ScriptElem)) else {
+    let Some(effective) = policy.effective_sources(&["script-src", "default-src"]) else {
         return true;
     };
     effective
@@ -1872,7 +1824,15 @@ fn source_expression_text(expr: &CspSourceExpression) -> String {
             if *wildcard_subdomain {
                 out.push_str("*.");
             }
-            out.push_str(host);
+            // IPv6 literals serialise bracketed (the stored
+            // form is bracket-stripped for matching).
+            if host.contains(':') {
+                out.push('[');
+                out.push_str(host);
+                out.push(']');
+            } else {
+                out.push_str(host);
+            }
             if let Some(port) = port {
                 out.push(':');
                 out.push_str(&port.to_string());
@@ -2266,6 +2226,51 @@ mod tests {
         assert!(!store.should_upgrade("example.com", Duration::from_secs(11)));
         assert!(!store.should_upgrade("sub.example.com", Duration::from_secs(11)));
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn hsts_expired_exact_entry_falls_through_to_ancestor() {
+        // Regression: an expired exact-host policy is ignored
+        // (RFC 6797), so a live ancestor includeSubDomains
+        // policy still covers the host. The expired entry is
+        // never pruned here, so consult must not depend on
+        // pruning.
+        let mut store = HstsStore::new();
+        store.store(
+            "sub.example.com",
+            parse_hsts("max-age=1").unwrap(),
+            Duration::ZERO,
+        );
+        store.store(
+            "example.com",
+            parse_hsts("max-age=63072000; includeSubDomains").unwrap(),
+            Duration::ZERO,
+        );
+        // Before the short policy expires it covers the host.
+        assert!(store.should_upgrade("sub.example.com", Duration::from_millis(500)));
+        // After it expires the ancestor policy takes over.
+        assert!(store.should_upgrade("sub.example.com", Duration::from_secs(2)));
+        // Expired exact entry with no live ancestor: no upgrade.
+        let mut bare = HstsStore::new();
+        bare.store(
+            "sub.example.com",
+            parse_hsts("max-age=1").unwrap(),
+            Duration::ZERO,
+        );
+        assert!(!bare.should_upgrade("sub.example.com", Duration::from_secs(2)));
+        // Expired ancestor likewise does not cover.
+        let mut expired_ancestor = HstsStore::new();
+        expired_ancestor.store(
+            "example.com",
+            parse_hsts("max-age=1; includeSubDomains").unwrap(),
+            Duration::ZERO,
+        );
+        expired_ancestor.store(
+            "sub.example.com",
+            parse_hsts("max-age=1").unwrap(),
+            Duration::ZERO,
+        );
+        assert!(!expired_ancestor.should_upgrade("sub.example.com", Duration::from_secs(2)));
     }
 
     #[test]
@@ -2881,6 +2886,72 @@ mod tests {
             &url("http://cdn.example:8443/lib/app.js")
         )
         .is_allowed());
+    }
+
+    #[test]
+    fn csp_eval_ignores_script_src_elem_and_attr() {
+        // CSP Level 3 §6.1.10: 'unsafe-eval' is a global page
+        // flag decided by script-src (or default-src), never by
+        // script-src-elem / script-src-attr.
+        let p_elem_only = CspPolicy::parse("script-src 'self'; script-src-elem 'unsafe-eval'");
+        assert!(
+            !csp_allows_eval(&p_elem_only),
+            "script-src-elem 'unsafe-eval' must not grant eval when script-src lacks it"
+        );
+        let p_attr_only = CspPolicy::parse("script-src 'self'; script-src-attr 'unsafe-eval'");
+        assert!(!csp_allows_eval(&p_attr_only));
+        // The reverse shapes: script-src grants, the elem/attr
+        // directives withhold — eval follows script-src.
+        let p_rev_elem = CspPolicy::parse("script-src 'unsafe-eval'; script-src-elem 'none'");
+        assert!(csp_allows_eval(&p_rev_elem));
+        let p_rev_attr = CspPolicy::parse("script-src 'unsafe-eval'; script-src-attr 'none'");
+        assert!(csp_allows_eval(&p_rev_attr));
+        // No script-src: default-src decides, even with an
+        // elem directive present in either direction.
+        let p_default_grants =
+            CspPolicy::parse("default-src 'unsafe-eval'; script-src-elem 'none'");
+        assert!(csp_allows_eval(&p_default_grants));
+        let p_default_withholds =
+            CspPolicy::parse("default-src 'self'; script-src-elem 'unsafe-eval'");
+        assert!(!csp_allows_eval(&p_default_withholds));
+    }
+
+    #[test]
+    fn csp_ipv6_host_source_matches() {
+        // A bracketed IPv6 host source must match the
+        // bracket-stripped request host.
+        let doc = url("https://example.com/");
+        let policy = CspPolicy::parse("default-src [::1]");
+        assert!(
+            csp_allows_url(&policy, CspFetchKind::Img, &doc, &url("http://[::1]/x.png"))
+                .is_allowed()
+        );
+        assert!(
+            !csp_allows_url(&policy, CspFetchKind::Img, &doc, &url("http://[::2]/x.png"))
+                .is_allowed()
+        );
+        // Bracketed literal with an explicit port.
+        let port_policy = CspPolicy::parse("img-src [::1]:8443");
+        assert!(csp_allows_url(
+            &port_policy,
+            CspFetchKind::Img,
+            &doc,
+            &url("http://[::1]:8443/x.png")
+        )
+        .is_allowed());
+        assert!(!csp_allows_url(
+            &port_policy,
+            CspFetchKind::Img,
+            &doc,
+            &url("http://[::1]/x.png")
+        )
+        .is_allowed());
+        // Serialisation re-brackets the literal.
+        assert!(
+            policy.serialise().contains("[::1]"),
+            "{}",
+            policy.serialise()
+        );
     }
 
     #[test]

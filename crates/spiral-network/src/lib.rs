@@ -491,7 +491,13 @@ pub struct SecurityContext {
     /// content and CSP fetch checks apply to subresource
     /// fetches; a navigation is the fetch *of* the document
     /// itself, so it is never CSP- or mixed-content-blocked by
-    /// its own (not-yet-known) policies.
+    /// its own (not-yet-known) policies. Navigations also send
+    /// no `Referer`: this context models the embedding
+    /// document, not a navigation source document, and the
+    /// source document's referrer policy is applied by the
+    /// navigation layer when it wires navigations (recorded
+    /// left open in M2-11). Until then, no header is the
+    /// privacy-safe reading.
     pub is_navigation: bool,
     /// The CSP fetch kind for subresource fetches (the
     /// document parser knows whether a request is a script,
@@ -774,6 +780,13 @@ impl<R: Resolver> Client<R> {
         let document = &context.document_url;
         let request = &prepared.parsed.url;
         let same_origin = policy::is_same_origin(document, request);
+        // Same-site here uses `policy::is_same_site`'s documented
+        // suffix approximation of eTLD+1: registrable-domain
+        // reduction (public suffix list) is the navigation
+        // layer's input per `StorageKey`'s contract and has not
+        // landed, so e.g. `a.github.io` / `b.github.io` are
+        // treated as same-site until that reduction exists.
+        // Recorded in the M2-11 task Result as left open.
         let same_site = policy::is_same_site(document, request);
         let corp = response_headers
             .iter()
@@ -902,6 +915,44 @@ impl<R: Resolver> Client<R> {
         }
         let verdict = context.document_headers.csp_allows(
             context.fetch_kind,
+            &context.document_url,
+            &parsed.url,
+        );
+        match verdict {
+            policy::CspVerdict::Allowed => Ok(()),
+            policy::CspVerdict::Blocked { directive } => Err(Error::Network(format!(
+                "blocked by Content-Security-Policy ({directive}): {}",
+                parsed.canonical
+            ))),
+        }
+    }
+
+    /// The security-context verdicts for a WebSocket dial
+    /// (M2-11 fix round): mixed content, then the CSP
+    /// `connect-src` verdict, against the installed document
+    /// context. The fetch kind is inherently `Connect` here,
+    /// so the context's declared HTTP fetch kind does not
+    /// apply. No context (or a navigation context) preserves
+    /// the pre-M2-11 dial behaviour, exactly as in `prepare`.
+    fn check_ws_security_context(&self, parsed: &ParsedUrl) -> Result<()> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(context) = &state.context else {
+            return Ok(());
+        };
+        if context.is_navigation {
+            return Ok(());
+        }
+        if policy::mixed_content_decision(&context.document_url, &parsed.url).is_blocked() {
+            return Err(Error::Network(format!(
+                "blocked as mixed content: {}",
+                parsed.canonical
+            )));
+        }
+        let verdict = context.document_headers.csp_allows(
+            policy::CspFetchKind::Connect,
             &context.document_url,
             &parsed.url,
         );
@@ -1339,10 +1390,17 @@ impl<R: Resolver> Client<R> {
     }
 
     /// Dial a WebSocket (`ws://` plain, `wss://` over rustls) and
-    /// complete the RFC 6455 handshake. Egress policy and the
-    /// filter hook are consulted exactly as for HTTP requests.
+    /// complete the RFC 6455 handshake. The installed security
+    /// context is consulted before dialling (mixed content and
+    /// the CSP `connect-src` verdict for subresource contexts,
+    /// mirroring `prepare` for HTTP fetches); egress policy and
+    /// the filter hook are consulted exactly as for HTTP
+    /// requests. HSTS rewriting covers `http` fetches (see
+    /// `prepare`); a `ws:` → `wss:` upgrade under a stored HSTS
+    /// policy is not wired here and is recorded left open.
     pub async fn connect_websocket(&self, url: &str) -> Result<websocket::WebSocket> {
         let parsed = parse_ws_url(url)?;
+        self.check_ws_security_context(&parsed)?;
         if let Some(policy) = &self.egress_policy {
             policy
                 .check_url(&parsed.url)

@@ -64,8 +64,11 @@ What changed:
   (`frame-ancestors`, `report-uri`, `sandbox`, …). 5 tests.
 - **`crates/spiral-context/src/origin.rs`**: `Origin::
   is_same_origin` / `is_secure` SOP spellings (+1 test).
-- **`crates/spiral-core/src/lib.rs`**: `HttpResponse::header`
-  case-insensitive lookup for policy-header consumers.
+- **`crates/spiral-core/src/lib.rs`**: ~~`HttpResponse::header`
+  case-insensitive lookup~~ — added in the original run, then
+  removed in the fix round below (no consumer: the suite reads
+  policy headers from the raw `(name, value)` hop list via
+  `ResponseSecurityHeaders::collect`).
 - **`crates/spiral-network/Cargo.toml`**: `spiral-crypto`
   dependency for CSP/SRI hashing (no hand-rolled digests).
 
@@ -117,3 +120,83 @@ Left open:
 - HSTS persistence beside the cookie jar (the store here is
   in-memory with an injectable clock).
 - A WPT security-policy harness for a measured percentage.
+
+### Fix round (cross-vendor review, PR #60 head `4b540ce`)
+
+Blocking items fixed, with colocated regression tests:
+
+- **`csp_allows_eval` fallback chain** (`policy.rs`): now
+  consults only `["script-src", "default-src"]` per CSP
+  Level 3 §6.1.10, instead of the `script-src-elem` chain.
+  New test `csp_eval_ignores_script_src_elem_and_attr` covers
+  both orderings for elem and attr directives, plus the
+  `default-src` fallback in each direction.
+- **`HstsStore::should_upgrade` expired-entry shadowing**
+  (`policy.rs`): an expired exact-host entry is now treated
+  as absent and falls through to the ancestor
+  `includeSubDomains` walk (RFC 6797; consult no longer
+  depends on `prune_expired` being called). New test
+  `hsts_expired_exact_entry_falls_through_to_ancestor`.
+
+Non-blocking review suggestions also addressed:
+
+- Bracketed IPv6 CSP host sources (`[::1]`, `[::1]:8443`) now
+  match (host normalised in `parse_host_source`; serialisation
+  re-brackets). New test `csp_ipv6_host_source_matches`.
+- Hand-rolled base64 decode/encode replaced with the vetted
+  `base64` crate (already a `spiral-network` dependency);
+  the strict padded-shape guard is kept.
+- Dead `HttpResponse::header` removed from `spiral-core`
+  (see correction above).
+- `connect_websocket` now consults the installed
+  `SecurityContext` before dialling: mixed-content refusal,
+  then the CSP `connect-src` verdict
+  (`check_ws_security_context`). Integration test
+  `websocket_dial_honours_mixed_content_and_csp_connect`
+  covers both refusals and an unblocked control. The
+  mixed-content doc claim this backs is corrected to name
+  the actual guard.
+- Nits: `is_ip_host` simplified to the single `IpAddr` parse;
+  the duplicated unreachable `is_ip_host` check in
+  `should_upgrade` removed; `is_simple_request` doc no longer
+  mentions a nonexistent `mode` parameter.
+- Documented, behaviour unchanged: the COEP call site now
+  names the inherited suffix approximation of eTLD+1
+  (registrable-domain reduction is the navigation layer's
+  input per `StorageKey`'s contract and has not landed), and
+  `SecurityContext::is_navigation` documents that navigations
+  send no `Referer` because the context models the embedding
+  document, not a navigation source.
+
+Commands run (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-network --lib --locked -- csp_eval_ignores hsts_expired_exact csp_ipv6 base64_round_trip`
+  — 4 passed.
+- `cargo test -p spiral-network --locked --test security_policy --test websocket_client`
+  — 8 + 3 passed.
+- `cargo test --workspace` (accept 1) — all suites pass,
+  0 failed (spiral-network lib now 92 tests; security_policy
+  integration now 8).
+- `just check` (accept 2) — **ALL GREEN** (fmt, clippy
+  `-D warnings`, full workspace tests, build, orphan-exports
+  0 orphans incl. `spiral-core` 25 symbols and
+  `spiral-network` 68 symbols, tool-coverage, doc-drift).
+
+The original PR also touched `Cargo.lock` (outside `owns:`):
+a mechanical consequence of the new `spiral-crypto`
+dependency edge, noted here per the review nit.
+
+Left open (added by the fix round):
+
+- Registrable-domain (eTLD+1) reduction for the COEP
+  same-site test and `is_same_site` generally; until the
+  navigation layer supplies reduced sites, `a.github.io` /
+  `b.github.io` read as same-site.
+- Navigation-source `Referer` (the source document's
+  referrer policy applied to top-level navigations) once
+  navigations are wired through `SecurityContext`.
+- HSTS `ws:` → `wss:` upgrade on the WebSocket dial (the
+  mixed-content and CSP guards are wired; HSTS rewriting
+  currently covers `http` fetches only).

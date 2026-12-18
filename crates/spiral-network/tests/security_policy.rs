@@ -247,6 +247,65 @@ async fn navigation_fetch_is_never_csp_or_mixed_content_blocked() {
     assert_eq!(resp.status, 200);
 }
 
+#[tokio::test]
+async fn websocket_dial_honours_mixed_content_and_csp_connect() {
+    // Mixed content: an https document opening ws: is refused
+    // before any dialling (port 9 need not listen).
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context(
+        "https://example.com/page",
+        &[],
+        false,
+        CspFetchKind::Connect,
+    )));
+    let err = expect_err(
+        client.connect_websocket("ws://127.0.0.1:9/chat").await,
+        "mixed content must refuse the WebSocket dial",
+    );
+    assert!(err.to_string().contains("mixed content"), "got: {err}");
+
+    // CSP connect-src: an http document (no mixed-content
+    // surface) with connect-src 'none' is refused by CSP.
+    let client2 = loopback_client();
+    client2.set_security_context(Some(doc_context(
+        "http://example.com/page",
+        &[(
+            "Content-Security-Policy".to_string(),
+            "connect-src 'none'".to_string(),
+        )],
+        false,
+        CspFetchKind::Connect,
+    )));
+    let err2 = expect_err(
+        client2.connect_websocket("ws://127.0.0.1:9/chat").await,
+        "CSP must refuse the WebSocket dial",
+    );
+    assert!(
+        err2.to_string().contains("Content-Security-Policy"),
+        "got: {err2}"
+    );
+
+    // Positive control: no blocking policy reaches the dial
+    // and fails there (nothing listens on port 9), not at the
+    // security checks.
+    let client3 = loopback_client();
+    client3.set_security_context(Some(doc_context(
+        "http://example.com/page",
+        &[],
+        false,
+        CspFetchKind::Connect,
+    )));
+    let err3 = expect_err(
+        client3.connect_websocket("ws://127.0.0.1:9/chat").await,
+        "unblocked dial must fail at connect, not policy",
+    );
+    assert!(
+        !err3.to_string().contains("mixed content")
+            && !err3.to_string().contains("Content-Security-Policy"),
+        "got: {err3}"
+    );
+}
+
 #[test]
 fn permissions_and_referrer_policies_parse_from_wire_headers() {
     let headers = vec![
