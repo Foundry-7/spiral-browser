@@ -62,10 +62,16 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 pub mod cookies;
+pub mod policy;
 pub mod pool;
 pub mod websocket;
 
 pub use cookies::{CookieJar, SendContext};
+pub use policy::{
+    CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation, CspDirective, CspFetchKind,
+    CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy, HstsStore, MixedContentDecision,
+    PermissionsPolicy, ReferrerPolicy, ResponseSecurityHeaders,
+};
 pub use pool::{ConnectionPool, PoolKey, RequestBody};
 pub use spiral_core::HttpResponse;
 pub use websocket::{WebSocket, WebSocketMessage};
@@ -298,13 +304,16 @@ struct RawHop {
 
 /// Everything a hop needs, computed once per URL (initial or
 /// redirect target): egress + filter verdicts plus the cookie
-/// context for this exact origin/partition.
+/// context for this exact origin/partition. Security-suite
+/// field (M2-11): `referer` is the value to send on the wire
+/// (already policy-filtered).
 struct Prepared {
     parsed: ParsedUrl,
     storage_key: StorageKey,
     request_info: cookies::RequestInfo,
     same_site: bool,
     top_level: bool,
+    referer: Option<String>,
 }
 
 /// A streamed response: headers are final (redirects already
@@ -413,9 +422,36 @@ impl StreamingResponse {
 /// trait's native `async fn` is not dyn-compatible).
 ///
 /// Every request path — buffered, streamed, WebSocket — runs:
-/// parse → egress policy (URL) → filter hook → DNS → egress
-/// policy (addresses) → cookie send → pooled exchange → cookie
-/// store → redirect decision (buffered/streaming entry points).
+/// parse → HSTS rewrite → mixed-content check → egress policy
+/// (URL) → filter hook → DNS → egress policy (addresses) →
+/// cookie send → pooled exchange → cookie store → HSTS record
+/// → redirect decision (buffered/streaming entry points).
+///
+/// # Security suite (M2-11)
+///
+/// [`Client::set_security_context`] installs the embedding
+/// document's context (document URL, its parsed security
+/// headers, and whether the fetch is a navigation). With a
+/// context the client enforces, per hop:
+///
+/// - **Mixed content**: an `https`/`wss` document fetching a
+///   plain scheme is refused before dialling.
+/// - **CSP**: the document bundle's policies decide URL
+///   fetches (scripts, styles, images, connects, …) — the
+///   browser binary's slice passes the document bundle here.
+/// - **COEP/CORP**: a `require-corp` document's cross-origin
+///   fetches need a CORP grant from the response (checked on
+///   the live hop before the body is trusted).
+/// - **Referrer-Policy**: the wire `Referer` is the
+///   policy-filtered value computed per hop.
+/// - **HSTS**: responses record their
+///   `Strict-Transport-Security` policy; later `http://`
+///   fetches to covered hosts are rewritten to `https://`
+///   before dialling (including across redirect hops).
+///
+/// With no context (the pre-M2-11 default, used by the
+/// loopback slice and the M2-10 suites) none of these checks
+/// fire and no `Referer` is sent — behaviour is unchanged.
 ///
 /// # Filter hook
 ///
@@ -432,6 +468,64 @@ pub struct Client<R: Resolver> {
     tls: TlsState,
     max_redirects: usize,
     top_site: Option<Origin>,
+    /// Security-suite state (M2-11): the embedding document's
+    /// context plus the HSTS host store. `None` context means
+    /// first-party navigation semantics (no mixed-content or
+    /// CSP surface).
+    security: Arc<Mutex<SecurityState>>,
+}
+
+/// The embedding-document context installed for one fetch
+/// chain (M2-11). Installed with
+/// [`Client::set_security_context`]; cleared with `None`.
+#[derive(Debug, Clone)]
+pub struct SecurityContext {
+    /// The embedding document URL (the authority for CSP
+    /// `'self'`, mixed content, and referrer computation).
+    pub document_url: Url,
+    /// The document response's security headers (CSP bundle,
+    /// COEP, referrer policy, …). Empty for documents fetched
+    /// without headers (e.g. synthetic embedding).
+    pub document_headers: ResponseSecurityHeaders,
+    /// Whether this fetch is a top-level navigation. Mixed
+    /// content and CSP fetch checks apply to subresource
+    /// fetches; a navigation is the fetch *of* the document
+    /// itself, so it is never CSP- or mixed-content-blocked by
+    /// its own (not-yet-known) policies.
+    pub is_navigation: bool,
+    /// The CSP fetch kind for subresource fetches (the
+    /// document parser knows whether a request is a script,
+    /// image, connect, …; the wire client does not). Ignored
+    /// for navigations.
+    pub fetch_kind: policy::CspFetchKind,
+}
+
+/// Mutable security-suite state: the installed document
+/// context and the HSTS host store (shared across fetches on
+/// this client).
+#[derive(Clone)]
+struct SecurityState {
+    context: Option<SecurityContext>,
+    hsts: policy::HstsStore,
+    /// Monotonic-clock origin for HSTS ages: `std::time::Instant`
+    /// readings converted to elapsed `Duration`s against this
+    /// base at install time.
+    clock_base: std::time::Instant,
+}
+
+impl SecurityState {
+    fn new() -> Self {
+        Self {
+            context: None,
+            hsts: policy::HstsStore::new(),
+            clock_base: std::time::Instant::now(),
+        }
+    }
+
+    /// Elapsed duration for the HSTS store's clock.
+    fn now(&self) -> Duration {
+        self.clock_base.elapsed()
+    }
 }
 
 impl<R: Resolver> Client<R> {
@@ -451,6 +545,7 @@ impl<R: Resolver> Client<R> {
             },
             max_redirects: DEFAULT_MAX_REDIRECTS,
             top_site: None,
+            security: Arc::new(Mutex::new(SecurityState::new())),
         }
     }
 
@@ -575,6 +670,125 @@ impl<R: Resolver> Client<R> {
             .clear();
     }
 
+    /// Install (or clear, with `None`) the embedding document's
+    /// security context for subsequent fetches (M2-11). The
+    /// context decides mixed-content blocking, CSP fetch
+    /// authorisation, COEP/CORP, and the wire `Referer` for
+    /// every hop (including redirect hops, which recompute the
+    /// referrer against their target URL). The HSTS store is
+    /// **not** cleared: it is the client's long-lived host
+    /// memory across documents.
+    pub fn set_security_context(&self, context: Option<SecurityContext>) {
+        let mut state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.context = context;
+    }
+
+    /// The installed security context, if any (cloned snapshot
+    /// for inspection; mutation goes through
+    /// [`Client::set_security_context`]).
+    #[must_use]
+    pub fn security_context(&self) -> Option<SecurityContext> {
+        self.security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .context
+            .clone()
+    }
+
+    /// Rewrite `url` under HSTS when a stored policy covers its
+    /// host (M2-11). Called on the initial URL and on every
+    /// redirect target before preparation; a stored policy only
+    /// ever upgrades `http://` → `https://`.
+    fn hsts_rewrite_url(&self, url: &Url) -> Url {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        policy::hsts_rewrite(url, &state.hsts, state.now())
+    }
+
+    /// Record a response's `Strict-Transport-Security` header
+    /// in the HSTS store (M2-11). Only `https` responses record
+    /// (RFC 6797 §6.1: the header over plain http is ignored).
+    /// A malformed header records nothing (the parser's `None`
+    /// reading) — the failure is observable via [`parse_hsts`]
+    /// at the call site that parses it; here it is a no-op
+    /// logged at debug, never a swallowed transport error.
+    fn record_hsts(&self, response_url: &Url, headers: &[(String, String)]) {
+        if response_url.scheme() != "https" {
+            return;
+        }
+        let Some(host) = response_url.host_str() else {
+            return;
+        };
+        let value = headers
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case("strict-transport-security"))
+            .map(|(_, v)| v.clone());
+        let Some(value) = value else {
+            return;
+        };
+        let mut state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match policy::parse_hsts(&value) {
+            Some(parsed) => {
+                let now = state.now();
+                state.hsts.store(&host, parsed, now);
+            }
+            None => {
+                log::debug!(
+                    "ignoring malformed Strict-Transport-Security header for {}: {:?}",
+                    response_url.host_str().unwrap_or_default(),
+                    value
+                );
+            }
+        }
+    }
+
+    /// The COEP/CORP verdict for one live hop (M2-11): under a
+    /// `require-corp` document, a cross-origin response without
+    /// a covering CORP grant is refused before its body is
+    /// consumed. Same-origin responses and documents without
+    /// COEP are never refused here.
+    fn check_coep(&self, prepared: &Prepared, response_headers: &[(String, String)]) -> Result<()> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(context) = &state.context else {
+            return Ok(());
+        };
+        if context.is_navigation {
+            return Ok(());
+        }
+        let coep = context.document_headers.coep.as_deref().unwrap_or("");
+        if coep.trim().is_empty() {
+            return Ok(());
+        }
+        let document = &context.document_url;
+        let request = &prepared.parsed.url;
+        let same_origin = policy::is_same_origin(document, request);
+        let same_site = policy::is_same_site(document, request);
+        let corp = response_headers
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case("cross-origin-resource-policy"))
+            .map(|(_, v)| v.as_str());
+        match policy::coep_decision(coep, same_origin, same_site, corp) {
+            policy::CoepDecision::Allowed => Ok(()),
+            policy::CoepDecision::Blocked => Err(Error::Network(format!(
+                "blocked by Cross-Origin-Embedder-Policy (require-corp): {}",
+                prepared.parsed.canonical
+            ))),
+        }
+    }
+
     /// Consult the filter (if installed) on the canonical URL.
     fn check_filter(&self, canonical: &str) -> Result<()> {
         const PARTY: Party = Party::Third;
@@ -601,32 +815,103 @@ impl<R: Resolver> Client<R> {
         }
     }
 
-    /// Parse + egress(URL) + filter + cookie-context for one hop.
+    /// Parse + HSTS rewrite + security-suite checks (mixed
+    /// content, CSP) + egress(URL) + filter + cookie-context
+    /// for one hop.
     fn prepare(&self, parsed: &ParsedUrl) -> Result<Prepared> {
+        // HSTS rewrite happens before every other check so the
+        // egress/filter/cookie surfaces all see the final URL.
+        let rewritten = self.hsts_rewrite_url(&parsed.url);
+        let effective = if rewritten == parsed.url {
+            parsed.clone()
+        } else {
+            parsed_url_from_url(&rewritten, &rewritten.to_string())?
+        };
+        let (mixed_content_blocked, referer) = {
+            let state = self
+                .security
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &state.context {
+                Some(context) if !context.is_navigation => {
+                    let blocked =
+                        policy::mixed_content_decision(&context.document_url, &effective.url)
+                            .is_blocked();
+                    let referer = policy::referrer_header(
+                        &context.document_url,
+                        &effective.url,
+                        context.document_headers.referrer_policy(),
+                    );
+                    (blocked, referer)
+                }
+                _ => (false, None),
+            }
+        };
+        if mixed_content_blocked {
+            return Err(Error::Network(format!(
+                "blocked as mixed content: {}",
+                effective.canonical
+            )));
+        }
+        self.check_csp(&effective)?;
         if let Some(policy) = &self.egress_policy {
             policy
-                .check_url(&parsed.url)
+                .check_url(&effective.url)
                 .map_err(|deny| Error::Network(format!("egress denied: {deny}")))?;
         }
-        self.check_filter(&parsed.canonical)?;
-        let origin = Origin::parse(&parsed.canonical).ok_or_else(|| {
-            Error::Network(format!("URL has no tuple origin: {:?}", parsed.canonical))
+        self.check_filter(&effective.canonical)?;
+        let origin = Origin::parse(&effective.canonical).ok_or_else(|| {
+            Error::Network(format!(
+                "URL has no tuple origin: {:?}",
+                effective.canonical
+            ))
         })?;
         let (storage_key, same_site, top_level) = match &self.top_site {
             Some(top) if *top != origin => (
                 StorageKey::partitioned(origin, top.clone()),
-                cookies::is_same_site(&parsed.url, top),
+                cookies::is_same_site(&effective.url, top),
                 false,
             ),
             _ => (StorageKey::first_party(origin), true, true),
         };
         Ok(Prepared {
-            request_info: cookies::RequestInfo::from_url(&parsed.url),
-            parsed: parsed.clone(),
+            request_info: cookies::RequestInfo::from_url(&effective.url),
+            parsed: effective,
             storage_key,
             same_site,
             top_level,
+            referer,
         })
+    }
+
+    /// The CSP fetch verdict for one hop (M2-11). Subresource
+    /// fetches are authorised against the document bundle's
+    /// policies (intersection across headers) for the fetch
+    /// kind the document context declares; navigations are
+    /// never CSP-blocked by their own not-yet-known policies.
+    fn check_csp(&self, parsed: &ParsedUrl) -> Result<()> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(context) = &state.context else {
+            return Ok(());
+        };
+        if context.is_navigation {
+            return Ok(());
+        }
+        let verdict = context.document_headers.csp_allows(
+            context.fetch_kind,
+            &context.document_url,
+            &parsed.url,
+        );
+        match verdict {
+            policy::CspVerdict::Allowed => Ok(()),
+            policy::CspVerdict::Blocked { directive } => Err(Error::Network(format!(
+                "blocked by Content-Security-Policy ({directive}): {}",
+                parsed.canonical
+            ))),
+        }
     }
 
     /// Resolve `host` to every address, egress-checked as a set.
@@ -736,6 +1021,7 @@ impl<R: Resolver> Client<R> {
                 content_type,
                 &self.user_agent,
                 &cookie_header,
+                prepared.referer.as_deref(),
             )?;
             match active.send_request(request).await {
                 Ok(response) => {
@@ -797,6 +1083,11 @@ impl<R: Resolver> Client<R> {
         }
     }
 
+    /// Record a hop's `Strict-Transport-Security` header (M2-11).
+    fn record_hsts_for_hop(&self, prepared: &Prepared, headers: &[(String, String)]) {
+        self.record_hsts(&prepared.parsed.url, headers);
+    }
+
     /// The buffered request engine shared by `get`/`post`/
     /// `request`/`post_chunks`: redirect loop with per-hop
     /// preparation, cookie storage, and a fully-read final body.
@@ -818,6 +1109,8 @@ impl<R: Resolver> Client<R> {
                 .hop(&prepared, &method, &chunks, content_type, &original)
                 .await?;
             self.store_cookies(&prepared, &hop.headers);
+            self.record_hsts_for_hop(&prepared, &hop.headers);
+            self.check_coep(&prepared, &hop.headers)?;
 
             let location = hop
                 .headers
@@ -989,6 +1282,8 @@ impl<R: Resolver> Client<R> {
                 .hop(&prepared, &Method::GET, &[], None, &original)
                 .await?;
             self.store_cookies(&prepared, &hop.headers);
+            self.record_hsts_for_hop(&prepared, &hop.headers);
+            self.check_coep(&prepared, &hop.headers)?;
             let location = hop
                 .headers
                 .iter()
@@ -1062,6 +1357,7 @@ impl<R: Resolver> Client<R> {
             request_info: cookies::RequestInfo::from_url(&parsed.url),
             same_site: true,
             top_level: true,
+            referer: None,
         };
         let addresses = self.resolve_addresses(&prepared_like, url).await?;
         let host_header = host_header(&parsed.host, parsed.port, parsed.secure);
@@ -1117,6 +1413,7 @@ fn build_request(
     content_type: Option<&str>,
     user_agent: &str,
     cookie_header: &str,
+    referer: Option<&str>,
 ) -> Result<Request<RequestBody>> {
     let target = if parsed.path.starts_with('/') {
         parsed.path.clone()
@@ -1137,6 +1434,9 @@ fn build_request(
         .header("user-agent", user_agent);
     if !cookie_header.is_empty() {
         builder = builder.header("cookie", cookie_header);
+    }
+    if let Some(referer) = referer {
+        builder = builder.header("referer", referer);
     }
     if let Some(content_type) = content_type {
         builder = builder.header("content-type", content_type);

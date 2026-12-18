@@ -534,6 +534,19 @@ impl HttpResponse {
             body: Vec::new(),
         }
     }
+
+    /// The header named `name`, looked up case-insensitively
+    /// (headers are stored lowercased by the network layer).
+    /// `None` when absent. The security suite (M2-11) reads
+    /// its policy headers through this so the lookup rule
+    /// lives with the value type.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 #[cfg(test)]
