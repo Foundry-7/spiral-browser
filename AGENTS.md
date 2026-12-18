@@ -15,8 +15,8 @@ and plans kept in tool-specific folders.
    toolchain or a repo invariant is missing — fix what it names, re-run it.
    If it still fails, stop and record the blocker in your task file.
    On this Mac, agent `bin/` folders can shadow `git` with a broken shim;
-   doctor checks `/usr/bin/git` and CI puts `/usr/bin` first for the same
-   reason.
+   doctor checks `/usr/bin/git` for that reason (CI runners are
+   GitHub-hosted and unaffected).
 3. Pick work from `tasks/` (see §4). Don't freelance outside a task.
 
 ## 2. What we're building (one paragraph)
@@ -59,9 +59,14 @@ checkpoint is a spike, deferred until a basic vertical slice exists.
 | `crates/spiral-core`, `spiral-ipc`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-theme`, `spiral-ui`, `spiral-sandbox` | Plumbing | Small crates; sandbox currently applies nothing; `spiral-ui` frozen `pub(crate)` with no public surface until the windowed shell (M2-14; ADR 0010) |
 | `crates/spiral-css` | Frozen CSS shim | Dev-dependency of the Gyre tests only; production code uses `spiral-fmt::css` directly (ADR 0010) |
 
-CI runs on the owner's self-hosted `spiral-macos` runner (org
-`Foundry-7`, same fleet pattern as Last Light and Miton). Required
-checks on `main`: `check`, `deny`, `review/cross-vendor`.
+CI runs on GitHub-hosted standard runners (free for public
+repositories; migrated from the self-hosted `spiral-macos` runner
+2026-12-18, PR #48/#52): `check` on macOS, `deny`/`test-linux` on
+Linux, `test-windows` on Windows. A weekly scheduled workflow
+(`.github/workflows/scheduled.yml`) runs the compliance harnesses
+and `cargo deny` informationally. Required checks on `main`:
+`check`, `deny`, `review/cross-vendor`. CodeQL code scanning, secret
+scanning and push protection are enabled (free public-repo tier).
 
 ## 4. Task loop (one task = one branch = one worktree = one agent)
 
@@ -140,10 +145,12 @@ Dormant bot-workflow model pins are not live routing.
 - **Ask the owner first** before: downloading or installing software;
   handling secrets or tokens; registering runners; changing repo/org
   settings; force-pushing; deleting branches (including archived ones).
-- **Self-hosted runner safety:** CI must never execute fork-PR code —
-  guard every job to same-repo events. No secrets in workflows until an
-  environment-protection design exists. Workflow permissions are
-  `contents: read` unless a task's `accept:` says otherwise.
+- **Runner safety:** no workflow may run on a self-hosted runner —
+  fork-PR code must never execute on the owner's machine. CI uses
+  GitHub-hosted ephemeral runners only (fork PRs are safe there). No
+  secrets in workflows until an environment-protection design
+  exists. Workflow permissions are `contents: read` unless a task's
+  `accept:` says otherwise.
 - GitHub Actions are pinned to commit SHAs (see `ci.yml`); bump
   deliberately, with the version in a comment.
 - AU English in docs, comments, and commit messages (`initialise`,
