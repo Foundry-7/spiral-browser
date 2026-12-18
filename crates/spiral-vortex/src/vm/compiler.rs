@@ -63,6 +63,11 @@ struct LoopCtx {
 struct Compiler {
     ops: Vec<Op>,
     constants: Vec<Const>,
+    /// Dedup indexes so constant interning stays O(1) amortised
+    /// (a linear pool scan per literal is quadratic on large
+    /// literals).
+    str_consts: std::collections::HashMap<String, u32>,
+    num_consts: std::collections::HashMap<u64, u32>,
     templates: Vec<FunctionTemplate>,
     loops: Vec<LoopCtx>,
     block_depth: usize,
@@ -74,6 +79,8 @@ impl Compiler {
         Self {
             ops: Vec::new(),
             constants: Vec::new(),
+            str_consts: std::collections::HashMap::new(),
+            num_consts: std::collections::HashMap::new(),
             templates: Vec::new(),
             loops: Vec::new(),
             block_depth: 0,
@@ -87,27 +94,24 @@ impl Compiler {
     }
 
     fn const_str(&mut self, s: &str) -> u32 {
-        if let Some(pos) = self
-            .constants
-            .iter()
-            .position(|c| matches!(c, Const::Str(existing) if existing == s))
-        {
-            return pos as u32;
+        if let Some(pos) = self.str_consts.get(s) {
+            return *pos;
         }
+        let pos = self.constants.len() as u32;
         self.constants.push(Const::Str(s.to_string()));
-        (self.constants.len() - 1) as u32
+        self.str_consts.insert(s.to_string(), pos);
+        pos
     }
 
     fn const_num(&mut self, n: f64) -> u32 {
-        if let Some(pos) = self
-            .constants
-            .iter()
-            .position(|c| matches!(c, Const::Num(existing) if existing.to_bits() == n.to_bits()))
-        {
-            return pos as u32;
+        let bits = n.to_bits();
+        if let Some(pos) = self.num_consts.get(&bits) {
+            return *pos;
         }
+        let pos = self.constants.len() as u32;
         self.constants.push(Const::Num(n));
-        (self.constants.len() - 1) as u32
+        self.num_consts.insert(bits, pos);
+        pos
     }
 
     fn const_bool(&mut self, b: bool) -> u32 {
@@ -607,6 +611,9 @@ impl Compiler {
                 self.compile_call(callee, args, true)?;
             }
             ExprKind::Array(elements) => {
+                if elements.len() > u16::MAX as usize {
+                    return unsupported("array literal wider than u16 count operand");
+                }
                 for element in elements {
                     match element {
                         Some(expr) => self.compile_expr(expr)?,
@@ -731,6 +738,9 @@ impl Compiler {
     }
 
     fn compile_object(&mut self, properties: &[crate::ast::expr::Property]) -> CResult<()> {
+        if properties.len() > u16::MAX as usize {
+            return unsupported("object literal wider than u16 count operand");
+        }
         // Validate and allocate all key constants first, as a
         // consecutive fresh range (dedup would break the range
         // `ObjectLit` addresses, and compiling values interleaves

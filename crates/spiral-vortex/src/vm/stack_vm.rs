@@ -570,6 +570,74 @@ mod tests {
     }
 
     #[test]
+    fn differential_literal_width_boundaries() {
+        // Array/object literal counts are u16 operands: at the
+        // limit compilation succeeds, past it the compiler must
+        // reject as Unsupported (tree-walker fallback) instead
+        // of truncating the count. Tested at compiler level
+        // with fabricated AST — parsing 65k-element sources is
+        // quadratic in the harness parser and not under test.
+        use crate::ast::expr::{Expr as AstExpr, ExprKind, Property, PropertyKey, PropertyKind};
+        use crate::ast::span::Span;
+        use crate::ast::stmt::StmtKind;
+        use crate::ast::{Program, Stmt};
+
+        fn expr_stmt(kind: ExprKind) -> Program {
+            Program {
+                body: vec![Stmt {
+                    kind: StmtKind::Expr(AstExpr {
+                        kind,
+                        span: Span::DUMMY,
+                    }),
+                    span: Span::DUMMY,
+                }],
+                is_module: false,
+            }
+        }
+        fn number(n: f64) -> AstExpr {
+            AstExpr {
+                kind: ExprKind::Number(n),
+                span: Span::DUMMY,
+            }
+        }
+
+        let at_limit = expr_stmt(ExprKind::Array(
+            (0..u16::MAX as usize).map(|_| Some(number(1.0))).collect(),
+        ));
+        let chunk =
+            crate::vm::compiler::compile_script(&at_limit.body).expect("at-limit array compiles");
+        chunk.verify().expect("at-limit chunk verifies");
+
+        let over_limit = expr_stmt(ExprKind::Array(
+            (0..=u16::MAX as usize).map(|_| Some(number(1.0))).collect(),
+        ));
+        assert!(
+            crate::vm::compiler::compile_script(&over_limit.body).is_err(),
+            "over-wide array literal must be Unsupported, not truncated"
+        );
+
+        let object = |count: usize| {
+            expr_stmt(ExprKind::Object(
+                (0..count)
+                    .map(|i| Property {
+                        key: PropertyKey::Ident(format!("k{i}")),
+                        value: number(i as f64),
+                        kind: PropertyKind::Init,
+                    })
+                    .collect(),
+            ))
+        };
+        assert!(
+            crate::vm::compiler::compile_script(&object(u16::MAX as usize).body).is_ok(),
+            "at-limit object compiles"
+        );
+        assert!(
+            crate::vm::compiler::compile_script(&object(u16::MAX as usize + 1).body).is_err(),
+            "over-wide object literal must be Unsupported, not truncated"
+        );
+    }
+
+    #[test]
     fn materialized_frame_captures_state() {
         let mut frame = VmFrame {
             ip: 3,

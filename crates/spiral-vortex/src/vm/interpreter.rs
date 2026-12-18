@@ -81,10 +81,6 @@ impl Environment {
     }
 
     /// Whether both handles name the same environment record.
-    pub(crate) fn is_same(&self, other: &Environment) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
-    }
-
     fn parent(&self) -> Option<Environment> {
         self.inner.borrow().parent.clone()
     }
@@ -3781,7 +3777,7 @@ impl Interpreter {
 
     pub(crate) fn define_var_vm(&mut self, name: &str, value: JsValue) {
         self.env.define_var(name, value.clone());
-        if self.env.var_scope_env().is_same(&self.global_env) {
+        if self.env.var_scope_env().same(&self.global_env) {
             self.mirror_global(name, &value);
         }
     }
