@@ -70,9 +70,11 @@ What changed:
   keys, invariants, and quotas before replacing anything, so corrupt or
   oversized snapshots leave the engine unchanged. The ephemeral profile
   refuses both directions.
-- Tests: 45 unit tests colocated in the storage modules, 6 colocated
-  tests for the new `spiral-context` types, and 2 public-API integration
-  tests in `crates/spiral-storage/tests/suite.rs`.
+- Tests: 48 unit tests colocated in the storage modules (including
+  three auto-increment-exhaustion regression tests from the fix
+  round below), 6 colocated tests for the new `spiral-context`
+  types, and 2 public-API integration tests in
+  `crates/spiral-storage/tests/suite.rs`.
 
 Commands run (each as its own call):
 
@@ -125,4 +127,50 @@ Left open (recorded, not claimed):
 - Registrable-domain (public suffix) computation for the top-level site
   belongs to the navigation layer; `StorageKey::partitioned` takes the
   already-reduced site origin.
+
+Fix round (PR #55 cross-vendor review, REQUEST CHANGES):
+
+- Blocking finding fixed: the auto-increment key generator could
+  loop forever after an explicit key at or beyond 2^64 (or `1e300`)
+  was stored — the float-to-`u64` conversion saturated to
+  `u64::MAX` and `saturating_add(1)` never advanced past the stored
+  key, in both `peek_auto_key` and the `idb_put_many` simulation.
+  Generated keys are now capped at the IndexedDB key-generator
+  maximum 2^53 - 1 (`MAX_AUTO_INCREMENT_KEY` in
+  `crates/spiral-storage/src/idb.rs`); past it, keyless puts return
+  `StorageError::Constraint` (DOM `ConstraintError`, generator
+  exhausted) instead of spinning. The counter advance after a
+  stored key is centralised in `counter_after_key`/`note_key_used`
+  (keys beyond the maximum park the counter at the exhausted
+  sentinel rather than at a saturating `u64::MAX`), and the
+  `idb_put_many` simulation advances its simulated counter after
+  every resolved record so a batch mirrors sequential puts —
+  including a huge explicit key followed by a keyless record in
+  the same batch, which now fails atomically with nothing written.
+- Regression tests colocated in `idb.rs`:
+  `auto_increment_after_huge_explicit_key_errors_instead_of_hanging`
+  (explicit 2^64 and `1e300`, then a keyless put),
+  `auto_increment_after_huge_explicit_key_errors_instead_of_hanging_in_put_many`
+  (keyless batch after a stored 2^64, and huge-then-keyless inside
+  one atomic batch), and
+  `auto_increment_generates_up_to_the_generator_maximum`
+  (2^53 - 2 stored explicitly, 2^53 - 1 generated, the next keyless
+  put exhausted). Counts are now 48 unit tests + 2 integration
+  tests for the crate.
+- Commands run in this fix round (each as its own call):
+  `bash scripts/doctor.sh` — healthy.
+  `cargo test -p spiral-storage` — 48 unit tests passed,
+  2 integration tests passed, 0 failed (run before formatting and
+  re-run after: same result).
+  `cargo fmt --all` — applied; only
+  `crates/spiral-storage/src/idb.rs` changed.
+  `just check` — ALL GREEN: fmt check, clippy `-D warnings`, full
+  workspace test suite (including the 48 + 2 storage tests),
+  workspace build, orphan-exports audit (20 crates audited,
+  `spiral-storage` OK with 14 symbols all wired), tool-coverage,
+  and doc-drift (0 findings).
+- The review's non-blocking suggestions (a size cap before
+  snapshot decode in `restore_snapshot`, and the infallible
+  `expect` style notes) were left unchanged in this fix round;
+  only the blocking hang was in scope.
 

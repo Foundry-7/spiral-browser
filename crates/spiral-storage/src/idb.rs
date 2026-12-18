@@ -195,9 +195,17 @@ impl IdbKeyRange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IdbStoreOptions {
     /// Whether puts without a key generate the next numeric key
-    /// for the store (starting at 1, skipping keys in use).
+    /// for the store (starting at 1, skipping keys in use, and
+    /// capped at the IndexedDB key-generator maximum).
     pub auto_increment: bool,
 }
+
+/// Largest key the auto-increment generator may produce: the
+/// IndexedDB key-generator maximum, 2^53 - 1. Every integer up
+/// to this value is exact in `f64`, so generated keys never
+/// collide through float rounding; anything beyond it is
+/// reported as generator exhaustion rather than generated.
+const MAX_AUTO_INCREMENT_KEY: u64 = (1 << 53) - 1;
 
 /// One object store: out-of-line keyed byte records.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,14 +241,64 @@ impl ObjectStore {
 
     /// The next unused auto-increment key at or after the store's
     /// counter, without mutating the store.
-    pub(crate) fn peek_auto_key(&self) -> IdbKey {
-        let mut candidate = self.next_auto_key;
+    pub(crate) fn peek_auto_key(&self) -> Result<IdbKey> {
+        Self::auto_key_from(self.next_auto_key, |key| self.records.contains_key(key))
+    }
+
+    /// The first unused generated key at or after `start`, or a
+    /// [`StorageError::Constraint`] error once the generator has
+    /// passed [`MAX_AUTO_INCREMENT_KEY`]. The bound is checked
+    /// before every candidate is formed, so a counter that an
+    /// explicit key at or beyond 2^64 pushed past the maximum —
+    /// where the `f64`-to-`u64` conversion saturates and float
+    /// spacing swallows successive integers — terminates with an
+    /// error instead of looping on a candidate that can never
+    /// advance.
+    fn auto_key_from(start: u64, contains: impl Fn(&IdbKey) -> bool) -> Result<IdbKey> {
+        let mut candidate = start.max(1);
         loop {
-            let key = IdbKey::Number(candidate as f64);
-            if !self.records.contains_key(&key) {
-                return key;
+            if candidate > MAX_AUTO_INCREMENT_KEY {
+                return Err(StorageError::Constraint(
+                    "auto-increment key generator exhausted".to_string(),
+                ));
             }
-            candidate = candidate.saturating_add(1).max(1);
+            let key = IdbKey::Number(candidate as f64);
+            if !contains(&key) {
+                return Ok(key);
+            }
+            candidate += 1;
+        }
+    }
+
+    /// The counter value after `key` has been stored: past the
+    /// key when it is a non-negative integer at or beyond the
+    /// counter, and past the generator maximum when the key lies
+    /// beyond it (the exhausted sentinel `auto_key_from`
+    /// rejects). Non-integer and negative keys leave the counter
+    /// alone.
+    fn counter_after_key(current: u64, key: &IdbKey) -> u64 {
+        let IdbKey::Number(generated) = key else {
+            return current;
+        };
+        if generated.fract() != 0.0 || *generated < 0.0 {
+            return current;
+        }
+        if *generated > MAX_AUTO_INCREMENT_KEY as f64 {
+            return current.max(MAX_AUTO_INCREMENT_KEY + 1);
+        }
+        let generated_int = *generated as u64;
+        if generated_int >= current {
+            generated_int + 1
+        } else {
+            current
+        }
+    }
+
+    /// Advance the generator past a key just stored, when this
+    /// store auto-increments.
+    pub(crate) fn note_key_used(&mut self, key: &IdbKey) {
+        if self.auto_increment {
+            self.next_auto_key = Self::counter_after_key(self.next_auto_key, key);
         }
     }
 }
@@ -437,8 +495,9 @@ impl StorageEngine {
 
     /// Insert or replace one record. `record_key: None` uses the
     /// store's auto-increment generator and errors with
-    /// [`StorageError::Data`] if the store has none. Returns the
-    /// key the record was stored under.
+    /// [`StorageError::Data`] if the store has none, or
+    /// [`StorageError::Constraint`] if the generator is
+    /// exhausted. Returns the key the record was stored under.
     pub fn idb_put(
         &mut self,
         session: Option<SessionId>,
@@ -466,7 +525,7 @@ impl StorageEngine {
                             "store \"{store}\" requires an explicit key"
                         )));
                     }
-                    object_store.peek_auto_key()
+                    object_store.peek_auto_key()?
                 }
             };
             let old = object_store
@@ -484,18 +543,7 @@ impl StorageEngine {
             .get_mut(database)
             .and_then(|db| db.stores.get_mut(store))
             .expect("store existence checked above");
-        if let IdbKey::Number(generated) = &resolved {
-            if object_store.auto_increment && generated.fract() == 0.0 && *generated >= 0.0 {
-                // Advance past the generated key so the next
-                // generated key does not reuse it. Explicit keys
-                // at or past the counter are skipped by the
-                // generator's contains-check instead.
-                let generated_int = *generated as u64;
-                if generated_int >= object_store.next_auto_key {
-                    object_store.next_auto_key = generated_int.saturating_add(1).max(1);
-                }
-            }
-        }
+        object_store.note_key_used(&resolved);
         object_store.records.insert(resolved.clone(), value);
         self.touch(&pool_key);
         Ok(resolved)
@@ -542,15 +590,12 @@ impl StorageEngine {
                                 "store \"{store}\" requires an explicit key"
                             )));
                         }
-                        loop {
-                            let candidate = IdbKey::Number(next_auto as f64);
-                            next_auto = next_auto.saturating_add(1).max(1);
-                            if !simulated.contains_key(&candidate) {
-                                break candidate;
-                            }
-                        }
+                        ObjectStore::auto_key_from(next_auto, |candidate| {
+                            simulated.contains_key(candidate)
+                        })?
                     }
                 };
+                next_auto = ObjectStore::counter_after_key(next_auto, &resolved);
                 simulated.insert(resolved.clone(), value.len() as u64);
                 resolved_keys.push(resolved);
             }
@@ -570,16 +615,7 @@ impl StorageEngine {
             .and_then(|db| db.stores.get_mut(store))
             .expect("store existence checked above");
         for (resolved, (_, value)) in resolved_keys.iter().zip(records) {
-            if object_store.auto_increment {
-                if let IdbKey::Number(generated) = resolved {
-                    if generated.fract() == 0.0 && *generated >= 0.0 {
-                        let generated_int = *generated as u64;
-                        if generated_int >= object_store.next_auto_key {
-                            object_store.next_auto_key = generated_int.saturating_add(1).max(1);
-                        }
-                    }
-                }
-            }
+            object_store.note_key_used(resolved);
             object_store.records.insert(resolved.clone(), value);
         }
         self.touch(&pool_key);
@@ -869,6 +905,138 @@ mod tests {
                 .unwrap(),
             IdbKey::Number(3.0)
         );
+    }
+
+    #[test]
+    fn auto_increment_after_huge_explicit_key_errors_instead_of_hanging() {
+        let mut engine = engine();
+        let key = origin_key("https://example.com");
+        engine.idb_open(None, &key, "db", 1).unwrap();
+        for store_name in ["auto", "auto_huge"] {
+            engine
+                .idb_create_store(
+                    None,
+                    &key,
+                    "db",
+                    store_name,
+                    IdbStoreOptions {
+                        auto_increment: true,
+                    },
+                )
+                .unwrap();
+        }
+        // 2^64 is finite, so a valid key, but its u64 conversion
+        // saturates and float spacing there swallows successive
+        // integers: the generator must report exhaustion rather
+        // than spin on a candidate that never advances.
+        let huge = IdbKey::Number(2f64.powi(64));
+        engine
+            .idb_put(None, &key, "db", "auto", Some(huge.clone()), b"a".to_vec())
+            .unwrap();
+        assert!(matches!(
+            engine.idb_put(None, &key, "db", "auto", None, b"b".to_vec()),
+            Err(StorageError::Constraint(_))
+        ));
+        assert_eq!(engine.idb_count(None, &key, "db", "auto").unwrap(), 1);
+        assert_eq!(
+            engine.idb_get(None, &key, "db", "auto", &huge).unwrap(),
+            Some(b"a".to_vec())
+        );
+        // 1e300 (also a valid, finite key) reaches the same state.
+        engine
+            .idb_put(
+                None,
+                &key,
+                "db",
+                "auto_huge",
+                Some(IdbKey::Number(1e300)),
+                b"a".to_vec(),
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.idb_put(None, &key, "db", "auto_huge", None, b"b".to_vec()),
+            Err(StorageError::Constraint(_))
+        ));
+        assert_eq!(engine.idb_count(None, &key, "db", "auto_huge").unwrap(), 1);
+    }
+
+    #[test]
+    fn auto_increment_after_huge_explicit_key_errors_instead_of_hanging_in_put_many() {
+        let mut engine = engine();
+        let key = origin_key("https://example.com");
+        engine.idb_open(None, &key, "db", 1).unwrap();
+        for store_name in ["auto", "auto_batch"] {
+            engine
+                .idb_create_store(
+                    None,
+                    &key,
+                    "db",
+                    store_name,
+                    IdbStoreOptions {
+                        auto_increment: true,
+                    },
+                )
+                .unwrap();
+        }
+        let huge = IdbKey::Number(2f64.powi(64));
+        engine
+            .idb_put(None, &key, "db", "auto", Some(huge.clone()), b"a".to_vec())
+            .unwrap();
+        assert!(matches!(
+            engine.idb_put_many(None, &key, "db", "auto", vec![(None, b"b".to_vec())]),
+            Err(StorageError::Constraint(_))
+        ));
+        assert_eq!(engine.idb_count(None, &key, "db", "auto").unwrap(), 1);
+        // A huge explicit key followed by a keyless record inside
+        // one batch exhausts the simulated generator too, and the
+        // atomic batch writes nothing.
+        let result = engine.idb_put_many(
+            None,
+            &key,
+            "db",
+            "auto_batch",
+            vec![(Some(huge.clone()), b"a".to_vec()), (None, b"b".to_vec())],
+        );
+        assert!(matches!(result, Err(StorageError::Constraint(_))));
+        assert_eq!(engine.idb_count(None, &key, "db", "auto_batch").unwrap(), 0);
+    }
+
+    #[test]
+    fn auto_increment_generates_up_to_the_generator_maximum() {
+        let mut engine = engine();
+        let key = origin_key("https://example.com");
+        engine.idb_open(None, &key, "db", 1).unwrap();
+        engine
+            .idb_create_store(
+                None,
+                &key,
+                "db",
+                "auto",
+                IdbStoreOptions {
+                    auto_increment: true,
+                },
+            )
+            .unwrap();
+        engine
+            .idb_put(
+                None,
+                &key,
+                "db",
+                "auto",
+                Some(IdbKey::Number((MAX_AUTO_INCREMENT_KEY - 1) as f64)),
+                b"a".to_vec(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .idb_put(None, &key, "db", "auto", None, b"b".to_vec())
+                .unwrap(),
+            IdbKey::Number(MAX_AUTO_INCREMENT_KEY as f64)
+        );
+        assert!(matches!(
+            engine.idb_put(None, &key, "db", "auto", None, b"c".to_vec()),
+            Err(StorageError::Constraint(_))
+        ));
     }
 
     #[test]
