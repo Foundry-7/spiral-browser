@@ -392,13 +392,15 @@ impl DeclEntry {
 }
 
 /// Compare two entries by the full cascade sort, weakest
-/// first: tranche, layer (reversed inside important
-/// tranches), inline style, specificity, source order.
+/// first: tranche, element-attached (inline) style, layer
+/// (reversed inside important tranches), specificity,
+/// source order (Cascade 5 §6.1: element-attached styles
+/// rank above layers).
 fn compare_entries(a: &DeclEntry, b: &DeclEntry) -> Ordering {
     a.tranche()
         .cmp(&b.tranche())
-        .then_with(|| layer_priority_cmp(a, b))
         .then_with(|| a.inline.cmp(&b.inline))
+        .then_with(|| layer_priority_cmp(a, b))
         .then_with(|| a.specificity.cmp(&b.specificity))
         .then_with(|| a.order.cmp(&b.order))
 }
@@ -2768,6 +2770,32 @@ mod tests {
 
         dom.set_attribute(div, "style", "width: 42px !important")
             .expect("set style");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(42.0)));
+    }
+
+    #[test]
+    fn inline_important_beats_layered_important() {
+        // Review round 1 regression: Cascade 5 §6.1 ranks
+        // element-attached styles above layers, so an inline
+        // !important must beat a layered !important (the old
+        // layer-first sort reversed this inside the important
+        // tranche and resolved to 10px).
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        dom.set_attribute(div, "class", "box").expect("set class");
+        dom.set_attribute(div, "style", "width: 42px !important")
+            .expect("set style");
+        let sheet =
+            spiral_fmt::parse_css("@layer x { .box { width: 10px !important; } }").expect("css");
+        let style = ResolvedStyle::resolve(&dom, div, &sheet);
+        assert_eq!(style.width, Some(Value::Length(42.0)));
+
+        // Normal inline also outranks layered normal.
+        dom.set_attribute(div, "style", "width: 42px")
+            .expect("set style");
+        let sheet = spiral_fmt::parse_css("@layer x { .box { width: 10px; } }").expect("css");
         let style = ResolvedStyle::resolve(&dom, div, &sheet);
         assert_eq!(style.width, Some(Value::Length(42.0)));
     }

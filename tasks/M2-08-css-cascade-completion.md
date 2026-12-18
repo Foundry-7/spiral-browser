@@ -101,10 +101,23 @@ Commands run (each as its own call):
   -D warnings` (clean).
 - `just check` (final, after the last test additions and a
   `cargo fmt --all`) — **ALL GREEN**: fmt, clippy `-D warnings`,
-  full workspace tests (gyre 51 unit tests incl. 25 new cascade/var/
+  full workspace tests (gyre 52 unit tests incl. 26 new cascade/var/
   calc tests, fmt 111 unit tests), build, orphan-exports audit
   (`spiral-gyre OK (32 symbols, all wired)`), tool-coverage and
   doc-drift audits.
+
+Cross-vendor review round 1 (DeepSeek) found one blocker by
+probing the cascade sort against Cascade 5 §6.1: layers were
+compared before element-attached (inline) styles, so an inline
+`!important` lost to a layered `!important`. Fixed in
+`compare_entries` (inline before layers) with regression tests
+for both important and normal inline-vs-layered cases.
+Non-blocking notes accepted: `revert` rollback is by tranche
+(importance-adjusted origin rollback is unverified — recorded
+here rather than changed blind), `:not()`/`:is()` do not match
+(unknown pseudo-classes never match; implementing `:not`
+needs compound-selector matching in gyre), and the WPT harness
+gap below.
 
 No WPT css-cascade/css-variables harness number is claimed: no such
 harness exists in the repo yet, so the subsets named in the task are
