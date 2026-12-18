@@ -1,0 +1,767 @@
+//! Intrinsic sizing for Gyre: max-content and min-content widths,
+//! specified sizes with `box-sizing` and min/max clamping, and the
+//! fixed text metrics every formatter shares.
+//!
+//! Text measurement is deliberately the engine's existing model: a
+//! monospace-like advance of half the font size per character and a
+//! default line height of 1.25 times the font size (16px font gives
+//! the historical 8px advance and 20px line height). Percentage
+//! sizes encountered during intrinsic measurement resolve against
+//! the available width handed in by the caller; with an indefinite
+//! containing block that is an approximation, recorded with the
+//! other intrinsic-sizing limits in the M2-07 task Result.
+
+use crate::block::resolve_length;
+use crate::style::ResolvedStyle;
+use spiral_dom::{Dom, Node, NodeId};
+use spiral_fmt::{Stylesheet, Value};
+
+/// Fixed text metrics for a node: character advance and line height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextMetrics {
+    /// Advance width of one character.
+    pub char_width: f32,
+    /// Height of one line box of text.
+    pub line_height: f32,
+    /// Resolved font size in pixels.
+    pub font_size: f32,
+}
+
+impl Default for TextMetrics {
+    fn default() -> Self {
+        Self {
+            char_width: 8.0,
+            line_height: 20.0,
+            font_size: 16.0,
+        }
+    }
+}
+
+/// Effective text metrics for `node_id`, folding `font-size` and
+/// `line-height` down the ancestor chain (the only inherited
+/// properties intrinsic sizing and line layout need beyond
+/// `text-align`, which `ResolvedStyle::resolve` inherits).
+#[must_use]
+pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> TextMetrics {
+    // Ancestor chain from the root down to (and including) the node.
+    let mut chain = Vec::new();
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        chain.push(id);
+        cursor = dom.get_parent(id);
+    }
+    chain.reverse();
+
+    // Font size at each chain element (after its own
+    // declaration), so a numeric/percentage line-height uses
+    // the declaring element's own font size, not the final one.
+    let mut font_size = 16.0_f32;
+    let mut font_sizes: Vec<f32> = Vec::with_capacity(chain.len());
+    for &id in &chain {
+        let style = ResolvedStyle::resolve(dom, id, stylesheet);
+        match &style.font_size {
+            Some(Value::Length(px)) => font_size = *px,
+            Some(Value::Number(n)) => font_size = *n,
+            Some(Value::Percentage(pct)) => font_size *= pct / 100.0,
+            _ => {}
+        }
+        font_sizes.push(font_size);
+    }
+
+    let mut line_height: Option<f32> = None;
+    for (idx, &id) in chain.iter().enumerate().rev() {
+        let own_font_size = font_sizes[idx];
+        let style = ResolvedStyle::resolve(dom, id, stylesheet);
+        match &style.line_height {
+            Some(Value::Length(px)) => line_height = Some(*px),
+            Some(Value::Number(n)) => line_height = Some(n * own_font_size),
+            Some(Value::Percentage(pct)) => line_height = Some(pct / 100.0 * own_font_size),
+            Some(Value::Keyword(kw)) if kw == "normal" => {
+                line_height = Some(own_font_size * 1.25);
+            }
+            _ => {}
+        }
+        if line_height.is_some() {
+            break;
+        }
+    }
+
+    TextMetrics {
+        char_width: font_size * 0.5,
+        line_height: line_height.unwrap_or(font_size * 1.25),
+        font_size,
+    }
+}
+
+/// Whitespace-collapsed words of a text run (`white-space: normal`
+/// collapsing: every whitespace sequence is one space, ends trim).
+#[must_use]
+pub fn collapsed_words(content: &str) -> Vec<String> {
+    content
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Width of one word under `metrics`.
+#[must_use]
+pub fn word_width(word: &str, metrics: TextMetrics) -> f32 {
+    word.chars().count() as f32 * metrics.char_width
+}
+
+/// Horizontal border-plus-padding extras of a style, and the
+/// non-`auto` horizontal margins, resolved against `containing_width`.
+#[must_use]
+pub fn horizontal_extras(style: &ResolvedStyle, containing_width: f32) -> (f32, f32) {
+    let border_padding = resolve_length(&style.border_left_width, containing_width)
+        + resolve_length(&style.padding_left, containing_width)
+        + resolve_length(&style.padding_right, containing_width)
+        + resolve_length(&style.border_right_width, containing_width);
+    let margins = non_auto_length(&style.margin_left, containing_width)
+        + non_auto_length(&style.margin_right, containing_width);
+    (border_padding, margins)
+}
+
+/// Vertical border-plus-padding extras and non-`auto` vertical
+/// margins, resolved against `containing_width` (all CSS margin
+/// percentages resolve against the containing block's width).
+#[must_use]
+pub fn vertical_extras(style: &ResolvedStyle, containing_width: f32) -> (f32, f32) {
+    let border_padding = resolve_length(&style.border_top_width, containing_width)
+        + resolve_length(&style.padding_top, containing_width)
+        + resolve_length(&style.padding_bottom, containing_width)
+        + resolve_length(&style.border_bottom_width, containing_width);
+    let margins = non_auto_length(&style.margin_top, containing_width)
+        + non_auto_length(&style.margin_bottom, containing_width);
+    (border_padding, margins)
+}
+
+/// A margin length with `auto` counting as zero.
+#[must_use]
+pub fn non_auto_length(val: &Value, containing_width: f32) -> f32 {
+    if matches!(val, Value::Keyword(kw) if kw.eq_ignore_ascii_case("auto")) {
+        0.0
+    } else {
+        resolve_length(val, containing_width)
+    }
+}
+
+/// Whether a size value is the `auto` (or `none`, for max sizes)
+/// keyword, meaning "no specified size".
+#[must_use]
+pub fn is_auto_size(val: &Value) -> bool {
+    matches!(val, Value::Keyword(kw) if kw.eq_ignore_ascii_case("auto") || kw.eq_ignore_ascii_case("none"))
+}
+
+/// Content-box width from a specified CSS `width`, honouring
+/// `box-sizing`. `None` when `width` is `auto` or unsupported.
+/// Percentages resolve against `containing_width`.
+#[must_use]
+pub fn specified_content_width(style: &ResolvedStyle, containing_width: f32) -> Option<f32> {
+    let raw = style.width.as_ref()?;
+    if is_auto_size(raw) {
+        return None;
+    }
+    let specified = resolve_length(raw, containing_width);
+    Some(adjust_for_box_sizing_width(
+        style,
+        containing_width,
+        specified,
+    ))
+}
+
+/// Content-box height from a specified CSS `height`. Percentages
+/// resolve only against a definite containing height; against an
+/// indefinite one the height is `auto` (CSS 2.1 §10.5).
+#[must_use]
+pub fn specified_content_height(
+    style: &ResolvedStyle,
+    containing_width: f32,
+    containing_height: Option<f32>,
+) -> Option<f32> {
+    let raw = style.height.as_ref()?;
+    if is_auto_size(raw) {
+        return None;
+    }
+    let specified = match raw {
+        Value::Percentage(pct) => pct / 100.0 * containing_height?,
+        _ => resolve_length(raw, containing_width),
+    };
+    let vertical = resolve_length(&style.border_top_width, containing_width)
+        + resolve_length(&style.padding_top, containing_width)
+        + resolve_length(&style.padding_bottom, containing_width)
+        + resolve_length(&style.border_bottom_width, containing_width);
+    Some(adjust_for_box_sizing(style, vertical, specified))
+}
+
+/// Minimum content width from `min-width` (0 when auto/none or
+/// absent), converted from the `box-sizing` box.
+#[must_use]
+pub fn min_width_content(style: &ResolvedStyle, containing_width: f32) -> f32 {
+    match &style.min_width {
+        Some(min) if !is_auto_size(min) => convert_width_limit(
+            style,
+            containing_width,
+            resolve_length(min, containing_width),
+        ),
+        _ => 0.0,
+    }
+}
+
+/// Maximum content width from `max-width` (`None` when
+/// auto/none or absent), converted from the `box-sizing` box.
+#[must_use]
+pub fn max_width_content(style: &ResolvedStyle, containing_width: f32) -> Option<f32> {
+    match &style.max_width {
+        Some(max) if !is_auto_size(max) => Some(convert_width_limit(
+            style,
+            containing_width,
+            resolve_length(max, containing_width),
+        )),
+        _ => None,
+    }
+}
+
+/// Minimum content height from `min-height` (0 when the
+/// percentage basis is indefinite), converted from `box-sizing`.
+#[must_use]
+pub fn min_height_content(
+    style: &ResolvedStyle,
+    containing_width: f32,
+    containing_height: Option<f32>,
+) -> f32 {
+    match &style.min_height {
+        Some(min) if !is_auto_size(min) => {
+            resolve_height_value(min, containing_width, containing_height)
+                .map(|v| convert_height_limit(style, containing_width, v))
+                .unwrap_or(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Maximum content height from `max-height` (`None` when
+/// auto/none, absent, or percentage against an indefinite basis).
+#[must_use]
+pub fn max_height_content(
+    style: &ResolvedStyle,
+    containing_width: f32,
+    containing_height: Option<f32>,
+) -> Option<f32> {
+    match &style.max_height {
+        Some(max) if !is_auto_size(max) => {
+            resolve_height_value(max, containing_width, containing_height)
+                .map(|v| convert_height_limit(style, containing_width, v))
+        }
+        _ => None,
+    }
+}
+
+fn convert_width_limit(style: &ResolvedStyle, containing_width: f32, limit: f32) -> f32 {
+    if style.box_sizing == "border-box" {
+        let (border_padding, _) = horizontal_extras(style, containing_width);
+        (limit - border_padding).max(0.0)
+    } else {
+        limit
+    }
+}
+
+fn convert_height_limit(style: &ResolvedStyle, containing_width: f32, limit: f32) -> f32 {
+    if style.box_sizing == "border-box" {
+        let (border_padding, _) = vertical_extras(style, containing_width);
+        (limit - border_padding).max(0.0)
+    } else {
+        limit
+    }
+}
+
+/// Clamp a content width by `min-width`/`max-width` (percentages
+/// against `containing_width`; `min-width: auto` counts as zero in
+/// this engine outside flex main sizing, which applies its own
+/// min-content floor). `max-width: none` is unbounded. Limits are
+/// specified in the `box-sizing` box, so under `border-box` they
+/// convert to content sizes before clamping.
+#[must_use]
+pub fn clamp_width(style: &ResolvedStyle, containing_width: f32, content_width: f32) -> f32 {
+    let mut width = content_width.max(0.0);
+    if let Some(max) = max_width_content(style, containing_width) {
+        width = width.min(max);
+    }
+    width = width.max(min_width_content(style, containing_width));
+    width.max(0.0)
+}
+
+/// Clamp a content height by `min-height`/`max-height`.
+/// Percentage minimums against an indefinite containing height are
+/// zero; percentage maximums there are unbounded (treated as none).
+/// Limits convert from the `box-sizing` box like `clamp_width`.
+#[must_use]
+pub fn clamp_height(
+    style: &ResolvedStyle,
+    containing_width: f32,
+    containing_height: Option<f32>,
+    content_height: f32,
+) -> f32 {
+    let mut height = content_height.max(0.0);
+    if let Some(max) = max_height_content(style, containing_width, containing_height) {
+        height = height.min(max);
+    }
+    height = height.max(min_height_content(
+        style,
+        containing_width,
+        containing_height,
+    ));
+    height.max(0.0)
+}
+
+fn resolve_height_value(
+    val: &Value,
+    containing_width: f32,
+    containing_height: Option<f32>,
+) -> Option<f32> {
+    match val {
+        Value::Percentage(pct) => Some(pct / 100.0 * containing_height?),
+        _ => Some(resolve_length(val, containing_width)),
+    }
+}
+
+fn adjust_for_box_sizing_width(
+    style: &ResolvedStyle,
+    containing_width: f32,
+    specified: f32,
+) -> f32 {
+    if style.box_sizing == "border-box" {
+        let extras = resolve_length(&style.border_left_width, containing_width)
+            + resolve_length(&style.padding_left, containing_width)
+            + resolve_length(&style.padding_right, containing_width)
+            + resolve_length(&style.border_right_width, containing_width);
+        (specified - extras).max(0.0)
+    } else {
+        specified
+    }
+}
+
+fn adjust_for_box_sizing(style: &ResolvedStyle, extras: f32, specified: f32) -> f32 {
+    if style.box_sizing == "border-box" {
+        (specified - extras).max(0.0)
+    } else {
+        specified
+    }
+}
+
+/// Max-content content width of `node_id`: the width it would take
+/// with no wrapping, given `available_width` for percentage
+/// resolution during the walk. Text is its unwrapped collapsed
+/// width; a specified `width` wins; containers combine their
+/// in-flow children per their formatting context (flex rows sum,
+/// block containers take their widest block or inline run).
+#[must_use]
+pub fn max_content_width(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available_width: f32,
+) -> f32 {
+    intrinsic_width(dom, stylesheet, node_id, available_width, false)
+}
+
+/// Min-content content width of `node_id`: the narrowest width
+/// without overflow (longest word, widest unbreakable item).
+#[must_use]
+pub fn min_content_width(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available_width: f32,
+) -> f32 {
+    intrinsic_width(dom, stylesheet, node_id, available_width, true)
+}
+
+/// Content-based min-content width, ignoring a definite `width`
+/// on the node itself (descendants keep theirs). This is the
+/// flex automatic minimum size basis: a `width` used as the flex
+/// base size must not stop the item shrinking below it down to
+/// what its contents need.
+#[must_use]
+pub fn content_min_content_width(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available_width: f32,
+) -> f32 {
+    intrinsic_width_inner(dom, stylesheet, node_id, available_width, true, true)
+}
+
+fn intrinsic_width(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available: f32,
+    min_mode: bool,
+) -> f32 {
+    intrinsic_width_inner(dom, stylesheet, node_id, available, min_mode, false)
+}
+
+fn intrinsic_width_inner(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available: f32,
+    min_mode: bool,
+    ignore_specified_here: bool,
+) -> f32 {
+    let node = match dom.get_node(node_id) {
+        Some(node) => node,
+        None => return 0.0,
+    };
+    match node {
+        Node::Text(text) => {
+            let metrics = text_metrics_for(dom, node_id, stylesheet);
+            let words = collapsed_words(&text.content);
+            if words.is_empty() {
+                return 0.0;
+            }
+            if min_mode {
+                return words
+                    .iter()
+                    .map(|w| word_width(w, metrics))
+                    .fold(0.0, f32::max);
+            }
+            let text_width: f32 = words.iter().map(|w| word_width(w, metrics)).sum();
+            text_width + metrics.char_width * (words.len() - 1) as f32
+        }
+        Node::Comment(_) => 0.0,
+        Node::Document(doc) => doc
+            .children
+            .iter()
+            .map(|&child| outer_intrinsic(dom, stylesheet, child, available, min_mode))
+            .fold(0.0, f32::max),
+        Node::Element(_) => {
+            let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+            if style.display == "none" {
+                return 0.0;
+            }
+            if !ignore_specified_here {
+                if let Some(specified) = specified_content_width(&style, available) {
+                    return clamp_width(&style, available, specified);
+                }
+            }
+            let children = dom.get_children(node_id).unwrap_or_default();
+            let content = match container_kind(&style) {
+                ContainerKind::FlexRow => {
+                    flex_intrinsic(dom, stylesheet, &children, available, min_mode, true)
+                }
+                ContainerKind::FlexColumn => {
+                    flex_intrinsic(dom, stylesheet, &children, available, min_mode, false)
+                }
+                ContainerKind::Grid => {
+                    grid_intrinsic(dom, stylesheet, &style, &children, available, min_mode)
+                }
+                ContainerKind::BlockOrInline => {
+                    block_intrinsic(dom, stylesheet, &children, available, min_mode)
+                }
+            };
+            clamp_width(&style, available, content)
+        }
+    }
+}
+
+/// The intrinsic formatting classification of an element's contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerKind {
+    BlockOrInline,
+    FlexRow,
+    FlexColumn,
+    Grid,
+}
+
+/// Classify an element's contents by display type. `inline-*`
+/// containers classify by their inner formatting context.
+#[must_use]
+pub(crate) fn container_kind(style: &ResolvedStyle) -> ContainerKind {
+    match style.display.as_str() {
+        "flex" | "inline-flex" => {
+            if style.flex_direction.starts_with("column") {
+                ContainerKind::FlexColumn
+            } else {
+                ContainerKind::FlexRow
+            }
+        }
+        "grid" | "inline-grid" => ContainerKind::Grid,
+        _ => ContainerKind::BlockOrInline,
+    }
+}
+
+/// Whether a child participates in inline formatting inside a block
+/// container (text, or an inline-level element that is not floated
+/// or out of flow — those are handled as block-level boxes).
+#[must_use]
+pub fn is_inline_level(dom: &Dom, stylesheet: &Stylesheet, node_id: NodeId) -> bool {
+    match dom.get_node(node_id) {
+        Some(Node::Text(_)) => true,
+        Some(Node::Element(_)) => {
+            let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+            !style.is_out_of_flow()
+                && !style.is_floated()
+                && matches!(
+                    style.display.as_str(),
+                    "inline" | "inline-block" | "inline-flex" | "inline-grid"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Margin-box intrinsic width of a child: content measure plus its
+/// own border/padding and non-auto margins.
+fn outer_intrinsic(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available: f32,
+    min_mode: bool,
+) -> f32 {
+    let content = intrinsic_width(dom, stylesheet, node_id, available, min_mode);
+    let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+    let (border_padding, margins) = horizontal_extras(&style, available);
+    content + border_padding + margins
+}
+
+fn block_intrinsic(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    children: &[NodeId],
+    available: f32,
+    min_mode: bool,
+) -> f32 {
+    let mut result = 0.0_f32;
+    let mut run_max = 0.0_f32;
+    let mut run_min_peak = 0.0_f32;
+    let mut in_run = false;
+
+    let flush = |result: &mut f32, run_max: &mut f32, run_min_peak: &mut f32, in_run: &mut bool| {
+        if *in_run {
+            let run_value = if min_mode { *run_min_peak } else { *run_max };
+            *result = result.max(run_value);
+            *run_max = 0.0;
+            *run_min_peak = 0.0;
+            *in_run = false;
+        }
+    };
+
+    for &child_id in children {
+        let style = ResolvedStyle::resolve(dom, child_id, stylesheet);
+        if style.display == "none" {
+            continue;
+        }
+        if style.is_out_of_flow() {
+            flush(&mut result, &mut run_max, &mut run_min_peak, &mut in_run);
+            continue;
+        }
+        if is_inline_level(dom, stylesheet, child_id) {
+            in_run = true;
+            run_max += outer_intrinsic(dom, stylesheet, child_id, available, false);
+            run_min_peak =
+                run_min_peak.max(outer_intrinsic(dom, stylesheet, child_id, available, true));
+        } else {
+            flush(&mut result, &mut run_max, &mut run_min_peak, &mut in_run);
+            result = result.max(outer_intrinsic(
+                dom, stylesheet, child_id, available, min_mode,
+            ));
+        }
+    }
+    flush(&mut result, &mut run_max, &mut run_min_peak, &mut in_run);
+    result
+}
+
+fn flex_intrinsic(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    children: &[NodeId],
+    available: f32,
+    min_mode: bool,
+    row: bool,
+) -> f32 {
+    let mut outers: Vec<f32> = Vec::new();
+    for &child_id in children {
+        let style = ResolvedStyle::resolve(dom, child_id, stylesheet);
+        if style.display == "none" || style.is_out_of_flow() {
+            continue;
+        }
+        outers.push(flex_item_outer_intrinsic(
+            dom, stylesheet, child_id, available, min_mode,
+        ));
+    }
+    if outers.is_empty() {
+        return 0.0;
+    }
+    // Max-content of a row sums its items (wrapping rows size to
+    // their container, which intrinsic measurement cannot know);
+    // min-content and column directions take the widest item.
+    if row && !min_mode {
+        outers.iter().sum()
+    } else {
+        outers.iter().copied().fold(0.0, f32::max)
+    }
+}
+
+/// Outer intrinsic width of a flex item, honouring a definite
+/// `flex-basis`/`width` as its base size.
+fn flex_item_outer_intrinsic(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    available: f32,
+    min_mode: bool,
+) -> f32 {
+    let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+    let (border_padding, margins) = horizontal_extras(&style, available);
+    let content = match &style.flex_basis {
+        Some(basis) if !matches!(basis, Value::Keyword(kw) if kw == "auto" || kw == "content") => {
+            resolve_length(basis, available)
+        }
+        _ => intrinsic_width(dom, stylesheet, node_id, available, min_mode),
+    };
+    content + border_padding + margins
+}
+
+fn grid_intrinsic(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    style: &ResolvedStyle,
+    children: &[NodeId],
+    available: f32,
+    min_mode: bool,
+) -> f32 {
+    let items: Vec<f32> = children
+        .iter()
+        .filter(|&&child_id| {
+            let child_style = ResolvedStyle::resolve(dom, child_id, stylesheet);
+            child_style.display != "none" && !child_style.is_out_of_flow()
+        })
+        .map(|&child_id| outer_intrinsic(dom, stylesheet, child_id, available, min_mode))
+        .collect();
+    if items.is_empty() {
+        return 0.0;
+    }
+    // With an explicit template, fixed tracks contribute their
+    // sizes; flexible and auto tracks contribute the widest item
+    // (an approximation of per-track content sizing, which the
+    // grid formatter itself performs exactly during placement).
+    let widest = items.iter().copied().fold(0.0, f32::max);
+    match &style.grid_template_columns {
+        Some(template) => {
+            let parts = match template {
+                Value::List(parts) => parts.clone(),
+                single => vec![single.clone()],
+            };
+            if parts.is_empty() {
+                return widest;
+            }
+            let mut total = 0.0;
+            for part in &parts {
+                match part {
+                    Value::Length(px) => total += *px,
+                    Value::Percentage(pct) => total += pct / 100.0 * available,
+                    _ => total += widest,
+                }
+            }
+            total
+        }
+        None => widest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spiral_fmt::Value as CssValue;
+
+    fn text_dom(content: &str) -> (Dom, NodeId) {
+        let mut dom = Dom::new();
+        let text = dom.create_text(content);
+        dom.append_child(dom.root, text).unwrap();
+        (dom, text)
+    }
+
+    #[test]
+    fn text_metrics_default_and_font_size() {
+        let (dom, text) = text_dom("hello");
+        let sheet = Stylesheet { rules: Vec::new() };
+        let metrics = text_metrics_for(&dom, text, &sheet);
+        assert_eq!(metrics.font_size, 16.0);
+        assert_eq!(metrics.char_width, 8.0);
+        assert_eq!(metrics.line_height, 20.0);
+
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        let text = dom.create_text("hello");
+        dom.append_child(div, text).unwrap();
+        let sheet =
+            spiral_fmt::parse_css("div { font-size: 20px; line-height: 1.5; }").expect("css parse");
+        let metrics = text_metrics_for(&dom, text, &sheet);
+        assert_eq!(metrics.font_size, 20.0);
+        assert_eq!(metrics.char_width, 10.0);
+        assert_eq!(metrics.line_height, 30.0);
+    }
+
+    #[test]
+    fn intrinsic_text_widths_collapse_whitespace() {
+        let (dom, text) = text_dom("  alpha   beta  gamma ");
+        let sheet = Stylesheet { rules: Vec::new() };
+        // "alpha beta gamma" = 16 chars * 8px.
+        assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 128.0);
+        // Longest word "alpha"/"gamma" = 5 * 8px.
+        assert_eq!(min_content_width(&dom, &sheet, text, 800.0), 40.0);
+    }
+
+    #[test]
+    fn specified_width_honours_box_sizing_and_clamps() {
+        let mut style = ResolvedStyle {
+            width: Some(CssValue::Length(100.0)),
+            padding_left: CssValue::Length(10.0),
+            padding_right: CssValue::Length(10.0),
+            border_left_width: CssValue::Length(5.0),
+            border_right_width: CssValue::Length(5.0),
+            ..ResolvedStyle::default()
+        };
+        assert_eq!(specified_content_width(&style, 800.0), Some(100.0));
+        style.box_sizing = "border-box".to_string();
+        assert_eq!(specified_content_width(&style, 800.0), Some(70.0));
+        // Under border-box the 90px max converts to a 60px
+        // content limit (extras are 30px).
+        style.max_width = Some(CssValue::Length(90.0));
+        assert_eq!(clamp_width(&style, 800.0, 100.0), 60.0);
+        style.box_sizing = "content-box".to_string();
+        assert_eq!(clamp_width(&style, 800.0, 100.0), 90.0);
+        style.min_width = Some(CssValue::Length(120.0));
+        assert_eq!(clamp_width(&style, 800.0, 100.0), 120.0);
+    }
+
+    #[test]
+    fn intrinsic_block_takes_widest_child_and_sums_inline_runs() {
+        let mut dom = Dom::new();
+        let container = dom.create_element("div");
+        dom.append_child(dom.root, container).unwrap();
+        let wide = dom.create_element("div");
+        dom.append_child(container, wide).unwrap();
+        let wide_text = dom.create_text("abcdefghij");
+        dom.append_child(wide, wide_text).unwrap();
+        let sheet = Stylesheet { rules: Vec::new() };
+        assert_eq!(max_content_width(&dom, &sheet, container, 800.0), 80.0);
+
+        // Two inline spans side by side sum in max-content.
+        let mut dom = Dom::new();
+        let paragraph = dom.create_element("p");
+        dom.append_child(dom.root, paragraph).unwrap();
+        for word in ["aaaa", "bbbb"] {
+            let span = dom.create_element("span");
+            dom.append_child(paragraph, span).unwrap();
+            let text = dom.create_text(word);
+            dom.append_child(span, text).unwrap();
+        }
+        assert_eq!(max_content_width(&dom, &sheet, paragraph, 800.0), 64.0);
+        assert_eq!(min_content_width(&dom, &sheet, paragraph, 800.0), 32.0);
+    }
+}
