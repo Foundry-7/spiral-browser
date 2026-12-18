@@ -1,9 +1,9 @@
 ---
 id: M2-07
 title: Layout completeness — flex, grid, inline formatting, positioning
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-07
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M1-03
 owns:
