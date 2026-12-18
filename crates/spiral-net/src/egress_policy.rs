@@ -29,9 +29,9 @@
 //! baseline a capability-granting caller installs. No check here
 //! dials anything; failures are returned, never swallowed.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use spiral_core::Url;
+use spiral_core::{Host, Url};
 
 /// How an IP address is classified for egress purposes.
 ///
@@ -62,51 +62,114 @@ pub enum AddressClass {
 
 /// Classify an IP address for egress decisions.
 ///
+/// IPv6 addresses that embed an IPv4 address — IPv4-mapped
+/// (`::ffff:0:0/96`), the deprecated IPv4-compatible form
+/// (`::/96`), 6to4 (`2002::/16`), Teredo (`2001:0000::/32`) and
+/// the NAT64 well-known prefix (`64:ff9b::/96`) — are classified
+/// by the embedded IPv4 address, because dialling them reaches
+/// that IPv4 peer. The NAT64 local-use prefix
+/// (`64:ff9b:1::/48`) is classified `Private`: reaching it
+/// implies a site-local translator, so it is never public.
+///
 /// # Panics
 ///
 /// Never panics; every address falls into exactly one class.
 #[must_use]
 pub fn classify_address(ip: IpAddr) -> AddressClass {
     match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            if v4.is_loopback() {
-                AddressClass::Loopback
-            } else if v4.is_unspecified() {
-                AddressClass::Unspecified
-            } else if v4.is_multicast() {
-                AddressClass::Multicast
-            } else if is_documentation_v4(octets) {
-                AddressClass::Documentation
-            } else if v4.is_private() || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40) {
-                AddressClass::Private
-            } else if v4.is_link_local() {
-                AddressClass::LinkLocal
-            } else {
-                AddressClass::Public
-            }
-        }
-        IpAddr::V6(v6) => {
-            let segments = v6.segments();
-            if v6.is_loopback() {
-                AddressClass::Loopback
-            } else if v6.is_unspecified() {
-                AddressClass::Unspecified
-            } else if v6.is_multicast() {
-                AddressClass::Multicast
-            } else if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-                AddressClass::Documentation
-            } else if (segments[0] & 0xfe00) == 0xfc00 {
-                // `fc00::/7` unique-local.
-                AddressClass::Private
-            } else if (segments[0] & 0xffc0) == 0xfe80 {
-                // `fe80::/10` link-local.
-                AddressClass::LinkLocal
-            } else {
-                AddressClass::Public
-            }
-        }
+        IpAddr::V4(v4) => classify_ipv4(v4),
+        IpAddr::V6(v6) => classify_ipv6(v6),
     }
+}
+
+fn classify_ipv4(v4: Ipv4Addr) -> AddressClass {
+    let octets = v4.octets();
+    if v4.is_loopback() {
+        AddressClass::Loopback
+    } else if v4.is_unspecified() {
+        AddressClass::Unspecified
+    } else if v4.is_multicast() {
+        AddressClass::Multicast
+    } else if is_documentation_v4(octets) {
+        AddressClass::Documentation
+    } else if v4.is_private() || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40) {
+        AddressClass::Private
+    } else if v4.is_link_local() {
+        AddressClass::LinkLocal
+    } else {
+        AddressClass::Public
+    }
+}
+
+fn classify_ipv6(v6: Ipv6Addr) -> AddressClass {
+    let segments = v6.segments();
+    if v6.is_loopback() {
+        AddressClass::Loopback
+    } else if v6.is_unspecified() {
+        AddressClass::Unspecified
+    } else if v6.is_multicast() {
+        AddressClass::Multicast
+    } else if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        AddressClass::Documentation
+    } else if (segments[0] & 0xfe00) == 0xfc00 {
+        // `fc00::/7` unique-local.
+        AddressClass::Private
+    } else if (segments[0] & 0xffc0) == 0xfe80 {
+        // `fe80::/10` link-local.
+        AddressClass::LinkLocal
+    } else if let Some(embedded) = embedded_ipv4(segments) {
+        classify_ipv4(embedded)
+    } else if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        // NAT64 local-use `64:ff9b:1::/48`: site-local translation
+        // prefix; its IPv4 embedding varies with the prefix length,
+        // so reaching it is treated as private-class, never public.
+        AddressClass::Private
+    } else {
+        AddressClass::Public
+    }
+}
+
+/// The IPv4 address embedded in an IPv6 transition address, when
+/// the address carries one in a fixed position: IPv4-mapped
+/// (`::ffff:0:0/96`, via the low 32 bits), deprecated
+/// IPv4-compatible (`::/96`, low 32 bits, excluding `::` and
+/// `::1`), 6to4 (`2002::/16`, bits 16..48), Teredo server address
+/// (`2001:0000::/32`, bits 32..64) and NAT64 well-known
+/// (`64:ff9b::/96`, low 32 bits). Returns `None` for addresses
+/// without a fixed-position embedding.
+fn embedded_ipv4(segments: [u16; 8]) -> Option<Ipv4Addr> {
+    if segments[..5].iter().all(|&s| s == 0)
+        && (segments[5] == 0xffff || segments[5] == 0)
+        && !(segments[5] == 0 && segments[6] == 0 && segments[7] <= 1)
+    {
+        return Some(ipv4_from_halves(segments[6], segments[7]));
+    }
+    if segments[0] == 0x2002 {
+        return Some(ipv4_from_halves(segments[1], segments[2]));
+    }
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return Some(ipv4_from_halves(segments[2], segments[3]));
+    }
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6].iter().all(|&s| s == 0) {
+        return Some(ipv4_from_halves(segments[6], segments[7]));
+    }
+    None
+}
+
+fn ipv4_from_halves(hi: u16, lo: u16) -> Ipv4Addr {
+    let hi = hi.to_be_bytes();
+    let lo = lo.to_be_bytes();
+    Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1])
+}
+
+/// Strip one pair of surrounding brackets from a bracketed IPv6
+/// literal (`[::1]`); other hosts are returned unchanged. The
+/// serialised URL host brackets IPv6 addresses, while IP parsing
+/// and resolver-facing host names are unbracketed.
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|stripped| stripped.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// True for the RFC 5737 documentation ranges.
@@ -125,11 +188,13 @@ fn is_documentation_v4(octets: [u8; 4]) -> bool {
 /// Never panics.
 #[must_use]
 pub fn is_loopback_host_name(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let lowered = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = unbracket(&lowered);
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| classify_address(ip) == AddressClass::Loopback)
 }
 
 /// Match a hostname against an allow/deny pattern.
@@ -369,7 +434,16 @@ impl EgressPolicy {
     /// Returns the [`EgressDeny`] describing the first failed
     /// rule.
     pub fn check_url(&self, url: &Url) -> Result<(), EgressDeny> {
-        let host = url.host_str().unwrap_or_default();
+        // Use the parsed host, not its serialisation: the
+        // serialised form brackets IPv6 literals, which would
+        // defeat the literal-IP classification in `check_host`.
+        let host = match url.host() {
+            Some(Host::Ipv6(addr)) => addr.to_string(),
+            Some(Host::Ipv4(addr)) => addr.to_string(),
+            Some(Host::Domain(domain)) => domain.clone(),
+            Some(Host::Opaque(text)) => text.clone(),
+            Some(Host::Empty) | None => String::new(),
+        };
         if host.is_empty() {
             return Err(EgressDeny::EmptyHost {
                 url: url.to_string(),
@@ -389,13 +463,16 @@ impl EgressPolicy {
     }
 
     /// Check `(scheme, host, port)` parts against the policy.
-    /// `host` is the resolver-facing form (unbracketed IPv6).
+    /// `host` is the resolver-facing form (unbracketed IPv6); a
+    /// bracketed IPv6 literal (`[::1]`) is accepted and normalised
+    /// to the unbracketed form before matching and parsing.
     ///
     /// # Errors
     ///
     /// Returns the [`EgressDeny`] describing the first failed
     /// rule.
     pub fn check_host(&self, scheme: &str, host: &str, port: u16) -> Result<(), EgressDeny> {
+        let host = unbracket(host);
         if !self.allows_scheme(scheme) {
             return Err(EgressDeny::SchemeNotAllowed {
                 scheme: scheme.to_string(),
@@ -619,6 +696,128 @@ mod tests {
         ));
         let public = Url::parse("http://93.184.216.34/").unwrap();
         assert!(policy.check_url(&public).is_ok());
+    }
+
+    #[test]
+    fn classify_ipv4_embedded_ipv6_forms() {
+        // IPv4-mapped `::ffff:0:0/96` is classified by the embedded
+        // IPv4 address, so mapped loopback/metadata addresses are
+        // never `Public`.
+        assert_eq!(
+            classify_address("::ffff:127.0.0.1".parse().unwrap()),
+            AddressClass::Loopback
+        );
+        assert_eq!(
+            classify_address("::ffff:10.0.0.1".parse().unwrap()),
+            AddressClass::Private
+        );
+        assert_eq!(
+            classify_address("::ffff:169.254.169.254".parse().unwrap()),
+            AddressClass::LinkLocal
+        );
+        assert_eq!(
+            classify_address("::ffff:192.0.2.1".parse().unwrap()),
+            AddressClass::Documentation
+        );
+        assert_eq!(
+            classify_address("::ffff:0.0.0.0".parse().unwrap()),
+            AddressClass::Unspecified
+        );
+        assert_eq!(
+            classify_address("::ffff:93.184.216.34".parse().unwrap()),
+            AddressClass::Public
+        );
+        // Deprecated IPv4-compatible `::/96`.
+        assert_eq!(
+            classify_address("::127.0.0.1".parse().unwrap()),
+            AddressClass::Loopback
+        );
+        // 6to4 `2002::/16` embeds 127.0.0.1 in bits 16..48.
+        assert_eq!(
+            classify_address("2002:7f00:1::1".parse().unwrap()),
+            AddressClass::Loopback
+        );
+        // Teredo `2001:0000::/32` embeds server 169.254.169.254 in
+        // bits 32..64.
+        assert_eq!(
+            classify_address("2001:0:a9fe:a9fe::1".parse().unwrap()),
+            AddressClass::LinkLocal
+        );
+        // NAT64 well-known prefix embeds the low 32 bits.
+        assert_eq!(
+            classify_address("64:ff9b::a9fe:a9fe".parse().unwrap()),
+            AddressClass::LinkLocal
+        );
+        assert_eq!(
+            classify_address("64:ff9b::5db8:d822".parse().unwrap()),
+            AddressClass::Public
+        );
+        // NAT64 local-use prefix is private-class.
+        assert_eq!(
+            classify_address("64:ff9b:1::1".parse().unwrap()),
+            AddressClass::Private
+        );
+    }
+
+    #[test]
+    fn confined_refuses_ipv4_mapped_ipv6_literals() {
+        let confined = EgressPolicy::confined();
+
+        let loopback = Url::parse("http://[::ffff:127.0.0.1]:8080/").unwrap();
+        assert!(matches!(
+            confined.check_url(&loopback),
+            Err(EgressDeny::AddressDenied {
+                class: AddressClass::Loopback,
+                ..
+            })
+        ));
+
+        let metadata = Url::parse("http://[::ffff:169.254.169.254]/latest/meta-data/").unwrap();
+        assert!(matches!(
+            confined.check_url(&metadata),
+            Err(EgressDeny::AddressDenied {
+                class: AddressClass::LinkLocal,
+                ..
+            })
+        ));
+
+        // A plain bracketed IPv6 loopback literal is refused too:
+        // the serialised host brackets IPv6, which must not defeat
+        // the literal-IP classification.
+        let v6_loopback = Url::parse("http://[::1]/").unwrap();
+        assert!(matches!(
+            confined.check_url(&v6_loopback),
+            Err(EgressDeny::AddressDenied {
+                class: AddressClass::Loopback,
+                ..
+            })
+        ));
+
+        // The bracketed form passed straight to `check_host`.
+        assert!(matches!(
+            confined.check_host("http", "[::ffff:169.254.169.254]", 80),
+            Err(EgressDeny::AddressDenied {
+                class: AddressClass::LinkLocal,
+                ..
+            })
+        ));
+
+        // Resolved mapped addresses are refused as a set.
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            confined.check_addresses("[::ffff:127.0.0.1]", &[mapped]),
+            Err(EgressDeny::AddressDenied {
+                class: AddressClass::Loopback,
+                ..
+            })
+        ));
+
+        // A mapped public address stays reachable, and mapped
+        // loopback names are recognised as loopback.
+        let public = Url::parse("http://[::ffff:93.184.216.34]/").unwrap();
+        assert!(confined.check_url(&public).is_ok());
+        assert!(is_loopback_host_name("[::ffff:127.0.0.1]"));
+        assert!(is_loopback_host_name("[::1]"));
     }
 
     #[test]

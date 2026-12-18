@@ -145,3 +145,56 @@ Networking completion landed inside `owns:` only
   smoke belongs to a networked environment run.
 - `spiral-network` strict-audit backlog (above) until the
   browser slice consumes the new surface.
+
+### Review fix round (PR #56, `.agent/fix.md`)
+
+Cross-vendor review (REQUEST CHANGES) found one blocking defect:
+egress confinement was bypassed by IPv4-mapped IPv6 literals, and
+the URL-time literal-IP check was dead for every IPv6 literal
+because the bracketed serialised host never parsed as an IP.
+Fixed inside `owns:` only, with colocated regression tests:
+
+- **`crates/spiral-net/src/egress_policy.rs`**:
+  `classify_address` now classifies IPv6 addresses embedding an
+  IPv4 address by that embedded IPv4 — IPv4-mapped
+  (`::ffff:0:0/96`), deprecated IPv4-compatible (`::/96`, excluding
+  `::`/`::1`), 6to4 (`2002::/16`), Teredo (`2001:0000::/32`, server
+  address) and the NAT64 well-known prefix (`64:ff9b::/96`) — via a
+  shared `classify_ipv4` helper; the NAT64 local-use prefix
+  (`64:ff9b:1::/48`) is `Private`-class. So
+  `::ffff:127.0.0.1` is `Loopback` and
+  `::ffff:169.254.169.254` is `LinkLocal`, never `Public`.
+  `check_url` now takes the host from the parsed `Host` (unbracketed)
+  instead of the bracketed serialisation, and `check_host` /
+  `is_loopback_host_name` strip one bracket pair defensively;
+  `is_loopback_host_name` classifies via `classify_address` so
+  mapped loopback names are recognised. New tests:
+  `classify_ipv4_embedded_ipv6_forms` and
+  `confined_refuses_ipv4_mapped_ipv6_literals`
+  (`check_url`/`check_host`/`check_addresses` refuse
+  `[::ffff:127.0.0.1]` and `[::ffff:169.254.169.254]`; public
+  mapped stays allowed).
+- **`crates/spiral-network/src/websocket.rs`** (review suggestion):
+  `Sec-WebSocket-Accept` is now compared case-sensitively (base64
+  is case-sensitive, RFC 6455 §4.1); only the `Upgrade`/`Connection`
+  token checks remain case-insensitive. New test
+  `handshake_rejects_case_mismatched_accept`.
+
+Commands run (exact) and outcomes:
+
+- `bash scripts/doctor.sh` — healthy (all checks `ok`).
+- `cargo test -p spiral-net -p spiral-network` — **all passed**:
+  spiral-net 22 lib + 5 surface; spiral-network 53 lib + cookies
+  5 + egress 6 + filter 10 + http_client 13 + redirects_pooling 13
+  + tls_client 4 + websocket_client 3.
+- `cargo deny check` — **passed** (exit 0; `advisories ok, bans ok,
+  licenses ok, sources ok`; captured via `.agent/run-deny.mjs`
+  because the direct run's output was truncated by the harness).
+- `test -f crates/spiral-net/src/egress_policy.rs && test -z "$(grep -L ADR-0009 crates/spiral-net/src/egress_policy.rs)"`
+  — passed (exit 0, no output).
+- `just check` — first attempt stopped at `cargo fmt --check`
+  (exit 1, one over-wrapped condition); ran
+  `cargo fmt -p spiral-net -p spiral-network`, then re-ran
+  `just check` — **exit 0, all green** (fmt, clippy, full workspace
+  tests, build, orphan-exports + tool-coverage + doc-drift audits;
+  captured via `.agent/run-check.mjs`).

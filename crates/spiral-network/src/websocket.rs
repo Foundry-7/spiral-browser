@@ -452,11 +452,21 @@ pub async fn perform_handshake<S: WebSocketStream + 'static>(
             )));
         };
         let name = name.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
+        let value = value.trim();
         match name.as_str() {
-            "upgrade" => saw_upgrade = value.split(',').any(|v| v.trim() == "websocket"),
-            "connection" => saw_connection = value.split(',').any(|v| v.trim() == "upgrade"),
-            "sec-websocket-accept" => saw_accept = value == expected_accept.to_ascii_lowercase(),
+            "upgrade" => {
+                saw_upgrade = value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("websocket"))
+            }
+            "connection" => {
+                saw_connection = value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+            }
+            // `Sec-WebSocket-Accept` is base64 and therefore
+            // case-sensitive (RFC 6455 §4.1): compare exactly.
+            "sec-websocket-accept" => saw_accept = value == expected_accept,
             _ => {}
         }
     }
@@ -769,5 +779,54 @@ mod tests {
             Some(WebSocketMessage::Text("hi".into()))
         );
         let _server_end = handle.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_case_mismatched_accept() {
+        // Base64 is case-sensitive: an accept value differing only
+        // by letter case must not satisfy the RFC 6455 comparison.
+        let (client_end, mut server_end) = tokio::io::duplex(8192);
+        let handle = tokio::spawn(async move {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while !raw.ends_with(b"\r\n\r\n") {
+                server_end.read_exact(&mut byte).await.expect("read req");
+                raw.push(byte[0]);
+            }
+            let text = String::from_utf8(raw).expect("utf8 request");
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("client key present");
+            let accept = compute_accept_key(&key);
+            let mut wrong_case = accept.into_bytes();
+            let pos = wrong_case
+                .iter()
+                .position(|b| b.is_ascii_alphabetic())
+                .expect("accept has a letter");
+            wrong_case[pos] = if wrong_case[pos].is_ascii_lowercase() {
+                wrong_case[pos].to_ascii_uppercase()
+            } else {
+                wrong_case[pos].to_ascii_lowercase()
+            };
+            let wrong_case = String::from_utf8(wrong_case).expect("utf8 accept");
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {wrong_case}\r\n\r\n"
+            );
+            server_end
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 101");
+        });
+        let result = perform_handshake(client_end, "127.0.0.1", "/chat", None).await;
+        assert!(result.is_err());
+        let _ = handle.await;
     }
 }
