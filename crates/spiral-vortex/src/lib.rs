@@ -39,6 +39,7 @@ pub mod parser;
 pub mod runtime;
 pub mod value;
 pub mod vm;
+pub mod wasm;
 
 #[cfg(feature = "v8")]
 pub mod v8;

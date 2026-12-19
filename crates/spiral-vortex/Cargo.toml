@@ -16,3 +16,5 @@ spiral-dom.workspace = true
 rusty_v8 = { workspace = true, optional = true }
 log.workspace = true
 thiserror.workspace = true
+# M2-16: interim Wasm interpreter behind `crate::wasm` (ADR 0015).
+wasmi.workspace = true
