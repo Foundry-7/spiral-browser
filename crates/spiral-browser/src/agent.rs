@@ -16,9 +16,11 @@ use std::sync::Arc;
 
 use serde_json::json;
 use spiral_agent::{
-    ActionKind, AnthropicProvider, ApprovalBroker, EnforcementGate, KeyVault, LedgerError,
-    LlmProvider, OpenAiProvider, ProviderClient, ProviderError, RegistryError, ToolRegistry,
-    ToolSpec, VaultError,
+    assess, build_payload, candidate_models, escalate, evaluate_corpus, gate_failures, ActionKind,
+    AnthropicProvider, ApprovalBroker, Assessment, ChatResponse, Consent, EnforcementGate,
+    EscalationError, KeyVault, LedgerError, LlmProvider, ModelCandidate, OpenAiProvider,
+    PageSignals, ProviderClient, ProviderError, RegistryError, ToolRegistry, ToolSpec, VaultError,
+    VerifyError,
 };
 use spiral_core::Resolver;
 use thiserror::Error;
@@ -36,6 +38,8 @@ pub enum AgentRuntimeError {
     Provider(#[from] ProviderError),
     #[error("no credential stored for provider {0:?}")]
     MissingKey(String),
+    #[error("advisory verification: {0}")]
+    Advisory(#[from] VerifyError),
 }
 
 /// The default browser tool registry: read/navigation tools the
@@ -193,6 +197,46 @@ impl AgentRuntime {
         let provider = OpenAiProvider::new(base_url, model, key);
         Ok(self.provider_client(Arc::new(provider))?)
     }
+
+    // --- Advisory copilot (ADR 0013, M2-19 Slice 1) -------------
+    // Advisory only: none of these may permit, block or act. The
+    // enforcement gate above keeps all authority; these methods
+    // produce warnings and explanations for the human driver.
+
+    /// Tier 0 assessment of one page from structural signals:
+    /// facts, classification and a verified, cited advisory.
+    /// Offline and in-binary; no egress.
+    pub fn assess_page(&self, signals: &PageSignals) -> Result<Assessment, AgentRuntimeError> {
+        Ok(assess(signals)?)
+    }
+
+    /// Model-choice candidates for the (deferred) dashboard
+    /// surface, provenance-labelled from the Slice 1 corpus.
+    #[must_use]
+    pub fn advisory_model_choices(&self) -> Vec<ModelCandidate> {
+        candidate_models(&evaluate_corpus())
+    }
+
+    /// Pre-registered Slice 1 gate failures for the current
+    /// corpus (empty = every gate passed).
+    #[must_use]
+    pub fn advisory_gate_failures(&self) -> Vec<String> {
+        gate_failures(&evaluate_corpus())
+    }
+
+    /// Tier 3 escalation of a verified assessment: facts-only
+    /// payload, per-action consent required, sent only through
+    /// the ledgered [`ProviderClient`] this runtime builds.
+    pub async fn escalate_advisory(
+        &self,
+        assessment: &Assessment,
+        consent: &Consent,
+        client: &ProviderClient,
+        model: impl Into<String>,
+    ) -> Result<ChatResponse, EscalationError> {
+        let payload = build_payload(assessment);
+        escalate(client, &payload, consent, model).await
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +357,87 @@ mod tests {
             .anthropic_client(&vault, "anthropic", "claude-test")
             .expect("client with key");
         assert_eq!(client.provider_id(), "anthropic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn phishing_signals() -> spiral_agent::PageSignals {
+        spiral_agent::PageSignals {
+            origin_host: "paypa1.example.org".to_string(),
+            origin_https: true,
+            forms: vec![spiral_agent::FormSignal {
+                action_host: "collect.example.net".to_string(),
+                has_password_field: true,
+                has_payment_field: false,
+                field_count: 2,
+                method_post: true,
+            }],
+            domain_age_days: Some(3),
+            certificate: spiral_agent::CertificateState::SelfSigned,
+            permission_prompts: Vec::new(),
+            dark_patterns: Vec::new(),
+            redirect_chain_len: 0,
+        }
+    }
+
+    #[test]
+    fn assess_page_returns_verified_dangerous_advisory() {
+        let (runtime, dir) = temp_runtime("advise");
+        let assessment = runtime
+            .assess_page(&phishing_signals())
+            .expect("tier 0 assessment");
+        assert_eq!(
+            assessment.classification.label,
+            spiral_agent::RiskLabel::Dangerous
+        );
+        // Every claim cites an extracted fact (verifier ran inside
+        // assess); coverage is total by construction.
+        assert_eq!(
+            spiral_agent::citation_coverage(&assessment.advisory, &assessment.facts),
+            1.0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advisory_choices_and_gates_come_from_the_corpus() {
+        let (runtime, dir) = temp_runtime("choices");
+        let choices = runtime.advisory_model_choices();
+        let tier0 = choices
+            .iter()
+            .find(|c| c.id == "tier0-feature-classifier")
+            .expect("tier 0 candidate");
+        assert!(tier0
+            .scores
+            .iter()
+            .all(|s| s.provenance == spiral_agent::ScoreProvenance::Measured));
+        assert!(runtime.advisory_gate_failures().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn escalation_without_consent_leaves_no_ledger_trace() {
+        let (runtime, dir) = temp_runtime("escalate");
+        let assessment = runtime
+            .assess_page(&phishing_signals())
+            .expect("tier 0 assessment");
+        // Confined loopback provider: any attempted request would
+        // fail egress; consent refusal must short-circuit first.
+        let provider: Arc<dyn spiral_agent::LlmProvider> =
+            Arc::new(spiral_agent::OllamaProvider::local("mock"));
+        let client = runtime.provider_client(provider).expect("client");
+        let outcome = runtime
+            .escalate_advisory(
+                &assessment,
+                &spiral_agent::Consent::refused(),
+                &client,
+                "mock",
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(spiral_agent::EscalationError::ConsentRequired)
+        ));
+        assert_eq!(runtime.ledger().len(), 0, "nothing was sent or ledgered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
