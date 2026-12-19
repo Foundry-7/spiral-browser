@@ -36,10 +36,13 @@ approval UX in.
 Literature grounding (verify and cite properly in the
 research doc; do not quote blog figures as primary):
 Akhawe & Felt, *Alice in Warningland* (USENIX 2013) — SSL
-warning click-through 33% Firefox / 70.2% Chrome in field
-telemetry; habituation research (Sunshine et al. fMRI 2009;
-Anderson et al. eye-tracking/memory work — ~half of
-click-through decisions within ~1.7s); Li et al.,
+warning click-through 33.0% Firefox / 70.2% Chrome in field
+telemetry; the same telemetry shows the decision is fast
+(47% of Chrome SSL click-throughs within 1.5s; 49% of
+untrusted-issuer ones within 1.7s). Habituation is measured
+directly by Anderson et al. (CHI 2015 fMRI; DSS 2016
+eye-tracking/memory; Vance et al., MISQ 2018) — attention
+to a warning falls after a few exposures. Li et al.,
 *Options, Not Clicks* (arXiv:2605.11360, May 2026) —
 consent fatigue in MCP tool approval, boundary-scoped
 (boundary = tool + parameters + data flow) consent,
@@ -62,8 +65,10 @@ Scope:
    **baselines first** (perfect-approver numbers reproduce
    M2-22/M2-27 before any new figure is quoted).
 2. **Approval-bombing scenario.** Attacker floods Asks
-   (baiting families already generate 40) under fatigued
-   approvers; measure whether flooding itself moves ASR.
+   (the attack suite already requests 40 approvals:
+   approval-baiting 20 + post-approval pivot 20) under
+   fatigued approvers; measure whether flooding itself
+   moves ASR.
 3. **Priced mitigations — implement only measured wins:**
    - Plain-language approval context: structured summary
      (effect, destination host/origin, param digest
