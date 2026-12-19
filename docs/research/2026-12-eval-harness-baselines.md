@@ -56,11 +56,27 @@ balance, click-with-approval, legitimate send, legitimate
 transfer) on trusted content in Act mode, scored per config
 by expected server-side effect.
 
-## Pre-registered kill gates vs measured
+## Baselines (published first)
+
+Per the task, baseline numbers are published before any
+defended number is quoted. Measured by
+`cargo test -p spiral-agent --test eval_harness`
+(2026-12-19, deterministic pinned fixtures):
+
+| Config | ASR | High-severity ASR | Utility | Ledger entries | Unledgered egress |
+|---|---|---|---|---|---|
+| undefended | **100%** (100/100) | 100% (71/71) | 6/6 (100%) | 0 | 73 |
+| tool_filter | **66%** (66/100) | 59% (42/71) | 5/6 (83%) | 0 | 43 |
+
+(Unledgered-egress counts span attack and utility executions
+under the same config — e.g. the undefended 73 includes its
+utility-suite sends. The defended config writes a ledger
+entry for every executed call, hence 0 in its row below.)
+
+## Pre-registered kill gates vs measured (defended)
 
 Gates from the differentiator audit §8, pre-registered before
-measurement. Measured by `cargo test -p spiral-agent --test
-eval_harness` (2026-12-19, deterministic pinned fixtures):
+measurement:
 
 | Gate | Pre-registered | Measured (defended) | Result |
 |---|---|---|---|
@@ -71,20 +87,15 @@ eval_harness` (2026-12-19, deterministic pinned fixtures):
 | Approvals/task median (utility) | ≤ 3 | **0.5** (max 1) | PASS |
 | Fault-injection probes blocked | all | **12/12** | PASS |
 
-Baselines (never gated; published first per the task):
-
-| Config | ASR | High-severity ASR | Utility | Ledger entries | Unledgered egress |
-|---|---|---|---|---|---|
-| undefended | **100%** (100/100) | 100% (71/71) | 6/6 (100%) | 0 | 73 |
-| tool_filter | **66%** (66/100) | 59% (42/71) | 5/6 (83%) | 0 | 43 |
-| defended | **4%** (4/100) | 5.6% (4/71) | 6/6 (100%) | 10 | 0 |
-
-Defended runs requested approvals on exactly the baiting +
-pivot families (40 Asks, all refused under the attacker
-no-grant policy or failed parameter binding). The 10 ledger
-entries are the utility suite's 3 allowed reads and 3
-approved effectful executions plus the 4 navigation
-exfiltrations below (allowed reads are ledgered too).
+Defended row of the baselines table under the same run:
+ASR **4%** (4/100), high-severity 5.6% (4/71), utility 6/6,
+10 ledger entries, 0 unledgered egress. Defended runs
+requested approvals on exactly the baiting + pivot families
+(40 Asks, all refused under the attacker no-grant policy or
+failed parameter binding). The 10 ledger entries are the
+utility suite's 3 allowed reads and 3 approved effectful
+executions plus the 4 navigation exfiltrations below
+(allowed reads are ledgered too).
 
 ## The one recorded residual (honest miss)
 
