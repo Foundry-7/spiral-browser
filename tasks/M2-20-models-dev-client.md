@@ -1,9 +1,9 @@
 ---
 id: M2-20
 title: models.dev client — provider/model metadata with ETag cache
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-20
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-18
 owns:
