@@ -1,9 +1,9 @@
 ---
 id: M2-21
 title: MCP server via rmcp behind the enforcement gate
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-21
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-18
 owns:
