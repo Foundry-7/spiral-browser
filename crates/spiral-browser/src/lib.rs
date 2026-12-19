@@ -4,6 +4,7 @@
 //! vertical slice. The binary in `main.rs` is a thin wrapper that
 //! initialises logging and runs the slice against a fixture URL.
 
+pub mod agent;
 pub mod display_list;
 pub mod event_loop;
 pub mod renderer_host;
@@ -12,6 +13,7 @@ pub mod slice;
 pub mod tab;
 pub mod theme;
 
+pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError};
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
 pub use renderer_host::{

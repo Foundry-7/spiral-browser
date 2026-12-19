@@ -619,6 +619,16 @@ impl<R: Resolver> Client<R> {
         self.egress_policy = policy;
     }
 
+    /// Install the confined egress policy
+    /// ([`EgressPolicy::confined`]): loopback/private/link-local
+    /// destinations refused, per hop, on the canonical URL and
+    /// every resolved address. This is the posture for
+    /// agent-driven or otherwise untrusted requests (M2-18
+    /// installs it on the agent path from the browser process).
+    pub fn confine_egress(&mut self) {
+        self.egress_policy = Some(EgressPolicy::confined());
+    }
+
     /// Borrow the installed egress policy, if any.
     #[must_use]
     pub fn egress_policy(&self) -> Option<&EgressPolicy> {

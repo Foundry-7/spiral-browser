@@ -1,0 +1,23 @@
+[package]
+name = "spiral-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "BYOM agent enforcement: providers, policy, vault, approvals, egress ledger (ADR-0009 salvage)"
+
+[dependencies]
+spiral-core.workspace = true
+spiral-crypto.workspace = true
+spiral-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+eventsource-stream.workspace = true
+keyring.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
