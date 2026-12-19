@@ -91,9 +91,12 @@ Revisit this decision when any of these fires:
   `WebAssembly` object (recorded in the M2-16 Result).
 - Unmodelled today (typed errors, never silent truncation):
   `v128` values, `funcref` values, and null `externref`s.
-- Engine sessions are single-store: instances share one store, so
-  store limits are cumulative across an engine's instances while
-  fuel is granted fresh per call. Handles are engine-scoped.
+- Engine sessions are single-store: instances share one store.
+  Memory/table caps are per-memory/per-table (wasmi
+  `StoreLimits` semantics) with instance counts cumulative
+  across the store, while fuel is granted fresh per call.
+  Handles carry process-unique ids and are rejected by any
+  engine that did not mint them.
 - Measurement (release, this Mac, ignored `wasm_kernel_timing`
   test; first cold run discarded): iterative `fib(30)` steady
   state wasmi 28.1–31.3µs vs Vortex JS 42.3–57.2µs over three

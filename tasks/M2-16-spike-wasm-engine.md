@@ -102,3 +102,23 @@ Left open (recorded, not claimed):
   (Wasmtime re-gate conditions in ADR 0015).
 - `v128`/`funcref`/null-`externref` value modelling in the
   trait, and multi-store/session engine topologies.
+
+### Review fix round (cross-vendor subagent review, REQUEST CHANGES)
+
+- **Blocker fixed — cross-engine handle collision:**
+  handle ids were per-engine counters, so a foreign handle
+  with a colliding id silently resolved to a local payload
+  (reproduced by the reviewer: `b.externref_payload(a_handle)`
+  returned B's payload). Ids are now process-global
+  (`AtomicUsize`), payloads live in an id-keyed side table,
+  and the regression test covers both engines' first handles
+  in both directions (payload lookup and call rejection).
+- **Should-fix — limit semantics:** `WasmLimits` memory/table
+  caps are per-memory/per-table (wasmi `StoreLimits`
+  semantics), not store totals; field docs, the backend doc,
+  and ADR 0015 reworded accordingly (instance counts remain
+  cumulative across the shared store).
+
+Commands run (fix round): `cargo test -p spiral-vortex
+wasm::` — 6 passed / 1 ignored; `just check` — ALL GREEN
+(fmt, clippy, workspace tests, audits).

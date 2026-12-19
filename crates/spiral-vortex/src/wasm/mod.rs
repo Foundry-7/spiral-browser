@@ -19,7 +19,9 @@
 //!   checked before parsing.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -63,9 +65,11 @@ pub struct WasmLimits {
     /// Fuel granted to each call. `None` leaves fuel metering off
     /// (not recommended for untrusted guests).
     pub fuel_per_call: Option<u64>,
-    /// Maximum total linear-memory bytes across the store.
+    /// Maximum bytes per linear memory (wasmi `StoreLimits`
+    /// semantics are per-memory, not a store total; cumulative
+    /// exposure is this bound times the memory count caps).
     pub max_memory_bytes: usize,
-    /// Maximum total table elements across the store.
+    /// Maximum elements per table (per-table, as above).
     pub max_table_elements: usize,
     /// Maximum instances in the store.
     pub max_instances: usize,
@@ -113,10 +117,17 @@ impl fmt::Debug for WasmValue {
     }
 }
 
+/// Process-unique handle id source. Ids are global across
+/// engines (not per-engine counters), so a handle minted by one
+/// engine can never collide with a handle minted by another —
+/// the per-engine side tables key on these ids.
+static NEXT_EXTERNREF_ID: AtomicUsize = AtomicUsize::new(0);
+
 /// An opaque handle to a host payload registered with an engine.
 ///
-/// Handles are engine-scoped: a handle minted by one engine is
-/// meaningless (and rejected) in another.
+/// Handle ids are process-globally unique, so a handle minted by
+/// one engine resolves no payload in another and is rejected at
+/// its call boundary (never silently confused with a local one).
 #[derive(Clone)]
 pub struct ExternRefHandle {
     id: usize,
@@ -177,15 +188,17 @@ pub trait WasmEngine: Send {
 
 /// `wasmi` backend for [`WasmEngine`].
 ///
-/// One `wasmi::Store` per engine: instances share it, so store
-/// limits (memory/table/instance counts) are cumulative across the
-/// engine's instances, while fuel is granted fresh per call.
+/// One `wasmi::Store` per engine: instances share it. The
+/// memory/table caps are per-memory/per-table (wasmi
+/// `StoreLimits` semantics), with instance/table/memory counts
+/// cumulative across the engine's instances; fuel is granted
+/// fresh per call.
 pub struct WasmiEngine {
     engine: wasmi::Engine,
     store: wasmi::Store<wasmi::StoreLimits>,
     instances: Vec<wasmi::Instance>,
     handles: Vec<ExternRefHandle>,
-    payloads: Vec<Arc<dyn Any + Send + Sync>>,
+    payloads: HashMap<usize, Arc<dyn Any + Send + Sync>>,
     limits: WasmLimits,
 }
 
@@ -214,7 +227,7 @@ impl WasmiEngine {
             store,
             instances: Vec::new(),
             handles: Vec::new(),
-            payloads: Vec::new(),
+            payloads: HashMap::new(),
             limits,
         })
     }
@@ -301,23 +314,26 @@ impl WasmEngine for WasmiEngine {
         &mut self,
         payload: Arc<dyn Any + Send + Sync>,
     ) -> Result<ExternRefHandle, WasmError> {
-        // The wasmi-side payload is the side-table index; the real
-        // host object lives in `self.payloads`, keyed by the same
-        // id. Guests can only hold and return the reference.
-        let id = self.payloads.len();
+        // The wasmi-side payload is the handle id; the real host
+        // object lives in `self.payloads`, keyed by the same id.
+        // Ids come from a process-global counter, so a handle
+        // minted by another engine can never collide with a
+        // local one. Guests can only hold and return the ref.
+        let id = NEXT_EXTERNREF_ID.fetch_add(1, Ordering::Relaxed);
         let inner = wasmi::ExternRef::new(&mut self.store, id);
         let handle = ExternRefHandle { id, inner };
         self.handles.push(handle.clone());
-        self.payloads.push(payload);
+        self.payloads.insert(id, payload);
         Ok(handle)
     }
 
     fn externref_payload(&self, handle: &ExternRefHandle) -> Option<Arc<dyn Any + Send + Sync>> {
-        // Handles are engine-scoped by construction (the side
-        // table only holds refs this engine minted); a foreign
-        // handle simply resolves no payload here.
-        let _registered = self.handles.get(handle.id)?;
-        self.payloads.get(handle.id).cloned()
+        // Only handles this engine minted resolve a payload; a
+        // foreign handle's process-unique id is absent here.
+        if !self.handles.iter().any(|h| h.id == handle.id) {
+            return None;
+        }
+        self.payloads.get(&handle.id).cloned()
     }
 }
 
@@ -329,13 +345,13 @@ impl WasmiEngine {
             WasmValue::F32(v) => wasmi::Val::F32(wasmi::F32::from_float(*v)),
             WasmValue::F64(v) => wasmi::Val::F64(wasmi::F64::from_float(*v)),
             WasmValue::ExternRef(handle) => {
-                let registered = self.handles.get(handle.id).ok_or_else(|| {
-                    WasmError::ExternRef(format!(
+                if !self.handles.iter().any(|h| h.id == handle.id) {
+                    return Err(WasmError::ExternRef(format!(
                         "argument {index}: handle {} was not minted by this engine",
                         handle.id
-                    ))
-                })?;
-                wasmi::Val::ExternRef(wasmi::Nullable::Val(registered.inner))
+                    )));
+                }
+                wasmi::Val::ExternRef(wasmi::Nullable::Val(handle.inner))
             }
         })
     }
@@ -365,7 +381,7 @@ impl WasmiEngine {
                             "result {index}: externref payload is not an index"
                         ))
                     })?;
-                let handle = self.handles.get(id).ok_or_else(|| {
+                let handle = self.handles.iter().find(|h| h.id == id).ok_or_else(|| {
                     WasmError::ExternRef(format!(
                         "result {index}: externref was not minted by this engine"
                     ))
@@ -473,25 +489,27 @@ mod tests {
             .downcast::<String>()
             .expect("payload is the String we registered");
         assert_eq!(*recovered, "héllo externref");
-        // A handle from another engine is rejected, not confused:
-        // mint two payloads there so the second handle's id (1)
-        // does not even exist in this engine's side table (id 0).
+        // Handles from another engine are rejected, never
+        // confused — including the colliding-first-handle case
+        // (each engine's first payload): ids are
+        // process-unique, so neither engine resolves the other's.
         let mut other = default_engine();
-        assert!(other.externref_payload(&handle).is_none());
-        let _first = other
-            .externref_new(Arc::new("first".to_string()))
-            .expect("first other payload");
         let foreign = other
             .externref_new(Arc::new("foreign".to_string()))
             .expect("foreign payload");
         let other_instance = other
             .instantiate(EXTERNREF_WAT.as_bytes())
             .expect("other instantiate");
+        assert!(other.externref_payload(&handle).is_none());
+        assert!(engine.externref_payload(&foreign).is_none());
         assert!(matches!(
             engine.call(instance, "identity", &[WasmValue::ExternRef(foreign)]),
             Err(WasmError::ExternRef(_))
         ));
-        let _ = other_instance;
+        assert!(matches!(
+            other.call(other_instance, "identity", &[WasmValue::ExternRef(handle)]),
+            Err(WasmError::ExternRef(_))
+        ));
     }
 
     #[test]
