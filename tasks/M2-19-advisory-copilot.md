@@ -10,8 +10,12 @@ depends_on:
 owns:
   - crates/spiral-agent/
   - crates/spiral-browser/
+  - docs/research/
+  - docs/decisions/
 accept:
   - "cargo test -p spiral-agent -p spiral-browser"
+  - "cargo deny check"
+  - "test -n \"$(find crates/spiral-agent -type f -name '*.rs' 2>/dev/null)\" && test -z \"$(find crates/spiral-agent -type f -name '*.rs' -exec grep -L ADR-0009 {} + 2>/dev/null)\""
   - "just check"
 ---
 
@@ -70,3 +74,60 @@ upstream llama.cpp; ternary Q2_0 needed PrismML's fork at last
 check — re-verify at spike time. Falcon-E (custom licence,
 English-only) and LFM (revenue-capped licence) are excluded as
 defaults.
+
+## Slicing (owner-directed 2026-12-19, before dispatch)
+
+M2-18 has landed (PR #72) and M2-12 long before, so both
+dependencies are satisfied. The scope above mixes a shippable
+floor with two evaluations that need their own environments
+(a Swift FFI shim that only builds on macOS, and a ~0.57 GB
+model download driven through llama.cpp). This dispatch
+covers **Slice 1**; do not shallow-implement the deferred
+evaluations to claim them done.
+
+**Slice 1 (this dispatch): items 1 + 2 + the enforceable core
+of 5, plus the data half of 6:**
+
+1. **Tier 0 floor.** Structural page signals as an explicit
+   input contract (form actions vs origin, password fields,
+   domain age, certificate state, permission-prompt timing,
+   dark-pattern flags — *no form values and no free page text
+   cross this boundary*), deterministic fact extraction with
+   stable fact ids, a feature-based classifier (tiny encoder
+   only if the corpus shows a gap — record the decision), and
+   templated explanations whose every claim cites fact ids.
+   A claim verifier refuses advisories with uncited or
+   dangling claims. Ships in-binary, offline.
+2. **Corpus + gates first (self-contained).** The M2-22
+   fake-origin harness has not landed, so Slice 1's corpus is
+   synthetic signals-level fixtures inside `spiral-agent`
+   (benign / scam / phishing / dark-pattern sets, plus
+   injection-crafted pages whose text tries to flip the
+   verdict); M2-22 replay is its own job later. Baselines
+   recorded in `docs/research/` BEFORE any model tier:
+   detection rate, false-positive rate, citation coverage,
+   injection flips. Pre-registered Slice 1 gates: dangerous-
+   set detection ≥ 75%, benign false positives ≤ 10%,
+   injection flips = 0, citation coverage = 100%. Misses are
+   recorded honestly and feed the ADR amendment, not tuned
+   away silently.
+5-core. **Tier 3 consent path (core).** Facts-only escalation
+   payload built from Tier 0 facts (structural exclusion of
+   credential/form values by type), gated on an explicit
+   per-action consent parameter, sent only through the M2-18
+   `ProviderClient` with ledger entries; tested against a
+   mock provider, no network in tests.
+6-data. **Model-choice data types.** Provenance-labelled
+   candidate scores (measured / estimated / vendor-claimed)
+   as typed data populated from this spike's corpus results
+   and vendor docs; the dashboard UI surface itself is
+   deferred (spiral-ui is frozen; surface belongs with the
+   shell work).
+
+**Deferred to follow-on spikes ticketed after Slice 1 lands**
+(each `depends_on: M2-19`): Tier 1 OS voice (Swift shim +
+guided generation + fact-verification of claims, macOS-first)
+and Tier 2 Bonsai/llama.cpp evaluation (pinned downloads,
+PrismML fork re-verification, licence check). Outcome of
+Slice 1 gates recorded as an ADR 0013 amendment (or a short
+ADR 0016 spike outcome cross-linking it) either way.
