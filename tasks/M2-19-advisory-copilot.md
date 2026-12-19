@@ -1,9 +1,9 @@
 ---
 id: M2-19
 title: Advisory copilot spike — facts/classifier floor, OS-model voice, model component
-status: todo
-branch:
-agent:
+status: done
+branch: task/M2-19
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-18
   - M2-12
@@ -131,3 +131,85 @@ and Tier 2 Bonsai/llama.cpp evaluation (pinned downloads,
 PrismML fork re-verification, licence check). Outcome of
 Slice 1 gates recorded as an ADR 0013 amendment (or a short
 ADR 0016 spike outcome cross-linking it) either way.
+
+## Result (2026-12-19, Slice 1)
+
+**What changed** (all inside `owns:`):
+
+- `crates/spiral-agent/src/advisory.rs` — Tier 0 input contract
+  (`PageSignals`: hosts/booleans/counts/enums/ages only; no form
+  values, no free page text, by type) and deterministic fact
+  extraction with stable ids (`<kind>:<index>`).
+- `crates/spiral-agent/src/advisory_classify.rs` — feature-based
+  classifier (documented weights/thresholds, prompt and
+  dark-pattern caps), templated explanations citing fact ids,
+  fail-closed claim verifier (`verify_advisory` refuses uncited
+  and dangling claims), `assess()` composition. Tiny-encoder
+  decision recorded: none in Slice 1 (no corpus gap; the single
+  miss is a threshold property, not a representation gap).
+- `crates/spiral-agent/src/advisory_corpus.rs` — 24-fixture
+  synthetic corpus (10 benign / 5 phishing / 5 scam / 4
+  dark-pattern, 6 injection-crafted), `evaluate_corpus()` and
+  `gate_failures()` for the four pre-registered gates.
+- `crates/spiral-agent/src/advisory_escalation.rs` — Tier 3
+  consent core: facts-only `EscalationPayload` built from a
+  verified `Assessment` by type, per-action `Consent` checked
+  before any request is built, sent only through the M2-18
+  `ProviderClient` (write-ahead ledger entries included).
+- `crates/spiral-agent/src/advisory_models.rs` — model-choice
+  data types (6-data): provenance-labelled scores (measured /
+  estimated / vendor-claimed with sources); Tier 0 measured
+  from this corpus, Bonsai sizes vendor-claimed / Apache-2.0,
+  Falcon-E and LFM excluded with reasons.
+- `crates/spiral-browser/src/agent.rs` — consumer wiring:
+  `AgentRuntime::assess_page`, `advisory_model_choices`,
+  `advisory_gate_failures`, `escalate_advisory`.
+- `docs/research/2026-12-advisory-baselines.md` — measured
+  baselines recorded before any model tier.
+- `docs/decisions/0016-advisory-copilot-slice1-outcome.md` —
+  ADR 0013 gate-outcome amendment (plus README index entry).
+
+**Measured gates** (24-case corpus, `GateReport`): dangerous-set
+detection **13/14 = 92.9%** (gate ≥ 75%, PASS); benign false
+positives **0/10 = 0%** (gate ≤ 10%, PASS); injection flips
+**0/6** (gate = 0, PASS — text cannot enter `PageSignals`);
+citation coverage **100%** (gate = 100%, PASS). One recorded
+miss: `dark-pattern-subtle` (two weak patterns, score 20 < 25),
+pinned by test so it cannot be tuned away silently. No
+latency/cost claim: no model tier was measured in Slice 1.
+
+**Commands run (each as its own call):**
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` then `cargo fmt --all -- --check` — clean.
+- `cargo test -p spiral-agent` — 48 passed / 0 failed.
+- `cargo test -p spiral-agent slice1_gates_pass -- --nocapture` —
+  printed the `GateReport` above.
+- `cargo test -p spiral-browser` — all suites passed (37 lib
+  tests incl. 3 new advisory tests, plus integration suites).
+- `cargo test -p spiral-agent -p spiral-browser` — PASS.
+- `cargo deny check` — advisories/bans/licences/sources ok
+  (duplicate-crate warnings only, pre-existing).
+- `test -n "$(find crates/spiral-agent -type f -name '*.rs'…)" &&
+  test -z "$(find … -exec grep -L ADR-0009 …)"` — PASS (every
+  `.rs` in spiral-agent carries the ADR-0009 provenance header).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, workspace
+  tests, build, orphan-exports audit incl. spiral-agent 87
+  symbols wired, tool-coverage, doc-drift).
+
+**Left open (recorded, not claimed):**
+
+- Tier 1 OS voice (Swift shim + guided generation + fact
+  verification) and Tier 2 Bonsai/llama.cpp evaluation are
+  deferred follow-on spikes (`depends_on: M2-19`), ticketed by
+  the orchestrator after this lands — creating those task files
+  is outside this task's `owns:`.
+- M2-22 fake-origin replay of this corpus (real proportions,
+  legitimate cross-origin forms) owns any real-world
+  false-positive claim; the synthetic benign set has none.
+- Extractor wiring from the live display pipeline into
+  `PageSignals` (cert/domain/prompt observation) is a later
+  shell task; `AgentRuntime::assess_page` consumes signals
+  at the contract boundary established here.
+- Latency/cost ceilings (ADR 0013) unmeasured in Slice 1 by
+  design; owned by the deferred tier evaluations.

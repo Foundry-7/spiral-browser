@@ -29,11 +29,37 @@
 //! - [`gate`] — [`gate::EnforcementGate`], the browser-process
 //!   composition every tool call is authorised through.
 //!
+//! Advisory copilot spike (ADR 0013, M2-19 Slice 1) — advisory
+//! only, no authority: deterministic enforcement above keeps
+//! every permit/block/act decision.
+//!
+//! - [`advisory`] — Tier 0 structural input contract
+//!   ([`advisory::PageSignals`]: no form values, no free page
+//!   text, by type) and deterministic fact extraction with
+//!   stable fact ids.
+//! - [`advisory_classify`] — feature-based classifier, templated
+//!   explanations citing fact ids, and the fail-closed claim
+//!   verifier ([`advisory_classify::verify_advisory`]).
+//! - [`advisory_corpus`] — synthetic signals-level corpus and the
+//!   pre-registered Slice 1 gates (detection, false positives,
+//!   injection flips, citation coverage).
+//! - [`advisory_escalation`] — Tier 3 consent core: facts-only
+//!   payloads sent only through [`provider::ProviderClient`]
+//!   with per-action consent and ledger entries.
+//! - [`advisory_models`] — provenance-labelled model-choice data
+//!   (measured / estimated / vendor-claimed) for the deferred
+//!   dashboard surface.
+//!
 //! Slice 1 of the M2-18 programme (see
 //! `tasks/M2-18-spiral-agent-crate.md`): models.dev, the MCP
 //! server, cache/spend heuristics, and the fake-origin eval
 //! harness are follow-on slices with their own kill gates.
 
+pub mod advisory;
+pub mod advisory_classify;
+pub mod advisory_corpus;
+pub mod advisory_escalation;
+pub mod advisory_models;
 pub mod approval;
 pub mod contracts;
 pub mod gate;
@@ -42,6 +68,22 @@ pub mod policy;
 pub mod provider;
 pub mod schema;
 pub mod vault;
+
+pub use advisory::{
+    extract_facts, CertificateState, DarkPatternKind, Fact, FactId, FactKind, FormSignal,
+    PageSignals, PermissionKind, PermissionPromptSignal,
+};
+pub use advisory_classify::{
+    assess, citation_coverage, classify, explain, verify_advisory, Advisory, Assessment, Claim,
+    Classification, RiskLabel, VerifyError,
+};
+pub use advisory_corpus::{
+    corpus, evaluate_corpus, gate_failures, CorpusCase, CorpusClass, GateReport,
+};
+pub use advisory_escalation::{
+    build_chat_request, build_payload, escalate, Consent, EscalationError, EscalationPayload,
+};
+pub use advisory_models::{candidate_models, CandidateScore, ModelCandidate, ScoreProvenance};
 
 pub use approval::{canonical_json, ApprovalBroker, ApprovalError, ApprovalToken};
 pub use contracts::{
