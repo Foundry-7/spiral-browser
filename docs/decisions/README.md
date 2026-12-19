@@ -1,11 +1,11 @@
 # Decisions (ADRs)
 
-New ADRs start at **0018** and live here. (0008 = three pillars
+New ADRs start at **0019** and live here. (0008 = three pillars
 and bet dispositions; 0009 = Miton salvage grant and
 dispositions; 0010 = crate consolidation; 0011 = Bet-1/Bet-4
 measurement programme results; 0012 = single-owner URL/IDNA;
 0013 = advisory-copilot architecture; 0014 = baseline JIT spike
-outcome; 0015 = Wasm engine spike outcome; 0016 = advisory copilot Slice 1 outcome; 0017 = navigation-egress classification.) One decision per file: `NNNN-short-title.md`,
+outcome; 0015 = Wasm engine spike outcome; 0016 = advisory copilot Slice 1 outcome; 0017 = navigation-egress classification; 0018 = approval-fatigue approver sensitivity.) One decision per file: `NNNN-short-title.md`,
 structured as Context / Decision / Consequences plus a
 "Wiring" note naming the task that implements it (template:
 `archive/2026-06-pre-consolidation/docs/decisions/0000-template.md`).
@@ -27,7 +27,10 @@ against ADR 0013's gates; model tiers deferred),
 0017 navigation-egress classification (query-bearing
 cross-origin navigations judged as egress; M2-22 residual
 closed at zero utility cost),
-so 0018 onward is free (the archived bot
+0018 approval-fatigue approver sensitivity (pillar claim
+qualified per approver model; budget adopted opt-in, grants
+measured and not enabled, forwarding chain closed),
+so 0019 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

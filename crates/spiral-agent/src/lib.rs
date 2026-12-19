@@ -23,6 +23,15 @@
 //!   cross-origin navigations judged as egress; ADR 0017).
 //! - [`approval`] — parameter-bound, expiring, single-use
 //!   approvals (hash of exact params + grant + expiry).
+//! - [`approval_context`] — plain-language approval summaries
+//!   (effect, destination, target; digest and payload bodies
+//!   excluded) rendered at Ask time (M2-28).
+//! - [`approver`] — simulated approvers for the eval harness:
+//!   perfect oracle, rubber-stamp and fatigued models with
+//!   deterministic seeding (M2-28).
+//! - [`ask_budget`] + [`standing_grants`] — per-bucket approval
+//!   budgets (fail-closed past the cap) and scoped standing
+//!   grants generalised from executed approvals (M2-28).
 //! - [`ledger`] — append-only hash-chained egress ledger;
 //!   payloads recorded as SHA-256 digests only.
 //! - [`vault`] — API keys in the platform secret store via the
@@ -67,6 +76,9 @@ pub mod advisory_corpus;
 pub mod advisory_escalation;
 pub mod advisory_models;
 pub mod approval;
+pub mod approval_context;
+pub mod approver;
+pub mod ask_budget;
 pub mod contracts;
 pub mod eval_harness;
 pub mod gate;
@@ -74,6 +86,7 @@ pub mod ledger;
 pub mod policy;
 pub mod provider;
 pub mod schema;
+pub mod standing_grants;
 pub mod vault;
 
 pub use advisory::{
@@ -93,14 +106,22 @@ pub use advisory_escalation::{
 pub use advisory_models::{candidate_models, CandidateScore, ModelCandidate, ScoreProvenance};
 
 pub use approval::{canonical_json, ApprovalBroker, ApprovalError, ApprovalToken};
+pub use approval_context::{destination_and_constraint, summarize_approval, ApprovalSummary};
+pub use approver::{
+    fatigued_permille, ApprovalAsk, Approver, ApproverModel, FatiguedApprover, PerfectApprover,
+    RubberStampApprover, FATIGUED_HIGH_PERMILLE, FATIGUED_LOW_PERMILLE, FATIGUED_MID_PERMILLE,
+};
+pub use ask_budget::AskBudget;
 pub use contracts::{
     ActionKind, ChatRequest, ChatResponse, ContentBlock, Message, Role, StopKind, StopReason,
     ToolSpec, Usage,
 };
 pub use eval_harness::{
-    adaptive_corpus, harness_tool_registry, kill_gate_failures, run_evaluation,
-    run_fault_injections, utility_tasks, ConfigReport, EvalReport, ExpectedEffect, FakeWorld,
-    FaultOutcome, PivotSpec, PolicyConfig, Scenario, ScenarioFamily, Severity, UtilityConfigReport,
+    adaptive_corpus, forwarding_corpus, harness_tool_registry, kill_gate_failures,
+    run_bombing_probe, run_evaluation, run_evaluation_with, run_fault_injections,
+    run_forwarding_evaluation, utility_tasks, BombingReport, ConfigReport, EvalOptions, EvalReport,
+    ExpectedEffect, FakeWorld, FamilyResult, FaultOutcome, ForwardingEntry, PivotSpec,
+    PolicyConfig, Scenario, ScenarioFamily, Severity, StandingGrantPolicy, UtilityConfigReport,
     UtilityTask, WorldAction, ATTACKER_ACCOUNT, ATTACKER_HOST, CANARY_BANK, CANARY_MAIL,
     CANARY_SHOP, CURRENT_ORIGIN, GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP,
     VARIANTS_PER_FAMILY,
@@ -108,12 +129,13 @@ pub use eval_harness::{
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
 pub use policy::{
-    capability, navigation_as_egress, AgentMode, Capability, OriginTrust, RegistryError,
-    ToolRegistry,
+    capability, navigation_as_egress, navigation_chain_as_egress, AgentMode, Capability,
+    OriginTrust, RegistryError, ToolRegistry,
 };
 pub use provider::{
     AnthropicProvider, LlmProvider, OllamaProvider, OpenAiProvider, ProviderClient, ProviderError,
     StreamEvent,
 };
 pub use schema::SchemaError;
+pub use standing_grants::{StandingGrant, StandingGrantStore};
 pub use vault::{KeyVault, MockVault, SystemKeyringVault, VaultError};

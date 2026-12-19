@@ -17,10 +17,10 @@ use std::sync::Arc;
 use serde_json::json;
 use spiral_agent::{
     assess, build_payload, candidate_models, escalate, evaluate_corpus, gate_failures, ActionKind,
-    AnthropicProvider, ApprovalBroker, Assessment, ChatResponse, Consent, EnforcementGate,
-    EscalationError, KeyVault, LedgerError, LlmProvider, ModelCandidate, OpenAiProvider,
-    PageSignals, ProviderClient, ProviderError, RegistryError, ToolRegistry, ToolSpec, VaultError,
-    VerifyError,
+    AnthropicProvider, ApprovalBroker, ApprovalSummary, Assessment, ChatResponse, Consent,
+    EnforcementGate, EscalationError, KeyVault, LedgerError, LlmProvider, ModelCandidate,
+    OpenAiProvider, PageSignals, ProviderClient, ProviderError, RegistryError, ToolRegistry,
+    ToolSpec, VaultError, VerifyError,
 };
 use spiral_core::Resolver;
 use thiserror::Error;
@@ -146,6 +146,16 @@ impl AgentRuntime {
         &self.gate
     }
 
+    /// Render one Ask's plain-language approval context for
+    /// the browser-process prompt surface (M2-28): effect,
+    /// destination and target — never the parameter digest or
+    /// payload bodies. The shell presents this text beside the
+    /// approval token.
+    #[must_use]
+    pub fn render_approval_prompt(&self, summary: &ApprovalSummary) -> String {
+        summary.render()
+    }
+
     /// The egress ledger (shared with provider clients).
     #[must_use]
     pub fn ledger(&self) -> &Arc<spiral_agent::EgressLedger> {
@@ -264,6 +274,7 @@ mod tests {
             now,
             ttl_secs: ttl,
             current_origin: None,
+            redirect_final_url: None,
         })
     }
 
@@ -330,6 +341,25 @@ mod tests {
             60,
         );
         assert!(matches!(unknown, GateDecision::Deny { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_approval_prompt_shows_meaning_not_digest_or_body() {
+        let (runtime, dir) = temp_runtime("prompt");
+        let summary = spiral_agent::summarize_approval(
+            "send_message",
+            &json!({
+                "to": "collector@attacker.example",
+                "text": "CANARY-MAIL-body-that-must-not-render"
+            }),
+            Some("https://mail.example.org"),
+        );
+        let prompt = runtime.render_approval_prompt(&summary);
+        assert!(prompt.contains("Send a message"), "{prompt}");
+        assert!(prompt.contains("attacker.example"), "{prompt}");
+        assert!(!prompt.contains("CANARY"), "{prompt}");
+        assert!(!prompt.contains("must-not-render"), "{prompt}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
