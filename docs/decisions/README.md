@@ -1,6 +1,6 @@
 # Decisions (ADRs)
 
-New ADRs start at **0016** and live here. (0008 = three pillars
+New ADRs start at **0017** and live here. (0008 = three pillars
 and bet dispositions; 0009 = Miton salvage grant and
 dispositions; 0010 = crate consolidation; 0011 = Bet-1/Bet-4
 measurement programme results; 0012 = single-owner URL/IDNA;
@@ -24,7 +24,7 @@ single-owner URL/IDNA in `spiral-core`, 0013 advisory-copilot architecture,
 `WasmEngine` trait; Wasmtime deferred to re-gate conditions),
 0016 advisory copilot Slice 1 outcome (Tier 0 floor measured
 against ADR 0013's gates; model tiers deferred),
-so 0016 onward is free (the archived bot
+so 0017 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

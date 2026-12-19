@@ -406,6 +406,21 @@ mod tests {
             ),
             Err(VerifyError::NoClaims)
         );
+        // Blank claim text is refused even with a valid citation
+        // (review note on PR #75: EmptyClaimText was untested).
+        let first_fact = assessment.facts.first().expect("at least one fact");
+        let blank = Advisory {
+            label: RiskLabel::Benign,
+            score: 0,
+            claims: vec![Claim {
+                text: "   ".to_string(),
+                fact_ids: vec![first_fact.id.clone()],
+            }],
+        };
+        assert_eq!(
+            verify_advisory(&blank, &assessment.facts),
+            Err(VerifyError::EmptyClaimText { index: 0 })
+        );
     }
 
     #[test]
