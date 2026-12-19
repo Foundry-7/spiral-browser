@@ -1,9 +1,9 @@
 ---
 id: M2-19
 title: Advisory copilot spike — facts/classifier floor, OS-model voice, model component
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-19
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-18
   - M2-12
