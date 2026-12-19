@@ -46,3 +46,5 @@ Kill gates (audit §8) apply: any trigger (unledgered egress,
 utility drop from stale metadata) stops the pillar claim for
 this slice, not just the feature. Provenance (ADR-0009):
 every new `.rs` file carries the origin notice.
+
+Sequencing note: the M2-18 follow-ons all own `crates/spiral-agent/` — claim serially, one at a time (AGENTS §4.1).

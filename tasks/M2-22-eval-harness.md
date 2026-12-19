@@ -13,6 +13,7 @@ owns:
   - docs/decisions/
 accept:
   - "cargo test -p spiral-agent"
+  - "cargo test -p spiral-agent --test eval_harness"
   - "cargo deny check"
   - "just check"
 ---
@@ -43,3 +44,7 @@ text**:
 
 Harness runs must stay hermetic (loopback fakes only, no
 external egress) and reproducible from the pinned fixtures.
+Provenance (ADR-0009): every new `.rs` file carries the
+origin notice.
+
+Sequencing note: the M2-18 follow-ons all own `crates/spiral-agent/` — claim serially, one at a time (AGENTS §4.1).
