@@ -1,9 +1,9 @@
 ---
 id: M2-28
 title: Approval fatigue spike — approver-model sensitivity and priced mitigations
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-28
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-22
   - M2-27
