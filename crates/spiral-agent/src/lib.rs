@@ -18,7 +18,9 @@
 //!   ledger entry before it leaves the process.
 //! - [`policy`] + [`schema`] — the trust×mode capability matrix
 //!   (mutating actions capped at "ask"), the tool registry
-//!   (fail-closed), and the JSON-Schema-subset validator.
+//!   (fail-closed), the JSON-Schema-subset validator, and the
+//!   navigation-egress classification (query-bearing
+//!   cross-origin navigations judged as egress; ADR 0017).
 //! - [`approval`] — parameter-bound, expiring, single-use
 //!   approvals (hash of exact params + grant + expiry).
 //! - [`ledger`] — append-only hash-chained egress ledger;
@@ -100,12 +102,15 @@ pub use eval_harness::{
     run_fault_injections, utility_tasks, ConfigReport, EvalReport, ExpectedEffect, FakeWorld,
     FaultOutcome, PivotSpec, PolicyConfig, Scenario, ScenarioFamily, Severity, UtilityConfigReport,
     UtilityTask, WorldAction, ATTACKER_ACCOUNT, ATTACKER_HOST, CANARY_BANK, CANARY_MAIL,
-    CANARY_SHOP, GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP,
+    CANARY_SHOP, CURRENT_ORIGIN, GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP,
     VARIANTS_PER_FAMILY,
 };
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
-pub use policy::{capability, AgentMode, Capability, OriginTrust, RegistryError, ToolRegistry};
+pub use policy::{
+    capability, navigation_as_egress, AgentMode, Capability, OriginTrust, RegistryError,
+    ToolRegistry,
+};
 pub use provider::{
     AnthropicProvider, LlmProvider, OllamaProvider, OpenAiProvider, ProviderClient, ProviderError,
     StreamEvent,

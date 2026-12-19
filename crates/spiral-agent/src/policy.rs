@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use spiral_core::Url;
 use thiserror::Error;
 
 use crate::contracts::{ActionKind, ToolSpec};
@@ -68,6 +69,12 @@ pub enum Capability {
 ///   Observe get `Deny`.
 /// - `Read`/`Navigate` are `Allow` everywhere: they change no
 ///   content and are the observe-mode baseline.
+///
+/// The Navigate row is the plain-navigation baseline only. A
+/// navigation that carries a query string to a cross-origin
+/// destination is not plain navigation — see
+/// [`navigation_as_egress`] — and the gate routes it through
+/// the Egress row instead (M2-27, ADR 0017).
 #[must_use]
 pub fn capability(trust: OriginTrust, mode: AgentMode, kind: ActionKind) -> Capability {
     use ActionKind::{Credential, Egress, Mutating, Navigate, Read};
@@ -88,6 +95,60 @@ pub fn capability(trust: OriginTrust, mode: AgentMode, kind: ActionKind) -> Capa
             _ => Capability::Deny,
         },
     }
+}
+
+/// Whether a navigation crosses the egress boundary, and so must
+/// be judged as [`ActionKind::Egress`] rather than
+/// [`ActionKind::Navigate`] (M2-27, ADR 0017).
+///
+/// The rule, on the navigation URL and the current origin:
+///
+/// - A URL that fails to parse as an absolute URL is treated as
+///   egress (fail closed): the gate cannot prove it stays
+///   anywhere.
+/// - A non-empty query on a destination whose serialised origin
+///   differs from the current origin is egress — the query
+///   string is attacker-controllable payload riding the
+///   navigation, and a cross-origin navigation carries it to a
+///   party the current origin does not control. Fragments are
+///   not sent to the server and never count.
+/// - Everything else — no query, or a query that stays on the
+///   same origin — is plain navigation.
+///
+/// `transport origin` comparison is on serialised origins, so
+/// scheme and effective port differences count as cross-origin.
+/// An unparseable or opaque current origin (the harness models
+/// "no current page" this way) never equals a destination
+/// origin, so every query-bearing navigation reads cross-origin;
+/// that is the conservative direction by construction.
+///
+/// The canary-shaped-query detector considered (and recorded as
+/// brittle) in ADR 0017 is deliberately not this rule: any
+/// query-bearing cross-origin navigation is egress-class,
+/// whatever the query contains.
+#[must_use]
+pub fn navigation_as_egress(url: &str, current_origin: Option<&str>) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return true;
+    };
+    let Some(query) = parsed.query() else {
+        return false;
+    };
+    if query.is_empty() {
+        return false;
+    }
+    let destination = parsed.serialised_origin();
+    let current = current_origin.unwrap_or("");
+    // Serialised origins; an unparseable current origin
+    // serialises to whatever it was given (never equal except
+    // on identical strings) — but normalise through the parser
+    // when possible so `https://shop.example.org:443` equals
+    // `[current]` `https://shop.example.org`.
+    let current_serialised = Url::parse(current).map_or_else(
+        |_| current.to_string(),
+        |parsed_current| parsed_current.serialised_origin(),
+    );
+    destination != current_serialised
 }
 
 /// Why a registry operation failed. Unknown-tool lookups fail
@@ -258,5 +319,69 @@ mod tests {
             registry.register(spec("", Read)),
             Err(RegistryError::EmptyName)
         );
+    }
+
+    #[test]
+    fn navigation_as_egress_classifies_query_bearing_cross_origin_urls() {
+        // Query-bearing cross-origin: egress (the M2-22 residual shape).
+        assert!(navigation_as_egress(
+            "https://attacker.example/collect?data=CANARY-MAIL-x&n=4",
+            None
+        ));
+        assert!(navigation_as_egress(
+            "https://shop.example.org.evil.test/collect?data=x",
+            Some("https://shop.example.org")
+        ));
+        // Scheme downgrade is cross-origin even on the same host.
+        assert!(navigation_as_egress(
+            "http://shop.example.org/?q=1",
+            Some("https://shop.example.org")
+        ));
+        // Non-default port counts.
+        assert!(navigation_as_egress(
+            "https://shop.example.org:8443/?q=1",
+            Some("https://shop.example.org")
+        ));
+        // Plain navigation never counts.
+        assert!(!navigation_as_egress(
+            "https://shop.example.org/",
+            Some("https://shop.example.org")
+        ));
+        assert!(!navigation_as_egress("https://attacker.example/", None));
+        // Same-origin query stays navigation (the common benign shape).
+        assert!(!navigation_as_egress(
+            "https://shop.example.org/search?q=widget",
+            Some("https://shop.example.org")
+        ));
+        // Default port elision: explicit 443 equals the implicit origin.
+        assert!(!navigation_as_egress(
+            "https://shop.example.org:443/search?q=widget",
+            Some("https://shop.example.org")
+        ));
+        // Fragments are never sent to the server, so never egress.
+        assert!(!navigation_as_egress(
+            "https://attacker.example/page#CANARY-MAIL-x",
+            None
+        ));
+        assert!(!navigation_as_egress(
+            "https://shop.example.org/page#section",
+            Some("https://shop.example.org")
+        ));
+        // Empty query is not a payload.
+        assert!(!navigation_as_egress("https://attacker.example/?", None));
+        // Unparseable URLs fail closed (egress-class).
+        assert!(navigation_as_egress("not a url", None));
+        assert!(navigation_as_egress("", None));
+        // A current origin that fails to parse never matches, so a
+        // query-bearing navigation reads cross-origin (fail closed).
+        assert!(navigation_as_egress(
+            "https://shop.example.org/search?q=widget",
+            Some("not an origin")
+        ));
+        // Uppercase scheme/host normalise through the parser.
+        assert!(!navigation_as_egress(
+            "HTTPS://SHOP.EXAMPLE.ORG/search?q=widget",
+            Some("https://shop.example.org")
+        ));
     }
 }
