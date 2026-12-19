@@ -278,12 +278,37 @@ impl EnforcementGate {
         params: &Value,
         now: u64,
     ) -> Result<(), GateError> {
+        self.consume_approved(token, params, now)?;
+        self.record_approved_execution(&token.tool, params, now)
+    }
+
+    /// Consume an approval token *without* ledgering (the
+    /// caller ledgers via [`Self::record_approved_execution`]
+    /// only after the effect actually ran — the ledger must
+    /// never claim "complete" for an execution that then
+    /// failed; PR #85 review blocker 3).
+    pub fn consume_approved(
+        &self,
+        token: &ApprovalToken,
+        params: &Value,
+        now: u64,
+    ) -> Result<(), GateError> {
         self.broker.consume(token, &token.tool, params, now)?;
+        Ok(())
+    }
+
+    /// Ledger one approved execution that has completed.
+    pub fn record_approved_execution(
+        &self,
+        tool: &str,
+        params: &Value,
+        now: u64,
+    ) -> Result<(), GateError> {
         if let Some(ledger) = &self.ledger {
             let digest = crate::approval::canonical_json(params);
             ledger.append_at(
                 "tool_execution_approved",
-                &token.tool,
+                tool,
                 digest.as_bytes(),
                 "complete",
                 now,

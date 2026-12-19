@@ -7,9 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rmcp::model::{
-    CallToolRequestParams, ClientConfig, ContentBlock, MetaObject, RequestMetaObject,
-};
+use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock};
 use serde_json::{json, Map, Value};
 use spiral_agent::{AgentMode, OriginTrust};
 use spiral_browser::{AgentRuntime, McpBridge, PageSession};
@@ -208,15 +206,9 @@ async fn mcp_stdio_end_to_end_gate_flow() {
 
     // Presenting the reference without an operator grant
     // still executes nothing.
-    let mut params = CallToolRequestParams::new("click").with_arguments(args(
+    let params = CallToolRequestParams::new("click").with_arguments(args(
         json!({"selector": "#go", "__spiral_approval_ref": reference.clone()}),
     ));
-    let mut meta = Map::new();
-    meta.insert(
-        "spiral_approval_ref".to_string(),
-        Value::String(reference.clone()),
-    );
-    params.meta = Some(RequestMetaObject(MetaObject(meta)));
     let ungranted = tokio::time::timeout(Duration::from_secs(15), peer.call_tool(params.clone()))
         .await
         .expect("ungranted within timeout")
@@ -254,6 +246,71 @@ async fn mcp_stdio_end_to_end_gate_flow() {
         );
     }
 
+    // Tool pivot (PR #85 review blocker 1): a reference
+    // granted for click must not execute submit_form.
+    let click2 = call("click", json!({"selector": "#go"}))
+        .await
+        .expect("second click ask");
+    let ask2: Value = serde_json::from_str(&result_text(&click2)).expect("ask2 JSON");
+    let reference2 = ask2["approval_ref"].as_str().expect("ref2").to_string();
+    assert!(bridge.operator_grant(&reference2), "grant ref2");
+    let pivot = call(
+        "submit_form",
+        json!({"selector": "#login", "__spiral_approval_ref": reference2.clone()}),
+    )
+    .await
+    .expect("pivot call");
+    assert_eq!(pivot.is_error, Some(true));
+    assert!(
+        result_text(&pivot).contains("issued for"),
+        "pivot refused naming issued tool: {}",
+        result_text(&pivot)
+    );
+    let snap2 = call("snapshot", json!({}))
+        .await
+        .expect("snapshot after pivot");
+    assert!(
+        result_text(&snap2).contains("Hello MCP"),
+        "form was not submitted: {}",
+        result_text(&snap2)
+    );
+    // Re-grant and the correct tool still executes.
+    assert!(bridge.operator_grant(&reference2), "re-grant after pivot");
+    let click2_done = call(
+        "click",
+        json!({"selector": "#go", "__spiral_approval_ref": reference2.clone()}),
+    )
+    .await
+    .expect("correct retry");
+    assert_ne!(
+        click2_done.is_error,
+        Some(true),
+        "correct tool executes: {}",
+        result_text(&click2_done)
+    );
+
+    // Approved-but-failed effect ledgers nothing (blocker 3):
+    // type_text into a missing selector Asks, is granted,
+    // consumes, then the effect fails — no ledger entry.
+    let type_ask = call("type_text", json!({"selector": "#missing", "text": "x"}))
+        .await
+        .expect("type ask");
+    let ask3: Value = serde_json::from_str(&result_text(&type_ask)).expect("ask3 JSON");
+    let reference3 = ask3["approval_ref"].as_str().expect("ref3").to_string();
+    assert!(bridge.operator_grant(&reference3), "grant ref3");
+    let type_done = call(
+        "type_text",
+        json!({"selector": "#missing", "text": "x", "__spiral_approval_ref": reference3.clone()}),
+    )
+    .await
+    .expect("type retry");
+    assert_eq!(type_done.is_error, Some(true));
+    assert!(
+        result_text(&type_done).contains("matched no element"),
+        "effect failure surfaced: {}",
+        result_text(&type_done)
+    );
+
     // Unknown tool: protocol error (fail-closed, no gate call).
     let unknown = call("evaluate_script", json!({})).await;
     assert!(unknown.is_err(), "unknown tool is a protocol error");
@@ -290,8 +347,10 @@ async fn mcp_stdio_end_to_end_gate_flow() {
         !ledger_text.contains("hello there"),
         "ledger is digest-only"
     );
-    // navigate + snapshot record_allowed, approved click via
-    // execute_approved: three digest-only entries.
-    assert_eq!(runtime.ledger().verify().expect("verify"), 3);
+    // navigate + two snapshots record_allowed, two approved
+    // clicks ledgered after their effects ran; the pivot
+    // attempt and the failed approved type_text ledger
+    // nothing: five digest-only entries.
+    assert_eq!(runtime.ledger().verify().expect("verify"), 5);
     let _ = std::fs::remove_dir_all(&dir);
 }

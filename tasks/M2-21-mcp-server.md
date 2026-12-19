@@ -146,10 +146,11 @@ What changed (all inside `owns:`):
   reference alone executes nothing (pinned by test).
   Released references consume their stored token once,
   parameter-bound (replay/pivot fail typed). Reference
-  carriers: `_meta` key, plus the reserved
-  `__spiral_approval_ref` argument stripped before gate
-  schema validation (some clients rebuild `_meta` wholesale
-  — found by test). Unknown tools are a protocol
+  carrier: the reserved `__spiral_approval_ref` argument
+  stripped before gate schema validation (the `_meta`
+  carrier was removed in the fix round below — rmcp routes
+  wire `_meta` to `RequestContext`, so handler code never
+  sees client keys there). Unknown tools are a protocol
   `METHOD_NOT_FOUND` at the handler layer and a gate Deny
   underneath; schema violations and Deny are caller-visible
   tool errors.
@@ -185,3 +186,30 @@ Left open (recorded): loopback Streamable HTTP transport
 binding and `redirect_final_url` supply at the navigate seam
 (ADR 0021); human-study pricing of the approval UX
 (ADR 0018 follow-on).
+
+### Fix round (cross-vendor review REQUEST CHANGES)
+
+- **Tool pivot closed** (blocker 1): a released reference now
+  checks the stored token's tool against the presenting call
+  before consuming; a mismatch burns only the release flag
+  (operator can re-grant), never executes, and ledgers
+  nothing. Pinned by the e2e test (click approval presented
+  for submit_form refused; form unsubmitted; correct retry
+  then executes).
+- **`_meta` carrier removed** (blocker 2): rmcp routes wire
+  `_meta` into `RequestContext::meta`, so the handler never
+  saw client keys there (probe-verified). Sole carrier is
+  the reserved argument. ADR 0021 (above) corrected.
+- **Ledger after effect** (blocker 3): gate gained
+  `consume_approved` + `record_approved_execution` split
+  (`execute_approved` keeps consume-then-ledger for existing
+  callers/harness); the MCP approved path ledgers only after
+  the effect runs. Pinned by test (approved type_text into a
+  missing selector consumes but ledgers nothing).
+- Nits: `operator_grant` now returns true whenever the
+  reference is pending (idempotent re-grant after a pivot);
+  pending approvals capped at 256 (fail-closed beyond);
+  `destructive_hint` left unset rather than overclaimed.
+  Known recorded nit, not fixed here: `Client::post` sets
+  `application/octet-stream` (spiral-network surface, outside
+  this task's owns) for form/JSON bodies.

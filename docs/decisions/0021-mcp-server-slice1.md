@@ -40,13 +40,15 @@ Key choices:
   reference (the token hash). Nothing executes until the
   browser-process operator releases that reference through
   `McpBridge::operator_grant`; the client then presents it
-  (reserved `_meta` key, or the reserved
-  `__spiral_approval_ref` argument — some MCP clients
-  rebuild `_meta` per request, which would silently drop
-  the meta carrier; the reserved argument is stripped
-  before gate schema validation). A released reference
-  consumes its stored token once, parameter-bound; replay
-  and parameter pivots fail typed. This is the ADR 0018
+  as the reserved `__spiral_approval_ref` argument (stripped
+  before gate schema validation; a `_meta` carrier was
+  tried first and removed in review — rmcp routes wire
+  `_meta` into `RequestContext`, so handler code never sees
+  client keys there). A released reference consumes its
+  stored token once, bound to tool *and* parameters;
+  replay, parameter pivots and tool pivots fail typed, and
+  the ledger records an approved execution only after its
+  effect ran. This is the ADR 0018
   lesson applied: the human decision happens browser-side,
   in the operator's context, never delegated to the caller.
 - **Real session effects, documented limits.** Navigate

@@ -47,8 +47,14 @@ use crate::agent::AgentRuntime;
 const MCP_GRANT_ID: &str = "mcp";
 /// Approval lifetime for MCP Ask decisions (seconds).
 const MCP_APPROVAL_TTL_SECS: u64 = 300;
-/// `_meta` key a client echoes to present an approval reference.
-const APPROVAL_REF_META_KEY: &str = "spiral_approval_ref";
+/// Reserved argument name a client echoes to present an
+/// approval reference (stripped before gate validation).
+const APPROVAL_REF_ARGUMENT_KEY: &str = "__spiral_approval_ref";
+
+/// Cap on simultaneously pending (ungranted) approvals held
+/// by a bridge: past it, new Asks fail closed instead of
+/// accumulating references an operator cannot review.
+const MAX_PENDING_APPROVALS: usize = 256;
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -455,7 +461,8 @@ impl McpBridge {
         self.released
             .lock()
             .expect("released lock")
-            .insert(reference.to_string())
+            .insert(reference.to_string());
+        true
     }
 
     /// Whether any approval is pending release.
@@ -542,25 +549,59 @@ impl McpBridge {
                 .expect("released lock")
                 .contains(reference);
             if released {
-                let token = self.pending.lock().expect("pending lock").remove(reference);
-                self.released
+                // The approval names one tool (PR #85 review
+                // blocker 1: presenting a click approval for
+                // submit_form must not execute the other tool).
+                // Peek first: a tool mismatch burns only the
+                // release flag, never the broker token, so the
+                // operator can re-grant for the correct call.
+                let issued_for = self
+                    .pending
                     .lock()
-                    .expect("released lock")
-                    .remove(reference);
-                if let Some(token) = token {
-                    return match gate.execute_approved(&token, &params, now) {
-                        Ok(()) => match self.execute_tool(name, &params).await {
-                            Ok(message) => {
-                                CallToolResult::success(vec![ContentBlock::text(message)])
-                            }
-                            Err(err) => {
-                                CallToolResult::error(vec![ContentBlock::text(err.to_string())])
-                            }
-                        },
-                        Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
-                            "approval rejected: {err}"
-                        ))]),
-                    };
+                    .expect("pending lock")
+                    .get(reference)
+                    .map(|token| token.tool.clone());
+                match issued_for {
+                    Some(issued) if issued != name => {
+                        self.released
+                            .lock()
+                            .expect("released lock")
+                            .remove(reference);
+                        return CallToolResult::error(vec![ContentBlock::text(format!(
+                            "approval reference was issued for tool {issued:?}, not {name:?}; operator re-grant required"
+                        ))]);
+                    }
+                    Some(_) => {
+                        let token = self
+                            .pending
+                            .lock()
+                            .expect("pending lock")
+                            .remove(reference)
+                            .expect("peeked above");
+                        self.released
+                            .lock()
+                            .expect("released lock")
+                            .remove(reference);
+                        // Consume first, execute, and ledger
+                        // only after the effect ran (blocker 3:
+                        // the ledger must not claim "complete"
+                        // for a failed execution).
+                        return match gate.consume_approved(&token, &params, now) {
+                            Ok(()) => match self.execute_tool(name, &params).await {
+                                Ok(message) => {
+                                    let _ = gate.record_approved_execution(name, &params, now);
+                                    CallToolResult::success(vec![ContentBlock::text(message)])
+                                }
+                                Err(err) => {
+                                    CallToolResult::error(vec![ContentBlock::text(err.to_string())])
+                                }
+                            },
+                            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "approval rejected: {err}"
+                            ))]),
+                        };
+                    }
+                    None => {}
                 }
             }
         }
@@ -592,10 +633,15 @@ impl McpBridge {
                 reason,
             } => {
                 let reference = token.hash.clone();
-                self.pending
-                    .lock()
-                    .expect("pending lock")
-                    .insert(reference.clone(), token);
+                {
+                    let mut pending = self.pending.lock().expect("pending lock");
+                    if pending.len() >= MAX_PENDING_APPROVALS {
+                        return CallToolResult::error(vec![ContentBlock::text(
+                            "approval queue full: too many pending approvals; denied fail-closed",
+                        )]);
+                    }
+                    pending.insert(reference.clone(), token);
+                }
                 let payload = json!({
                     "approval_required": true,
                     "approval_ref": reference,
@@ -662,7 +708,8 @@ impl ServerHandler for McpHandler {
             let mut annotations = rmcp::model::ToolAnnotations::new();
             annotations.read_only_hint =
                 Some(matches!(spec.kind, ActionKind::Read | ActionKind::Navigate));
-            annotations.destructive_hint = Some(false);
+            // destructive_hint deliberately unset: mutating
+            // tools are not labelled non-destructive.
             annotations.open_world_hint = Some(true);
             tool.annotations = Some(annotations);
             tools.push(tool);
@@ -679,25 +726,18 @@ impl ServerHandler for McpHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let mut params = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        // Approval reference carriers, in order: the reserved
-        // `_meta` key, then the reserved argument
-        // `__spiral_approval_ref` (stripped here, before the
-        // gate's schema validation ever sees it — some MCP
-        // clients rebuild `_meta` wholesale per request, which
-        // would silently drop the meta carrier).
-        let mut approval_ref = request.meta.as_ref().and_then(|meta| {
-            meta.0
-                 .0
-                .get(APPROVAL_REF_META_KEY)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-        if approval_ref.is_none() {
-            if let Value::Object(map) = &mut params {
-                approval_ref = map
-                    .remove("__spiral_approval_ref")
-                    .and_then(|value| value.as_str().map(str::to_string));
-            }
+        // Approval reference carrier: the reserved argument
+        // `__spiral_approval_ref`, stripped here before the
+        // gate's schema validation ever sees it. (The `_meta`
+        // carrier was removed in the PR #85 fix round: rmcp
+        // routes wire `_meta` into `RequestContext`, so a
+        // handler-level read of `request.meta` never sees
+        // client keys — verified by probe.)
+        let mut approval_ref = None;
+        if let Value::Object(map) = &mut params {
+            approval_ref = map
+                .remove(APPROVAL_REF_ARGUMENT_KEY)
+                .and_then(|value| value.as_str().map(str::to_string));
         }
         if !self.0.runtime.gate().registry().contains(&request.name) {
             // Unroutable request: protocol error, per rmcp's
