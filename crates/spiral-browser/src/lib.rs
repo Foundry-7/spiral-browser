@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod display_list;
 pub mod event_loop;
+pub mod mcp;
 pub mod renderer_host;
 pub mod shell;
 pub mod slice;
@@ -16,6 +17,7 @@ pub mod theme;
 pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError};
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
+pub use mcp::{McpBridge, McpHandler, McpSessionError, PageSession};
 pub use renderer_host::{
     classify_url, site_key, EnsureOutcome, IsolationClass, RendererHost, HANDSHAKE_TIMEOUT,
     OUTBOUND_CAPACITY,

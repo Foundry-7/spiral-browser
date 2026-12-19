@@ -29,6 +29,7 @@ spiral-net.workspace = true
 # (policy gate, approvals, egress ledger, BYOM provider client).
 spiral-agent.workspace = true
 serde_json.workspace = true
+rmcp.workspace = true
 spiral-dom.workspace = true
 spiral-filter.workspace = true
 spiral-fmt.workspace = true
