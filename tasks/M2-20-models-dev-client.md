@@ -1,7 +1,7 @@
 ---
 id: M2-20
 title: models.dev client — provider/model metadata with ETag cache
-status: claimed
+status: done
 branch: task/M2-20
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -48,3 +48,115 @@ this slice, not just the feature. Provenance (ADR-0009):
 every new `.rs` file carries the origin notice.
 
 Sequencing note: the M2-18 follow-ons all own `crates/spiral-agent/` — claim serially, one at a time (AGENTS §4.1).
+
+## Result
+
+**Outcome: shipped.** A models.dev catalogue client in
+`spiral-agent` (`src/models_dev.rs`, `src/models_dev_snapshot.json`,
+`examples/models_dev_snapshot.rs`; module and re-exports in
+`lib.rs`), with ADR 0019 (`docs/decisions/0019-models-dev-catalogue-client.md`)
+and the investigation/snapshot record in
+`docs/research/2026-12-models-dev-client.md`. No dependency
+or manifest changes were needed (reqwest, `spiral-net` egress
+policy, `spiral-crypto`, and the Slice 1 ledger already serve
+the slice), so `Cargo.toml`/`Cargo.lock`/`deny.toml` are
+untouched. All changes stay inside `owns:`.
+
+What changed:
+
+- **Typed metadata** over the M2-18 contracts' neighbours:
+  `ModelCatalogue`/`ProviderMetadata`/`ModelMetadata` with
+  context/input/output limits, base per-million-token pricing
+  (cache/audio/reasoning rates when published; tiered-pricing
+  presence surfaced as a flag), capability flags (attachment,
+  reasoning + options, tool call, structured output,
+  temperature), modalities, and endpoint shapes (`api`,
+  `npm`, `env`, per-model provider override). Parsing is
+  fail-closed: required fields are type-checked, any malformed
+  entry fails the whole catalogue with a typed
+  `ModelsDevError::Parse` naming provider, model, and field,
+  and nothing is skipped or defaulted (absent pricing stays
+  absent). Unknown modalities and reasoning-option kinds are
+  preserved (`Other` variants). Upstream sentinels preserved
+  verbatim and documented: limit `0` (no published limit) and
+  budget-token bound `-1` (unbounded).
+- **ETag/304 disk cache + stale-on-error.** Envelope
+  (version, ETag, fetch time, body SHA-256) at
+  `<cache_dir>/models-dev-cache.json`; a fresh 200 is fully
+  parsed before replacing the cache (tmp + rename), load
+  verifies version/digest/parse, and corrupt caches are
+  refused and recorded. Refresh outcomes are labelled
+  (`Live`/`Revalidated`/`Cache`/`Bundled`) with the failure in
+  `refresh_error` — never swallowed, never an empty catalogue
+  (304 without cache is typed `UnexpectedNotModified`).
+- **Confined, ledgered egress** in the `ProviderClient`
+  posture: HTTPS-only policy allowlisting exactly
+  `models.dev`, redirects never followed, write-ahead
+  digest-only ledger entries (`models_dev_request` pending →
+  `models_dev_response` complete/not_modified/http_error/
+  transport_error) with recording failure aborting the send.
+- **Bundled snapshot fallback** shipped in-crate in upstream
+  wire format (providers `anthropic` + `openai`, the hosted
+  adapters this crate ships; 57 models, 98,845 bytes),
+  regenerated only by the pinned procedure: the
+  `models_dev_snapshot` example fetches through the client's
+  own confined path, validates the full body, and writes the
+  subset. Generation pin (2026-12-19): ETag
+  `W/"47f843f0e79d7375c5bd3f22b555de93"`, 7,117,211 bytes,
+  SHA-256 `47f843f0e79d7375c5bd3f22b555de938db50b6f7e5eaa73e46d054f30756577`;
+  snapshot provenance/licence (MIT, models.dev) recorded in
+  the research note and ADR 0019. Every new `.rs` file carries
+  the ADR-0009 origin notice.
+
+Commands run (exact, with outcomes):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo run -p spiral-agent --example models_dev_snapshot -- crates/spiral-agent/src/models_dev_snapshot.json .agent/models-dev-cache`
+  — generated the snapshot; printed the pin above and
+  `full catalogue parses: 330 providers, 10314 models`
+  (the first attempt caught a real upstream shape the parser
+  initially rejected — `budget_tokens.min = -1` unbounded
+  sentinel — fixed by modelling budget bounds as signed and
+  regression-tested).
+- `cargo test -p spiral-agent` — **99 unit + 13 integration
+  tests passed, 0 failed**, including 13 new colocated
+  `models_dev` tests: full-shape parse, tiered-pricing flag,
+  `-1` sentinel preservation, 16-case malformed table plus
+  top-level shapes (all typed `Parse`), bundled-snapshot pin
+  test, production egress allowlist, and loopback wire tests
+  for 200→304 revalidation with ETag assertion, digest-only
+  ledger shape, stale-on-HTTP-error, bundled fallback,
+  parse-failure cache non-poisoning, bare-304, egress refusal
+  sending zero bytes, and tampered-cache refusal.
+- `cargo clippy -p spiral-agent --all-targets -- -D warnings`
+  — clean (one `type_complexity` fix in the test table).
+- `cargo deny check` — exit 0 (pre-existing duplicate-entry
+  and licence-not-encountered warnings only; no new deps).
+- `bash scripts/audit-orphan-exports.sh spiral-agent` — OK
+  (163 symbols, all wired); default workspace audit inside
+  `just check` also green.
+- `bash scripts/audit-doc-drift.sh` — OK, 0 findings.
+- `just check` — **ALL GREEN** (fmt, clippy, workspace tests,
+  build, orphan + tool-coverage + doc-drift audits).
+
+Left open (recorded, not silently dropped):
+
+- **Shell wiring is outside this task's `owns:`**:
+  constructing `ModelsDevClient` in `spiral-browser`
+  (profile cache directory, ledger attachment, picker
+  consumption of `CatalogueSource`/`refresh_error`) is the
+  follow-on consumer step; ADR 0019 records it.
+- **Deliberately unmodelled upstream fields** (ADR 0019):
+  `experimental` mode pricing/body overrides, tiered rate
+  values beyond their presence flag, per-model
+  `provider.body` overrides. Additive when a consumer needs
+  them.
+- **Snapshot freshness is a maintainer action**: regenerate
+  via the pinned example and update the research-note pin
+  numbers; the bundled test guards shape and provider set,
+  not recency. Live/cache data supersedes the snapshot
+  whenever available.
+- Kill gates: no trigger observed — egress refusal sends
+  zero bytes (tested), ledgered sends are write-ahead
+  digest-only (tested), and stale data is always labelled
+  with its source and recorded refresh error.
