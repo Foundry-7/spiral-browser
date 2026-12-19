@@ -263,6 +263,7 @@ mod tests {
             grant_id: grant,
             now,
             ttl_secs: ttl,
+            current_origin: None,
         })
     }
 
