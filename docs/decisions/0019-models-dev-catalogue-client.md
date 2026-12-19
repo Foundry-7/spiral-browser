@@ -96,6 +96,23 @@ when a consumer needs them.
   ships with its source labelling so that wiring cannot
   present stale data as live by accident.
 
+## Addendum (2026-12-20, cross-vendor fix round)
+
+Review found the first hand-in took only the default
+`GET /api.json`. The client now covers the full upstream
+surface through the same confined/ledgered path: `?type=`
+filters (`decision`/`all`/lists), `models.json`,
+`catalog.json`, `model-schema.json`, provider logos, and
+the experimental v2 index/shards/whole-catalogue with
+manifest integrity verification (byte length + 16-hex
+SHA-256 prefix) and `include=` for hidden plan providers,
+plus HEAD metadata. The v2 shard's evolving nested shapes
+are preserved whole per model (`raw`) behind a typed
+identity/limits core, so experimental drift cannot silently
+drop published fields. Details and pins:
+`docs/research/2026-12-models-dev-client.md` § "Full API
+surface".
+
 ## Wiring
 
 Implemented by **M2-20** (`crates/spiral-agent/src/models_dev.rs`,

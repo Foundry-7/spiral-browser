@@ -160,3 +160,41 @@ Left open (recorded, not silently dropped):
   zero bytes (tested), ledgered sends are write-ahead
   digest-only (tested), and stale data is always labelled
   with its source and recorded refresh error.
+
+### Fix round (cross-vendor review REQUEST CHANGES, probe 8)
+
+Owner requirement added mid-review: take **all** models.dev
+API functionality, not only default `/api.json`. Added and
+tested: `?type=` filters (`TypeFilter`: unfiltered/all/typed
+lists, validated, per-filter caches; `catalogue_with_filter`,
+`refresh_models`, `refresh_catalog`, `refresh_model_schema`
+all accept it); `GET /models.json` typed
+(`ModelOnlyMetadata`, fail-closed; benchmarks keep their
+raw object alongside typed name/score); `GET /catalog.json`
+combined parse; `GET /model-schema.json` enum extraction
+(`provider/model` format validated); `GET /logos/{id}.svg`
+(SVG-shape + 1 MiB cap + disk cache + typed 404); experimental
+v2 index manifest (hash/bytes/model_count/types validated),
+per-provider shards with manifest integrity verification
+(byte length + 16-hex SHA-256 prefix, mismatch = typed
+`Integrity` refusal) and typed 404s, whole-v2 catalogue
+(per-model `raw` preserved whole), `include=` for hidden
+plan providers, and HEAD metadata. All endpoints ride the
+existing confined HTTPS-only models.dev egress policy,
+write-ahead digest-only ledger, validate-before-replace
+envelopes, and stale-on-error labelling; new error variants
+`NotFound`/`Integrity`/`InvalidArgument` are typed, never
+panics. The snapshot generator now fetches `type=all`
+through the client's own path: live parse 332 providers /
+10,430 models, and the anthropic+openai subset is identical
+to the bundled snapshot (no regeneration needed). Research
+doc gained the full-surface inventory (baselines/pins first)
+and corrected ETag wording (strong form; value is the first
+128 bits of the body SHA-256); ADR 0019 gained an addendum.
+
+Commands run (fix round): `cargo test -p spiral-agent
+--lib models_dev` — 20 passed; `cargo run -p spiral-agent
+--example models_dev_snapshot` (type=all) — full parse
+10,430 models, regenerated subset equal to bundled;
+`cargo clippy -p spiral-agent --all-targets -- -D warnings`
+— clean; full gate re-run below in hand-in verification.

@@ -5,8 +5,10 @@
 //! (`crates/spiral-agent/src/models_dev_snapshot.json`) with the
 //! pinned procedure recorded in
 //! `docs/research/2026-12-models-dev-client.md`: fetch the live
-//! catalogue through [`ModelsDevClient::fetch_raw`] (the same
-//! confined-egress path the client ships), validate the full
+//! catalogue through [`ModelsDevClient::fetch_raw_filtered`]
+//! with [`TypeFilter::All`] (the same confined-egress path the
+//! client ships; `type=all` so specialised types are not
+//! silently omitted from the validation corpus), validate the full
 //! body with [`parse_catalogue`], then write exactly the
 //! [`BUNDLED_PROVIDER_IDS`] provider entries, in upstream wire
 //! format, pretty-printed in id order. Because the snapshot is
@@ -27,7 +29,7 @@ use std::process::ExitCode;
 
 use serde_json::{Map, Value};
 use spiral_agent::{
-    parse_catalogue, ModelsDevClient, RawFetch, BUNDLED_PROVIDER_IDS, MODELS_DEV_URL,
+    parse_catalogue, ModelsDevClient, RawFetch, TypeFilter, BUNDLED_PROVIDER_IDS, MODELS_DEV_URL,
 };
 
 fn main() -> ExitCode {
@@ -53,7 +55,11 @@ async fn run() -> Result<(), String> {
     );
 
     let client = ModelsDevClient::new(cache_dir).map_err(|e| e.to_string())?;
-    let (etag, body) = match client.fetch_raw(None).await.map_err(|e| e.to_string())? {
+    let (etag, body) = match client
+        .fetch_raw_filtered(&TypeFilter::All, None)
+        .await
+        .map_err(|e| e.to_string())?
+    {
         RawFetch::Modified { etag, body } => (etag, body),
         RawFetch::NotModified => {
             return Err("server returned 304 to an unconditional fetch".to_string());

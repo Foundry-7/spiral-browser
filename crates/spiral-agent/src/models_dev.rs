@@ -83,6 +83,14 @@ const BUNDLED_SNAPSHOT: &str = include_str!("models_dev_snapshot.json");
 const CACHE_VERSION: u32 = 1;
 const CACHE_FILE_NAME: &str = "models-dev-cache.json";
 
+/// Default response-size cap for JSON resources (the full
+/// catalogue is ~7.2 MB; 32 MiB leaves headroom for growth
+/// without letting a hostile mirror stream unbounded bodies).
+const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Logo response cap (provider SVGs are a few KiB).
+const LOGO_MAX_BYTES: usize = 1024 * 1024;
+
 /// models.dev client failures. Messages name the provider,
 /// model, and field involved where applicable; they never carry
 /// catalogue bodies beyond a truncated HTTP snippet.
@@ -102,6 +110,18 @@ pub enum ModelsDevError {
     Ledger(String),
     #[error("server returned 304 but no usable disk cache exists")]
     UnexpectedNotModified,
+    /// A single-resource endpoint (logo, v2 shard) answered 404.
+    #[error("models.dev resource not found: {0}")]
+    NotFound(String),
+    /// A fetched body failed its manifest integrity check (v2
+    /// index hash/byte-length), or otherwise did not match the
+    /// bytes the manifest promised.
+    #[error("models.dev integrity error: {0}")]
+    Integrity(String),
+    /// A caller-supplied argument (type filter token, provider
+    /// id, include entry) is not a valid path/query segment.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 /// One input or output modality of a model. Upstream values
@@ -925,12 +945,37 @@ impl ModelsDevClient {
         }
     }
 
-    fn check_egress(&self) -> Result<(), ModelsDevError> {
-        let url = spiral_core::Url::parse(&self.endpoint)
+    fn check_egress_for(&self, url: &str) -> Result<(), ModelsDevError> {
+        let parsed = spiral_core::Url::parse(url)
             .map_err(|e| ModelsDevError::Parse(format!("endpoint URL: {e}")))?;
         self.egress
-            .check_url(&url)
+            .check_url(&parsed)
             .map_err(|deny| ModelsDevError::EgressDenied(deny.to_string()))
+    }
+
+    /// Origin (`scheme://host[:port]`) of the configured
+    /// endpoint, for resolving sibling resources
+    /// (`models.json`, `logos/…`, v2 paths) against test
+    /// mirrors and the production host alike.
+    fn origin_base(&self) -> Result<String, ModelsDevError> {
+        let parsed = spiral_core::Url::parse(&self.endpoint)
+            .map_err(|e| ModelsDevError::Parse(format!("endpoint URL: {e}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| ModelsDevError::Parse("endpoint has no host".to_string()))?;
+        let mut base = format!("{}://{host}", parsed.scheme());
+        if let Some(port) = parsed.port() {
+            base.push_str(&format!(":{port}"));
+        }
+        Ok(base)
+    }
+
+    fn resource_url(&self, path: &str, query: Option<&str>) -> Result<String, ModelsDevError> {
+        let base = self.origin_base()?;
+        Ok(match query {
+            Some(query) => format!("{base}{path}?{query}"),
+            None => format!("{base}{path}"),
+        })
     }
 
     /// One conditional fetch of the raw catalogue body. Sends
@@ -939,18 +984,38 @@ impl ModelsDevClient {
     /// the endpoint) before send, then complete / not_modified /
     /// http_error / transport_error with the response digest.
     pub async fn fetch_raw(&self, etag: Option<&str>) -> Result<RawFetch, ModelsDevError> {
-        self.check_egress()?;
-        let subject = host_of(&self.endpoint);
-        self.record(
-            "models_dev_request",
-            &subject,
-            self.endpoint.as_bytes(),
-            "pending",
-        )?;
-        let mut request = self
-            .http
-            .get(&self.endpoint)
-            .header("accept", "application/json");
+        let endpoint = self.endpoint.clone();
+        self.fetch_url(&endpoint, etag, DEFAULT_MAX_BYTES).await
+    }
+
+    /// One conditional raw fetch of the catalogue under an
+    /// explicit upstream `type` filter (the snapshot
+    /// generator's path: it subsets the wire format, so it
+    /// needs the raw body, not the typed cascade).
+    pub async fn fetch_raw_filtered(
+        &self,
+        filter: &TypeFilter,
+        etag: Option<&str>,
+    ) -> Result<RawFetch, ModelsDevError> {
+        let url = self.resource_url("/api.json", filter.query_param().as_deref())?;
+        self.fetch_url(&url, etag, DEFAULT_MAX_BYTES).await
+    }
+
+    /// One conditional fetch of an explicit URL (any models.dev
+    /// resource), with the same egress + ledger posture as
+    /// [`Self::fetch_raw`]. Bodies over `max_bytes` are refused
+    /// after download (recorded as `too_large`); the catalogue
+    /// paths pass a generous cap, logos a small one.
+    pub async fn fetch_url(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<RawFetch, ModelsDevError> {
+        self.check_egress_for(url)?;
+        let subject = host_of(url);
+        self.record("models_dev_request", &subject, url.as_bytes(), "pending")?;
+        let mut request = self.http.get(url).header("accept", "application/json");
         if let Some(etag) = etag {
             let value = reqwest::header::HeaderValue::from_str(etag).map_err(|e| {
                 ModelsDevError::Parse(format!("cached ETag is not a valid header value: {e}"))
@@ -1009,9 +1074,16 @@ impl ModelsDevClient {
                 });
             }
         };
+        if bytes.len() > max_bytes {
+            self.record("models_dev_response", &subject, &bytes, "too_large")?;
+            return Err(ModelsDevError::Parse(format!(
+                "response body {} bytes exceeds the {max_bytes}-byte cap for this resource",
+                bytes.len()
+            )));
+        }
         self.record("models_dev_response", &subject, &bytes, "complete")?;
         let body = String::from_utf8(bytes.to_vec())
-            .map_err(|e| ModelsDevError::Parse(format!("catalogue body is not UTF-8: {e}")))?;
+            .map_err(|e| ModelsDevError::Parse(format!("response body is not UTF-8: {e}")))?;
         Ok(RawFetch::Modified { etag, body })
     }
 
@@ -1165,6 +1237,1063 @@ fn stale_or_bundled(
             ))),
         }),
     }
+}
+
+/// Upstream `?type=` filter for the JSON catalogue endpoints
+/// (full-surface fix round, PR #83 review): by default upstream
+/// omits specialised model types (116 `decision` models at the
+/// 2026-12-19 pin); `type=all` returns the complete catalogue
+/// and `type=<list>` filters to the named types.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TypeFilter {
+    /// No query parameter (the upstream default view).
+    #[default]
+    Unfiltered,
+    /// `?type=all` — the complete catalogue.
+    All,
+    /// `?type=a,b,…` for the named model types.
+    Only(Vec<String>),
+}
+
+impl TypeFilter {
+    /// Build a typed filter from caller tokens (for example
+    /// `["decision"]` or `["all"]`). Tokens must be non-empty
+    /// `[a-z0-9_-]` segments; `all` must appear alone, matching
+    /// upstream semantics. Duplicates are rejected.
+    pub fn new(types: Vec<String>) -> Result<Self, ModelsDevError> {
+        if types.is_empty() {
+            return Ok(Self::Unfiltered);
+        }
+        for token in &types {
+            validate_token(token, "type filter")?;
+        }
+        if types.iter().any(|token| token == "all") {
+            if types.len() > 1 {
+                return Err(ModelsDevError::InvalidArgument(
+                    "type filter `all` must appear alone".to_string(),
+                ));
+            }
+            return Ok(Self::All);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for token in &types {
+            if !seen.insert(token.clone()) {
+                return Err(ModelsDevError::InvalidArgument(format!(
+                    "duplicate type filter token {token:?}"
+                )));
+            }
+        }
+        Ok(Self::Only(types))
+    }
+
+    /// The `type` query value, if any.
+    #[must_use]
+    pub fn query_value(&self) -> Option<String> {
+        match self {
+            Self::Unfiltered => None,
+            Self::All => Some("all".to_string()),
+            Self::Only(types) => Some(types.join(",")),
+        }
+    }
+
+    /// Filesystem-safe cache discriminator for this filter.
+    #[must_use]
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Unfiltered => "default".to_string(),
+            Self::All => "all".to_string(),
+            Self::Only(types) => types.join("-"),
+        }
+    }
+
+    fn query_param(&self) -> Option<String> {
+        self.query_value().map(|value| format!("type={value}"))
+    }
+}
+
+/// One validated text body served by
+/// [`ModelsDevClient::fetch_validated_text`], with its source
+/// labelled exactly like catalogue refreshes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchedText {
+    pub body: String,
+    pub source: CatalogueSource,
+    pub refresh_error: Option<ModelsDevError>,
+}
+
+fn validate_token(token: &str, what: &str) -> Result<(), ModelsDevError> {
+    if token.is_empty()
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ModelsDevError::InvalidArgument(format!(
+            "invalid {what} token {token:?} (expected non-empty [a-z0-9._-])"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_segment(id: &str, what: &str) -> Result<(), ModelsDevError> {
+    validate_token(id, what)?;
+    if id.starts_with('.') || id.contains("..") {
+        return Err(ModelsDevError::InvalidArgument(format!(
+            "invalid {what} {id:?} (must not start with '.' or contain '..')"
+        )));
+    }
+    Ok(())
+}
+
+impl ModelsDevClient {
+    fn load_envelope(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(Option<String>, String)>, ModelsDevError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| ModelsDevError::Cache(format!("read {}: {e}", path.display())))?;
+        let envelope: CacheEnvelope = serde_json::from_str(&raw).map_err(|e| {
+            ModelsDevError::Cache(format!("cache envelope {}: {e}", path.display()))
+        })?;
+        if envelope.version != CACHE_VERSION {
+            return Err(ModelsDevError::Cache(format!(
+                "unsupported cache version {} in {} (expected {CACHE_VERSION})",
+                envelope.version,
+                path.display()
+            )));
+        }
+        if Crypto.sha256_hex(envelope.body.as_bytes()) != envelope.body_sha256 {
+            return Err(ModelsDevError::Cache(format!(
+                "cache body sha256 mismatch in {} (corrupt or tampered)",
+                path.display()
+            )));
+        }
+        Ok(Some((envelope.etag, envelope.body)))
+    }
+
+    fn save_envelope(
+        &self,
+        path: &Path,
+        etag: Option<&str>,
+        body: &str,
+    ) -> Result<(), ModelsDevError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ModelsDevError::Cache(format!("create {}: {e}", parent.display()))
+                })?;
+            }
+        }
+        let fetched_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let envelope = CacheEnvelope {
+            version: CACHE_VERSION,
+            etag: etag.map(str::to_string),
+            fetched_at_unix,
+            body_sha256: Crypto.sha256_hex(body.as_bytes()),
+            body: body.to_string(),
+        };
+        let text = serde_json::to_string_pretty(&envelope)
+            .map_err(|e| ModelsDevError::Cache(format!("serialise cache envelope: {e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)
+            .map_err(|e| ModelsDevError::Cache(format!("write {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            ModelsDevError::Cache(format!(
+                "install {} over {}: {e}",
+                tmp.display(),
+                path.display()
+            ))
+        })
+    }
+
+    fn cache_file(&self, name: &str) -> PathBuf {
+        match self.cache_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+            _ => PathBuf::from(name),
+        }
+    }
+
+    /// Conditional, validated fetch of one text resource with
+    /// the same discipline as [`Self::refresh`]: parse-validate
+    /// before cache replacement, stale-on-error served with the
+    /// failure recorded, 404 surfaced as
+    /// [`ModelsDevError::NotFound`] without serving stale.
+    async fn fetch_validated_text(
+        &self,
+        url: &str,
+        cache_path: &Path,
+        max_bytes: usize,
+        validate: &dyn Fn(&[u8]) -> Result<(), ModelsDevError>,
+    ) -> Result<FetchedText, ModelsDevError> {
+        let cached = self.load_envelope(cache_path);
+        let cached_valid: Result<Option<(Option<String>, String)>, ModelsDevError> = match &cached {
+            Ok(Some((etag, body))) => match validate(body.as_bytes()) {
+                Ok(()) => Ok(Some((etag.clone(), body.clone()))),
+                Err(err) => Err(ModelsDevError::Cache(format!(
+                    "cached body in {} failed validation: {err}",
+                    cache_path.display()
+                ))),
+            },
+            other => match other {
+                Ok(None) => Ok(None),
+                Err(err) => Err(err.clone()),
+                _ => unreachable!("covered above"),
+            },
+        };
+        let etag = match &cached_valid {
+            Ok(Some((etag, _))) => etag.clone(),
+            _ => None,
+        };
+        let stale = |source_error: ModelsDevError| -> Result<FetchedText, ModelsDevError> {
+            match &cached_valid {
+                Ok(Some((_, body))) => Ok(FetchedText {
+                    body: body.clone(),
+                    source: CatalogueSource::Cache,
+                    refresh_error: Some(source_error),
+                }),
+                _ => Err(source_error),
+            }
+        };
+        match self.fetch_url(url, etag.as_deref(), max_bytes).await {
+            Ok(RawFetch::NotModified) => match &cached_valid {
+                Ok(Some((_, body))) => Ok(FetchedText {
+                    body: body.clone(),
+                    source: CatalogueSource::Revalidated,
+                    refresh_error: None,
+                }),
+                Ok(None) => Err(ModelsDevError::UnexpectedNotModified),
+                Err(cache_err) => Err(cache_err.clone()),
+            },
+            Ok(RawFetch::Modified { etag, body }) => match validate(body.as_bytes()) {
+                Ok(()) => {
+                    let refresh_error =
+                        self.save_envelope(cache_path, etag.as_deref(), &body).err();
+                    Ok(FetchedText {
+                        body,
+                        source: CatalogueSource::Live,
+                        refresh_error,
+                    })
+                }
+                Err(parse_err) => stale(parse_err),
+            },
+            Err(ModelsDevError::HttpStatus { status: 404, .. }) => {
+                Err(ModelsDevError::NotFound(url.to_string()))
+            }
+            Err(fetch_err) => stale(fetch_err),
+        }
+    }
+
+    /// One HEAD request (the v2 endpoints advertise HEAD +
+    /// conditional support): metadata only, same egress +
+    /// ledger posture. Ledger kinds `models_dev_head_request` /
+    /// `models_dev_head_response`.
+    pub async fn head(&self, path: &str) -> Result<HeadMeta, ModelsDevError> {
+        let url = self.resource_url(path, None)?;
+        self.check_egress_for(&url)?;
+        let subject = host_of(&url);
+        self.record(
+            "models_dev_head_request",
+            &subject,
+            url.as_bytes(),
+            "pending",
+        )?;
+        let response = match self.http.head(&url).send().await {
+            Ok(response) => response,
+            Err(err) => {
+                let _ = self.record("models_dev_head_response", &subject, b"", "transport_error");
+                return Err(ModelsDevError::Transport(err.to_string()));
+            }
+        };
+        let status = response.status();
+        let meta = HeadMeta {
+            etag: response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            content_length: response.content_length(),
+            content_type: response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+        };
+        if !status.is_success() {
+            let _ = self.record("models_dev_head_response", &subject, b"", "http_error");
+            if status.as_u16() == 404 {
+                return Err(ModelsDevError::NotFound(url));
+            }
+            return Err(ModelsDevError::HttpStatus {
+                status: status.as_u16(),
+                snippet: String::new(),
+            });
+        }
+        self.record("models_dev_head_response", &subject, b"", "complete")?;
+        Ok(meta)
+    }
+}
+
+/// Response metadata from one HEAD request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadMeta {
+    pub etag: Option<String>,
+    pub content_length: Option<u64>,
+    pub content_type: Option<String>,
+}
+
+/// One outbound-weight link published for a model
+/// (`models.json`): a URL plus optional label/type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelLink {
+    pub url: String,
+    pub label: Option<String>,
+    pub link_type: Option<String>,
+}
+
+/// One benchmark result published for a model. Field shapes
+/// vary upstream, so the identifying pair (`name`, `score`)
+/// is typed and validated while the remaining published
+/// fields (metric, harness, version, date, source, dataset)
+/// are preserved whole in `raw` rather than dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchmarkEntry {
+    pub name: String,
+    pub score: f64,
+    pub raw: Value,
+}
+
+/// Provider-agnostic metadata for one canonical model
+/// (`GET /models.json`, keyed by canonical `lab/model` id):
+/// the facts about the model itself, independent of where it
+/// is served. Absent optional facts stay absent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelOnlyMetadata {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub family: Option<String>,
+    pub attachment: bool,
+    pub reasoning: bool,
+    pub tool_call: bool,
+    pub temperature: bool,
+    pub knowledge: Option<String>,
+    pub release_date: String,
+    pub last_updated: String,
+    pub modalities: Modalities,
+    pub open_weights: bool,
+    pub model_type: Option<String>,
+    pub license: Option<String>,
+    pub weights: Vec<ModelLink>,
+    pub links: Vec<ModelLink>,
+    pub benchmarks: Vec<BenchmarkEntry>,
+    pub context_limit: u64,
+    pub input_limit: Option<u64>,
+    pub output_limit: Option<u64>,
+}
+
+/// Parse a `models.json` body (provider-agnostic map keyed by
+/// canonical model id). Fail-closed like
+/// [`parse_catalogue`]: any malformed entry fails the whole
+/// parse with a typed error naming model and field; entries
+/// are returned sorted by id.
+pub fn parse_models_metadata(body: &[u8]) -> Result<Vec<ModelOnlyMetadata>, ModelsDevError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ModelsDevError::Parse(format!("models metadata JSON: {e}")))?;
+    parse_models_value(&value)
+}
+
+fn parse_models_value(value: &Value) -> Result<Vec<ModelOnlyMetadata>, ModelsDevError> {
+    let top = as_object(value, "models metadata top level")?;
+    if top.is_empty() {
+        return Err(ModelsDevError::Parse(
+            "models metadata: map is empty".to_string(),
+        ));
+    }
+    let mut entries: Vec<(&String, &Value)> = top.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = Vec::with_capacity(entries.len());
+    for (key, entry) in entries {
+        out.push(parse_model_only(key, entry)?);
+    }
+    Ok(out)
+}
+
+fn parse_link(value: &Value, location: &str) -> Result<ModelLink, ModelsDevError> {
+    let object = as_object(value, location)?;
+    Ok(ModelLink {
+        url: req_string(object, "url", location, true)?,
+        label: opt_string(object, "label", location)?,
+        link_type: opt_string(object, "type", location)?,
+    })
+}
+
+fn parse_links(
+    object: &Map<String, Value>,
+    key: &str,
+    location: &str,
+) -> Result<Vec<ModelLink>, ModelsDevError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                out.push(parse_link(item, &format!("{location}.{key}[{index}]"))?);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(parse_error(
+            &format!("{location}.{key}"),
+            "expected an array",
+        )),
+    }
+}
+
+fn parse_benchmarks(
+    object: &Map<String, Value>,
+    location: &str,
+) -> Result<Vec<BenchmarkEntry>, ModelsDevError> {
+    match object.get("benchmarks") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let entry_location = format!("{location}.benchmarks[{index}]");
+                let entry = as_object(item, &entry_location)?;
+                let name = req_string(entry, "name", &entry_location, true)?;
+                let score = entry
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| parse_error(&entry_location, "score must be a number"))?;
+                out.push(BenchmarkEntry {
+                    name,
+                    score,
+                    raw: item.clone(),
+                });
+            }
+            Ok(out)
+        }
+        Some(_) => Err(parse_error(
+            &format!("{location}.benchmarks"),
+            "expected an array",
+        )),
+    }
+}
+
+fn parse_model_only(key: &str, value: &Value) -> Result<ModelOnlyMetadata, ModelsDevError> {
+    let location = format!("models[{key}]");
+    let object = as_object(value, &location)?;
+    let id = req_string(object, "id", &location, true)?;
+    if id != key {
+        return Err(parse_error(
+            &location,
+            &format!("id field {id:?} does not match map key {key:?}"),
+        ));
+    }
+    let limit_location = format!("{location}.limit");
+    let limit = object
+        .get("limit")
+        .ok_or_else(|| parse_error(&limit_location, "missing required object"))?;
+    let limit = as_object(limit, &limit_location)?;
+    Ok(ModelOnlyMetadata {
+        id,
+        name: req_string(object, "name", &location, true)?,
+        description: req_string(object, "description", &location, true)?,
+        family: opt_string(object, "family", &location)?,
+        attachment: req_bool(object, "attachment", &location)?,
+        reasoning: req_bool(object, "reasoning", &location)?,
+        tool_call: req_bool(object, "tool_call", &location)?,
+        temperature: req_bool(object, "temperature", &location)?,
+        knowledge: opt_string(object, "knowledge", &location)?,
+        release_date: req_string(object, "release_date", &location, true)?,
+        last_updated: req_string(object, "last_updated", &location, true)?,
+        modalities: parse_modalities(object, &location)?,
+        open_weights: req_bool(object, "open_weights", &location)?,
+        model_type: opt_string(object, "type", &location)?,
+        license: opt_string(object, "license", &location)?,
+        weights: parse_links(object, "weights", &location)?,
+        links: parse_links(object, "links", &location)?,
+        benchmarks: parse_benchmarks(object, &location)?,
+        context_limit: req_token(limit, "context", &limit_location)?,
+        input_limit: opt_token(limit, "input", &limit_location)?,
+        output_limit: opt_token(limit, "output", &limit_location)?,
+    })
+}
+
+/// Parse a `catalog.json` body: `{providers, models}` in one
+/// document, parsed with the same fail-closed rules as the
+/// separate endpoints.
+pub fn parse_catalog(
+    body: &[u8],
+) -> Result<(ModelCatalogue, Vec<ModelOnlyMetadata>), ModelsDevError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ModelsDevError::Parse(format!("catalogue JSON: {e}")))?;
+    let top = as_object(&value, "catalog top level")?;
+    let providers = top
+        .get("providers")
+        .ok_or_else(|| parse_error("catalog.providers", "missing required object"))?;
+    let models = top
+        .get("models")
+        .ok_or_else(|| parse_error("catalog.models", "missing required object"))?;
+    Ok((
+        parse_catalogue_value(providers)?,
+        parse_models_value(models)?,
+    ))
+}
+
+/// Parse a `model-schema.json` body: the JSON Schema whose
+/// `$defs.Model.enum` lists every model id in
+/// `provider/model` format. Order is preserved as published.
+pub fn parse_model_schema(body: &[u8]) -> Result<Vec<String>, ModelsDevError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ModelsDevError::Parse(format!("model schema JSON: {e}")))?;
+    let top = as_object(&value, "model schema top level")?;
+    let defs = top
+        .get("$defs")
+        .ok_or_else(|| parse_error("schema.$defs", "missing required object"))?;
+    let defs = as_object(defs, "schema.$defs")?;
+    let model = defs
+        .get("Model")
+        .ok_or_else(|| parse_error("schema.$defs.Model", "missing required object"))?;
+    let model = as_object(model, "schema.$defs.Model")?;
+    if model.get("type").and_then(Value::as_str) != Some("string") {
+        return Err(parse_error(
+            "schema.$defs.Model.type",
+            "expected \"string\"",
+        ));
+    }
+    let enum_values = model
+        .get("enum")
+        .ok_or_else(|| parse_error("schema.$defs.Model.enum", "missing required array"))?;
+    let items = enum_values
+        .as_array()
+        .ok_or_else(|| parse_error("schema.$defs.Model.enum", "expected an array"))?;
+    if items.is_empty() {
+        return Err(parse_error(
+            "schema.$defs.Model.enum",
+            "enum publishes no model ids",
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let id = item.as_str().ok_or_else(|| {
+            parse_error(
+                &format!("schema.$defs.Model.enum[{index}]"),
+                "expected a string model id",
+            )
+        })?;
+        if !id.contains('/') {
+            return Err(parse_error(
+                &format!("schema.$defs.Model.enum[{index}]"),
+                &format!("model id {id:?} is not in provider/model format"),
+            ));
+        }
+        out.push(id.to_string());
+    }
+    Ok(out)
+}
+
+/// Outcome of a `models.json` / `catalog.json` /
+/// `model-schema.json` refresh, source-labelled like
+/// [`RefreshOutcome`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataOutcome<T> {
+    pub value: T,
+    pub source: CatalogueSource,
+    pub refresh_error: Option<ModelsDevError>,
+}
+
+impl ModelsDevClient {
+    /// Refresh the provider catalogue with an explicit
+    /// upstream `type` filter. [`Self::refresh`] is the
+    /// unfiltered case and keeps its bundled-snapshot
+    /// fallback; filtered views have no bundled fallback and
+    /// surface fetch/parse failures as `refresh_error` only
+    /// when a stale cache serves.
+    pub async fn catalogue_with_filter(
+        &self,
+        filter: &TypeFilter,
+    ) -> Result<RefreshOutcome, ModelsDevError> {
+        if matches!(filter, TypeFilter::Unfiltered) {
+            return self.refresh().await;
+        }
+        let url = self.resource_url("/api.json", filter.query_param().as_deref())?;
+        let cache_path = self.cache_file(&format!("models-dev-api-{}.json", filter.cache_key()));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_catalogue(body).map(|_| ())
+            })
+            .await?;
+        Ok(RefreshOutcome {
+            catalogue: parse_catalogue(fetched.body.as_bytes())?,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+
+    /// Refresh provider-agnostic model metadata
+    /// (`GET /models.json`, with optional `type` filter).
+    pub async fn refresh_models(
+        &self,
+        filter: &TypeFilter,
+    ) -> Result<MetadataOutcome<Vec<ModelOnlyMetadata>>, ModelsDevError> {
+        let url = self.resource_url("/models.json", filter.query_param().as_deref())?;
+        let cache_path = self.cache_file(&format!("models-dev-models-{}.json", filter.cache_key()));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_models_metadata(body).map(|_| ())
+            })
+            .await?;
+        Ok(MetadataOutcome {
+            value: parse_models_metadata(fetched.body.as_bytes())?,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+
+    /// Refresh the combined catalogue (`GET /catalog.json`):
+    /// provider map plus provider-agnostic models in one
+    /// document, one fetch.
+    pub async fn refresh_catalog(
+        &self,
+        filter: &TypeFilter,
+    ) -> Result<MetadataOutcome<(ModelCatalogue, Vec<ModelOnlyMetadata>)>, ModelsDevError> {
+        let url = self.resource_url("/catalog.json", filter.query_param().as_deref())?;
+        let cache_path =
+            self.cache_file(&format!("models-dev-catalog-{}.json", filter.cache_key()));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_catalog(body).map(|_| ())
+            })
+            .await?;
+        Ok(MetadataOutcome {
+            value: parse_catalog(fetched.body.as_bytes())?,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+
+    /// Refresh the model-id schema (`GET /model-schema.json`):
+    /// every published `provider/model` id, in upstream order.
+    pub async fn refresh_model_schema(
+        &self,
+        filter: &TypeFilter,
+    ) -> Result<MetadataOutcome<Vec<String>>, ModelsDevError> {
+        let url = self.resource_url("/model-schema.json", filter.query_param().as_deref())?;
+        let cache_path = self.cache_file(&format!("models-dev-schema-{}.json", filter.cache_key()));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_model_schema(body).map(|_| ())
+            })
+            .await?;
+        Ok(MetadataOutcome {
+            value: parse_model_schema(fetched.body.as_bytes())?,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+
+    /// Fetch one provider logo (`GET /logos/{provider}.svg`)
+    /// through the same confined, ledgered, cached path.
+    /// Unknown providers surface as
+    /// [`ModelsDevError::NotFound`]; bodies over the logo cap
+    /// or not shaped like SVG are refused.
+    pub async fn fetch_logo(
+        &self,
+        provider_id: &str,
+    ) -> Result<MetadataOutcome<String>, ModelsDevError> {
+        validate_segment(provider_id, "provider id")?;
+        let url = self.resource_url(&format!("/logos/{provider_id}.svg"), None)?;
+        let cache_path = self.cache_file(&format!("logos/{provider_id}.envelope.json"));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, LOGO_MAX_BYTES, &|body| {
+                validate_logo(body)
+            })
+            .await?;
+        Ok(MetadataOutcome {
+            value: fetched.body,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+}
+
+fn validate_logo(body: &[u8]) -> Result<(), ModelsDevError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|e| ModelsDevError::Parse(format!("logo body is not UTF-8: {e}")))?;
+    let trimmed = text.trim_start();
+    if !(trimmed.starts_with("<svg") || trimmed.starts_with("<?xml")) || !text.contains("<svg") {
+        return Err(ModelsDevError::Parse(
+            "logo body is not an SVG document".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// One entry of the experimental v2 index manifest
+/// (`GET /experimental/v2.0/index.json`): enough to poll for
+/// changes and to integrity-check a provider shard before
+/// trusting it (`hash` is the first 16 hex chars of the
+/// SHA-256 of the shard's exact bytes; `bytes` its length).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2ProviderEntry {
+    pub id: String,
+    pub name: String,
+    pub doc: Option<String>,
+    pub env: Vec<String>,
+    pub hash: String,
+    pub bytes: u64,
+    pub model_count: u64,
+    pub types: Vec<String>,
+}
+
+/// The experimental v2 index manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2Index {
+    pub version: u32,
+    pub providers: Vec<V2ProviderEntry>,
+}
+
+impl V2Index {
+    /// One provider entry by id.
+    #[must_use]
+    pub fn entry(&self, provider_id: &str) -> Option<&V2ProviderEntry> {
+        self.providers.iter().find(|entry| entry.id == provider_id)
+    }
+}
+
+/// Parse a v2 index body. Fail-closed: entry ids must match
+/// their map keys and hashes must be 16-char lowercase hex.
+pub fn parse_v2_index(body: &[u8]) -> Result<V2Index, ModelsDevError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ModelsDevError::Parse(format!("v2 index JSON: {e}")))?;
+    parse_v2_index_value(&value)
+}
+
+fn parse_v2_index_value(value: &Value) -> Result<V2Index, ModelsDevError> {
+    let top = as_object(value, "v2 index top level")?;
+    let version_raw = top
+        .get("version")
+        .ok_or_else(|| parse_error("v2index.version", "missing required field"))?;
+    let version = token_count(version_raw, "v2index.version")?;
+    if version != 1 {
+        return Err(ModelsDevError::Integrity(format!(
+            "unsupported v2 index version {version} (expected 1)"
+        )));
+    }
+    let providers_raw = top
+        .get("providers")
+        .ok_or_else(|| parse_error("v2index.providers", "missing required object"))?;
+    let providers_obj = as_object(providers_raw, "v2index.providers")?;
+    if providers_obj.is_empty() {
+        return Err(parse_error(
+            "v2index.providers",
+            "index publishes no providers",
+        ));
+    }
+    let mut entries: Vec<(&String, &Value)> = providers_obj.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut providers = Vec::with_capacity(entries.len());
+    for (key, entry_value) in entries {
+        let location = format!("v2index.providers[{key}]");
+        let entry = as_object(entry_value, &location)?;
+        let id = req_string(entry, "id", &location, true)?;
+        if id != *key {
+            return Err(parse_error(
+                &location,
+                &format!("id field {id:?} does not match map key {key:?}"),
+            ));
+        }
+        let hash = req_string(entry, "hash", &location, true)?;
+        if hash.len() != 16
+            || !hash
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        {
+            return Err(parse_error(
+                &location,
+                &format!("hash {hash:?} is not a 16-char lowercase hex prefix"),
+            ));
+        }
+        let env_raw = entry
+            .get("env")
+            .ok_or_else(|| parse_error(&format!("{location}.env"), "missing required array"))?;
+        let env = string_array(env_raw, &format!("{location}.env"))?;
+        let types_raw = entry
+            .get("types")
+            .ok_or_else(|| parse_error(&format!("{location}.types"), "missing required array"))?;
+        let types = string_array(types_raw, &format!("{location}.types"))?;
+        let bytes = req_token(entry, "bytes", &location)?;
+        if bytes == 0 {
+            return Err(parse_error(&location, "bytes must be positive"));
+        }
+        providers.push(V2ProviderEntry {
+            id,
+            name: req_string(entry, "name", &location, true)?,
+            doc: opt_string(entry, "doc", &location)?,
+            env,
+            hash,
+            bytes,
+            model_count: req_token(entry, "model_count", &location)?,
+            types,
+        });
+    }
+    Ok(V2Index {
+        version: 1,
+        providers,
+    })
+}
+
+/// One model inside an experimental v2 provider shard. The
+/// v2 model shape (nested capabilities/cost/api blocks)
+/// evolves upstream, so the typed core here is the stable
+/// identity/limits subset and the complete published object
+/// is preserved in `raw` — nothing upstream publishes is
+/// dropped by this parser.
+#[derive(Clone, Debug, PartialEq)]
+pub struct V2ShardModel {
+    pub id: String,
+    pub model_type: Option<String>,
+    pub name: Option<String>,
+    pub family: Option<String>,
+    pub limit_context: Option<u64>,
+    pub limit_input: Option<u64>,
+    pub limit_output: Option<u64>,
+    pub raw: Value,
+}
+
+/// One experimental v2 provider shard
+/// (`GET /experimental/v2.0/providers/{id}.json`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct V2ShardProvider {
+    pub id: String,
+    pub name: String,
+    pub doc: Option<String>,
+    pub env: Vec<String>,
+    pub models: Vec<V2ShardModel>,
+}
+
+/// Parse one v2 provider shard body, requiring its embedded
+/// id to equal `expected_id`.
+pub fn parse_v2_shard(body: &[u8], expected_id: &str) -> Result<V2ShardProvider, ModelsDevError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ModelsDevError::Parse(format!("v2 shard JSON: {e}")))?;
+    parse_v2_shard_value(&value, expected_id)
+}
+
+fn parse_v2_shard_value(
+    value: &Value,
+    expected_id: &str,
+) -> Result<V2ShardProvider, ModelsDevError> {
+    let location = format!("v2shard[{expected_id}]");
+    let object = as_object(value, &location)?;
+    let id = req_string(object, "id", &location, true)?;
+    if id != expected_id {
+        return Err(parse_error(
+            &location,
+            &format!("shard id {id:?} does not match requested provider {expected_id:?}"),
+        ));
+    }
+    let models_raw = object
+        .get("models")
+        .ok_or_else(|| parse_error(&format!("{location}.models"), "missing required object"))?;
+    let models_obj = as_object(models_raw, &format!("{location}.models"))?;
+    let mut entries: Vec<(&String, &Value)> = models_obj.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut models = Vec::with_capacity(entries.len());
+    for (key, model_value) in entries {
+        let model_location = format!("{location}.models[{key}]");
+        let model = as_object(model_value, &model_location)?;
+        let model_id = req_string(model, "id", &model_location, true)?;
+        if model_id != *key {
+            return Err(parse_error(
+                &model_location,
+                &format!("model id {model_id:?} does not match map key {key:?}"),
+            ));
+        }
+        let (limit_context, limit_input, limit_output) = match model.get("limit") {
+            None | Some(Value::Null) => (None, None, None),
+            Some(limit_raw) => {
+                let limit = as_object(limit_raw, &format!("{model_location}.limit"))?;
+                (
+                    opt_token(limit, "context", &format!("{model_location}.limit"))?,
+                    opt_token(limit, "input", &format!("{model_location}.limit"))?,
+                    opt_token(limit, "output", &format!("{model_location}.limit"))?,
+                )
+            }
+        };
+        models.push(V2ShardModel {
+            id: model_id,
+            model_type: opt_string(model, "type", &model_location)?,
+            name: opt_string(model, "name", &model_location)?,
+            family: opt_string(model, "family", &model_location)?,
+            limit_context,
+            limit_input,
+            limit_output,
+            raw: model_value.clone(),
+        });
+    }
+    let env_raw = object
+        .get("env")
+        .ok_or_else(|| parse_error(&format!("{location}.env"), "missing required array"))?;
+    Ok(V2ShardProvider {
+        id,
+        name: req_string(object, "name", &location, true)?,
+        doc: opt_string(object, "doc", &location)?,
+        env: string_array(env_raw, &format!("{location}.env"))?,
+        models,
+    })
+}
+
+/// Parse a whole experimental v2 catalogue body
+/// (`GET /experimental/v2.0/api.json`): the provider-shard map.
+pub fn parse_v2_catalogue(body: &[u8]) -> Result<Vec<V2ShardProvider>, ModelsDevError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| ModelsDevError::Parse(format!("v2 catalogue JSON: {e}")))?;
+    let top = as_object(&value, "v2 catalogue top level")?;
+    if top.is_empty() {
+        return Err(ModelsDevError::Parse(
+            "v2 catalogue: map is empty".to_string(),
+        ));
+    }
+    let mut entries: Vec<(&String, &Value)> = top.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = Vec::with_capacity(entries.len());
+    for (key, provider_value) in entries {
+        out.push(parse_v2_shard_value(provider_value, key)?);
+    }
+    Ok(out)
+}
+
+fn validate_include(include: &[String]) -> Result<Option<String>, ModelsDevError> {
+    if include.is_empty() {
+        return Ok(None);
+    }
+    for token in include {
+        validate_token(token, "include")?;
+    }
+    Ok(Some(format!("include={}", include.join(","))))
+}
+
+impl ModelsDevClient {
+    /// Refresh the experimental v2 index manifest. `include`
+    /// names hidden plan providers (for example
+    /// `openai-codex`) to include in the manifest; empty means
+    /// the default manifest.
+    pub async fn refresh_v2_index(
+        &self,
+        include: &[String],
+    ) -> Result<MetadataOutcome<V2Index>, ModelsDevError> {
+        let query = validate_include(include)?;
+        let url = self.resource_url("/experimental/v2.0/index.json", query.as_deref())?;
+        let key = if include.is_empty() {
+            "default".to_string()
+        } else {
+            include.join("-")
+        };
+        let cache_path = self.cache_file(&format!("models-dev-v2-index-{key}.json"));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_v2_index(body).map(|_| ())
+            })
+            .await?;
+        Ok(MetadataOutcome {
+            value: parse_v2_index(fetched.body.as_bytes())?,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+
+    /// Fetch one experimental v2 provider shard. When `index`
+    /// is given, the shard bytes are integrity-checked against
+    /// the manifest entry (byte length and the 16-hex SHA-256
+    /// prefix) before parsing is trusted, and the outcome's
+    /// `value.verified` records that the check ran. Unknown
+    /// providers surface as [`ModelsDevError::NotFound`].
+    pub async fn fetch_v2_shard(
+        &self,
+        provider_id: &str,
+        index: Option<&V2Index>,
+    ) -> Result<MetadataOutcome<V2ShardOutcome>, ModelsDevError> {
+        validate_segment(provider_id, "provider id")?;
+        let entry = match index {
+            Some(index) => Some(index.entry(provider_id).ok_or_else(|| {
+                ModelsDevError::NotFound(format!("provider {provider_id} not in v2 index"))
+            })?),
+            None => None,
+        };
+        let url = self.resource_url(
+            &format!("/experimental/v2.0/providers/{provider_id}.json"),
+            None,
+        )?;
+        let cache_path = self.cache_file(&format!("models-dev-v2-{provider_id}.json"));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_v2_shard(body, provider_id).map(|_| ())
+            })
+            .await?;
+        let mut verified = false;
+        if let Some(entry) = entry {
+            let digest = Crypto.sha256_hex(fetched.body.as_bytes());
+            if fetched.body.len() as u64 != entry.bytes || !digest.starts_with(&entry.hash) {
+                return Err(ModelsDevError::Integrity(format!(
+                    "v2 shard {provider_id} does not match manifest (bytes {} vs {}, hash prefix {} vs {})",
+                    fetched.body.len(),
+                    entry.bytes,
+                    &digest[..16],
+                    entry.hash
+                )));
+            }
+            verified = true;
+        }
+        Ok(MetadataOutcome {
+            value: V2ShardOutcome {
+                provider: parse_v2_shard(fetched.body.as_bytes(), provider_id)?,
+                verified,
+            },
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+
+    /// Refresh the whole experimental v2 catalogue
+    /// (`GET /experimental/v2.0/api.json`), with the same
+    /// `include` semantics as the index.
+    pub async fn refresh_v2_catalogue(
+        &self,
+        include: &[String],
+    ) -> Result<MetadataOutcome<Vec<V2ShardProvider>>, ModelsDevError> {
+        let query = validate_include(include)?;
+        let url = self.resource_url("/experimental/v2.0/api.json", query.as_deref())?;
+        let key = if include.is_empty() {
+            "default".to_string()
+        } else {
+            include.join("-")
+        };
+        let cache_path = self.cache_file(&format!("models-dev-v2-api-{key}.json"));
+        let fetched = self
+            .fetch_validated_text(&url, &cache_path, DEFAULT_MAX_BYTES, &|body| {
+                parse_v2_catalogue(body).map(|_| ())
+            })
+            .await?;
+        Ok(MetadataOutcome {
+            value: parse_v2_catalogue(fetched.body.as_bytes())?,
+            source: fetched.source,
+            refresh_error: fetched.refresh_error,
+        })
+    }
+}
+
+/// The result of one v2 shard fetch: the parsed shard and
+/// whether manifest integrity verification ran (and passed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct V2ShardOutcome {
+    pub provider: V2ShardProvider,
+    pub verified: bool,
 }
 
 #[cfg(test)]
@@ -1830,6 +2959,392 @@ mod tests {
             }
             other => panic!("expected combined Cache error, got {other:?}"),
         }
+        server.await.expect("server task");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn models_only_value() -> Value {
+        json!({
+            "lab/model-a": {
+                "id": "lab/model-a",
+                "name": "Model A",
+                "description": "Provider-agnostic fixture",
+                "family": "a",
+                "attachment": true,
+                "reasoning": false,
+                "tool_call": true,
+                "temperature": true,
+                "release_date": "2026-01-01",
+                "last_updated": "2026-01-02",
+                "modalities": {"input": ["text", "image/png"], "output": ["text"]},
+                "open_weights": true,
+                "knowledge": "2025-06",
+                "type": "chat",
+                "license": "Apache 2.0",
+                "weights": [{"label": "Hugging Face", "url": "https://huggingface.example/lab/model-a"}],
+                "links": [{"url": "https://example.test/post", "label": "Announcement", "type": "announcement"}],
+                "benchmarks": [{"name": "Bench", "score": 91.5, "metric": "overall", "source": "https://example.test/bench"}],
+                "limit": {"context": 128000, "input": 100000, "output": 8192}
+            }
+        })
+    }
+
+    #[test]
+    fn parses_models_metadata_and_rejects_malformed_entries() {
+        let parsed = parse_models_metadata(models_only_value().to_string().as_bytes())
+            .expect("parse models metadata");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].license.as_deref(), Some("Apache 2.0"));
+        assert_eq!(parsed[0].weights[0].label.as_deref(), Some("Hugging Face"));
+        assert_eq!(parsed[0].benchmarks[0].name, "Bench");
+        assert_eq!(parsed[0].output_limit, Some(8192));
+
+        let mut missing = models_only_value();
+        missing["lab/model-a"]
+            .as_object_mut()
+            .expect("obj")
+            .remove("limit");
+        assert!(matches!(
+            parse_models_metadata(missing.to_string().as_bytes()),
+            Err(ModelsDevError::Parse(_))
+        ));
+
+        let mut bad_score = models_only_value();
+        bad_score["lab/model-a"]["benchmarks"][0]["score"] = json!("high");
+        assert!(matches!(
+            parse_models_metadata(bad_score.to_string().as_bytes()),
+            Err(ModelsDevError::Parse(_))
+        ));
+
+        let mut mismatched = models_only_value();
+        mismatched["lab/model-a"]["id"] = json!("lab/other");
+        assert!(matches!(
+            parse_models_metadata(mismatched.to_string().as_bytes()),
+            Err(ModelsDevError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parses_combined_catalog_and_model_schema() {
+        let combined = json!({
+            "providers": valid_value(),
+            "models": models_only_value()
+        });
+        let (catalogue, models) =
+            parse_catalog(combined.to_string().as_bytes()).expect("parse catalog");
+        assert_eq!(catalogue.total_models(), 2);
+        assert_eq!(models.len(), 1);
+
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://models.dev/model-schema.json",
+            "$defs": {"Model": {"type": "string", "enum": ["lab/model-a", "anthropic/claude-x"], "description": "ids"}}
+        });
+        let ids = parse_model_schema(schema.to_string().as_bytes()).expect("parse schema");
+        assert_eq!(ids, vec!["lab/model-a", "anthropic/claude-x"]);
+
+        let bad = json!({"$defs": {"Model": {"type": "string", "enum": ["noslash"]}}});
+        assert!(matches!(
+            parse_model_schema(bad.to_string().as_bytes()),
+            Err(ModelsDevError::Parse(_))
+        ));
+        let missing = json!({"$defs": {}});
+        assert!(matches!(
+            parse_model_schema(missing.to_string().as_bytes()),
+            Err(ModelsDevError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn type_filter_validates_tokens_and_builds_query() {
+        assert_eq!(TypeFilter::default().query_value(), None);
+        assert_eq!(TypeFilter::All.query_value().as_deref(), Some("all"));
+        let only = TypeFilter::new(vec!["decision".to_string()]).expect("decision filter");
+        assert_eq!(only.query_value().as_deref(), Some("decision"));
+        assert_eq!(only.cache_key(), "decision");
+        assert!(matches!(
+            TypeFilter::new(vec!["decision".to_string(), "all".to_string()]),
+            Err(ModelsDevError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TypeFilter::new(vec!["bad token".to_string()]),
+            Err(ModelsDevError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TypeFilter::new(vec!["decision".to_string(), "decision".to_string()]),
+            Err(ModelsDevError::InvalidArgument(_))
+        ));
+    }
+
+    fn v2_shard_value() -> Value {
+        json!({
+            "id": "example-provider",
+            "name": "Example Provider",
+            "doc": "https://docs.example.test/",
+            "env": ["EXAMPLE_API_KEY"],
+            "models": {
+                "model-a": {
+                    "id": "model-a",
+                    "type": "chat",
+                    "name": "Model A",
+                    "family": "a",
+                    "limit": {"context": 200000, "output": 32000},
+                    "capabilities": {"tools": {"supported": true}}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn parses_v2_index_and_shard_with_integrity_fields() {
+        let shard = v2_shard_value();
+        let shard_body = shard.to_string();
+        let digest = Crypto.sha256_hex(shard_body.as_bytes());
+        let index = json!({
+            "version": 1,
+            "providers": {
+                "example-provider": {
+                    "id": "example-provider",
+                    "name": "Example Provider",
+                    "doc": "https://docs.example.test/",
+                    "env": ["EXAMPLE_API_KEY"],
+                    "hash": &digest[..16],
+                    "bytes": shard_body.len(),
+                    "model_count": 1,
+                    "types": ["chat"]
+                }
+            }
+        });
+        let parsed_index = parse_v2_index(index.to_string().as_bytes()).expect("parse v2 index");
+        assert_eq!(
+            parsed_index.entry("example-provider").expect("entry").bytes,
+            shard_body.len() as u64
+        );
+
+        let bad_hash = json!({
+            "version": 1,
+            "providers": {"example-provider": {"id": "example-provider", "name": "E", "env": [], "hash": "XYZ", "bytes": 10, "model_count": 1, "types": []}}
+        });
+        assert!(matches!(
+            parse_v2_index(bad_hash.to_string().as_bytes()),
+            Err(ModelsDevError::Parse(_))
+        ));
+
+        let parsed_shard =
+            parse_v2_shard(shard_body.as_bytes(), "example-provider").expect("parse shard");
+        assert_eq!(parsed_shard.models[0].model_type.as_deref(), Some("chat"));
+        assert_eq!(parsed_shard.models[0].limit_context, Some(200000));
+        assert!(
+            parsed_shard.models[0].raw["capabilities"]["tools"]["supported"]
+                .as_bool()
+                .expect("bool")
+        );
+        assert!(matches!(
+            parse_v2_shard(shard_body.as_bytes(), "other-provider"),
+            Err(ModelsDevError::Parse(_))
+        ));
+
+        let catalogue = json!({"example-provider": shard});
+        let parsed_all =
+            parse_v2_catalogue(catalogue.to_string().as_bytes()).expect("parse v2 catalogue");
+        assert_eq!(parsed_all.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_models_schema_logo_and_v2_over_the_wire() {
+        let dir = temp_cache_dir("full-surface");
+
+        // models.json: live then 304.
+        let models_body = models_only_value().to_string();
+        let (port, requests, server) = spawn_scripted_server(vec![
+            ScriptedResponse {
+                status: 200,
+                etag: Some("\"m1\""),
+                body: models_body.clone(),
+            },
+            ScriptedResponse {
+                status: 304,
+                etag: Some("\"m1\""),
+                body: String::new(),
+            },
+        ])
+        .await;
+        let client = loopback_client(&dir, port, None);
+        let filter = TypeFilter::new(vec!["decision".to_string()]).expect("filter");
+        let live = client.refresh_models(&filter).await.expect("models live");
+        assert_eq!(live.source, CatalogueSource::Live);
+        assert_eq!(live.value.len(), 1);
+        let revalidated = client.refresh_models(&filter).await.expect("models 304");
+        assert_eq!(revalidated.source, CatalogueSource::Revalidated);
+        server.await.expect("server task");
+        let heads = requests.lock().expect("heads").clone();
+        assert!(
+            heads[0].contains("/models.json?type=decision"),
+            "type query sent: {}",
+            heads[0]
+        );
+
+        // model-schema.json
+        let schema_body =
+            json!({"$defs": {"Model": {"type": "string", "enum": ["lab/model-a"]}}}).to_string();
+        let (port, _requests, server) = spawn_scripted_server(vec![ScriptedResponse {
+            status: 200,
+            etag: None,
+            body: schema_body,
+        }])
+        .await;
+        let client = loopback_client(&dir, port, None);
+        let schema = client
+            .refresh_model_schema(&TypeFilter::Unfiltered)
+            .await
+            .expect("schema live");
+        assert_eq!(schema.value, vec!["lab/model-a".to_string()]);
+        server.await.expect("server task");
+
+        // logo: svg accepted, then unknown provider 404 typed.
+        let svg =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg>".to_string();
+        let (port, requests, server) = spawn_scripted_server(vec![
+            ScriptedResponse {
+                status: 200,
+                etag: Some("\"l1\""),
+                body: svg.clone(),
+            },
+            ScriptedResponse {
+                status: 404,
+                etag: None,
+                body: "{\"error\":\"not found\"}".to_string(),
+            },
+        ])
+        .await;
+        let client = loopback_client(&dir, port, None);
+        let logo = client
+            .fetch_logo("example-provider")
+            .await
+            .expect("logo live");
+        assert_eq!(logo.value, svg);
+        let missing = client.fetch_logo("no-such-provider").await;
+        assert!(
+            matches!(missing, Err(ModelsDevError::NotFound(_))),
+            "404 logo is typed NotFound: {missing:?}"
+        );
+        let traversal = client.fetch_logo("../secret").await;
+        assert!(matches!(traversal, Err(ModelsDevError::InvalidArgument(_))));
+        server.await.expect("server task");
+        let heads = requests.lock().expect("heads").clone();
+        assert!(
+            heads[0].contains("/logos/example-provider.svg"),
+            "logo path: {}",
+            heads[0]
+        );
+
+        // v2 index + integrity-verified shard, then unverified shard.
+        let shard_body = v2_shard_value().to_string();
+        let digest = Crypto.sha256_hex(shard_body.as_bytes());
+        let index_body = json!({
+            "version": 1,
+            "providers": {"example-provider": {"id": "example-provider", "name": "Example Provider", "env": ["EXAMPLE_API_KEY"], "hash": &digest[..16], "bytes": shard_body.len(), "model_count": 1, "types": ["chat"]}}
+        })
+        .to_string();
+        let (port, requests, server) = spawn_scripted_server(vec![
+            ScriptedResponse {
+                status: 200,
+                etag: None,
+                body: index_body.clone(),
+            },
+            ScriptedResponse {
+                status: 200,
+                etag: None,
+                body: shard_body.clone(),
+            },
+            ScriptedResponse {
+                status: 200,
+                etag: None,
+                body: shard_body,
+            },
+        ])
+        .await;
+        let client = loopback_client(&dir, port, None);
+        let index = client.refresh_v2_index(&[]).await.expect("v2 index");
+        assert_eq!(index.value.providers.len(), 1);
+        let verified = client
+            .fetch_v2_shard("example-provider", Some(&index.value))
+            .await
+            .expect("verified shard");
+        assert!(verified.value.verified);
+        assert_eq!(verified.value.provider.models.len(), 1);
+        let unverified = client
+            .fetch_v2_shard("example-provider", None)
+            .await
+            .expect("plain shard");
+        assert!(!unverified.value.verified);
+        server.await.expect("server task");
+        let heads = requests.lock().expect("heads").clone();
+        assert!(
+            heads[0].contains("/experimental/v2.0/index.json"),
+            "index path: {}",
+            heads[0]
+        );
+        assert!(
+            heads[1].contains("/experimental/v2.0/providers/example-provider.json"),
+            "shard path: {}",
+            heads[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn head_returns_metadata_through_the_ledger() {
+        let dir = temp_cache_dir("head");
+        let (port, requests, server) = spawn_scripted_server(vec![ScriptedResponse {
+            status: 200,
+            etag: Some("\"h1\""),
+            body: String::new(),
+        }])
+        .await;
+        let client = loopback_client(&dir, port, None);
+        let meta = client
+            .head("/experimental/v2.0/index.json")
+            .await
+            .expect("head");
+        assert_eq!(meta.etag.as_deref(), Some("\"h1\""));
+        assert_eq!(meta.content_length, Some(0));
+        server.await.expect("server task");
+        let heads = requests.lock().expect("heads").clone();
+        assert!(
+            heads[0].starts_with("HEAD /experimental/v2.0/index.json"),
+            "head sent: {}",
+            heads[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_shard_integrity_mismatch_is_refused() {
+        let dir = temp_cache_dir("v2-integrity");
+        let shard_body = v2_shard_value().to_string();
+        let index_body = json!({
+            "version": 1,
+            "providers": {"example-provider": {"id": "example-provider", "name": "Example Provider", "env": ["EXAMPLE_API_KEY"], "hash": "0000000000000000", "bytes": shard_body.len(), "model_count": 1, "types": ["chat"]}}
+        })
+        .to_string();
+        let (port, _requests, server) = spawn_scripted_server(vec![ScriptedResponse {
+            status: 200,
+            etag: None,
+            body: shard_body,
+        }])
+        .await;
+        let client = loopback_client(&dir, port, None);
+        let index = parse_v2_index(index_body.as_bytes()).expect("index parse");
+        let err = client
+            .fetch_v2_shard("example-provider", Some(&index))
+            .await
+            .expect_err("hash mismatch must refuse");
+        assert!(
+            matches!(err, ModelsDevError::Integrity(_)),
+            "typed integrity error: {err:?}"
+        );
         server.await.expect("server task");
         let _ = std::fs::remove_dir_all(&dir);
     }

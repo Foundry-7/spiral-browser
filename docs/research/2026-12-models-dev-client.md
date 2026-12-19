@@ -17,6 +17,32 @@ from models.dev: the client parses the upstream wire format,
 and the snapshot is generated from the live document by the
 pinned procedure in the next section.
 
+## Full API surface (fix round, 2026-12-20)
+
+Cross-vendor review of the first hand-in found the client
+took only the default `GET /api.json`. The complete
+upstream surface (anomalyco/models.dev README + live
+checks 2026-12-20) and its coverage in `models_dev.rs`:
+
+| Endpoint | Shipped client surface |
+|---|---|
+| `GET /api.json`, `?type=decision\|all\|<list>` | `catalogue_with_filter` / `fetch_raw_filtered` over `TypeFilter` (default view omits 116 `decision` models: 7,117,211 B default vs 7,191,997 B `type=all`, 332 providers / 10,430 models, ETag `a7cc3162dc96557d5ff858800436527f` = first 128 bits of body SHA-256 `a7cc3162…c7ff8a`) |
+| `GET /models.json` (+`type`) | `refresh_models` → `parse_models_metadata` (719 canonical models at pin; typed core + raw-preserved benchmarks) |
+| `GET /catalog.json` (+`type`) | `refresh_catalog` → `parse_catalog` (both maps, one fetch) |
+| `GET /model-schema.json` (+`type`) | `refresh_model_schema` → `parse_model_schema` (10,314 published ids at pin) |
+| `GET /logos/{provider}.svg` | `fetch_logo` (SVG-shape validated, 1 MiB cap, disk-cached, 404 typed) |
+| `GET /experimental/v2.0/index.json` (+`include=`) | `refresh_v2_index` (334 entries at pin; hash/bytes/model_count/types validated) |
+| `GET /experimental/v2.0/providers/{id}.json` | `fetch_v2_shard` — manifest integrity verified (byte length + 16-hex SHA-256 prefix) when an index is supplied; unknown id → typed `NotFound` |
+| `GET /experimental/v2.0/api.json` (+`include=`) | `refresh_v2_catalogue` (whole v2 map through the shard parser; per-model raw object preserved whole) |
+| `HEAD` + conditional requests (v2 + JSON endpoints) | `head()` metadata (ETag/length/type) plus `If-None-Match` revalidation on every GET path |
+
+All of it rides the same confined models.dev-only egress
+policy and write-ahead digest-only ledger as the catalogue
+fetch. The bundled snapshot subset is unchanged by
+`type=all` (anthropic/openai entries are byte-identical
+between views; verified by regenerating through the updated
+example: 332 providers / 10,430 models parse, subset equal).
+
 ## Pinned generation record
 
 The shipped snapshot
@@ -25,12 +51,13 @@ bytes, providers `anthropic` and `openai`, 16 + 41 = 57
 models) was generated on 2026-12-19 from an upstream body of:
 
 - URL: `https://models.dev/api.json`
-- ETag: `W/"47f843f0e79d7375c5bd3f22b555de93"` (the strong form
-  `47f843f0e79d7375c5bd3f22b555de93` is what the HTTP client
-  sends back in `If-None-Match`)
+- ETag: `47f843f0e79d7375c5bd3f22b555de93` (strong form as
+  observed on HEAD/GET; the client stores and echoes back
+  whatever form the server sends, weak or strong)
 - Body: 7,117,211 bytes, SHA-256
   `47f843f0e79d7375c5bd3f22b555de938db50b6f7e5eaa73e46d054f30756577`
-  (the ETag hex is the body SHA-256)
+  (the 32-hex ETag value is the first 128 bits of that
+  SHA-256, verified against the `type=all` pin below)
 - Full catalogue at that pin: 330 providers, 10,314 models —
   all of which the shipped parser accepts (verified by running
   the generation procedure below, which parses the full body

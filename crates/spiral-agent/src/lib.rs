@@ -137,9 +137,12 @@ pub use eval_harness::{
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
 pub use models_dev::{
-    bundled_catalogue, models_dev_egress_policy, parse_catalogue, CatalogueSource, ModelCatalogue,
-    ModelCost, ModelMetadata, ModelsDevClient, ModelsDevError, ProviderMetadata, RawFetch,
-    RefreshOutcome, BUNDLED_PROVIDER_IDS, MODELS_DEV_HOST, MODELS_DEV_URL,
+    bundled_catalogue, models_dev_egress_policy, parse_catalog, parse_catalogue,
+    parse_model_schema, parse_models_metadata, parse_v2_catalogue, parse_v2_index, parse_v2_shard,
+    BenchmarkEntry, CatalogueSource, HeadMeta, MetadataOutcome, ModelCatalogue, ModelCost,
+    ModelLink, ModelMetadata, ModelOnlyMetadata, ModelsDevClient, ModelsDevError, ProviderMetadata,
+    RawFetch, RefreshOutcome, TypeFilter, V2Index, V2ProviderEntry, V2ShardModel, V2ShardOutcome,
+    V2ShardProvider, BUNDLED_PROVIDER_IDS, MODELS_DEV_HOST, MODELS_DEV_URL,
 };
 pub use policy::{
     capability, navigation_as_egress, navigation_chain_as_egress, AgentMode, Capability,
