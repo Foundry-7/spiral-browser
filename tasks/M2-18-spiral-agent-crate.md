@@ -1,7 +1,7 @@
 ---
 id: M2-18
 title: Spiral agent crate — Miton-salvaged BYOM providers, grants, MCP
-status: claimed
+status: done
 branch: task/M2-18
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -127,3 +127,116 @@ checker; (9) cache/token heuristics and spend-window math;
 the adaptive Best-of-N≥20 attacker, plus fault injection
 against the enforcement API. Kill gates (audit §8) apply per
 slice; any trigger stops the pillar claim, not just the feature.
+
+## Result — Slice 1
+
+**Outcome: Slice 1 shipped (items 1–4 + enforcement core of 8);
+follow-on slices (5/6/7/9) remain unticketed until this lands.**
+The dispatched Ember run died during dependency-API research
+(an external-directory permission rejection while reading
+keyring sources under `~/.cargo`) before writing code; the
+orchestrator completed Slice 1 manually in the same worktree
+on the dispatched run's survey evidence (reqwest/keyring API
+shapes were re-verified against the pinned sources via shell
+reads). Recorded here per the established manual-completion
+pattern.
+
+What changed (all inside `owns:`):
+
+- **New crate `spiral-agent`** (ADR-0009 header on every file):
+  - `contracts.rs` — serde `Role`/`ContentBlock` (text, thinking
+    with signature replay, tool use/result), `Message`,
+    `ToolSpec` (with `ActionKind`), `ChatRequest`/`ChatResponse`,
+    `Usage`, `StopReason`.
+  - `provider.rs` — `LlmProvider` trait + Anthropic Messages
+    (thinking-block replay, system extraction, tool_result turns),
+    OpenAI-compatible chat (works for any compatible endpoint),
+    and Ollama via its `/v1` OpenAI-compatible endpoint.
+    `ProviderClient` is the only egress path: confined policy
+    (`EgressPolicy::confined` restricted to the provider host)
+    checked before send, reqwest redirects disabled (a redirect
+    would leave the checked host), write-ahead digest-only
+    ledger entries (pending → complete/error). Streaming via
+    SSE (`bytes_stream().eventsource()`). API keys ride headers
+    only and never enter errors or the ledger.
+  - `policy.rs` — trust×mode capability matrix (exhaustively
+    tested: mutating/egress/credential never auto-allowed,
+    untrusted content denied every effectful action) + fail-closed
+    `ToolRegistry`.
+  - `schema.rs` — JSON-Schema-subset validator (`type`, `enum`,
+    `const`, `required`, `properties`, `additionalProperties`,
+    `items`, size bounds) with path-carrying errors; unsupported
+    keywords ignored by documented subset semantics.
+  - `vault.rs` — `KeyVault` trait over the `keyring` 4
+    meta-crate (v1 `Entry`): `SystemKeyringVault` + `MockVault`
+    test double. Linux without a Secret Service yields typed
+    `Unavailable` with remediation text — never a plaintext
+    fallback. Error strings never contain secret material.
+  - `approval.rs` — parameter-bound approvals: token =
+    SHA-256(tool ‖ canonical-params digest ‖ grant ‖ expiry),
+    canonical JSON with recursive key sorting, atomic
+    single-use consumption (`Replay` distinguished from
+    `Unknown`), expiry, lazy sweep.
+  - `ledger.rs` — append-only JSONL ledger: seq + prev-hash
+    chain, SHA-256 per entry, payloads as digests only,
+    write-ahead flush+sync_all, `open` verifies and refuses
+    tampered history, `verify()` reports count.
+  - `gate.rs` — `EnforcementGate::authorize` (unknown tool →
+    Deny fail-closed; schema → Deny; matrix Allow/Ask/Deny;
+    Ask mints a bound token) + `execute_approved` (consume +
+    ledger digest). Browser-process enforcement point the MCP
+    follow-on slice will sit behind, not hold itself.
+- **`spiral-browser`**: new `agent` module — `AgentRuntime`
+  (gate + ledger + default tool registry: navigate/snapshot
+  read-tier, click/type_text/submit_form mutating, send_message
+  egress), `confine_network_client` installing
+  `Client::confine_egress()`, and vault-backed Anthropic /
+  OpenAI-compatible client factories. This is the crate's
+  orphan-audit consumer.
+- **`spiral-network`**: `Client::confine_egress()` convenience
+  installing `EgressPolicy::confined()` (the M2-10 follow-up:
+  confined policy on the agent path, per hop).
+- **Manifests**: workspace member + deps `serde_json`,
+  `futures-util`, `reqwest 0.12` (default-features off;
+  `rustls-tls-webpki-roots` = ring, `stream`, `json`, `http2` —
+  no aws-lc/native-tls), `eventsource-stream 0.2`, `keyring 4`
+  (v1 feature). `Cargo.lock` refreshed; `cargo deny check`
+  clean. No dependency changes outside the new crate's needs.
+
+Commands run (orchestrator completion, exact):
+
+- `cargo test -p spiral-agent` — 28 passed (contracts, policy
+  matrix exhausive, schema, vault mock, approvals incl.
+  replay/tamper, ledger tamper/gap refusal, provider
+  build/parse/stream fixtures, loopback-egress refusal).
+- `cargo test -p spiral-agent -p spiral-browser -p spiral-network`
+  — all green incl. 3 new browser-agent tests (gate decisions,
+  confined-policy install, vault-key-required factory).
+- `cargo deny check` — advisories/bans/licenses/sources ok.
+- Provenance accept (every `.rs` carries ADR-0009) — pass.
+- `just check` — first run failed on clippy (needless returns,
+  dead fields → grant verified at consume + provider-model
+  fallback, `AuthorizeCall` args struct, `expect_err`) and one
+  orphan export (`validate_schema` alias removed; audit then
+  0 orphans across 21 crates). Re-run: **ALL GREEN**.
+
+Recorded deviations / deferred (not silently dropped):
+
+- **`genai` trial**: deferred to its own decision point per
+  the Slice 1 amendment; adapters are handwritten behind the
+  trait so a later swap touches `provider.rs` only.
+- **Ollama loopback**: the default confined policy refuses
+  loopback (SSRF posture), so a local Ollama needs an explicit
+  operator-chosen permissive policy via `with_egress` — by
+  design, documented on `OllamaProvider::local`.
+- **Streaming ledger**: "complete" is recorded when the stream
+  opens (a lazily polled stream cannot write at drop); noted
+  in `provider.rs`.
+- **OpenAI thinking blocks**: dropped on OpenAI-compatible
+  endpoints (no replay concept); replayed only on Anthropic.
+
+Left open (follow-on slices, ticket after this lands):
+models.dev client (5); MCP server via `rmcp` behind the gate
+(6); fake-origin eval harness with baselines first (7);
+cache/token heuristics + spend windows (9); kill gates in the
+audit §8 apply per slice.

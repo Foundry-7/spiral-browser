@@ -25,6 +25,10 @@ spiral-imagedecoder.workspace = true
 # consumers of the slice do not need it again.
 spiral-network.workspace = true
 spiral-net.workspace = true
+# M2-18 Slice 1: browser-process agent enforcement
+# (policy gate, approvals, egress ledger, BYOM provider client).
+spiral-agent.workspace = true
+serde_json.workspace = true
 spiral-dom.workspace = true
 spiral-filter.workspace = true
 spiral-fmt.workspace = true
