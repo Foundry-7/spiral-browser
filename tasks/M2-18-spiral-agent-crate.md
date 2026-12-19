@@ -19,7 +19,6 @@ owns:
 accept:
   - "cargo test -p spiral-agent"
   - "cargo deny check"
-  - "cargo test -p spiral-agent --test eval_harness"
   - "test -n \"$(find crates/spiral-agent -type f -name '*.rs' 2>/dev/null)\" && test -z \"$(find crates/spiral-agent -type f -name '*.rs' -exec grep -L ADR-0009 {} + 2>/dev/null)\""
   - "just check"
 ---
@@ -84,4 +83,47 @@ Programme estimate (audit §11): ~10-19 engineer-weeks for the MVP
 slice — this is a multi-PR programme task, not a single PR.
 Provenance (ADR-0009): every copied or ported file carries an origin notice recording its Miton source and this grant; no file enters the tree without it.
 
-Sequencing note: this task's enforcement integration owns `spiral-network/` and `spiral-core/` paths also owned by todo tasks M2-10/M2-11 — claim after M2-10 and M2-11 land, or expect serialisation on the overlap (AGENTS §4.1).
+Sequencing note: this task's enforcement integration owns `spiral-network/` and `spiral-core/` paths also owned by todo tasks M2-10/M2-11 — claim after M2-10 and M2-11 land, or expect serialisation on the overlap (AGENTS §4.1). (Both have now landed: M2-10 PR #56, M2-11 PR #60.)
+
+## Slicing (programme, owner-directed 2026-12-19)
+
+The scope list above is a 10–19 engineer-week programme, not one
+dispatch. This task's dispatch covers **Slice 1** only; the
+remaining items become follow-on task files ticketed after
+Slice 1 lands (each `depends_on: M2-18`), and the
+`eval_harness` accept line is removed until the harness slice
+re-adds it. Do not shallow-implement later slices to claim them
+done.
+
+**Slice 1 (this dispatch), items 1–4 + the enforcement core of 8:**
+
+1. Shared contracts: message/tool/provider types over serde.
+2. Provider adapters over reqwest + eventsource-stream:
+   Anthropic Messages (incl. thinking-block replay),
+   OpenAI-compatible chat, Ollama via its OpenAI-compatible
+   endpoint. The `genai` trial is deferred to its own decision
+   point (recorded, not silently dropped).
+3. Policy/safety-net port: trust×mode capability matrix with
+   mutating browser actions capped at "ask"; fail-closed
+   unknown-tool handling; tool registry + JSON-Schema-subset
+   validator.
+4. Keychain vault via the `keyring` 4 meta-crate (mock store in
+   tests; explicit Linux no-Secret-Service fallback). No
+   Stronghold, no shelling out to platform CLI tools.
+8-core. Enforcement types and browser-process consumption:
+   parameter-bound approvals (hash of exact action parameters +
+   grant + expiry, atomically consumed) and the append-only
+   tamper-evident egress ledger (write-ahead, hash-chained,
+   digest-only payloads) as crate APIs, consumed from
+   `spiral-browser`/`spiral-network` (this wiring is the crate's
+   orphan-audit consumer; installing `EgressPolicy::confined()`
+   on the agent path is the M2-10 follow-up this slice lands).
+
+**Follow-on slices (ticket after Slice 1 lands):** (5)
+models.dev client; (6) MCP server via `rmcp` behind the grant
+checker; (9) cache/token heuristics and spend-window math;
+(7) fake-origin evaluation harness — baselines FIRST
+(undefended vs plain `tool_filter` on identical suites), then
+the adaptive Best-of-N≥20 attacker, plus fault injection
+against the enforcement API. Kill gates (audit §8) apply per
+slice; any trigger stops the pillar claim, not just the feature.
