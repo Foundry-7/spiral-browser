@@ -1,7 +1,7 @@
 ---
 id: M2-21
 title: MCP server via rmcp behind the enforcement gate
-status: claimed
+status: done
 branch: task/M2-21
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -105,3 +105,83 @@ Kill gates (audit §8) apply: unledgered egress or silent
 unauthorised execution in tests stops the slice claim.
 Provenance (ADR-0009): every new `.rs` file carries the
 origin notice.
+
+## Result — Slice 1
+
+**Outcome: Slice 1 shipped (rmcp stdio MCP server behind the
+gate); loopback HTTP deferred to a follow-on task.** The
+dispatched Ember run died during rmcp API research (an
+external-directory permission rejection reading the crate
+manifest via the file tool) before writing code; the
+orchestrator completed Slice 1 manually in the same worktree
+on the dispatched run's survey (rmcp 3.16.0 API verified
+against the pinned sources via shell reads). Recorded per the
+established manual-completion pattern.
+
+What changed (all inside `owns:`):
+
+- **New module `crates/spiral-browser/src/mcp.rs`** (ADR-0009
+  header): `McpBridge` + manual `ServerHandler` impl over
+  rmcp 3.16 (pinned; features `server`/`client`/
+  `transport-io`/`transport-async-rw`, default-features off;
+  Apache-2.0, MSRV 1.88 verified). `list_tools` projects the
+  `AgentRuntime` registry (6 tools, kinds as hints). Every
+  call goes through `EnforcementGate::authorize` — the server
+  holds no enforcement state beyond pending approval
+  references and the operator-release set.
+- **`PageSession`**: real effects against a stored parsed
+  page — navigate (confined client fetch + parse, non-2xx
+  refused without replacing the page), snapshot (text
+  outline, capped), click/type_text (DOM attribute mutation),
+  submit_form (GET navigation / POST form-encoded through
+  the confined client), send_message (egress-class POST to
+  the current origin's `/api/messages`). Selector subset is
+  documented (`tag`, `#id`, `.class`); production sessions
+  confine egress by default.
+- **Consent flow**: Allow executes (ledgered); Ask returns a
+  tool error with the M2-28 plain-language summary and an
+  opaque approval reference — execution additionally
+  requires the browser-process operator grant
+  (`McpBridge::operator_grant`); a client presenting the
+  reference alone executes nothing (pinned by test).
+  Released references consume their stored token once,
+  parameter-bound (replay/pivot fail typed). Reference
+  carriers: `_meta` key, plus the reserved
+  `__spiral_approval_ref` argument stripped before gate
+  schema validation (some clients rebuild `_meta` wholesale
+  — found by test). Unknown tools are a protocol
+  `METHOD_NOT_FOUND` at the handler layer and a gate Deny
+  underneath; schema violations and Deny are caller-visible
+  tool errors.
+- **ADR 0021** (`docs/decisions/0021-mcp-server-slice1.md`):
+  transport/consent decisions, HTTP deferral pricing, index
+  advanced (next free 0022; 0020 remains reserved by the
+  pillar marketing draft).
+- **Manifests**: workspace `rmcp` pin + `spiral-browser`
+  dep edge; lockfile refreshed; no other deps.
+
+Commands run (orchestrator completion, exact):
+
+- `cargo test -p spiral-browser --lib mcp` — selector/snapshot
+  unit tests pass (after fixing a Send-bound session lock and
+  the re-authorise-mints-new-token flow bug the e2e test
+  caught: released references now consume their stored token
+  directly).
+- `cargo test -p spiral-browser --test mcp_stdio` — the
+  end-to-end test passes: real rmcp client+server over a
+  duplex transport against a loopback HTTP fixture —
+  list_tools (6), navigate+snapshot happy path, click Ask
+  (summary + ref, nothing executed), ungranted presentation
+  (still gated), operator grant + retry (executes once,
+  marker verified on the stored page), unknown tool
+  protocol error, schema-invalid Deny, send_message Ask,
+  ledger digest-only + chain verifies (3 entries).
+- `cargo test -p spiral-agent -p spiral-browser` — green.
+- `cargo deny check` — clean (rmcp Apache-2.0 tree).
+- `just check` — ALL GREEN (see hand-in verification).
+
+Left open (recorded): loopback Streamable HTTP transport
+(follow-on task after this lands); live shell session
+binding and `redirect_final_url` supply at the navigate seam
+(ADR 0021); human-study pricing of the approval UX
+(ADR 0018 follow-on).

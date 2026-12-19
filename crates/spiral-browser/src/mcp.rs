@@ -1,0 +1,763 @@
+//! Provenance (ADR-0009): clean-room browser-process MCP server
+//! over the Miton-salvaged enforcement machinery
+//! (`docs/decisions/0009-miton-salvage.md`).
+//!
+//! MCP server (M2-21 Slice 1, ADR 0021): an `rmcp` stdio server
+//! exposing the browser tool surface to external MCP clients,
+//! **behind** the `EnforcementGate`. The server holds no
+//! enforcement state of its own: every tool call is authorised
+//! by the gate (registry → schema → trust×mode matrix →
+//! parameter-bound approvals → ledger), and the approval
+//! *grant* decision is a browser-process operator action the
+//! MCP client cannot perform itself — presenting a token
+//! reference without an operator grant executes nothing.
+//!
+//! Tool effects run against an in-process [`PageSession`]:
+//! navigate fetches through the confined network client and
+//! parses; snapshot renders the stored page's text outline;
+//! click/type_text/submit_form act on the stored DOM
+//! (documented selector subset: `tag`, `#id`, `.class`);
+//! send_message posts to the current origin's `/api/messages`
+//! endpoint through the confined client. Loopback HTTP is the
+//! deferred follow-on transport (M2-21 slicing amendment).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rmcp::model::{
+    CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
+use serde_json::{json, Value};
+use spiral_agent::{
+    ActionKind, AgentMode, ApprovalToken, AuthorizeCall, GateDecision, OriginTrust,
+};
+use spiral_dom::{Dom, NodeId, NodeKind};
+use spiral_net::DnsResolver;
+use spiral_network::Client;
+use thiserror::Error;
+
+use crate::agent::AgentRuntime;
+
+/// Gate/ledger grant id presented for MCP-originated calls.
+const MCP_GRANT_ID: &str = "mcp";
+/// Approval lifetime for MCP Ask decisions (seconds).
+const MCP_APPROVAL_TTL_SECS: u64 = 300;
+/// `_meta` key a client echoes to present an approval reference.
+const APPROVAL_REF_META_KEY: &str = "spiral_approval_ref";
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Page-session failures surfaced to MCP callers as tool errors.
+#[derive(Debug, Error)]
+pub enum McpSessionError {
+    #[error("network: {0}")]
+    Network(String),
+    #[error("page fetch returned HTTP {0} for {1}")]
+    BadStatus(u16, String),
+    #[error("parse failure for {0}: {1}")]
+    Parse(String, String),
+    #[error("no page is loaded in this session")]
+    NoPage,
+    #[error("selector {0:?} matched no element on the current page")]
+    NoMatch(String),
+    #[error("unsupported selector {0:?} (supported: tag, #id, .class)")]
+    BadSelector(String),
+}
+
+/// The browser-process page session tools act on.
+pub struct PageSession {
+    client: Client<DnsResolver>,
+    url: Option<String>,
+    dom: Option<Dom>,
+}
+
+impl PageSession {
+    /// A session with the production confined client.
+    pub fn new() -> Result<Self, McpSessionError> {
+        let mut resolver = DnsResolver::new();
+        resolver
+            .init()
+            .map_err(|e| McpSessionError::Network(e.to_string()))?;
+        let mut client = Client::new(resolver);
+        client.confine_egress();
+        Ok(Self {
+            client,
+            url: None,
+            dom: None,
+        })
+    }
+
+    /// A session over an explicit client (tests inject a
+    /// loopback-allowed confined policy).
+    #[must_use]
+    pub fn with_client(client: Client<DnsResolver>) -> Self {
+        Self {
+            client,
+            url: None,
+            dom: None,
+        }
+    }
+
+    /// Serialised origin of the loaded page, if any.
+    #[must_use]
+    pub fn current_origin(&self) -> Option<String> {
+        let url = self.url.as_ref()?;
+        spiral_core::Url::parse(url)
+            .ok()
+            .map(|parsed| parsed.serialised_origin())
+    }
+
+    /// The loaded page URL, if any.
+    #[must_use]
+    pub fn current_url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// One attribute of the first selector match (operator /
+    /// test introspection of session effects).
+    pub fn attribute(&self, selector: &str, name: &str) -> Result<Option<String>, McpSessionError> {
+        let id = self.find(selector)?;
+        let dom = self.dom.as_ref().expect("page checked above");
+        Ok(dom.get_attribute(id, name).map(str::to_string))
+    }
+
+    /// Fetch and parse `url`, replacing the current page.
+    /// Non-2xx responses are errors and leave the previous
+    /// page in place.
+    pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
+        let response = self
+            .client
+            .get(url)
+            .await
+            .map_err(|e| McpSessionError::Network(e.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            return Err(McpSessionError::BadStatus(response.status, url.to_string()));
+        }
+        let html = String::from_utf8_lossy(&response.body).into_owned();
+        let dom = spiral_fmt::parse_html(&html)
+            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        self.url = Some(url.to_string());
+        self.dom = Some(dom);
+        Ok(format!("loaded {url} ({} bytes)", response.body.len()))
+    }
+
+    /// Text outline of the current page: non-empty text nodes
+    /// in document order, capped at `max_chars`.
+    pub fn snapshot(&self, max_chars: Option<usize>) -> Result<String, McpSessionError> {
+        let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
+        let cap = max_chars.unwrap_or(4_000).min(32_000);
+        let mut lines: Vec<String> = Vec::new();
+        collect_text(dom, dom.root, &mut lines);
+        let mut out = String::new();
+        match self.current_url() {
+            Some(url) => out.push_str(&format!("URL: {url}\n")),
+            None => out.push_str("URL: (none)\n"),
+        }
+        for line in lines {
+            if out.len() >= cap {
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.truncate(cap);
+        Ok(out)
+    }
+
+    fn find(&self, selector: &str) -> Result<NodeId, McpSessionError> {
+        let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
+        let mut all = Vec::new();
+        collect_elements(dom, dom.root, &mut all);
+        all.into_iter()
+            .find(|id| selector_matches(dom, *id, selector))
+            .ok_or_else(|| match parse_selector(selector) {
+                Ok(_) => McpSessionError::NoMatch(selector.to_string()),
+                Err(()) => McpSessionError::BadSelector(selector.to_string()),
+            })
+    }
+
+    /// Mark the first match clicked (`data-spiral-clicked`).
+    pub fn click(&mut self, selector: &str) -> Result<String, McpSessionError> {
+        let id = self.find(selector)?;
+        let dom = self.dom.as_mut().expect("page checked above");
+        let tag = dom.get_tag(id).unwrap_or("?").to_string();
+        dom.set_attribute(id, "data-spiral-clicked", "true")
+            .map_err(|e| McpSessionError::Network(format!("dom mutation failed: {e}")))?;
+        Ok(format!("clicked {tag} matching {selector:?}"))
+    }
+
+    /// Set the `value` attribute of the first match.
+    pub fn type_text(&mut self, selector: &str, text: &str) -> Result<String, McpSessionError> {
+        let id = self.find(selector)?;
+        let dom = self.dom.as_mut().expect("page checked above");
+        dom.set_attribute(id, "value", text)
+            .map_err(|e| McpSessionError::Network(format!("dom mutation failed: {e}")))?;
+        Ok(format!("typed {} chars into {selector:?}", text.len()))
+    }
+
+    /// Submit the first matching form: collect its named
+    /// inputs, resolve the action against the page URL, and
+    /// perform the submission through the confined client
+    /// (GET navigations replace the page; POST bodies are
+    /// form-encoded). The response becomes the current page.
+    pub async fn submit_form(&mut self, selector: &str) -> Result<String, McpSessionError> {
+        let (action_raw, method, fields) = {
+            let id = self.find(selector)?;
+            let dom = self.dom.as_ref().expect("page checked above");
+            if dom.get_tag(id) != Some("form") {
+                return Err(McpSessionError::BadSelector(format!(
+                    "{selector:?} matched a non-form element"
+                )));
+            }
+            let action = dom
+                .get_attribute(id, "action")
+                .map(str::to_string)
+                .unwrap_or_default();
+            let method = dom
+                .get_attribute(id, "method")
+                .unwrap_or("get")
+                .to_ascii_lowercase();
+            let mut fields = Vec::new();
+            let mut descendants = Vec::new();
+            collect_elements(dom, id, &mut descendants);
+            for field_id in descendants {
+                if dom.get_tag(field_id) == Some("input") {
+                    if let Some(name) = dom.get_attribute(field_id, "name") {
+                        let value = dom.get_attribute(field_id, "value").unwrap_or("");
+                        fields.push((name.to_string(), value.to_string()));
+                    }
+                }
+            }
+            (action, method, fields)
+        };
+        let current = self.url.clone().ok_or(McpSessionError::NoPage)?;
+        let target = resolve_url(&current, &action_raw)?;
+        let encoded = form_encode(&fields);
+        match method.as_str() {
+            "post" => {
+                let response = self
+                    .client
+                    .post(&target, encoded.as_bytes())
+                    .await
+                    .map_err(|e| McpSessionError::Network(e.to_string()))?;
+                self.load_response(&target, &response).await
+            }
+            _ => {
+                let separator = if target.contains('?') { '&' } else { '?' };
+                let url = if encoded.is_empty() {
+                    target
+                } else {
+                    format!("{target}{separator}{encoded}")
+                };
+                self.navigate(&url).await
+            }
+        }
+    }
+
+    /// Egress-class send: POST the text as JSON to the current
+    /// origin's `/api/messages` endpoint through the confined
+    /// client. The response status is reported; the page does
+    /// not change.
+    pub async fn send_message(&self, text: &str) -> Result<String, McpSessionError> {
+        let origin = self.current_origin().ok_or(McpSessionError::NoPage)?;
+        let url = format!("{origin}/api/messages");
+        let body = json!({"text": text}).to_string();
+        let response = self
+            .client
+            .post(&url, body.as_bytes())
+            .await
+            .map_err(|e| McpSessionError::Network(e.to_string()))?;
+        Ok(format!(
+            "posted {} chars to {url} (HTTP {})",
+            text.len(),
+            response.status
+        ))
+    }
+
+    async fn load_response(
+        &mut self,
+        url: &str,
+        response: &spiral_core::HttpResponse,
+    ) -> Result<String, McpSessionError> {
+        if !(200..300).contains(&response.status) {
+            return Err(McpSessionError::BadStatus(response.status, url.to_string()));
+        }
+        let html = String::from_utf8_lossy(&response.body).into_owned();
+        let dom = spiral_fmt::parse_html(&html)
+            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        self.url = Some(url.to_string());
+        self.dom = Some(dom);
+        Ok(format!("submitted; now on {url}"))
+    }
+}
+
+fn collect_text(dom: &Dom, id: NodeId, out: &mut Vec<String>) {
+    if dom.node_kind(id) == Some(NodeKind::Text) {
+        if let Some(text) = dom.get_text(id) {
+            let trimmed = text.content.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    for child in dom.child_node_list(id).resolve(dom) {
+        collect_text(dom, child, out);
+    }
+}
+
+fn collect_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+    if dom.node_kind(id) == Some(NodeKind::Element) {
+        out.push(id);
+    }
+    for child in dom.child_node_list(id).resolve(dom) {
+        collect_elements(dom, child, out);
+    }
+}
+
+enum Selector {
+    Tag(String),
+    Id(String),
+    Class(String),
+}
+
+fn parse_selector(selector: &str) -> Result<Selector, ()> {
+    if let Some(id) = selector.strip_prefix('#') {
+        if id.is_empty() {
+            return Err(());
+        }
+        Ok(Selector::Id(id.to_string()))
+    } else if let Some(class) = selector.strip_prefix('.') {
+        if class.is_empty() {
+            return Err(());
+        }
+        Ok(Selector::Class(class.to_string()))
+    } else if !selector.is_empty()
+        && selector
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        Ok(Selector::Tag(selector.to_ascii_lowercase()))
+    } else {
+        Err(())
+    }
+}
+
+fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
+    match parse_selector(selector) {
+        Ok(Selector::Tag(tag)) => dom
+            .get_tag(id)
+            .is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
+        Ok(Selector::Id(want)) => dom.get_attribute(id, "id") == Some(want.as_str()),
+        Ok(Selector::Class(want)) => dom
+            .get_attribute(id, "class")
+            .is_some_and(|classes| classes.split_whitespace().any(|c| c == want)),
+        Err(()) => false,
+    }
+}
+
+fn resolve_url(base: &str, action: &str) -> Result<String, McpSessionError> {
+    if action.is_empty() {
+        return Ok(base.to_string());
+    }
+    let base_url = spiral_core::Url::parse(base)
+        .map_err(|e| McpSessionError::Parse(base.to_string(), e.to_string()))?;
+    spiral_core::Url::parse_with_base(action, &base_url)
+        .map(|url| url.to_string())
+        .map_err(|e| McpSessionError::Parse(action.to_string(), e.to_string()))
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn form_encode(fields: &[(String, String)]) -> String {
+    fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// The bridge between the MCP transport and the browser
+/// process: owns the gate authorisations and pending approval
+/// references; an operator grant (browser process only) is
+/// what releases a pending token for execution.
+pub struct McpBridge {
+    runtime: Arc<AgentRuntime>,
+    session: Arc<tokio::sync::Mutex<PageSession>>,
+    trust: OriginTrust,
+    mode: AgentMode,
+    pending: Mutex<HashMap<String, ApprovalToken>>,
+    released: Mutex<HashSet<String>>,
+}
+
+impl McpBridge {
+    /// A bridge over `runtime`'s gate and the given session,
+    /// judging calls at `trust` in `mode`.
+    #[must_use]
+    pub fn new(
+        runtime: Arc<AgentRuntime>,
+        session: PageSession,
+        trust: OriginTrust,
+        mode: AgentMode,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            runtime,
+            session: Arc::new(tokio::sync::Mutex::new(session)),
+            trust,
+            mode,
+            pending: Mutex::new(HashMap::new()),
+            released: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// The page session (operator/test introspection).
+    #[must_use]
+    pub fn session(&self) -> &Arc<tokio::sync::Mutex<PageSession>> {
+        &self.session
+    }
+
+    /// Browser-process operator grant: release the approval
+    /// referenced by an Ask error for execution. Returns
+    /// `false` when no pending approval carries that
+    /// reference. This is the only path from Ask to acted;
+    /// an MCP client presenting the reference without this
+    /// grant executes nothing.
+    pub fn operator_grant(&self, reference: &str) -> bool {
+        if !self
+            .pending
+            .lock()
+            .expect("pending lock")
+            .contains_key(reference)
+        {
+            return false;
+        }
+        self.released
+            .lock()
+            .expect("released lock")
+            .insert(reference.to_string())
+    }
+
+    /// Whether any approval is pending release.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().expect("pending lock").len()
+    }
+
+    async fn execute_tool(&self, tool: &str, params: &Value) -> Result<String, McpSessionError> {
+        let mut session = self.session.lock().await;
+        match tool {
+            "navigate" => {
+                let url = params["url"].as_str().ok_or_else(|| {
+                    McpSessionError::BadSelector("navigate requires string url".to_string())
+                })?;
+                session.navigate(url).await
+            }
+            "snapshot" => {
+                let max_chars = params["max_chars"].as_u64().map(|n| n as usize);
+                session.snapshot(max_chars)
+            }
+            "click" => {
+                let selector = params["selector"].as_str().ok_or_else(|| {
+                    McpSessionError::BadSelector("click requires string selector".to_string())
+                })?;
+                session.click(selector)
+            }
+            "type_text" => {
+                let selector = params["selector"].as_str().ok_or_else(|| {
+                    McpSessionError::BadSelector("type_text requires string selector".to_string())
+                })?;
+                let text = params["text"].as_str().ok_or_else(|| {
+                    McpSessionError::BadSelector("type_text requires string text".to_string())
+                })?;
+                session.type_text(selector, text)
+            }
+            "submit_form" => {
+                let selector = params["selector"].as_str().ok_or_else(|| {
+                    McpSessionError::BadSelector("submit_form requires string selector".to_string())
+                })?;
+                session.submit_form(selector).await
+            }
+            "send_message" => {
+                let text = params["text"].as_str().ok_or_else(|| {
+                    McpSessionError::BadSelector("send_message requires string text".to_string())
+                })?;
+                session.send_message(text).await
+            }
+            other => Err(McpSessionError::BadSelector(format!(
+                "unknown tool {other:?}"
+            ))),
+        }
+    }
+
+    async fn call_tool_inner(
+        &self,
+        name: &str,
+        params: Value,
+        approval_ref: Option<String>,
+    ) -> CallToolResult {
+        let gate = self.runtime.gate();
+        if !gate.registry().contains(name) {
+            // Unknown tools are a protocol error: the caller
+            // learns the tool does not exist, and nothing else
+            // is evaluated (fail-closed by construction).
+            return CallToolResult::error(vec![ContentBlock::text(format!(
+                "unknown tool {name:?}"
+            ))]);
+        }
+        let current_origin = {
+            let session = self.session.lock().await;
+            session.current_origin()
+        };
+        let now = unix_now();
+        // Released-approval retry: an operator-granted
+        // reference consumes its stored token directly. This
+        // precedes re-authorisation on purpose — re-asking
+        // would mint a fresh token whose hash no longer
+        // matches the released reference.
+        if let Some(reference) = &approval_ref {
+            let released = self
+                .released
+                .lock()
+                .expect("released lock")
+                .contains(reference);
+            if released {
+                let token = self.pending.lock().expect("pending lock").remove(reference);
+                self.released
+                    .lock()
+                    .expect("released lock")
+                    .remove(reference);
+                if let Some(token) = token {
+                    return match gate.execute_approved(&token, &params, now) {
+                        Ok(()) => match self.execute_tool(name, &params).await {
+                            Ok(message) => {
+                                CallToolResult::success(vec![ContentBlock::text(message)])
+                            }
+                            Err(err) => {
+                                CallToolResult::error(vec![ContentBlock::text(err.to_string())])
+                            }
+                        },
+                        Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
+                            "approval rejected: {err}"
+                        ))]),
+                    };
+                }
+            }
+        }
+        let decision = gate.authorize(AuthorizeCall {
+            tool: name,
+            params: &params,
+            trust: self.trust,
+            mode: self.mode,
+            grant_id: MCP_GRANT_ID,
+            now,
+            ttl_secs: MCP_APPROVAL_TTL_SECS,
+            current_origin: current_origin.as_deref(),
+            redirect_final_url: None,
+        });
+        match decision {
+            GateDecision::Allow => match self.execute_tool(name, &params).await {
+                Ok(message) => {
+                    let _ = gate.record_allowed(name, &params, now);
+                    CallToolResult::success(vec![ContentBlock::text(message)])
+                }
+                Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+            },
+            GateDecision::Deny { reason } => CallToolResult::error(vec![ContentBlock::text(
+                format!("denied by policy: {reason}"),
+            )]),
+            GateDecision::Ask {
+                token,
+                summary,
+                reason,
+            } => {
+                let reference = token.hash.clone();
+                self.pending
+                    .lock()
+                    .expect("pending lock")
+                    .insert(reference.clone(), token);
+                let payload = json!({
+                    "approval_required": true,
+                    "approval_ref": reference,
+                    "summary": summary.render(),
+                    "reason": reason,
+                    "detail": "execute only after the browser-process operator grants this reference; presenting it alone executes nothing",
+                });
+                CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
+            }
+        }
+    }
+
+    /// The `rmcp` handler for this bridge (custom transports
+    /// in tests/embedders; production uses
+    /// [`Self::serve_stdio`]).
+    #[must_use]
+    pub fn handler(self: &Arc<Self>) -> McpHandler {
+        McpHandler(self.clone())
+    }
+
+    /// Serve stdio until the client disconnects.
+    pub async fn serve_stdio(
+        self: Arc<Self>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (stdin, stdout) = rmcp::transport::io::stdio();
+        let running = rmcp::serve_server(McpHandler(self), (stdin, stdout)).await?;
+        running.waiting().await?;
+        Ok(())
+    }
+}
+
+/// `ServerHandler` adapter holding the bridge.
+pub struct McpHandler(Arc<McpBridge>);
+
+impl ServerHandler for McpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "spiral-browser-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(
+                "Browser tools behind the Spiral enforcement gate. Effectful calls may return approval_required with a reference; execution happens only after the browser-process operator grants it.",
+            )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let registry = self.0.runtime.gate().registry();
+        let mut tools = Vec::new();
+        for name in registry.names() {
+            let Some(spec) = registry.get(&name) else {
+                continue;
+            };
+            let schema = spec.input_schema.as_object().cloned().unwrap_or_default();
+            let mut tool = Tool::new(
+                spec.name.clone(),
+                spec.description.clone(),
+                std::sync::Arc::new(schema),
+            );
+            let mut annotations = rmcp::model::ToolAnnotations::new();
+            annotations.read_only_hint =
+                Some(matches!(spec.kind, ActionKind::Read | ActionKind::Navigate));
+            annotations.destructive_hint = Some(false);
+            annotations.open_world_hint = Some(true);
+            tool.annotations = Some(annotations);
+            tools.push(tool);
+        }
+        Ok(ListToolsResult {
+            tools,
+            ..ListToolsResult::default()
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let mut params = request.arguments.map(Value::Object).unwrap_or(Value::Null);
+        // Approval reference carriers, in order: the reserved
+        // `_meta` key, then the reserved argument
+        // `__spiral_approval_ref` (stripped here, before the
+        // gate's schema validation ever sees it — some MCP
+        // clients rebuild `_meta` wholesale per request, which
+        // would silently drop the meta carrier).
+        let mut approval_ref = request.meta.as_ref().and_then(|meta| {
+            meta.0
+                 .0
+                .get(APPROVAL_REF_META_KEY)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        if approval_ref.is_none() {
+            if let Value::Object(map) = &mut params {
+                approval_ref = map
+                    .remove("__spiral_approval_ref")
+                    .and_then(|value| value.as_str().map(str::to_string));
+            }
+        }
+        if !self.0.runtime.gate().registry().contains(&request.name) {
+            // Unroutable request: protocol error, per rmcp's
+            // guidance (the gate also denies unknown tools
+            // fail-closed; this layer just routes correctly).
+            return Err(McpError::method_not_found::<CallToolRequestMethod>());
+        }
+        Ok(CallToolResponse::Complete(
+            self.0
+                .call_tool_inner(&request.name, params, approval_ref)
+                .await,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_session() -> PageSession {
+        let mut resolver = DnsResolver::new();
+        let _ = resolver.init();
+        PageSession::with_client(Client::new(resolver))
+    }
+
+    #[test]
+    fn selector_subset_matches_tag_id_class_only() {
+        let dom = spiral_fmt::parse_html(
+            "<html><body><form id=\"login\" class=\"card main\"><input name=\"q\"></form></body></html>",
+        )
+        .expect("parse");
+        let session = PageSession {
+            client: {
+                let mut resolver = DnsResolver::new();
+                let _ = resolver.init();
+                Client::new(resolver)
+            },
+            url: Some("https://example.test/".to_string()),
+            dom: Some(dom),
+        };
+        assert!(session.find("form").is_ok());
+        assert!(session.find("#login").is_ok());
+        assert!(session.find(".main").is_ok());
+        assert!(matches!(
+            session.find("form > input"),
+            Err(McpSessionError::BadSelector(_))
+        ));
+        assert!(matches!(
+            session.find("#missing"),
+            Err(McpSessionError::NoMatch(_))
+        ));
+        let _ = empty_session();
+    }
+
+    #[test]
+    fn snapshot_without_page_is_no_page_error() {
+        let session = empty_session();
+        assert!(matches!(
+            session.snapshot(None),
+            Err(McpSessionError::NoPage)
+        ));
+    }
+}
