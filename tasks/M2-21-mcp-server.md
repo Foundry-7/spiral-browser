@@ -176,7 +176,10 @@ Commands run (orchestrator completion, exact):
   (still gated), operator grant + retry (executes once,
   marker verified on the stored page), unknown tool
   protocol error, schema-invalid Deny, send_message Ask,
-  ledger digest-only + chain verifies (3 entries).
+  ledger digest-only + chain verifies (5 entries: 2
+  record_allowed snapshots/navigate + 2 approved clicks +
+  1 post-pivot snapshot; pivot and failed approved type_text
+  ledger nothing — fix round).
 - `cargo test -p spiral-agent -p spiral-browser` — green.
 - `cargo deny check` — clean (rmcp Apache-2.0 tree).
 - `just check` — ALL GREEN (see hand-in verification).

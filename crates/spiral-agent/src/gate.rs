@@ -254,6 +254,10 @@ impl EnforcementGate {
                         };
                     }
                 }
+                // Sweep expired broker pendings first so
+                // ungranted/abandoned tokens cannot accumulate
+                // without bound (PR #85 review round 2 note).
+                self.broker.sweep(now);
                 let token = self
                     .broker
                     .issue(tool, params, grant_id, now.saturating_add(ttl_secs));

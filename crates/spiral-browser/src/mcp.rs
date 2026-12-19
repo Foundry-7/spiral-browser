@@ -552,17 +552,32 @@ impl McpBridge {
                 // The approval names one tool (PR #85 review
                 // blocker 1: presenting a click approval for
                 // submit_form must not execute the other tool).
-                // Peek first: a tool mismatch burns only the
-                // release flag, never the broker token, so the
-                // operator can re-grant for the correct call.
-                let issued_for = self
-                    .pending
-                    .lock()
-                    .expect("pending lock")
-                    .get(reference)
-                    .map(|token| token.tool.clone());
-                match issued_for {
-                    Some(issued) if issued != name => {
+                // Peek and remove happen under ONE lock
+                // acquisition (review round 2: two acquisitions
+                // let a concurrent presenter interleave and
+                // panic while holding the guard, poisoning the
+                // mutex for every later call). A tool mismatch
+                // burns only the release flag, never the broker
+                // token, so the operator can re-grant.
+                enum ReleasedOutcome {
+                    Absent,
+                    Mismatch(String),
+                    Token(ApprovalToken),
+                }
+                let outcome = {
+                    let mut pending = self.pending.lock().expect("pending lock");
+                    match pending.get(reference) {
+                        None => ReleasedOutcome::Absent,
+                        Some(token) if token.tool != name => {
+                            ReleasedOutcome::Mismatch(token.tool.clone())
+                        }
+                        Some(_) => ReleasedOutcome::Token(
+                            pending.remove(reference).expect("present under this guard"),
+                        ),
+                    }
+                };
+                match outcome {
+                    ReleasedOutcome::Mismatch(issued) => {
                         self.released
                             .lock()
                             .expect("released lock")
@@ -571,13 +586,7 @@ impl McpBridge {
                             "approval reference was issued for tool {issued:?}, not {name:?}; operator re-grant required"
                         ))]);
                     }
-                    Some(_) => {
-                        let token = self
-                            .pending
-                            .lock()
-                            .expect("pending lock")
-                            .remove(reference)
-                            .expect("peeked above");
+                    ReleasedOutcome::Token(token) => {
                         self.released
                             .lock()
                             .expect("released lock")
@@ -596,12 +605,12 @@ impl McpBridge {
                                     CallToolResult::error(vec![ContentBlock::text(err.to_string())])
                                 }
                             },
-                            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
-                                "approval rejected: {err}"
-                            ))]),
+                            Err(err) => {
+                                CallToolResult::error(vec![ContentBlock::text(err.to_string())])
+                            }
                         };
                     }
-                    None => {}
+                    ReleasedOutcome::Absent => {}
                 }
             }
         }
