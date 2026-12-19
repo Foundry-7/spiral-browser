@@ -1,9 +1,9 @@
 ---
 id: M2-27
 title: Navigation-as-egress — price the M2-22 residual leak
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-27
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-22
 owns:
