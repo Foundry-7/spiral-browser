@@ -34,6 +34,10 @@
 //!   grants generalised from executed approvals (M2-28).
 //! - [`ledger`] — append-only hash-chained egress ledger;
 //!   payloads recorded as SHA-256 digests only.
+//! - [`models_dev`] — models.dev catalogue client (M2-20):
+//!   typed provider/model metadata with ETag/304 disk cache,
+//!   stale-on-error serving, and a bundled snapshot fallback,
+//!   all egress through the confined policy + ledger posture.
 //! - [`vault`] — API keys in the platform secret store via the
 //!   `keyring` 4 meta-crate; explicit no-plaintext fallback on
 //!   Linux without a Secret Service.
@@ -66,9 +70,12 @@
 //!   fault injection, graded by server-side state.
 //!
 //! Slice 1 of the M2-18 programme (see
-//! `tasks/M2-18-spiral-agent-crate.md`): models.dev, the MCP
-//! server, cache/spend heuristics, and the fake-origin eval
-//! harness are follow-on slices with their own kill gates.
+//! `tasks/M2-18-spiral-agent-crate.md`) plus the M2-20
+//! models.dev follow-on slice shipped in [`models_dev`]; the
+//! MCP server, cache/spend heuristics, and the fake-origin
+//! eval harness are follow-on slices with their own kill
+//! gates (the eval harness has since landed as
+//! [`eval_harness`]).
 
 pub mod advisory;
 pub mod advisory_classify;
@@ -83,6 +90,7 @@ pub mod contracts;
 pub mod eval_harness;
 pub mod gate;
 pub mod ledger;
+pub mod models_dev;
 pub mod policy;
 pub mod provider;
 pub mod schema;
@@ -128,6 +136,14 @@ pub use eval_harness::{
 };
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
+pub use models_dev::{
+    bundled_catalogue, models_dev_egress_policy, parse_catalog, parse_catalogue,
+    parse_model_schema, parse_models_metadata, parse_v2_catalogue, parse_v2_index, parse_v2_shard,
+    BenchmarkEntry, CatalogueSource, HeadMeta, MetadataOutcome, ModelCatalogue, ModelCost,
+    ModelLink, ModelMetadata, ModelOnlyMetadata, ModelsDevClient, ModelsDevError, ProviderMetadata,
+    RawFetch, RefreshOutcome, TypeFilter, V2Index, V2ProviderEntry, V2ShardModel, V2ShardOutcome,
+    V2ShardProvider, BUNDLED_PROVIDER_IDS, MODELS_DEV_HOST, MODELS_DEV_URL,
+};
 pub use policy::{
     capability, navigation_as_egress, navigation_chain_as_egress, AgentMode, Capability,
     OriginTrust, RegistryError, ToolRegistry,
