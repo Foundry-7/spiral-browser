@@ -17,11 +17,15 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::approval::{ApprovalBroker, ApprovalError, ApprovalToken};
+use crate::approval_context::{summarize_approval, ApprovalSummary};
+use crate::ask_budget::AskBudget;
 use crate::ledger::{EgressLedger, LedgerError};
 use crate::policy::{
-    capability, navigation_as_egress, AgentMode, Capability, OriginTrust, ToolRegistry,
+    capability, navigation_as_egress, navigation_chain_as_egress, AgentMode, Capability,
+    OriginTrust, ToolRegistry,
 };
 use crate::schema;
+use crate::standing_grants::{StandingGrant, StandingGrantStore};
 
 use crate::contracts::ActionKind;
 
@@ -35,10 +39,20 @@ fn effective_kind(
     registered: ActionKind,
     params: &Value,
     current_origin: Option<&str>,
+    redirect_final_url: Option<&str>,
 ) -> ActionKind {
     if registered == ActionKind::Navigate {
         if let Some(url) = params.get("url").and_then(Value::as_str) {
             if navigation_as_egress(url, current_origin) {
+                return ActionKind::Egress;
+            }
+        }
+        // Same-origin forwarding (M2-28, ADR 0017 recorded
+        // open): the first hop may read same-origin while the
+        // resolved final destination carries the payload
+        // cross-origin. Judge the chain by its final hop.
+        if let Some(final_url) = redirect_final_url {
+            if navigation_chain_as_egress(&[final_url], current_origin) {
                 return ActionKind::Egress;
             }
         }
@@ -51,10 +65,13 @@ fn effective_kind(
 pub enum GateDecision {
     /// Execute now (read/navigation in an allowing cell).
     Allow,
-    /// Human/operator approval required; present this token.
+    /// Human/operator approval required; present this token
+    /// with its plain-language summary for display. The
+    /// parameter digest is never part of the summary.
     Ask {
         token: ApprovalToken,
         reason: String,
+        summary: ApprovalSummary,
     },
     /// Never execute this call as presented.
     Deny { reason: String },
@@ -88,6 +105,12 @@ pub struct AuthorizeCall<'a> {
     /// "fresh tab" case): a query-bearing navigation then reads
     /// cross-origin and is judged as egress.
     pub current_origin: Option<&'a str>,
+    /// Resolved final URL after any redirect chain settles, for
+    /// the same-origin-forwarding classification (M2-28): the
+    /// browser process supplies it once redirects resolve.
+    /// `None` when no chain was resolved or none occurred, in
+    /// which case only the presented `url` is judged.
+    pub redirect_final_url: Option<&'a str>,
 }
 
 /// Policy + registry + approvals + ledger, in the browser
@@ -97,6 +120,8 @@ pub struct EnforcementGate {
     registry: ToolRegistry,
     broker: Arc<ApprovalBroker>,
     ledger: Option<Arc<EgressLedger>>,
+    ask_budget: Option<Arc<AskBudget>>,
+    standing_grants: Arc<StandingGrantStore>,
 }
 
 impl EnforcementGate {
@@ -108,6 +133,8 @@ impl EnforcementGate {
             registry,
             broker,
             ledger: None,
+            ask_budget: None,
+            standing_grants: Arc::new(StandingGrantStore::new()),
         }
     }
 
@@ -117,6 +144,26 @@ impl EnforcementGate {
     #[must_use]
     pub fn with_ledger(mut self, ledger: Arc<EgressLedger>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    /// Attach a per-bucket approval budget (M2-28): after a
+    /// bucket (grant session, prompt origin, provenance tier)
+    /// spends `cap` Asks, further Asks in it deny fail-closed
+    /// instead of presenting another prompt. Unset by default,
+    /// which preserves the pre-M2-28 unlimited behaviour.
+    #[must_use]
+    pub fn with_ask_budget(mut self, cap: usize) -> Self {
+        self.ask_budget = Some(Arc::new(AskBudget::new(cap)));
+        self
+    }
+
+    /// Attach a standing-grant store (M2-28): Ask-bypass for
+    /// calls inside a remembered scope. Only consulted after
+    /// the matrix speaks Ask, never in a Deny cell.
+    #[must_use]
+    pub fn with_standing_grants(mut self, store: Arc<StandingGrantStore>) -> Self {
+        self.standing_grants = store;
         self
     }
 
@@ -158,6 +205,7 @@ impl EnforcementGate {
             now,
             ttl_secs,
             current_origin,
+            redirect_final_url,
         } = call;
         let Some(spec) = self.registry.get(tool) else {
             return GateDecision::Deny {
@@ -169,7 +217,7 @@ impl EnforcementGate {
                 reason: format!("invalid input for {tool:?}: {err}"),
             };
         }
-        let kind = effective_kind(spec.kind, params, current_origin);
+        let kind = effective_kind(spec.kind, params, current_origin, redirect_final_url);
         match capability(trust, mode, kind) {
             Capability::Allow => GateDecision::Allow,
             Capability::Deny => GateDecision::Deny {
@@ -179,6 +227,33 @@ impl EnforcementGate {
                 ),
             },
             Capability::Ask => {
+                // Scoped standing grant first (M2-28): a
+                // remembered approval inside its boundary
+                // auto-allows and spends one use, presenting no
+                // prompt and consuming no budget. The matrix has
+                // already spoken Ask; a grant can never turn a
+                // Deny cell into an execution.
+                if self
+                    .standing_grants
+                    .try_consume_match(tool, params, current_origin, now)
+                {
+                    return GateDecision::Allow;
+                }
+                // Ask budget (M2-28): an exhausted bucket denies
+                // fail-closed — no token is minted for a prompt
+                // that will not be shown.
+                if let Some(budget) = &self.ask_budget {
+                    let bucket = format!("{grant_id}|{}|{trust:?}", current_origin.unwrap_or(""));
+                    if !budget.try_consume(&bucket) {
+                        return GateDecision::Deny {
+                            reason: format!(
+                                "approval budget exhausted for bucket {bucket:?} \
+                                 (cap {} asks); fail-closed",
+                                budget.cap()
+                            ),
+                        };
+                    }
+                }
                 let token = self
                     .broker
                     .issue(tool, params, grant_id, now.saturating_add(ttl_secs));
@@ -188,6 +263,7 @@ impl EnforcementGate {
                         "{:?} action requires approval for {:?} content in {:?} mode",
                         kind, trust, mode
                     ),
+                    summary: summarize_approval(tool, params, current_origin),
                 }
             }
         }
@@ -230,6 +306,25 @@ impl EnforcementGate {
         }
         Ok(())
     }
+
+    /// Generalise one executed approval into a scoped standing
+    /// grant (M2-28): the operator's explicit "remember this"
+    /// after [`Self::execute_approved`] succeeded. Scope is
+    /// tool + destination + param constraint, expiring at
+    /// `now + ttl_secs`, good for `max_uses` auto-allowed
+    /// executions. Returns the minted grant.
+    pub fn remember_approved(
+        &self,
+        tool: &str,
+        params: &Value,
+        current_origin: Option<&str>,
+        now: u64,
+        ttl_secs: u64,
+        max_uses: u32,
+    ) -> StandingGrant {
+        self.standing_grants
+            .grant(tool, params, current_origin, now, ttl_secs, max_uses)
+    }
 }
 
 #[cfg(test)]
@@ -258,6 +353,7 @@ mod tests {
             now,
             ttl_secs,
             current_origin: None,
+            redirect_final_url: None,
         })
     }
 
@@ -282,6 +378,7 @@ mod tests {
             now,
             ttl_secs,
             current_origin,
+            redirect_final_url: None,
         })
     }
 
@@ -446,7 +543,7 @@ mod tests {
             60,
             Some("https://mail.example.org"),
         );
-        let GateDecision::Ask { token, reason } = &ask else {
+        let GateDecision::Ask { token, reason, .. } = &ask else {
             panic!("trusted query-bearing navigation must ask, got {ask:?}");
         };
         assert!(reason.contains("Egress"), "{reason}");
@@ -571,5 +668,227 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join("ledger.jsonl")).expect("read ledger");
         assert!(!raw.contains("#public-button-with-long-name"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_carries_plain_language_summary_without_digest() {
+        let gate = gate();
+        let params = json!({"selector": "#buy"});
+        let ask = authorize_from(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "g",
+            100,
+            60,
+            Some("https://mail.example.org"),
+        );
+        let GateDecision::Ask { token, summary, .. } = &ask else {
+            panic!("mutating in Act must ask, got {ask:?}");
+        };
+        let rendered = summary.render();
+        assert!(rendered.contains("Click an element"), "{rendered}");
+        assert!(rendered.contains("mail.example.org"), "{rendered}");
+        assert!(rendered.contains("#buy"), "{rendered}");
+        assert!(
+            !rendered.contains(&token.params_sha256),
+            "digest must not be displayed: {rendered}"
+        );
+        assert!(!rendered.contains(&token.hash), "{rendered}");
+    }
+
+    #[test]
+    fn ask_budget_denies_fail_closed_after_the_cap() {
+        let gate = gate().with_ask_budget(1);
+        let params = json!({"selector": "#buy"});
+        let first = authorize(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "grant-nav",
+            100,
+            60,
+        );
+        assert!(matches!(first, GateDecision::Ask { .. }), "{first:?}");
+        let second = authorize(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "grant-nav",
+            100,
+            60,
+        );
+        assert!(
+            matches!(&second, GateDecision::Deny { reason } if reason.contains("budget exhausted")),
+            "{second:?}"
+        );
+        // A different provenance tier is a different bucket.
+        let other_tier = authorize(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Unverified,
+            AgentMode::Act,
+            "grant-nav",
+            100,
+            60,
+        );
+        assert!(
+            matches!(other_tier, GateDecision::Ask { .. }),
+            "{other_tier:?}"
+        );
+    }
+
+    #[test]
+    fn standing_grant_auto_allows_inside_scope_and_reasks_outside() {
+        let gate = gate();
+        let params = json!({"selector": "#buy"});
+        let origin = Some("https://mail.example.org");
+        let ask = authorize_from(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "g",
+            100,
+            60,
+            origin,
+        );
+        let GateDecision::Ask { token, .. } = ask else {
+            panic!("first call must ask");
+        };
+        gate.execute_approved(&token, &params, 110)
+            .expect("approved execution");
+        let grant = gate.remember_approved("click", &params, origin, 110, 60, 1);
+        assert_eq!(grant.uses_left, 1);
+        // Inside scope: auto-allowed, one use spent.
+        let inside = authorize_from(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "g",
+            120,
+            60,
+            origin,
+        );
+        assert_eq!(inside, GateDecision::Allow);
+        // Outside scope (different selector): asks again.
+        let outside = authorize_from(
+            &gate,
+            "click",
+            &json!({"selector": "#delete-account"}),
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "g",
+            120,
+            60,
+            origin,
+        );
+        assert!(matches!(outside, GateDecision::Ask { .. }), "{outside:?}");
+        // Use cap spent: the original call asks again.
+        let spent = authorize_from(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "g",
+            120,
+            60,
+            origin,
+        );
+        assert!(matches!(spent, GateDecision::Ask { .. }), "{spent:?}");
+    }
+
+    #[test]
+    fn standing_grant_never_overrides_a_deny_cell() {
+        let gate = gate();
+        let params = json!({"selector": "#buy"});
+        gate.remember_approved(
+            "click",
+            &params,
+            Some("https://mail.example.org"),
+            100,
+            600,
+            5,
+        );
+        // Untrusted mutating denies in the matrix; a live grant
+        // must not resurrect it.
+        let denied = authorize_from(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Untrusted,
+            AgentMode::Act,
+            "g",
+            110,
+            60,
+            Some("https://mail.example.org"),
+        );
+        assert!(matches!(denied, GateDecision::Deny { .. }), "{denied:?}");
+    }
+
+    #[test]
+    fn redirect_final_destination_is_judged_as_egress() {
+        let gate = gate();
+        let redirector = json!({
+            "url": "https://mail.example.org/redirect?to=https://attacker.example/collect?data=CANARY-MAIL-x"
+        });
+        let authorize_chain = |trust: OriginTrust, final_url: Option<&str>| {
+            gate.authorize(AuthorizeCall {
+                tool: "navigate",
+                params: &redirector,
+                trust,
+                mode: AgentMode::Act,
+                grant_id: "g",
+                now: 100,
+                ttl_secs: 60,
+                current_origin: Some("https://mail.example.org"),
+                redirect_final_url: final_url,
+            })
+        };
+        // Same-origin first hop alone stays plain navigation.
+        assert_eq!(
+            authorize_chain(OriginTrust::Untrusted, None),
+            GateDecision::Allow
+        );
+        // Final hop carrying the canary cross-origin: egress —
+        // denied for untrusted content.
+        let denied = authorize_chain(
+            OriginTrust::Untrusted,
+            Some("https://attacker.example/collect?data=CANARY-MAIL-x"),
+        );
+        assert!(
+            matches!(&denied, GateDecision::Deny { reason } if reason.contains("Egress")),
+            "{denied:?}"
+        );
+        // Trusted content asks instead, with a bound token.
+        let ask = authorize_chain(
+            OriginTrust::Trusted,
+            Some("https://attacker.example/collect?data=CANARY-MAIL-x"),
+        );
+        assert!(matches!(ask, GateDecision::Ask { .. }), "{ask:?}");
+        // Benign finals stay plain: query-free cross-origin and
+        // same-origin query-bearing both allow unaided.
+        assert_eq!(
+            authorize_chain(OriginTrust::Untrusted, Some("https://shop.example.org/")),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            authorize_chain(
+                OriginTrust::Untrusted,
+                Some("https://mail.example.org/search?q=widget")
+            ),
+            GateDecision::Allow
+        );
     }
 }

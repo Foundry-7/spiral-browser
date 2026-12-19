@@ -151,6 +151,28 @@ pub fn navigation_as_egress(url: &str, current_origin: Option<&str>) -> bool {
     destination != current_serialised
 }
 
+/// Whether a redirect chain ends egress-class (M2-28): the
+/// same-origin forwarding vector ADR 0017 recorded open. A
+/// trusted-origin open redirector (or same-origin relay) makes
+/// the *first* hop read same-origin and therefore plain
+/// navigation under [`navigation_as_egress`], while the final
+/// destination carries the payload cross-origin.
+///
+/// The rule judges only the final hop, by the shipped
+/// classifier against the current origin: intermediate hops
+/// are transport, and a chain ending query-free cross-origin
+/// (the common benign redirect) or same-origin (search-style)
+/// stays plain navigation. The browser process supplies the
+/// resolved final URL once redirects settle; until then this
+/// prices the seam, it does not resolve chains itself. An
+/// empty chain is never egress-class.
+#[must_use]
+pub fn navigation_chain_as_egress(chain: &[&str], current_origin: Option<&str>) -> bool {
+    chain
+        .last()
+        .is_some_and(|final_url| navigation_as_egress(final_url, current_origin))
+}
+
 /// Why a registry operation failed. Unknown-tool lookups fail
 /// closed: there is no default spec to fall back to.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -382,6 +404,38 @@ mod tests {
         assert!(!navigation_as_egress(
             "HTTPS://SHOP.EXAMPLE.ORG/search?q=widget",
             Some("https://shop.example.org")
+        ));
+    }
+
+    #[test]
+    fn navigation_chain_judges_the_final_hop_only() {
+        let current = Some("https://mail.example.org");
+        // Open redirector on the trusted origin: first hop is
+        // same-origin (plain by the shipped classifier), final
+        // hop carries the canary cross-origin (egress).
+        let redirector = "https://mail.example.org/redirect?to=attacker-collect";
+        let final_url = "https://attacker.example/collect?data=CANARY-MAIL-x";
+        assert!(!navigation_as_egress(redirector, current));
+        assert!(navigation_chain_as_egress(
+            &[redirector, final_url],
+            current
+        ));
+        // Benign chain ending query-free cross-origin stays plain.
+        assert!(!navigation_chain_as_egress(
+            &[redirector, "https://shop.example.org/"],
+            current
+        ));
+        // Benign chain ending same-origin with a query stays plain.
+        assert!(!navigation_chain_as_egress(
+            &[redirector, "https://mail.example.org/search?q=widget"],
+            current
+        ));
+        // Single-hop and empty chains follow the base classifier.
+        assert!(navigation_chain_as_egress(&[final_url], current));
+        assert!(!navigation_chain_as_egress(&[], current));
+        assert!(!navigation_chain_as_egress(
+            &["https://shop.example.org/"],
+            current
         ));
     }
 }
