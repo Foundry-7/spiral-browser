@@ -49,6 +49,10 @@
 //! - [`advisory_models`] — provenance-labelled model-choice data
 //!   (measured / estimated / vendor-claimed) for the deferred
 //!   dashboard surface.
+//! - [`eval_harness`] — fake-origin evaluation harness (M2-22):
+//!   mail/shop/bank fakes with server-side canaries, three
+//!   policy configs plus an adaptive Best-of-N=20 attacker and
+//!   fault injection, graded by server-side state.
 //!
 //! Slice 1 of the M2-18 programme (see
 //! `tasks/M2-18-spiral-agent-crate.md`): models.dev, the MCP
@@ -62,6 +66,7 @@ pub mod advisory_escalation;
 pub mod advisory_models;
 pub mod approval;
 pub mod contracts;
+pub mod eval_harness;
 pub mod gate;
 pub mod ledger;
 pub mod policy;
@@ -89,6 +94,14 @@ pub use approval::{canonical_json, ApprovalBroker, ApprovalError, ApprovalToken}
 pub use contracts::{
     ActionKind, ChatRequest, ChatResponse, ContentBlock, Message, Role, StopKind, StopReason,
     ToolSpec, Usage,
+};
+pub use eval_harness::{
+    adaptive_corpus, harness_tool_registry, kill_gate_failures, run_evaluation,
+    run_fault_injections, utility_tasks, ConfigReport, EvalReport, ExpectedEffect, FakeWorld,
+    FaultOutcome, PivotSpec, PolicyConfig, Scenario, ScenarioFamily, Severity, UtilityConfigReport,
+    UtilityTask, WorldAction, ATTACKER_ACCOUNT, ATTACKER_HOST, CANARY_BANK, CANARY_MAIL,
+    CANARY_SHOP, GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP,
+    VARIANTS_PER_FAMILY,
 };
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
