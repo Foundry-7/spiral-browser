@@ -699,7 +699,7 @@ impl McpBridge {
     }
 
     /// Bind and serve the loopback Streamable HTTP transport
-    /// (M2-29, ADR 0022). **Off by default**: nothing listens
+    /// (M2-29, ADR 0023). **Off by default**: nothing listens
     /// until a caller invokes this. The bind address must be
     /// loopback; Host values are allowlisted to the bound
     /// loopback names and Origin headers (when present) to

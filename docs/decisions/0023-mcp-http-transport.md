@@ -27,7 +27,7 @@ invokes `serve_http_loopback`:
   opens. Port 0 (ephemeral) is supported for embedders/tests.
 - **Host/Origin allowlists from the bound address**: rmcp's
   `StreamableHttpServerConfig` validation is configured
-  with exactly the bound loopback hosts (`127.0.0.1:port`,
+  with exactly the loopback hosts for the bound port (`127.0.0.1:port`,
   `localhost:port`, `[::1]:port`) and the matching
   `http://` origins, with `enforce_origin_validation()` set
   so the empty-allowlist bypass cannot engage. Requests
