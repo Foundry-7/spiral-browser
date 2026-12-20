@@ -25,9 +25,13 @@ OpenChamber's); this ADR adopts the review half.
 ## Decision
 
 1. **Review-only GitHub App bot.** App `spiral-bot` (slug)
-   installed on this repository only; permissions Contents
-   read, Pull requests write, Issues write, Metadata read,
-   Commit statuses write. No webhook server: Actions triggers
+   installed on this repository and on the sibling marketing
+   site repo `Foundry-7/spiralbrowser.com` (same workflows
+   adapted there — site rubric, its own `pr-review`
+   environment with a main-branch deployment policy, PR #19
+   in that repo); permissions Contents read, Pull requests
+   write, Issues write, Metadata read, Commit statuses write.
+   No webhook server: Actions triggers
    (`pull_request_target`, comment commands) drive everything,
    and the workflow mints short-lived installation tokens via
    `actions/create-github-app-token` (SHA-pinned).

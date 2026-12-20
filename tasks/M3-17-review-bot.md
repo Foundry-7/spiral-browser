@@ -169,3 +169,14 @@ exercise is the first PR merged after this lands.
 Left open, no silent drops: `@bot help`/`summarize`, issue
 triage and mention-to-fix are deferred follow-ups recorded
 in ADR 0029; `STATE.md` untouched per AGENTS.md §4.5.
+
+Follow-on, same day: coverage extended to the sibling
+marketing site repo `Foundry-7/spiralbrowser.com` (the App
+installation already covered it) — `pr-review.yml` +
+merge-conflict labeller + site-rubric agent prompt landed
+there as PR #19 (`feat/review-bot`), with the same three
+secrets set in that repo's `pr-review` environment (custom
+main-branch policy, since its `main` is unprotected). The
+site workflow drops the intake gate (no intake workflow
+there) and the task-file fetch (no task system); verdict,
+marker, label, and status contracts are identical.
