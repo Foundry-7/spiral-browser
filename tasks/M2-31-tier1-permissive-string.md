@@ -1,9 +1,9 @@
 ---
 id: M2-31
 title: Tier 1 retry — permissive String-mode voice experiment
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-31
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-24
 owns:
