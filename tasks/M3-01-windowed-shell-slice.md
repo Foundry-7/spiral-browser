@@ -1,9 +1,9 @@
 ---
 id: M3-01
 title: Windowed shell slice (winit, macOS first)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-01
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-14
 owns:
