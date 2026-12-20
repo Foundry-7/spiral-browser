@@ -119,7 +119,10 @@ eventsource-stream = "0.2"
 # only for now (loopback HTTP is the deferred follow-on). The
 # server feature pulls transport-async-rw + schemars; client
 # feature serves the in-process test clients.
-rmcp = { version = "3.16", default-features = false, features = ["server", "client", "transport-io", "transport-async-rw"] }
+rmcp = { version = "3.16", default-features = false, features = ["server", "client", "transport-io", "transport-async-rw", "transport-streamable-http-server"] }
+# HTTP serving for the MCP loopback transport (M2-29): axum
+# pinned minimal, mirroring rmcp's own axum dependency spec.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 keyring = { version = "4", default-features = false, features = ["v1"] }
 
 # TLS (M2-10): rustls with the `ring` provider pinned explicitly

@@ -17,7 +17,7 @@ pub mod theme;
 pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError};
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
-pub use mcp::{McpBridge, McpHandler, McpSessionError, PageSession};
+pub use mcp::{HttpListenConfig, McpBridge, McpHandler, McpSessionError, PageSession};
 pub use renderer_host::{
     classify_url, site_key, EnsureOutcome, IsolationClass, RendererHost, HANDSHAKE_TIMEOUT,
     OUTBOUND_CAPACITY,
