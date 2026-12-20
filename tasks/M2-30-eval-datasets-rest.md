@@ -1,9 +1,9 @@
 ---
 id: M2-30
 title: Eval datasets remainder — AgentDojo domains, banking cross-product, goals 4/7
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-30
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-26
 owns:
