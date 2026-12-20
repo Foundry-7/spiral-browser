@@ -591,7 +591,7 @@ jobs:
             | ([$lines[-1] | capture("^\\s*<!-- spiral-review-meta (?<json>\\{[^{}\\n]*\\})")? | .json | fromjson? | objects | {head, verdict}] | first) as $meta
             | if $meta then $lines[:-1] + ["<!-- spiral-review-meta \($meta | tojson) -->"] else $lines end
             | join("\n")' "$RUNNER_TEMP/review-message.md")"
-          heading='<h3>Code Review Summary</h3>'
+          heading='<h3>Spiral review</h3>'
           if [[ "$message" != *"$heading"* || "$message" != *"<!-- spiral-review-meta "* ]]; then
             echo "::error::The review agent ended without a structured review."
             exit 1
@@ -654,7 +654,7 @@ jobs:
           review_json="$(gh api \
             "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
             --paginate \
-            | jq -s --arg started_at "$REVIEW_STARTED_AT" '[.[][] | select(.created_at >= $started_at and .user.login == "spiral-bot[bot]" and (.body | contains("<h3>Code Review Summary</h3>")) and (.body | contains("<!-- spiral-review-meta ")))] | last // empty')"
+            | jq -s --arg started_at "$REVIEW_STARTED_AT" '[.[][] | select(.created_at >= $started_at and .user.login == "spiral-bot[bot]" and (.body | contains("<h3>Spiral review</h3>")) and (.body | contains("<!-- spiral-review-meta ")))] | last // empty')"
           if [ -z "$review_json" ]; then
             fail_automation "Review completed without creating a new structured Spiral Bot PR comment."
           fi
@@ -686,7 +686,7 @@ jobs:
           if ! printf '%s' "$body" | grep -Fq "Reviewed HEAD: \`$REVIEW_HEAD_SHA\`"; then
             fail_automation "Review comment does not identify the expected HEAD."
           fi
-          if ! printf '%s' "$body" | grep -Fq '**For the maintainer:**'; then
+          if ! printf '%s' "$body" | grep -Fq '**Bottom line:**'; then
             fail_automation "Review comment does not contain the maintainer verdict line."
           fi
           expected_marker="<!-- spiral-review-meta {\"head\":\"$REVIEW_HEAD_SHA\",\"verdict\":\"$verdict\"} -->"

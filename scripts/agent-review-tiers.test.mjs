@@ -209,7 +209,7 @@ describe('the reviewer rules come from main, not the PR', () => {
     const reset = src.indexOf("resetInstructions(wt, 'origin/main')");
     assert.ok(reset > src.indexOf('prepWorktree(wt, { env: false })'), 'reset runs after install');
     assert.ok(
-      reset < src.indexOf('const code = await launch(h, prompt, wt, `review-'),
+      reset < src.indexOf('code = await launch(h, promptText, wt, `review-'),
       'reset runs before the reviewer launches',
     );
     for (const p of ['.claude', '.agents', '.gemini', 'AGENTS.md', CLAUDE_MD])
