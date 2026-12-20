@@ -520,11 +520,24 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_binary(dir: &Path, body: &str) -> PathBuf {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("llama-completion-fake");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake binary");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        // Write to a sibling temp name, sync, chmod, then
+        // rename into place: executing a just-written script
+        // by its final name can race the writer's flush on
+        // Linux and fail ETXTBSY (observed in CI test-linux);
+        // the rename publishes a complete, closed file.
+        let tmp = dir.join("llama-completion-fake.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp).expect("create fake binary");
+            file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+                .expect("write fake binary");
+            file.sync_all().expect("sync fake binary");
+        }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake binary");
+        std::fs::rename(&tmp, &path).expect("publish fake binary");
         path
     }
 
