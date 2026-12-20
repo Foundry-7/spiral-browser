@@ -71,9 +71,9 @@ OpenChamber's); this ADR adopts the review half.
    to its own policy. Manual commands require write access.
    Push-triggered re-reviews throttle to 15 min; drafts clear
    labels and skip. The local dispatcher path remains as
-   fallback for `review:automation-failed` heads, reusing an
-   existing bot verdict at the same HEAD instead of
-   re-reviewing.
+   fallback for `review:automation-failed` and
+   `review:human-required` heads: it reviews fresh and posts
+   the cross-vendor status the bot withheld or could not post.
 6. **Secrets / environment protection** (amends AGENTS.md §6
    for this workflow only): the app private key and the
    OpenRouter key live as **environment secrets** on a
