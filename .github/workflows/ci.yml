@@ -17,6 +17,17 @@
 # `test-linux`/`test-windows` are informational platform coverage, not
 # required checks (until proven green over time). They also run doctor
 # and both audits, so the POSIX scripts stay portable beyond macOS.
+#
+# Tiered steps (M3-16): the `changes` job runs scripts/ci-tier.sh over
+# the diff (from the base ref on PRs, so a head cannot classify itself
+# into a cheaper tier); downstream jobs conditionally skip heavy steps from its
+# declared outputs — docs-only diffs run audits only, script-only diffs
+# run audits (+ node script suites in `check`), Rust diffs run
+# everything, and the platform jobs run their full suite only for
+# platform-relevant paths (targeted `cargo check` otherwise). Every
+# downstream job still always runs and reports under its existing name,
+# so required-check contexts never go missing. workflow_dispatch and
+# unresolvable bases classify as full.
 name: CI
 
 on:
@@ -41,15 +52,57 @@ env:
   CARGO_BUILD_JOBS: "2"
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
+      rust: ${{ steps.tier.outputs.rust }}
+      manifests: ${{ steps.tier.outputs.manifests }}
+      windows_full: ${{ steps.tier.outputs.windows_full }}
+      linux_full: ${{ steps.tier.outputs.linux_full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify diff (scripts/ci-tier.sh)
+        id: tier
+        run: |
+          # The classifier runs from the BASE ref, never the PR
+          # head: a head could otherwise edit ci-tier.sh to
+          # classify itself into the cheapest tier and skip the
+          # required `check` suite. Where the base has no
+          # classifier yet (the PR introducing it), a PR
+          # classifies full; pushes to main (trusted, post-merge)
+          # may use the head copy.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            base="${{ github.event.before }}"
+          else
+            base=""
+          fi
+          if [ -n "$base" ] && git show "$base:scripts/ci-tier.sh" > ci-tier-base.sh 2>/dev/null; then
+            bash ci-tier-base.sh "$base" "${{ github.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            bash scripts/ci-tier.sh "$base" "${{ github.sha }}"
+          else
+            bash scripts/ci-tier.sh "0000000000000000000000000000000000000000" "${{ github.sha }}"
+          fi
+
   check:
     name: check
     runs-on: macos-latest
+    needs: changes
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool caches (rustup, cargo registry)
+        if: needs.changes.outputs.rust == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -60,6 +113,7 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-
       - name: Toolchain (rustup, per rust-toolchain.toml)
+        if: needs.changes.outputs.rust == 'true'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo >/dev/null 2>&1 || {
@@ -68,23 +122,32 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup show
           cargo --version
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked --workspace
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo fmt --all -- --check
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo test --locked --workspace
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo build --locked --workspace
       - run: bash scripts/audit-orphan-exports.sh
       - run: bash scripts/audit-orphan-exports.sh --tool-coverage
       - run: bash scripts/audit-doc-drift.sh
+      - name: Script test suites (script tier)
+        if: needs.changes.outputs.tier == 'script'
+        run: node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/audit-contributor-ratchet.test.mjs
 
   deny:
     name: deny
     runs-on: ubuntu-latest
+    needs: changes
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool caches (rustup, cargo registry)
+        if: needs.changes.outputs.manifests == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -95,6 +158,7 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-
       - name: Toolchain (rustup, per rust-toolchain.toml)
+        if: needs.changes.outputs.manifests == 'true'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo >/dev/null 2>&1 || {
@@ -103,21 +167,27 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup show
       - name: Install cargo-deny if absent
+        if: needs.changes.outputs.manifests == 'true'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --version 0.22.3 --root "$HOME/.cargo"
           cargo deny --version
-      - run: cargo deny check
+      - if: needs.changes.outputs.manifests == 'true'
+        run: cargo deny check
+      - if: needs.changes.outputs.manifests != 'true'
+        run: echo "No manifest changes in diff (scripts/ci-tier.sh); skipping cargo deny."
 
   test-linux:
     name: test-linux
     runs-on: ubuntu-latest
+    needs: changes
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool caches (rustup, cargo registry)
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.linux_full == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -128,6 +198,7 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-
       - name: Toolchain (rustup, per rust-toolchain.toml)
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.linux_full == 'true'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo >/dev/null 2>&1 || {
@@ -139,11 +210,15 @@ jobs:
       - run: bash scripts/doctor.sh
       - run: bash scripts/audit-doc-drift.sh
       - run: bash scripts/audit-orphan-exports.sh
-      - run: cargo test --locked --workspace
+      - if: needs.changes.outputs.linux_full == 'true'
+        run: cargo test --locked --workspace
+      - if: needs.changes.outputs.linux_full != 'true' && needs.changes.outputs.rust == 'true'
+        run: cargo check --locked --workspace --all-targets
 
   test-windows:
     name: test-windows
     runs-on: windows-latest
+    needs: changes
     timeout-minutes: 45
     defaults:
       run:
@@ -153,6 +228,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Tool caches (rustup, cargo registry)
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.windows_full == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -163,6 +239,7 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-
       - name: Toolchain (rustup, per rust-toolchain.toml)
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.windows_full == 'true'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo >/dev/null 2>&1 || {
@@ -174,4 +251,7 @@ jobs:
       - run: bash scripts/doctor.sh
       - run: bash scripts/audit-doc-drift.sh
       - run: bash scripts/audit-orphan-exports.sh
-      - run: cargo test --locked --workspace
+      - if: needs.changes.outputs.windows_full == 'true'
+        run: cargo test --locked --workspace
+      - if: needs.changes.outputs.windows_full != 'true' && needs.changes.outputs.rust == 'true'
+        run: cargo check --locked --workspace --all-targets

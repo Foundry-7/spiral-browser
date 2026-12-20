@@ -131,6 +131,7 @@ Dormant bot-workflow model pins are not live routing.
 | Command | What |
 |---|---|
 | `bash scripts/doctor.sh` | Environment + repo invariant checks |
+| `bash scripts/ci-tier.sh <base> <head>` | CI diff classifier for tiered job steps (M3-16; `--self-test` runs fixture checks) |
 | `just check` | fmt + clippy + test + build + audits (the CI gate) |
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
