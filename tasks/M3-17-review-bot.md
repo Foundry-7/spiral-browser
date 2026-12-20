@@ -38,7 +38,7 @@ Scope, in order:
 1. **Review workflow** (`.github/workflows/pr-review.yml`):
    `pull_request_target` auto-triggers (opened/synchronize/
    reopened/ready_for_review/converted_to_draft/edited) plus
-   `/review` and `@spiral-review-bot review` comment commands
+   `/review` and `@spiral-bot review` comment commands
    gated to write-access commenters. Gate job: secrets-presence
    check (clean skip until P0 lands), commenter access for
    comment events, and for contributor PRs the deterministic

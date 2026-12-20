@@ -91,7 +91,7 @@ scanning and push protection are enabled (free public-repo tier).
    `status: done` in the PR when every `accept:` item passes. **Don't
    edit `STATE.md` in a task PR**: the orchestrator updates it once per
    wave, confirms done flips, and records the merge/CI evidence.
-6. **Open a PR** to `main`. The `spiral-review-bot` GitHub App
+6. **Open a PR** to `main`. The `spiral-bot` GitHub App
    (ADR 0029) reviews it read-only and posts the `review/cross-vendor`
    status when its routed reviewer maker differs from the author's
    (`vendor:` label, else maintainer ⇒ meta, else contributor);

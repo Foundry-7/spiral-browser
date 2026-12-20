@@ -24,7 +24,7 @@ OpenChamber's); this ADR adopts the review half.
 
 ## Decision
 
-1. **Review-only GitHub App bot.** App `spiral-review-bot`
+1. **Review-only GitHub App bot.** App `spiral-bot` (slug)
    installed on this repository only; permissions Contents
    read, Pull requests write, Issues write, Metadata read,
    Commit statuses write. No webhook server: Actions triggers
