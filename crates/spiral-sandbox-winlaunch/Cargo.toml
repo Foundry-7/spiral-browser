@@ -1,0 +1,37 @@
+[package]
+name = "spiral-sandbox-winlaunch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Windows confined-spawn helper for spiral-sandbox (sole Win32 FFI holder, ADR 0028)"
+
+# ADR 0028: this crate is the single designated holder of Win32 FFI
+# (`unsafe`) for the workspace's Windows confinement applicator.
+# spiral-sandbox / spiral-browser stay zero-unsafe and reach this
+# helper as a subprocess supervisor, exactly as macOS Seatbelt is
+# reached through `sandbox-exec`. Everything here is cfg(windows);
+# on other targets the binaries are inert stubs.
+
+[[bin]]
+name = "spiral-sandbox-winlaunch"
+path = "src/main.rs"
+
+[[bin]]
+name = "spiral-sandbox-probe"
+path = "src/bin/spiral-sandbox-probe.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+spiral-sandbox = { path = "../spiral-sandbox" }

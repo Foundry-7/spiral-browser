@@ -200,3 +200,115 @@ Commands run (fix round, exact, with outcomes):
 - `git status --porcelain` — modifications only under
   `crates/spiral-sandbox/` (five test files) plus this task
   file; no lockfile change.
+
+### Windows follow-up (2026-12-20, branch `task/M2-13-windows`, local review)
+
+The "Linux/Windows kernel applicators" leftover above is now
+closed for Windows (Linux still fails closed). Branch
+`task/M2-13-windows`, rebased onto `main` @ `7137a6e`, open as
+PR #99. Full rationale and measured probe evidence in ADR 0028
+(`docs/decisions/0028-windows-confinement-helper.md`).
+
+What changed:
+
+- **`spiral-sandbox` spec-as-data.** `windows.rs` gains
+  `WindowsAppContainerSpec` (profile name, internet-client
+  capability only when the profile allows the network, writable
+  roots) with tests. Probe gate measured first: Job Object +
+  restricted token alone confines only process count — a
+  confined probe wrote outside its scratch root and connected
+  to loopback (both exit 0). AppContainer mode blocks all three
+  (outside write refused, loopback/LAN refused with unsandboxed
+  controls connecting, child exec refused at job limit 1).
+- **New crate `spiral-sandbox-winlaunch`** (workspace member;
+  lockfile deviation recorded in ADR 0028): the single
+  designated Win32 FFI holder. `spawn_confined` on Windows
+  drives its supervisor binary (ready-file handshake, typed
+  `Error::Sandbox` on any applicator failure, child killed);
+  `spiral-sandbox`/`spiral-browser` stay zero-`unsafe`.
+  `CreateAppContainerToken` is resolved dynamically from
+  `kernelbase.dll` (no `windows` 0.62 wrapper; absent from this
+  SDK's `advapi32.lib`). ACL grants use native
+  `SetEntriesInAclW` (the `icacls` route measured 67s on
+  `%TEMP%` and hung once) with an already-granted fast path.
+  A `jobonly` diagnostic mode remains for reproducing the probe
+  evidence (env-gated: refused unless
+  `SPIRAL_WINLAUNCH_ALLOW_JOBONLY=1`); production spawn always
+  requests `appcontainer`.
+- **`spiral-browser` renderer host on Windows.**
+  `PlatformListener` (Unix socket / named pipe) with boxed
+  transports; `spiral-renderer` connects over the pipe with
+  connect-retry; `renderer_host_spawn` now runs on Windows
+  (`per_site_spawn_reuse_and_teardown … ok`, real binary).
+- **Tests:** `crates/spiral-sandbox-winlaunch/tests/winlaunch_spawn.rs`
+  (4 tests: writes inside/outside, loopback with control,
+  exec-child forbidden, `TokenIsAppContainer=1` with control);
+  `spawn_confined_fails_closed_off_macos` now excludes Windows
+  (new `spawn_confined_windows_fails_closed_without_helper` +
+  invalid-profile test cover the Windows fail-closed paths).
+  Deviation outside `owns:` (recorded here per AGENTS.md §4.3):
+  `tests/test262-smoke/src/lib.rs` (commit `6a6ebe2`) — the
+  harness located its binary by the extensionless name only, so
+  every supervised case failed not-run on Windows; it now tries
+  the `.exe` spelling too and cfg-gates the Unix-only
+  `signal_name`. Outside `owns:` because the Windows CI gate
+  cannot run the harness without it; the change is test-harness
+  plumbing, no engine behaviour. (An earlier `spiral-agent`
+  deviation from the pre-rebase branch dropped out with the
+  rebase onto `7137a6e` and is not in this diff.)
+
+Commands run (native Windows, this branch):
+
+- `cargo test -p spiral-sandbox-winlaunch` — 4 integration
+  tests passed (~3s).
+- `cargo test -p spiral-sandbox -p spiral-browser -p spiral-ipc
+  -p spiral-sandbox-winlaunch` — all passed (sandbox 24+2,
+  browser 44+1+1+1+1+7 incl. `renderer_host_spawn` on Windows,
+  ipc 21+1 incl. `pipe_echo_round_trip`).
+- `cargo clippy -p spiral-sandbox -p spiral-browser -p
+  spiral-ipc -p spiral-sandbox-winlaunch --all-targets
+  -- -D warnings` — clean. Full-workspace clippy also clean.
+- `cargo fmt --all -- --check` — clean.
+
+Cross-vendor review round 1 (antigravity-cli/Gemini, review_critical)
+requested changes; fixes landed on this branch:
+
+- **Program RX grant.** `setup_appcontainer` now grants
+  read+execute on the program itself (best-effort), not only
+  traverse on ancestors: binaries under user directories carry no
+  default AppContainer RX, which is what failed `test-windows`
+  in CI (`CreateProcessAsUserW` access denied).
+- **Per-spawn AppContainer profiles.** `spawn_windows` derives a
+  unique profile name per spawn (base name + pid + process-wide
+  sequence) and the helper deletes the profile after the child
+  exits, so grants from one spawn cannot leak into another
+  profile's confined process. `acl_already_grants` now rejects
+  inherit-only ACEs (`0x8`), which do not apply to the object
+  itself.
+- **`stderr` deadlock.** The helper's stderr pipe is drained on a
+  forwarding thread in the parent once the child is resumed, so
+  a chatty confined child can no longer block on a full pipe
+  while the caller waits.
+- **Collision races.** Ready-file names and Windows renderer pipe
+  names now carry process-wide atomic sequences (the pipe name
+  previously restarted at 1 per `RendererHost` instance).
+- **Strict helper flags and ready signalling.** `--kill-on-close`
+  / `--breakaway-ok` accept only `0`/`1`; a failed ready-file
+  write now terminates the suspended child instead of resuming
+  it unsignalled. Probe binary: null-SID guard plus handle and
+  SID-string cleanup. `try_wait` error path kills and waits.
+- **Ship parser bug (deviation outside `owns:`, recorded per
+  AGENTS.md §4.3).** `scripts/agent/ship.mjs` derived the task id
+  from the whole branch suffix, so this follow-up branch
+  (`task/M2-13-windows`) matched no task file and ship blocked
+  with `status: unknown` on a `status: done` file. `taskIdFromBranch`
+  now takes the leading `letters[digits]-digits` segment
+  (`M2-13-windows` -> `M2-13`), unit-tested in
+  `scripts/agent-ship.test.mjs` (`node --test
+  scripts/agent-ship.test.mjs` — 12 pass). Gate infrastructure
+  rather than sandbox code; landed on this branch because ship
+  could not merge the branch without it.
+- **ADR renumber.** This branch's ADR was drafted as 0027 before
+  the contributor-gate ADR took 0027 on merge; it is now ADR 0028
+  (`docs/decisions/0028-windows-confinement-helper.md`), references
+  updated throughout.

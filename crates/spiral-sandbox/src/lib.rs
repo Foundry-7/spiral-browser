@@ -16,7 +16,8 @@
 //!   (macOS, enforced at spawn through `sandbox-exec`),
 //!   Landlock + seccomp-bpf (Linux, rendered as data — applicator
 //!   recorded as leftover in `confinement::linux`), and Job
-//!   Objects + restricted tokens (Windows, likewise data in
+//!   Objects + AppContainer tokens (Windows, applied through the
+//!   `spiral-sandbox-winlaunch` supervisor crate; specs in
 //!   `confinement::windows`). [`confinement::spawn::spawn_confined`]
 //!   applies the profile where an applicator exists and refuses
 //!   to spawn anywhere else.

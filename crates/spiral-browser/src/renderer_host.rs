@@ -2,8 +2,9 @@
 //!
 //! Untrusted web content never renders in the browser process:
 //! [`RendererHost`] spawns one renderer process per site
-//! (scheme + host + effective port) over the `spiral-ipc` Unix
-//! transport, performs the `Hello` handshake the transport layer
+//! (scheme + host + effective port) over the `spiral-ipc`
+//! platform transport (Unix socket on Unix, named pipe on
+//! Windows), performs the `Hello` handshake the transport layer
 //! already defines ([`HelloMessage`]: the renderer names its tab,
 //! protocol version, and viewport; the host validates all three
 //! before sending anything else), and then routes that tab's
@@ -34,30 +35,40 @@
 //! process lifecycle and isolation behaviour M2-13 requires.
 //! Confining the spawned program with an OS sandbox profile
 //! (`spiral-sandbox::confinement::spawn::spawn_confined`) needs a
-//! `spiral-browser` → `spiral-sandbox` dependency edge, which
-//! rewrites the workspace lockfile outside this task's `owns:`;
-//! recorded as a leftover in the task Result.
+//! `spiral-browser` → `spiral-sandbox` dependency edge; wiring
+//! the two together (renderer confinement in the host) remains
+//! recorded as a leftover beyond the Windows transport work
+//! (ADR 0028) — this host spawns via `Command` on both platforms.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use log::warn;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use spiral_core::{BrowserToRenderer, HelloMessage};
 use spiral_core::{Error, IPCMessage, Result, TabId, Url};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
 
+#[cfg(windows)]
+use spiral_ipc::pipe::PipeListener;
 #[cfg(unix)]
-use spiral_ipc::unix::{UnixListener, UnixTransport};
-#[cfg(unix)]
+use spiral_ipc::unix::UnixListener;
+#[cfg(any(unix, windows))]
 use tokio::process::{Child, Command};
+
+/// Process-wide pipe sequence: Windows pipe names must be unique
+/// per spawn across every `RendererHost` instance in the process
+/// (the per-instance counter restarts at 1 for each host, and pipe
+/// names ignore the per-host runtime directory).
+#[cfg(windows)]
+static PIPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Maximum queued outbound messages per renderer before
 /// [`RendererHost::queue_message`] refuses more (backpressure).
@@ -150,8 +161,8 @@ pub enum EnsureOutcome {
     },
 }
 
-/// Live state behind [`RendererHost`] on Unix.
-#[cfg(unix)]
+/// Live state behind [`RendererHost`] on Unix and Windows.
+#[cfg(any(unix, windows))]
 struct HostState {
     renderers: HashMap<String, RendererHandle>,
     tab_sites: HashMap<TabId, String>,
@@ -159,30 +170,64 @@ struct HostState {
 }
 
 /// One spawned renderer process and its IPC endpoint.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct RendererHandle {
+    /// Unix socket path (removed on teardown); absent on Windows,
+    /// where the endpoint is a named pipe with no filesystem file.
+    #[cfg(unix)]
     socket_path: PathBuf,
+    /// The endpoint argument handed to the renderer: a socket
+    /// path on Unix, a `\\.\pipe\…` name on Windows. Retained
+    /// for diagnostics; only the Windows teardown path reads it
+    /// (named pipes have no file to clean up), hence the
+    /// underscore on Unix builds.
+    _endpoint: String,
     child: Child,
-    transport: UnixTransport,
+    transport: Box<dyn IpcTransport>,
     queued: VecDeque<IPCMessage>,
+}
+
+/// The listening endpoint a spawned renderer connects to: a Unix
+/// domain socket file on Unix, a named pipe on Windows. Accepting
+/// yields a boxed transport so the spawn/handshake code below is
+/// platform-neutral.
+#[cfg(any(unix, windows))]
+enum PlatformListener {
+    #[cfg(unix)]
+    Unix(UnixListener),
+    #[cfg(windows)]
+    Pipe(PipeListener),
+}
+
+#[cfg(any(unix, windows))]
+impl PlatformListener {
+    async fn accept(&self) -> Result<Box<dyn IpcTransport>> {
+        match self {
+            #[cfg(unix)]
+            PlatformListener::Unix(listener) => Ok(Box::new(listener.accept().await?)),
+            #[cfg(windows)]
+            PlatformListener::Pipe(listener) => Ok(Box::new(listener.accept().await?)),
+        }
+    }
 }
 
 /// Owns the per-site renderer processes for a browser session.
 ///
-/// Spawn is Unix-only in this delivery (the IPC listener is a
-/// Unix socket; the Windows named-pipe backend exists in
-/// `spiral-ipc`, but wiring it to process spawn lands with the
-/// windowed shell). Off Unix the host fails closed: classification
-/// still works, spawning returns an error and starts nothing.
+/// Spawn is supported on Unix (socket file under `runtime_dir`)
+/// and Windows (named pipe). Off those platforms the host fails
+/// closed: classification still works, spawning returns an error
+/// and starts nothing.
 pub struct RendererHost {
-    // Only the Unix spawn path reads these; off Unix the host fails
-    // closed without spawning, so the fields would be dead there.
-    #[cfg(unix)]
+    // Only the Unix spawn path reads `runtime_dir` (socket files
+    // live under it; Windows endpoints are named pipes), so off
+    // Unix it would be dead there. `program` is read on both
+    // spawn platforms.
+    #[cfg(any(unix, windows))]
     program: PathBuf,
     #[cfg(unix)]
     runtime_dir: PathBuf,
     trusted_hosts: Vec<String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     state: HostState,
 }
 
@@ -200,21 +245,21 @@ impl RendererHost {
         trusted_hosts: Vec<String>,
     ) -> Result<Self> {
         std::fs::create_dir_all(runtime_dir.as_ref())?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = program.as_ref();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let state = HostState {
             renderers: HashMap::new(),
             tab_sites: HashMap::new(),
             spawn_counter: 0,
         };
         Ok(Self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             program: program.as_ref().to_path_buf(),
             #[cfg(unix)]
             runtime_dir: runtime_dir.as_ref().to_path_buf(),
             trusted_hosts,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             state,
         })
     }
@@ -228,11 +273,11 @@ impl RendererHost {
     /// Number of live renderer processes.
     #[must_use]
     pub fn renderer_count(&self) -> usize {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.state.renderers.len()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             0
         }
@@ -241,11 +286,11 @@ impl RendererHost {
     /// The site whose renderer serves `tab_id`, if any.
     #[must_use]
     pub fn site_for_tab(&self, tab_id: TabId) -> Option<&str> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.state.tab_sites.get(&tab_id).map(String::as_str)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = tab_id;
             None
@@ -253,7 +298,7 @@ impl RendererHost {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RendererHost {
     /// Ensure a renderer is serving `url` for `tab_id` at the
     /// given viewport, spawning (with `Hello` handshake) or
@@ -309,22 +354,42 @@ impl RendererHost {
     ) -> Result<EnsureOutcome> {
         self.state.spawn_counter += 1;
         let counter = self.state.spawn_counter;
-        // Short names matter: `sun_path` caps at 104 bytes on
-        // macOS, and a deep runtime directory (the long
-        // `$TMPDIR` paths CI images use) eats most of it.
-        let socket_path = self
-            .runtime_dir
-            .join(format!("sr-{}-{counter}.sock", std::process::id()));
-        let socket_arg = socket_path.to_string_lossy().into_owned();
-        if socket_arg.len() >= 104 {
-            return Err(Error::Ipc(format!(
-                "renderer socket path {socket_arg:?} is too long for a Unix socket (104-byte limit); use a shorter runtime directory"
-            )));
-        }
-        let listener = UnixListener::bind(&socket_arg)?;
+        #[cfg(unix)]
+        let (endpoint, listener, socket_path) = {
+            // Short names matter: `sun_path` caps at 104 bytes on
+            // macOS, and a deep runtime directory (the long
+            // `$TMPDIR` paths CI images use) eats most of it.
+            let socket_path = self
+                .runtime_dir
+                .join(format!("sr-{}-{counter}.sock", std::process::id()));
+            let socket_arg = socket_path.to_string_lossy().into_owned();
+            if socket_arg.len() >= 104 {
+                return Err(Error::Ipc(format!(
+                    "renderer socket path {socket_arg:?} is too long for a Unix socket (104-byte limit); use a shorter runtime directory"
+                )));
+            }
+            let listener = UnixListener::bind(&socket_arg)?;
+            (socket_arg, PlatformListener::Unix(listener), socket_path)
+        };
+        #[cfg(windows)]
+        let (endpoint, listener) = {
+            // No filesystem endpoint on Windows: the pipe instance
+            // is created when `accept` is polled (in finish_spawn,
+            // after the child spawns); the renderer retries its
+            // connect until the instance exists, mirroring the
+            // named-pipe echo test in spiral-ipc.
+            let pipe_seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pipe_name = format!(
+                r"\\.\pipe\spiral-renderer-{}-{pipe_seq}",
+                std::process::id()
+            );
+            let _ = counter;
+            let listener = PipeListener::bind(&pipe_name)?;
+            (pipe_name, PlatformListener::Pipe(listener))
+        };
         let mut child = Command::new(&self.program)
             .arg("--socket")
-            .arg(&socket_arg)
+            .arg(&endpoint)
             .arg("--tab")
             .arg(tab_id.0.to_string())
             .arg("--width")
@@ -349,7 +414,9 @@ impl RendererHost {
         self.state.renderers.insert(
             site.clone(),
             RendererHandle {
+                #[cfg(unix)]
                 socket_path,
+                _endpoint: endpoint,
                 child,
                 transport,
                 queued: VecDeque::new(),
@@ -364,11 +431,11 @@ impl RendererHost {
     /// kills `child` before returning any error.
     async fn finish_spawn(
         &self,
-        listener: &UnixListener,
+        listener: &PlatformListener,
         child: &mut Child,
         tab_id: TabId,
         url: &str,
-    ) -> Result<UnixTransport> {
+    ) -> Result<Box<dyn IpcTransport>> {
         let (mut transport, (width, height)) =
             self.accept_and_hello(listener, child, tab_id).await?;
         if let Err(err) = transport
@@ -403,10 +470,10 @@ impl RendererHost {
     /// any failure.
     async fn accept_and_hello(
         &self,
-        listener: &UnixListener,
+        listener: &PlatformListener,
         child: &mut Child,
         tab_id: TabId,
-    ) -> Result<(UnixTransport, (f32, f32))> {
+    ) -> Result<(Box<dyn IpcTransport>, (f32, f32))> {
         let mut transport = match tokio::time::timeout(HANDSHAKE_TIMEOUT, listener.accept()).await {
             Ok(Ok(transport)) => transport,
             Ok(Err(err)) => {
@@ -562,7 +629,7 @@ impl RendererHost {
 }
 
 /// Kill a spawned child, logging (never hiding) a kill failure.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn kill_child(child: &mut Child) {
     if let Err(err) = child.kill().await {
         warn!("failed to kill renderer child {child:?}: {err}");
@@ -570,10 +637,11 @@ async fn kill_child(child: &mut Child) {
 }
 
 /// Close the transport (which ends the renderer's recv loop),
-/// kill and reap the child, and remove the socket file. Close
-/// failures are logged; the child is killed and reaped either
-/// way, so no process outlives the handle that owned it.
-#[cfg(unix)]
+/// kill and reap the child, and remove the socket file (Unix;
+/// Windows named pipes have no file to remove). Close failures
+/// are logged; the child is killed and reaped either way, so no
+/// process outlives the handle that owned it.
+#[cfg(any(unix, windows))]
 async fn shutdown_handle(handle: &mut RendererHandle) {
     if let Err(err) = handle.transport.close().await {
         warn!("renderer transport close failed: {err}");
@@ -582,18 +650,22 @@ async fn shutdown_handle(handle: &mut RendererHandle) {
     if let Err(err) = handle.child.wait().await {
         warn!("renderer child reap failed: {err}");
     }
+    #[cfg(unix)]
     if let Err(err) = std::fs::remove_file(&handle.socket_path) {
         warn!(
             "renderer socket cleanup failed for {}: {err}",
             handle.socket_path.display()
         );
     }
+    #[cfg(windows)]
+    let _ = &handle._endpoint;
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl RendererHost {
-    /// Spawning renderer processes is Unix-only in this delivery;
-    /// see the module docs. Fails closed and spawns nothing.
+    /// Renderer process spawn exists only on Unix and Windows in
+    /// this delivery; see the module docs. Fails closed and
+    /// spawns nothing.
     pub async fn ensure_renderer(
         &mut self,
         _tab_id: TabId,
@@ -606,14 +678,14 @@ impl RendererHost {
         )))
     }
 
-    /// Off Unix there is never a renderer to queue for.
+    /// Off Unix/Windows there is never a renderer to queue for.
     pub fn queue_message(&mut self, tab_id: TabId, _msg: IPCMessage) -> Result<()> {
         Err(Error::Ipc(format!(
             "no renderer for tab {tab_id} (unsupported platform)"
         )))
     }
 
-    /// Off Unix there is never a renderer to flush to.
+    /// Off Unix/Windows there is never a renderer to flush to.
     pub async fn flush(&mut self, tab_id: TabId) -> Result<usize> {
         let _ = tab_id;
         Err(Error::Ipc(
@@ -621,19 +693,19 @@ impl RendererHost {
         ))
     }
 
-    /// Off Unix there is never a renderer to read from.
+    /// Off Unix/Windows there is never a renderer to read from.
     pub async fn next_message(&mut self, site: &str) -> Result<IPCMessage> {
         Err(Error::Ipc(format!(
             "no renderer for site {site:?} (unsupported platform)"
         )))
     }
 
-    /// Off Unix no tab is ever attached.
+    /// Off Unix/Windows no tab is ever attached.
     pub async fn close_tab(&mut self, _tab_id: TabId) -> Result<bool> {
         Ok(false)
     }
 
-    /// Off Unix there is nothing to shut down.
+    /// Off Unix/Windows there is nothing to shut down.
     pub async fn shutdown(&mut self) {}
 }
 

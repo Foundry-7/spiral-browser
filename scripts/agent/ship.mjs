@@ -86,8 +86,16 @@ function reviewState(sha) {
   return (s.statuses ?? []).find((x) => x.context === 'review/cross-vendor')?.state;
 }
 
+/** Task id from a task/<id> branch name. Follow-up branches append a
+ * slug after the id (`task/M2-13-windows` implements task `M2-13`),
+ * so the id is the leading `letters[digits]-digits` segment. */
+export function taskIdFromBranch(headRefName) {
+  const branch = headRefName.replace(/^task\//, '');
+  return /^([A-Za-z]+\d*-\d+)/.exec(branch)?.[1] ?? branch;
+}
+
 function taskStatus(headRefName, headSha) {
-  const id = headRefName.replace(/^task\//, '');
+  const id = taskIdFromBranch(headRefName);
   git(['fetch', '-q', 'origin', headRefName]);
   const file = git(['ls-tree', '--name-only', headSha, 'tasks/'])
     .out.split('\n')

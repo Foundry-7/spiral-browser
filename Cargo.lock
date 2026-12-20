@@ -3505,6 +3505,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spiral-sandbox-winlaunch"
+version = "0.1.0"
+dependencies = [
+ "spiral-sandbox",
+ "windows",
+]
+
+[[package]]
 name = "spiral-storage"
 version = "0.1.0"
 dependencies = [
