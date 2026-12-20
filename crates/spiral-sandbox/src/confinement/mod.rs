@@ -12,13 +12,14 @@
 //!   spawn time by [`spawn::spawn_confined`] through
 //!   `/usr/bin/sandbox-exec`;
 //! - [`linux`] — Landlock ruleset and seccomp-bpf syscall spec as
-//!   data, ready for a kernel applicator;
-//! - [`windows`] — Job Object limits and restricted-token spec as
-//!   data, ready for a Win32 applicator;
+//!   data, ready for a kernel applicator (not yet applied);
+//! - [`windows`] — Job Object limits, restricted-token spec, and
+//!   AppContainer spec as data, applied on Windows by the
+//!   `spiral-sandbox-winlaunch` helper crate (ADR 0027);
 //! - [`spawn`] — the fail-closed spawn entry point: it applies the
-//!   profile where an applicator exists (macOS today) and returns
-//!   an error everywhere else rather than running the child
-//!   unconfined.
+//!   profile where an applicator exists (macOS Seatbelt, Windows
+//!   AppContainer+Job) and returns an error everywhere else
+//!   rather than running the child unconfined.
 //!
 //! Nothing in this module logs and continues: a profile that
 //! cannot be rendered or applied is an error the caller surfaces,

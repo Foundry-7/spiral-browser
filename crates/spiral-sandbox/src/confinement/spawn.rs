@@ -13,25 +13,34 @@
 //! to write outside its scratch root and fails to reach the
 //! network while succeeding at both inside the profile.
 //!
-//! On Linux and Windows the kernel applicators are not in this
-//! tree (see [`super::linux`] and [`super::windows`] for the
-//! recorded reason: they need crates/FFI the current dependency
-//! set and the no-`unsafe` rule do not admit, and adding crates
-//! needs a lockfile this task does not own). There,
-//! `spawn_confined` returns an error and spawns nothing —
-//! fail-closed, never log-and-continue. The old
-//! `Sandbox::init` placeholder, which set `active = true` after
-//! logging the platform name, is deleted: nothing in this crate
-//! claims a confinement it did not install.
+//! On Windows the applicator is the `spiral-sandbox-winlaunch`
+//! helper crate (ADR 0027): the single designated holder of Win32
+//! FFI in this workspace. `spawn_confined` spawns it as a
+//! supervisor (the `sandbox-exec` shape); the helper creates the
+//! child suspended under a Job Object + AppContainer token
+//! (see [`super::windows`]), signals readiness through a ready
+//! file, and only then resumes it. Any applicator failure —
+//! helper missing, token/job creation refused, timeout — is a
+//! typed error here and the child is killed, never left running
+//! unconfined.
+//!
+//! On Linux the kernel applicator is not in this tree (see
+//! [`super::linux`]). There, `spawn_confined` returns an error
+//! and spawns nothing — fail-closed, never log-and-continue. The
+//! old `Sandbox::init` placeholder, which set `active = true`
+//! after logging the platform name, is deleted: nothing in this
+//! crate claims a confinement it did not install.
 
 use std::process::Child;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
 
 use spiral_core::{Error, Result};
 
 #[cfg(target_os = "macos")]
 use super::seatbelt;
+#[cfg(windows)]
+use super::windows as windows_spec;
 use super::ConfinementProfile;
 
 /// Spawn `program` with `args` under `profile`'s confinement.
@@ -52,7 +61,11 @@ pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]
     {
         spawn_seatbelt(profile, program, args)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(windows, not(target_os = "macos")))]
+    {
+        spawn_windows(profile, program, args)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (program, args);
         log::warn!(
@@ -65,7 +78,7 @@ pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]
             std::env::consts::OS
         );
         Err(Error::Sandbox(format!(
-            "spawn confinement is not available on {} yet (Linux Landlock/seccomp and Windows Job Object applicators are not in-tree); refusing to spawn {} unconfined",
+            "spawn confinement is not available on {} yet (Linux Landlock/seccomp applicator is not in-tree); refusing to spawn {} unconfined",
             std::env::consts::OS,
             profile
                 .program
@@ -88,6 +101,182 @@ fn spawn_seatbelt(profile: &ConfinementProfile, program: &str, args: &[&str]) ->
         .args(args)
         .spawn()
         .map_err(|e| Error::Sandbox(format!("failed to spawn sandbox-exec for {program}: {e}")))
+}
+
+/// Environment override for the Windows helper binary path. When
+/// set (even to a nonexistent path) it is authoritative: a bogus
+/// override fails closed rather than falling back to a search.
+#[cfg(windows)]
+const WINLAUNCH_ENV: &str = "SPIRAL_SANDBOX_WINLAUNCH";
+
+/// Locate the `spiral-sandbox-winlaunch` supervisor binary:
+/// `$SPIRAL_SANDBOX_WINLAUNCH` if set, else the binary beside (or
+/// in an ancestor of) the current executable — the layout of a
+/// Cargo target directory and of a shipped browser directory
+/// alike. `None` means no applicator: fail closed.
+#[cfg(windows)]
+fn locate_winlaunch_helper() -> Option<std::path::PathBuf> {
+    if let Ok(value) = std::env::var(WINLAUNCH_ENV) {
+        if !value.is_empty() {
+            let path = std::path::PathBuf::from(value);
+            return if path.is_file() { Some(path) } else { None };
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        for name in ["spiral-sandbox-winlaunch.exe", "spiral-sandbox-winlaunch"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// Windows applicator (ADR 0027): drive the winlaunch supervisor.
+///
+/// The returned `Child` is the supervisor process, which waits on
+/// the confined child and exits with its exit code (and whose job
+/// handle keeps kill-on-close semantics: killing the supervisor
+/// closes the job and terminates the confined child).
+#[cfg(windows)]
+fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> Result<Child> {
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    let helper = locate_winlaunch_helper().ok_or_else(|| {
+        Error::Sandbox(format!(
+            "windows confinement helper `spiral-sandbox-winlaunch` not found \
+             (set {WINLAUNCH_ENV} or place it beside the executable); \
+             refusing to spawn {program} unconfined"
+        ))
+    })?;
+    let job = windows_spec::windows_job_spec(profile);
+    let appcontainer = windows_spec::windows_appcontainer_spec(profile);
+    let program_path: PathBuf = profile
+        .program
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(program));
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ready_file = std::env::temp_dir().join(format!(
+        "spiral-winlaunch-ready-{}-{nanos}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&ready_file);
+
+    let mut command = Command::new(&helper);
+    command
+        .arg("--ready-file")
+        .arg(&ready_file)
+        .arg("--mode")
+        .arg("appcontainer")
+        .arg("--appcontainer-name")
+        .arg(&appcontainer.profile_name)
+        .arg("--network-capability")
+        .arg(if appcontainer.network_internet_capability {
+            "internet"
+        } else {
+            "none"
+        })
+        .arg("--max-processes")
+        .arg(
+            job.max_active_processes
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+        )
+        .arg("--kill-on-close")
+        .arg(if job.kill_on_job_close { "1" } else { "0" })
+        .arg("--breakaway-ok")
+        .arg(if job.breakaway_ok { "1" } else { "0" });
+    if let Some(bytes) = job.job_memory_limit_bytes {
+        command.arg("--job-memory").arg(bytes.to_string());
+    }
+    for dir in &appcontainer.writable_dirs {
+        command.arg("--writable").arg(dir);
+    }
+    // Readable roots that are also writable keep their (stronger)
+    // writable grant; passing them as readable too would let the
+    // applicator's read grant replace the write grant.
+    for dir in &profile.readable_dirs {
+        if !appcontainer.writable_dirs.contains(dir) {
+            command.arg("--readable").arg(dir);
+        }
+    }
+    if let Some(cwd) = appcontainer.writable_dirs.first() {
+        command.arg("--cwd").arg(cwd);
+    }
+    command
+        .arg("--")
+        .arg(&program_path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    log::debug!("spawning {program} confined via {}", helper.display());
+    let mut child = command.spawn().map_err(|e| {
+        Error::Sandbox(format!("failed to spawn winlaunch helper {}: {e}", helper.display()))
+    })?;
+
+    // Ready-file handshake: the helper writes OK/ERR before the
+    // child is resumed (OK) or after killing it (ERR). Poll with
+    // a generous deadline: first-spawn ACL grants on a cold
+    // machine can be slow (see ADR 0027 probe log).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(&ready_file) {
+            let _ = std::fs::remove_file(&ready_file);
+            if content.starts_with("OK") {
+                return Ok(child);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            return Err(Error::Sandbox(format!(
+                "windows confinement helper refused to spawn {program}: {} {}",
+                content.trim(),
+                stderr.trim()
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                let _ = std::fs::remove_file(&ready_file);
+                return Err(Error::Sandbox(format!(
+                    "windows confinement helper exited without a ready signal for {program}: {}",
+                    stderr.trim()
+                )));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&ready_file);
+                    return Err(Error::Sandbox(format!(
+                        "windows confinement helper timed out after 120s spawning {program}; refusing to leave it unconfined"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&ready_file);
+                return Err(Error::Sandbox(format!(
+                    "waiting for winlaunch helper for {program}: {e}"
+                )));
+            }
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -242,7 +431,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
 mod tests {
     use super::*;
 
@@ -259,5 +448,46 @@ mod tests {
             matches!(result, Err(Error::Sandbox(_))),
             "off-macOS spawn must fail closed, got {result:?}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_confined_windows_fails_closed_without_helper() {
+        // Windows left the fail-closed set when the winlaunch
+        // applicator landed (ADR 0027), but a missing helper must
+        // still refuse with a typed error and spawn nothing. The
+        // env override is authoritative: a bogus path must not
+        // fall back to sibling search.
+        let temp = std::env::temp_dir();
+        let previous = std::env::var_os(WINLAUNCH_ENV);
+        std::env::set_var(
+            WINLAUNCH_ENV,
+            temp.join("nonexistent-spiral-sandbox-winlaunch.exe"),
+        );
+        let exe = std::env::current_exe().unwrap();
+        let profile = ConfinementProfile::renderer(&temp, &exe);
+        let result = spawn_confined(&profile, &exe.to_string_lossy(), &[]);
+        match previous {
+            Some(value) => std::env::set_var(WINLAUNCH_ENV, value),
+            None => std::env::remove_var(WINLAUNCH_ENV),
+        }
+        match result {
+            Err(Error::Sandbox(message)) => {
+                assert!(message.contains("helper"), "unexpected refusal: {message}");
+            }
+            other => panic!("expected typed helper-missing refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_profile_spawns_nothing_windows() {
+        let exe = std::env::current_exe().unwrap();
+        let profile = ConfinementProfile::renderer("relative-scratch", &exe);
+        let result = spawn_confined(&profile, &exe.to_string_lossy(), &[]);
+        assert!(matches!(result, Err(Error::Sandbox(_))));
     }
 }

@@ -11,6 +11,7 @@ members = [
     "crates/spiral-network",
     "crates/spiral-ipc",
     "crates/spiral-sandbox",
+    "crates/spiral-sandbox-winlaunch",
     "crates/spiral-ui",
     "crates/spiral-theme",
     "crates/spiral-net",

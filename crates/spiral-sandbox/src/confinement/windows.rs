@@ -12,12 +12,22 @@
 //! data. Applying them needs Win32 FFI (`CreateJobObject`,
 //! `AssignProcessToJobObject`, `CreateRestrictedToken`), and this
 //! crate carries no `unsafe` (AGENTS.md §6: zero `unsafe` in
-//! engine crates), so [`super::spawn::spawn_confined`] fails
-//! closed on Windows today: error, no child spawned. The data is
-//! tested here so the applicator, when a task owns the FFI
-//! surface, installs exactly what was reviewed.
+//! engine crates). The FFI therefore lives in the dedicated
+//! `spiral-sandbox-winlaunch` helper crate (ADR 0027), which
+//! `spawn_confined` drives as a supervisor subprocess — the same
+//! shape as macOS Seatbelt via `sandbox-exec`. The Job Object and
+//! restricted-token specs alone do not confine the filesystem or
+//! the network (a restricted token keeps the user's ACL rights);
+//! measured on Windows (ADR 0027 probe log), only the Job limits
+//! took effect from those two. The [`WindowsAppContainerSpec`]
+//! below is what makes filesystem and network denial real: an
+//! AppContainer token whose only capability is granted by the
+//! profile, with the AppContainer SID granted on the writable
+//! roots only.
 
-use super::ConfinementProfile;
+use std::path::PathBuf;
+
+use super::{ConfinementProfile, NetworkAccess};
 
 /// Process limits for a Windows Job Object wrapping the confined
 /// process, mirroring `JOB_OBJECT_BASIC_LIMIT_INFORMATION` plus
@@ -90,6 +100,44 @@ pub fn restricted_token_spec(_profile: &ConfinementProfile) -> RestrictedTokenSp
     }
 }
 
+/// The AppContainer profile name the applicator creates (once,
+/// system-wide, keyed by this name) and derives its SID from.
+/// One name for Spiral's renderer confinement: the profile carries
+/// no per-site state — capabilities and ACL grants are applied
+/// per spawn from the profile-derived spec below.
+pub const APP_CONTAINER_PROFILE_NAME: &str = "spiral-browser-renderer";
+
+/// An AppContainer specification: the capability set and the
+/// filesystem grants a confined process receives. With no network
+/// capability an AppContainer process cannot reach loopback, LAN,
+/// or internet destinations (measured on Windows 11, ADR 0027);
+/// the internet-client capability is the *only* network grant and
+/// is set only when the profile allows the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsAppContainerSpec {
+    /// `CreateAppContainerProfile` name (see
+    /// [`APP_CONTAINER_PROFILE_NAME`]).
+    pub profile_name: String,
+    /// Whether the internet-client capability
+    /// (`WinCapabilityInternetClientSid`) is granted.
+    pub network_internet_capability: bool,
+    /// Directories granted to the AppContainer SID with inheriting
+    /// full control (the profile's writable roots). Nothing else
+    /// is granted write access; ancestors receive traverse-only
+    /// grants so the roots can be reached at all.
+    pub writable_dirs: Vec<PathBuf>,
+}
+
+/// The AppContainer spec for `profile`.
+#[must_use]
+pub fn windows_appcontainer_spec(profile: &ConfinementProfile) -> WindowsAppContainerSpec {
+    WindowsAppContainerSpec {
+        profile_name: APP_CONTAINER_PROFILE_NAME.to_string(),
+        network_internet_capability: matches!(profile.network, NetworkAccess::Allow),
+        writable_dirs: profile.writable_dirs.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +158,25 @@ mod tests {
         assert_eq!(spec.max_active_processes, Some(8));
         assert!(spec.kill_on_job_close);
         assert!(!spec.breakaway_ok);
+    }
+
+    #[test]
+    fn renderer_appcontainer_grants_no_network_and_only_scratch_writes() {
+        let profile = ConfinementProfile::renderer("/tmp/scratch", "C:\\renderer.exe");
+        let spec = windows_appcontainer_spec(&profile);
+        assert_eq!(spec.profile_name, APP_CONTAINER_PROFILE_NAME);
+        assert!(!spec.network_internet_capability);
+        assert_eq!(spec.writable_dirs, vec![PathBuf::from("/tmp/scratch")]);
+    }
+
+    #[test]
+    fn network_allowing_profile_grants_internet_capability_only() {
+        let profile = ConfinementProfile::new()
+            .with_network(NetworkAccess::Allow)
+            .with_child_processes_allowed(true);
+        let spec = windows_appcontainer_spec(&profile);
+        assert!(spec.network_internet_capability);
+        assert!(spec.writable_dirs.is_empty());
     }
 
     #[test]
