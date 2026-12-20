@@ -57,7 +57,9 @@ pre-registered gates; 1-bit 4B recommended; PrismML fork
 rejected for the pinned files; M2-25),
 0027 contributor gate for outside PRs (deterministic intake, evidence
 contract, anti-slop ratchet; internal loop exempt; M3-14),
-so 0028 onward is free (the archived bot
+0028 Windows confinement applicator (dedicated winlaunch helper crate,
+AppContainer + Job Object; M2-13 follow-up),
+so 0029 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

@@ -206,8 +206,8 @@ Commands run (fix round, exact, with outcomes):
 The "Linux/Windows kernel applicators" leftover above is now
 closed for Windows (Linux still fails closed). Branch
 `task/M2-13-windows`, rebased onto `main` @ `7137a6e`, open as
-PR #99. Full rationale and measured probe evidence in ADR 0027
-(`docs/decisions/0027-windows-confinement-helper.md`).
+PR #99. Full rationale and measured probe evidence in ADR 0028
+(`docs/decisions/0028-windows-confinement-helper.md`).
 
 What changed:
 
@@ -221,7 +221,7 @@ What changed:
   (outside write refused, loopback/LAN refused with unsandboxed
   controls connecting, child exec refused at job limit 1).
 - **New crate `spiral-sandbox-winlaunch`** (workspace member;
-  lockfile deviation recorded in ADR 0027): the single
+  lockfile deviation recorded in ADR 0028): the single
   designated Win32 FFI holder. `spawn_confined` on Windows
   drives its supervisor binary (ready-file handshake, typed
   `Error::Sandbox` on any applicator failure, child killed);

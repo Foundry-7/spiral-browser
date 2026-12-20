@@ -13,12 +13,12 @@
 //! `AssignProcessToJobObject`, `CreateRestrictedToken`), and this
 //! crate carries no `unsafe` (AGENTS.md §6: zero `unsafe` in
 //! engine crates). The FFI therefore lives in the dedicated
-//! `spiral-sandbox-winlaunch` helper crate (ADR 0027), which
+//! `spiral-sandbox-winlaunch` helper crate (ADR 0028), which
 //! `spawn_confined` drives as a supervisor subprocess — the same
 //! shape as macOS Seatbelt via `sandbox-exec`. The Job Object and
 //! restricted-token specs alone do not confine the filesystem or
 //! the network (a restricted token keeps the user's ACL rights);
-//! measured on Windows (ADR 0027 probe log), only the Job limits
+//! measured on Windows (ADR 0028 probe log), only the Job limits
 //! took effect from those two. The [`WindowsAppContainerSpec`]
 //! below is what makes filesystem and network denial real: an
 //! AppContainer token whose only capability is granted by the
@@ -112,7 +112,7 @@ pub const APP_CONTAINER_PROFILE_NAME: &str = "spiral-browser-renderer";
 /// An AppContainer specification: the capability set and the
 /// filesystem grants a confined process receives. With no network
 /// capability an AppContainer process cannot reach loopback, LAN,
-/// or internet destinations (measured on Windows 11, ADR 0027);
+/// or internet destinations (measured on Windows 11, ADR 0028);
 /// the internet-client capability is the *only* network grant and
 /// is set only when the profile allows the network.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -14,7 +14,7 @@
 //! network while succeeding at both inside the profile.
 //!
 //! On Windows the applicator is the `spiral-sandbox-winlaunch`
-//! helper crate (ADR 0027): the single designated holder of Win32
+//! helper crate (ADR 0028): the single designated holder of Win32
 //! FFI in this workspace. `spawn_confined` spawns it as a
 //! supervisor (the `sandbox-exec` shape); the helper creates the
 //! child suspended under a Job Object + AppContainer token
@@ -143,7 +143,7 @@ fn locate_winlaunch_helper() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Windows applicator (ADR 0027): drive the winlaunch supervisor.
+/// Windows applicator (ADR 0028): drive the winlaunch supervisor.
 ///
 /// The returned `Child` is the supervisor process, which waits on
 /// the confined child and exits with its exit code (and whose job
@@ -246,7 +246,7 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
     // Ready-file handshake: the helper writes OK/ERR before the
     // child is resumed (OK) or after killing it (ERR). Poll with
     // a generous deadline: first-spawn ACL grants on a cold
-    // machine can be slow (see ADR 0027 probe log).
+    // machine can be slow (see ADR 0028 probe log).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         if let Ok(content) = std::fs::read_to_string(&ready_file) {
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn spawn_confined_windows_fails_closed_without_helper() {
         // Windows left the fail-closed set when the winlaunch
-        // applicator landed (ADR 0027), but a missing helper must
+        // applicator landed (ADR 0028), but a missing helper must
         // still refuse with a typed error and spawn nothing. The
         // env override is authoritative: a bogus path must not
         // fall back to sibling search.

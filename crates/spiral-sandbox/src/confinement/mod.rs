@@ -15,7 +15,7 @@
 //!   data, ready for a kernel applicator (not yet applied);
 //! - [`windows`] — Job Object limits, restricted-token spec, and
 //!   AppContainer spec as data, applied on Windows by the
-//!   `spiral-sandbox-winlaunch` helper crate (ADR 0027);
+//!   `spiral-sandbox-winlaunch` helper crate (ADR 0028);
 //! - [`spawn`] — the fail-closed spawn entry point: it applies the
 //!   profile where an applicator exists (macOS Seatbelt, Windows
 //!   AppContainer+Job) and returns an error everywhere else

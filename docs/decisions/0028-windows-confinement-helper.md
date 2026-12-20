@@ -1,4 +1,4 @@
-# ADR 0027 — Windows confinement applicator: dedicated winlaunch helper crate (AppContainer + Job Object)
+# ADR 0028 — Windows confinement applicator: dedicated winlaunch helper crate (AppContainer + Job Object)
 
 - **Date:** 2026-12-20
 - **Status:** Accepted (implemented on branch `task/M2-13-windows` for owner review; not yet merged)

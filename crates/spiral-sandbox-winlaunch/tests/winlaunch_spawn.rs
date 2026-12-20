@@ -3,7 +3,7 @@
 //! The confined program is the sibling `spiral-sandbox-probe`
 //! binary, spawned through `spiral-sandbox`'s `spawn_confined`
 //! (which drives the `spiral-sandbox-winlaunch` supervisor this
-//! package also builds — ADR 0027). These mirror the macOS
+//! package also builds — ADR 0028). These mirror the macOS
 //! `spawn.rs` tests: a confined child writes inside its scratch
 //! root but not outside, cannot reach a loopback listener (with
 //! an unsandboxed control proving the probe), cannot exec other

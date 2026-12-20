@@ -38,7 +38,7 @@
 //! `spiral-browser` → `spiral-sandbox` dependency edge; wiring
 //! the two together (renderer confinement in the host) remains
 //! recorded as a leftover beyond the Windows transport work
-//! (ADR 0027) — this host spawns via `Command` on both platforms.
+//! (ADR 0028) — this host spawns via `Command` on both platforms.
 
 #[cfg(any(unix, windows))]
 use std::collections::{HashMap, VecDeque};

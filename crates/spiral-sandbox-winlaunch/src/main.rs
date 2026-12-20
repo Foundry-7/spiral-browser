@@ -10,7 +10,7 @@
 //! with the child's exit code.
 //!
 //! This crate is the workspace's single designated holder of Win32
-//! FFI (ADR 0027): `unsafe` lives here and nowhere else in the
+//! FFI (ADR 0028): `unsafe` lives here and nowhere else in the
 //! engine crates. The parent (`spawn_confined`) learns of any
 //! applicator failure synchronously via the ready file and fails
 //! closed with a typed `Error::Sandbox` — a child that could not be
@@ -343,7 +343,7 @@ mod win {
 
     // SAFETY (whole module): each unsafe block is paired with the
     // handle/pointer lifetime noted inline; this crate exists to be
-    // the one place Win32 FFI is allowed (ADR 0027).
+    // the one place Win32 FFI is allowed (ADR 0028).
     unsafe fn create_job(cfg: &Config) -> WinResult<HANDLE> {
         let job =
             CreateJobObjectW(None, PCWSTR::null()).map_err(|e| format!("CreateJobObjectW: {e}"))?;
@@ -647,7 +647,7 @@ mod win {
         let name_wide = wide(std::ffi::OsStr::new(&cfg.appcontainer_name));
         let display_wide = wide(std::ffi::OsStr::new("Spiral renderer sandbox"));
         let desc_wide = wide(std::ffi::OsStr::new(
-            "Spiral per-site renderer confinement (ADR 0027)",
+            "Spiral per-site renderer confinement (ADR 0028)",
         ));
         let profile_sid = match CreateAppContainerProfile(
             PCWSTR(name_wide.as_ptr()),
@@ -778,7 +778,7 @@ mod win {
 
     fn run_inner(cfg: &Config) -> Result<u32, String> {
         // `jobonly` is a diagnostic mode for reproducing the ADR
-        // 0027 probe-gate evidence; it does not confine writes or
+        // 0028 probe-gate evidence; it does not confine writes or
         // network traffic. Refuse it unless explicitly enabled.
         if cfg.mode == Mode::JobOnly
             && std::env::var("SPIRAL_WINLAUNCH_ALLOW_JOBONLY").as_deref() != Ok("1")

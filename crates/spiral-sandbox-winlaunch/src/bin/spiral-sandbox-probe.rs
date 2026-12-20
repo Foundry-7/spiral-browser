@@ -1,5 +1,5 @@
 //! `spiral-sandbox-probe` — confined-child probe for the Windows
-//! applicator tests (ADR 0027).
+//! applicator tests (ADR 0028).
 //!
 //! Deliberately tiny and std-only: the integration tests spawn this
 //! binary under `spiral-sandbox::spawn_confined` (and unsandboxed as
