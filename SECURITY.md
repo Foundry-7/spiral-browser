@@ -17,6 +17,8 @@ Include, please:
 - The commit hash or version where you observed it.
 - Your name/affiliation, or "anonymous", for the acknowledgement.
 
+**Reports written with AI tools.** Using a tool to find or minimise a vulnerability is fine; sending its output unverified is not. Reproduce the problem yourself before reporting it, put the steps (and the exact commit) in the report, and say whether a tool helped find it or write it up. Reports we cannot reproduce from the information given may be closed without detailed review, and repeat unverified reports may be blocked; a browser security inbox has no cheaper way to tell a real parser bug from a plausible one. Never paste a private report, embargoed details, or crash dumps containing user data into an external AI tool's prompt.
+
 **What to expect.** We aim to acknowledge within **3 business days**, triage within **10 business days**, and ship a fix for confirmed high-priority issues within **90 days** (landed on `main`, then the next tagged release). Disclosure is coordinated with you; the default is *ship the fix, then publish the advisory 14 days later*. Published advisories live at <https://github.com/Foundry-7/spiral-browser/security/advisories>, subscribe to the repository's Security tab for notifications. We may deviate when upstream coordination is required (a bug in a dependency such as rustls or hyper), and we'll keep you informed.
 
 ## Supported versions

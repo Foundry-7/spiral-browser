@@ -132,6 +132,7 @@ Dormant bot-workflow model pins are not live routing.
 | `just deny` | `cargo deny check` (licences/advisories) |
 | `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit: default gate fails on dead `pub` surface (all module files, any case); `--strict` requires a consumer outside the home crate; `--self-test` runs the fixture self-test (default gate is part of `just check`) |
 | `bash scripts/audit-doc-drift.sh` | Live-SSOT invariant audit (part of `just check`) |
+| `node scripts/audit-contributor-ratchet.mjs` | Contributor anti-slop ratchet vs the base (ADR 0027; tests in `scripts/audit-contributor-ratchet.test.mjs`) |
 | `cargo test --workspace` | Full suite |
 | `bash scripts/agent.sh usage` | Dispatcher subscription headroom by harness |
 | `bash scripts/agent.sh run <task> --agent auto` | Dispatch a task headlessly (see `agents/skills/spiral-task-loop/SKILL.md`) |
