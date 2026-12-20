@@ -40,6 +40,12 @@ docs:
 doctor:
 	bash scripts/doctor.sh
 
+# Contributor anti-slop ratchet (ADR 0027): no new low-evidence findings
+# over the base in the files this change touches. Intake runs the same
+# script from the base checkout on contributor PRs.
+ratchet base="":
+	@if [ -n "{{base}}" ]; then node scripts/audit-contributor-ratchet.mjs --base {{base}}; else node scripts/audit-contributor-ratchet.mjs; fi
+
 # Licence/advisory policy (CI `deny` job).
 deny:
 	@command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny --version 0.22.3 --root "$HOME/.cargo"

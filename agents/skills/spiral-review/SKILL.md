@@ -44,6 +44,24 @@ one applies:
 Block only on real defects (a bug, a broken AGENTS.md rule, a
 contradiction, a missing requirement), each with a failure scenario.
 Wording, style and anything your sandbox can't check are notes.
+
+## Contributor PRs (intake gate, ADR 0027)
+Outside contributor PRs (author without maintain/admin permission) pass
+deterministic intake first: the `contributor-intake` status plus
+`needs-*` / `human-review-required` labels from
+`.github/workflows/pr-intake-contributor.yml`. While intake fails on
+the head you reviewed, REQUEST CHANGES naming the intake items; do not
+approve over them, and do not re-litigate a check a maintainer waived
+by removing its label (the marker comment is the record). A
+`human-review-required` label means the critical tier applies and your
+verdict must name the trust-boundary surface. Approval additionally
+requires the symptom-traced bar: for a bug fix, trace the reported
+symptom to the code path the PR changes and show that path no longer
+produces it. "The diff looks right" is not evidence; and unverifiable
+(needs a platform or account nobody here has) is not verified: say
+which, and rest the verdict on the author's own evidence, named as such.
+A finding earns its place only by moving the verdict or landing on the
+requested-changes list; observations that do neither are noise, cut them.
 After two REQUEST CHANGES rounds the runner tells you to block only
 on defects that would break main, lose data or break a hard rule.
 

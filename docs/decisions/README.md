@@ -55,7 +55,9 @@ write-off stands; M2-31),
 1-bit/ternary downloads on upstream llama.cpp pass the
 pre-registered gates; 1-bit 4B recommended; PrismML fork
 rejected for the pinned files; M2-25),
-so 0027 onward is free (the archived bot
+0027 contributor gate for outside PRs (deterministic intake, evidence
+contract, anti-slop ratchet; internal loop exempt; M3-14),
+so 0028 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
