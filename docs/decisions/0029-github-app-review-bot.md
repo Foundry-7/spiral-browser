@@ -81,7 +81,10 @@ OpenChamber's); this ADR adopts the review half.
    required reviewers). Jobs reference the environment; tokens
    are minted per-step at least privilege, scoped to
    Contents/Pull-requests/Issues/Statuses as the step needs,
-   and no secret is passed to the agent process. Runners stay
+   and the app token never reaches the agent process (the
+   OpenRouter key is in the review step's env for provider auth
+   only; the agent's read/grep/glob tools cannot read it).
+   Runners stay
    GitHub-hosted; no workflow runs on a self-hosted runner.
    Until the environment secrets exist, both bot workflows
    no-op cleanly (`configured=false`), so this lands safely

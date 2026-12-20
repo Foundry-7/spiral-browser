@@ -78,8 +78,9 @@ Scope, in order:
    from the author maker (vendor label, else maintainer⇒meta,
    else contributor). Every run writes model/token-usage/
    duration/verdict to the step summary. Dispatcher review
-   becomes fallback for `review:automation-failed` heads, with
-   marker reuse to avoid duplicate reviews (AGENTS.md §4.6/§5).
+   becomes fallback for `review:automation-failed` and
+   `review:human-required` heads, posting the status the bot
+   withheld (AGENTS.md §4.6).
 5. **Merge-conflict labeller**
    (`.github/workflows/label-merge-conflict.yml`): app-token,
    SHA-pinned action, `merge-conflict:true` label on
@@ -88,8 +89,7 @@ Scope, in order:
    GitHub Environment (main-branch policy, no required
    reviewers) holding `SPIRAL_REVIEW_APP_ID`,
    `SPIRAL_REVIEW_APP_PRIVATE_KEY`, `OPENROUTER_API_KEY`;
-   AGENTS.md §6 amended for this workflow only (short-lived
-   scoped app tokens, secrets never passed to the agent
+   AGENTS.md §6 amended for this workflow only (short-lived scoped app tokens never reaching the agent
    process, GitHub-hosted runners only). P0 (App creation +
    installation + secrets) is owner-executed in the browser —
    the API cannot create apps — and is tracked in the Result;

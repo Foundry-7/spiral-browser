@@ -96,8 +96,8 @@ scanning and push protection are enabled (free public-repo tier).
    status when its routed reviewer maker differs from the author's
    (`vendor:` label, else maintainer ⇒ meta, else contributor);
    `bash scripts/agent.sh review <pr> --agent auto` is the fallback
-   for `review:automation-failed` heads (it reuses an existing bot
-   verdict at the same HEAD instead of re-reviewing). Changes
+   for `review:automation-failed` and `review:human-required`
+   heads (it reviews fresh and posts the status the bot withheld). Changes
    requested go back to a same-maker agent, then need a fresh
    review on the new head. The owner merges; agents never merge
    red required checks.
@@ -159,7 +159,9 @@ Dormant bot-workflow model pins are not live routing.
   (`pr-review.yml`/`label-merge-conflict.yml`, ADR 0029): secrets
   live in the `pr-review` GitHub Environment (main-branch policy),
   are minted as short-lived least-privilege app tokens per step,
-  and are never passed to the reviewer agent process. Workflow
+  the app token never reaches the reviewer agent process (its
+  OpenRouter key is provider auth only; the agent has no shell or
+  env-reading tool). Workflow
   permissions are `contents: read` unless a task's `accept:` says
   otherwise.
 - GitHub Actions are pinned to commit SHAs (see `ci.yml`); bump
