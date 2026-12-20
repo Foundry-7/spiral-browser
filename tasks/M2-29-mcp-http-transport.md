@@ -1,9 +1,9 @@
 ---
 id: M2-29
 title: MCP loopback Streamable HTTP transport (off by default)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-29
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-21
 owns:
