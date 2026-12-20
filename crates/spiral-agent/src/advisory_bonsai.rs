@@ -355,7 +355,8 @@ impl AdvisoryVoice for BonsaiVoice {
     }
 
     fn verbalise(&self, payload: &EscalationPayload) -> Result<Vec<Claim>, VoiceError> {
-        let mut child = Command::new(&self.llama_completion)
+        let mut command = Command::new(&self.llama_completion);
+        command
             .arg("-m")
             .arg(&self.model_path)
             .args(["-cnv", "-st", "--no-display-prompt"])
@@ -367,11 +368,32 @@ impl AdvisoryVoice for BonsaiVoice {
             .args(["-ngl", "99", "-c", CONTEXT_TOKENS])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| VoiceError::ShimFailed {
-                detail: format!("failed to spawn {}: {e}", self.llama_completion.display()),
-            })?;
+            .stderr(Stdio::piped());
+        // Spawn with a short ETXTBSY retry: exec'ing a binary a
+        // writer has just published can transiently fail with
+        // "text file busy" (observed on Linux CI with the test
+        // fixture; a real llama-completion install is never
+        // rewritten, but the retry is harmless there too).
+        let mut attempts = 0;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(VoiceError::ShimFailed {
+                        detail: format!(
+                            "failed to spawn {}: {err}",
+                            self.llama_completion.display()
+                        ),
+                    });
+                }
+            }
+        };
         let mut stdout_pipe = child.stdout.take().ok_or_else(|| VoiceError::ShimFailed {
             detail: "llama-completion stdout was not piped".to_string(),
         })?;
