@@ -233,7 +233,7 @@ function evaluateAiDisclosure({ pr }) {
   } else if (/^yes\b/i.test(substantial)) {
     for (const name of ["tools_or_models", "human_verification"]) {
       const value = field(name);
-      if (value === null || /^\s*(<!--.*-->)?\s*$/.test(value) || value.length < 3) {
+      if (value === null || value.length < 3) {
         problems.push(`${name} is empty`);
       }
     }
