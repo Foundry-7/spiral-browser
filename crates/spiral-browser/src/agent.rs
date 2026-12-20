@@ -16,11 +16,12 @@ use std::sync::Arc;
 
 use serde_json::json;
 use spiral_agent::{
-    assess, build_payload, candidate_models, escalate, evaluate_corpus, gate_failures, ActionKind,
-    AnthropicProvider, ApprovalBroker, ApprovalSummary, Assessment, ChatResponse, Consent,
-    EnforcementGate, EscalationError, KeyVault, LedgerError, LlmProvider, ModelCandidate,
+    apple_foundation_voice, assess, build_payload, candidate_models, escalate, evaluate_corpus,
+    evaluate_voice_corpus, gate_failures, verbalise_verified, voice_gate_failures, ActionKind,
+    AdvisoryVoice, AnthropicProvider, ApprovalBroker, ApprovalSummary, Assessment, ChatResponse,
+    Consent, EnforcementGate, EscalationError, KeyVault, LedgerError, LlmProvider, ModelCandidate,
     OpenAiProvider, PageSignals, ProviderClient, ProviderError, RegistryError, ToolRegistry,
-    ToolSpec, VaultError, VerifyError,
+    ToolSpec, VaultError, VerifiedVoiceAdvisory, VerifyError, VoiceError, VoiceGateReport,
 };
 use spiral_core::Resolver;
 use thiserror::Error;
@@ -247,6 +248,48 @@ impl AgentRuntime {
         let payload = build_payload(assessment);
         escalate(client, &payload, consent, model).await
     }
+
+    // --- Advisory Tier 1 OS voice (ADR 0013, M2-24 spike) -------
+    // The voice verbalises Tier 0 facts; it carries no authority.
+    // A typed VoiceError means "no verified voice output": the
+    // caller displays the Tier 0 template advisory instead and
+    // records the reason. There is no silent tier fallback.
+
+    /// The macOS-first default OS voice (Apple Foundation
+    /// Models where the platform offers it; a typed
+    /// unsupported-platform voice elsewhere).
+    #[must_use]
+    pub fn os_voice(&self) -> Arc<dyn AdvisoryVoice> {
+        apple_foundation_voice()
+    }
+
+    /// Verbalise a verified Tier 0 assessment through the OS
+    /// voice. Every emitted claim is verified against the
+    /// assessment's facts before this returns `Ok`; any failure
+    /// is a typed [`VoiceError`], never a partial advisory.
+    pub fn verbalise_assessment(
+        &self,
+        assessment: &Assessment,
+    ) -> Result<VerifiedVoiceAdvisory, VoiceError> {
+        let payload = build_payload(assessment);
+        verbalise_verified(&*self.os_voice(), &payload)
+    }
+
+    /// Measured Tier 1 gate report for the current corpus,
+    /// running the OS voice over every case. Slow on macOS (one
+    /// model call per page); a measurement entry point, not a
+    /// per-page path.
+    #[must_use]
+    pub fn advisory_tier1_report(&self) -> VoiceGateReport {
+        evaluate_voice_corpus(&*apple_foundation_voice())
+    }
+
+    /// Pre-registered Tier 1 gate failures for the current
+    /// corpus (empty = every gate passed).
+    #[must_use]
+    pub fn advisory_tier1_gate_failures(&self) -> Vec<String> {
+        voice_gate_failures(&self.advisory_tier1_report(), &evaluate_corpus())
+    }
 }
 
 #[cfg(test)]
@@ -469,6 +512,32 @@ mod tests {
             Err(spiral_agent::EscalationError::ConsentRequired)
         ));
         assert_eq!(runtime.ledger().len(), 0, "nothing was sent or ledgered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_voice_verbalises_with_tier0_label_or_typed_unavailable() {
+        let (runtime, dir) = temp_runtime("tier1");
+        let assessment = runtime
+            .assess_page(&phishing_signals())
+            .expect("tier 0 assessment");
+        // On macOS the model may or may not be offered; off macOS
+        // the voice is a typed unsupported-platform error. Either
+        // way the outcome is typed and a verified advisory keeps
+        // the Tier 0 label — never a panic, never silent fallback.
+        match runtime.verbalise_assessment(&assessment) {
+            Ok(verified) => {
+                assert_eq!(verified.advisory.label, assessment.classification.label);
+                assert_eq!(verified.advisory.score, assessment.classification.score);
+                spiral_agent::verify_advisory(&verified.advisory, &assessment.facts)
+                    .expect("voice advisory verifies");
+            }
+            Err(spiral_agent::VoiceError::Unavailable { .. })
+            | Err(spiral_agent::VoiceError::UnsupportedPlatform { .. })
+            | Err(spiral_agent::VoiceError::Refused { .. }) => {}
+            Err(other) => panic!("unexpected voice error shape: {other:?}"),
+        }
+        assert!(!runtime.os_voice().name().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
