@@ -76,6 +76,9 @@
 //!   Foundation Models behind a Swift shim, guided generation
 //!   into the claim schema, every claim verified against Tier 0
 //!   facts before display; typed unavailable errors off macOS.
+//!   M2-31 adds the permissive String-generation mode beside the
+//!   guided control: strict claim-line parsing
+//!   ([`advisory_voice::parse_claim_lines`]), same verification.
 //! - [`eval_harness`] — fake-origin evaluation harness (M2-22):
 //!   mail/shop/bank fakes with server-side canaries, three
 //!   policy configs plus an adaptive Best-of-N=20 attacker and
@@ -137,10 +140,10 @@ pub use advisory_models::{candidate_models, CandidateScore, ModelCandidate, Scor
 #[cfg(target_os = "macos")]
 pub use advisory_voice::AppleFoundationVoice;
 pub use advisory_voice::{
-    apple_foundation_voice, evaluate_voice_corpus, verbalise_verified, voice_gate_failures,
-    AdvisoryVoice, VerifiedVoiceAdvisory, VoiceError, VoiceGateReport,
-    VOICE_LATENCY_MAX_CEILING_MS, VOICE_LATENCY_MEDIAN_CEILING_MS, VOICE_MAX_FALSE_POSITIVE_RATE,
-    VOICE_MIN_COVERAGE,
+    apple_foundation_voice, apple_permissive_string_voice, evaluate_voice_corpus,
+    parse_claim_lines, verbalise_verified, voice_gate_failures, AdvisoryVoice,
+    VerifiedVoiceAdvisory, VoiceError, VoiceGateReport, VoiceMode, VOICE_LATENCY_MAX_CEILING_MS,
+    VOICE_LATENCY_MEDIAN_CEILING_MS, VOICE_MAX_FALSE_POSITIVE_RATE, VOICE_MIN_COVERAGE,
 };
 
 pub use approval::{canonical_json, ApprovalBroker, ApprovalError, ApprovalToken};

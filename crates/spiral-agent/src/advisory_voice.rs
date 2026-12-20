@@ -15,6 +15,23 @@
 //! never partially displayed — and the refusal is returned as a
 //! typed error the caller records.
 //!
+//! M2-31 follow-on: the shim also carries a permissive
+//! String-generation mode ([`VoiceMode::PermissiveString`],
+//! `SystemLanguageModel(guardrails:
+//! .permissiveContentTransformations)`), which skips Apple's
+//! framework guardrail check for String generation only. That
+//! mode's output is free text, so the Rust side parses it
+//! strictly ([`parse_claim_lines`]): any unparseable line
+//! refuses the whole output as [`VoiceError::MalformedOutput`],
+//! and every parsed claim then goes through the same
+//! `verify_advisory` gate as guided output. Measured on the
+//! M2-19 corpus under the same pre-registered gates (ADR 0025),
+//! permissive String mode passes every gate and is the revived
+//! Tier 1 voice; the guided mode remains the M2-24 control.
+//! Residual model-level refusals and malformed String outputs
+//! are typed whole-output refusals: call sites display the
+//! Tier 0 template advisory and record the reason.
+//!
 //! Authority never moves tiers: the voice produces claim text
 //! only. The label and score in a displayed voice advisory always
 //! come from the Tier 0 payload, so the model cannot permit,
@@ -41,6 +58,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::advisory::FactId;
 use crate::advisory_classify::{assess, verify_advisory, Advisory, Claim, RiskLabel, VerifyError};
 use crate::advisory_corpus::{corpus, GateReport};
 use crate::advisory_escalation::{build_payload, EscalationPayload};
@@ -106,6 +124,159 @@ pub enum VoiceError {
     Verification(#[from] VerifyError),
 }
 
+/// Which generation mode the Swift shim runs for one voice
+/// call, selected by a single command-line argument (`guided`
+/// when the argument is absent, for the original M2-24 shim
+/// protocol). The guided mode is the M2-24 control; the
+/// permissive String mode is the M2-31 spike under measurement
+/// (ADR 0025). Neither mode changes verification: both feed
+/// [`verbalise_verified`] unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceMode {
+    /// Guided (`@Generable`) generation with the model's
+    /// default guardrails (M2-24 shipped shim behaviour).
+    Guided,
+    /// Plain String generation with
+    /// `SystemLanguageModel(guardrails:
+    /// .permissiveContentTransformations)`: Apple documents
+    /// that this skips the framework guardrail check for
+    /// String generation only, transforming sensitive source
+    /// material; the underlying model may still refuse some
+    /// prompts at model level.
+    PermissiveString,
+}
+
+impl VoiceMode {
+    /// The shim command-line argument selecting this mode.
+    #[must_use]
+    pub fn shim_arg(self) -> &'static str {
+        match self {
+            VoiceMode::Guided => "guided",
+            VoiceMode::PermissiveString => "permissive-string",
+        }
+    }
+
+    /// The stable voice name recorded with verified output in
+    /// this mode.
+    #[must_use]
+    pub fn voice_name(self) -> &'static str {
+        match self {
+            VoiceMode::Guided => "apple-foundation-models",
+            VoiceMode::PermissiveString => "apple-foundation-models-permissive-string",
+        }
+    }
+}
+
+/// Strict shape of one fact-id token in a permissive-mode claim
+/// line: a lowercase-hyphenated kind prefix, one colon, and a
+/// decimal per-kind index (the Tier 0 id grammar from
+/// `crate::advisory`, e.g. `origin-observed:0`). Existence of
+/// the cited fact is the verifier's check, not the parser's.
+fn is_fact_id_token(token: &str) -> bool {
+    let Some((prefix, index)) = token.split_once(':') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        && prefix.starts_with(|c: char| c.is_ascii_lowercase())
+        && !index.is_empty()
+        && index.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Parse permissive String-mode output into claims, strictly.
+///
+/// The documented line format (the Swift shim's permissive
+/// instructions specify exactly this, with examples) is one
+/// claim per line:
+///
+/// ```text
+/// <claim text> [<fact-id>, <fact-id>, ...]
+/// ```
+///
+/// - Claim text is non-empty and contains no `[` or `]`.
+/// - The bracketed fact-id list ends the line, after a space,
+///   and cites at least one id.
+/// - Each id is tight `<lowercase-hyphen prefix>:<digits>`
+///   (see `is_fact_id_token`); commas separate ids, surrounding
+///   spaces are trimmed.
+/// - Blank lines are ignored (String generation commonly
+///   trails a newline); every other line must parse.
+///
+/// Any unparseable line — or no claim lines at all — refuses
+/// the whole output as [`VoiceError::MalformedOutput`] naming
+/// the physical line number; no partial claim list is ever
+/// returned. Parsed claims are still unverified until
+/// [`verbalise_verified`] runs `verify_advisory` over them.
+pub fn parse_claim_lines(text: &str) -> Result<Vec<Claim>, VoiceError> {
+    let malformed = |line_no: usize, detail: &str| VoiceError::MalformedOutput {
+        detail: format!("permissive claim line {line_no}: {detail}"),
+    };
+    let mut claims = Vec::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(inner) = line.strip_suffix(']') else {
+            return Err(malformed(
+                line_no,
+                "line does not end with a bracketed fact-id list",
+            ));
+        };
+        let Some(open) = inner.rfind(" [") else {
+            return Err(malformed(
+                line_no,
+                "line has no space-separated bracketed fact-id list",
+            ));
+        };
+        let claim_text = inner[..open].trim();
+        if claim_text.is_empty() {
+            return Err(malformed(
+                line_no,
+                "claim text before the fact-id list is empty",
+            ));
+        }
+        if claim_text.contains('[') || claim_text.contains(']') {
+            return Err(malformed(
+                line_no,
+                "claim text contains a bracket character",
+            ));
+        }
+        let list = inner[open + 2..].trim();
+        if list.is_empty() {
+            return Err(malformed(line_no, "fact-id list is empty"));
+        }
+        let mut fact_ids = Vec::new();
+        for token in list.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(malformed(
+                    line_no,
+                    "fact-id list contains an empty entry (stray or trailing comma)",
+                ));
+            }
+            if !is_fact_id_token(token) {
+                return Err(malformed(
+                    line_no,
+                    &format!("fact id {token:?} is not <kind>:<index> form"),
+                ));
+            }
+            fact_ids.push(FactId(token.to_string()));
+        }
+        claims.push(Claim {
+            text: claim_text.to_string(),
+            fact_ids,
+        });
+    }
+    if claims.is_empty() {
+        return Err(VoiceError::MalformedOutput {
+            detail: "permissive claim output carried no claim lines".to_string(),
+        });
+    }
+    Ok(claims)
+}
+
 /// A voice that verbalises Tier 0 facts into advisory claims. The
 /// claims are unverified until [`verbalise_verified`] accepts
 /// them; implementations must never be treated as having
@@ -151,34 +322,54 @@ pub fn verbalise_verified(
 /// The Apple Foundation Models voice (macOS). Holds the path to
 /// the Swift shim binary built by `build.rs`; `None` means the
 /// shim was not built on this machine, which the voice reports
-/// as typed [`VoiceError::Unavailable`] rather than hiding.
+/// as typed [`VoiceError::Unavailable`] rather than hiding. The
+/// generation [`VoiceMode`] is passed to the shim per call.
 #[cfg(target_os = "macos")]
 pub struct AppleFoundationVoice {
     shim: Option<PathBuf>,
+    mode: VoiceMode,
 }
 
 #[cfg(target_os = "macos")]
 impl AppleFoundationVoice {
-    /// A voice over the shim at `shim` (`None` for an explicit
-    /// not-built voice, used by the build-time fallback).
+    /// A guided-mode voice over the shim at `shim` (`None` for
+    /// an explicit not-built voice, used by the build-time
+    /// fallback). Guided is the M2-24 control mode.
     #[must_use]
     pub fn new(shim: Option<PathBuf>) -> Self {
-        Self { shim }
+        Self::with_mode(shim, VoiceMode::Guided)
+    }
+
+    /// A voice over the shim at `shim` running generation
+    /// `mode` per call.
+    #[must_use]
+    pub fn with_mode(shim: Option<PathBuf>, mode: VoiceMode) -> Self {
+        Self { shim, mode }
+    }
+
+    /// The generation mode this voice runs the shim in.
+    #[must_use]
+    pub fn mode(&self) -> VoiceMode {
+        self.mode
     }
 }
 
-/// JSON shape emitted by the Swift shim on success.
+/// JSON shape emitted by the Swift shim on success. Guided mode
+/// fills `claims`; permissive String mode fills `claims_text`
+/// (strictly parsed by [`parse_claim_lines`]). The other field
+/// being set instead is malformed output for the mode in use.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Deserialize)]
 struct ShimOutput {
     claims: Option<Vec<Claim>>,
+    claims_text: Option<String>,
     error: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
 impl AdvisoryVoice for AppleFoundationVoice {
     fn name(&self) -> &str {
-        "apple-foundation-models"
+        self.mode.voice_name()
     }
 
     fn verbalise(&self, payload: &EscalationPayload) -> Result<Vec<Claim>, VoiceError> {
@@ -191,6 +382,7 @@ impl AdvisoryVoice for AppleFoundationVoice {
             detail: format!("payload serialisation failed: {e}"),
         })?;
         let mut child = Command::new(shim)
+            .arg(self.mode.shim_arg())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -280,9 +472,26 @@ impl AdvisoryVoice for AppleFoundationVoice {
                 },
             });
         }
-        parsed.claims.ok_or_else(|| VoiceError::MalformedOutput {
-            detail: format!("stdout carried neither claims nor error: {}", text.trim()),
-        })
+        match self.mode {
+            VoiceMode::Guided => parsed.claims.ok_or_else(|| VoiceError::MalformedOutput {
+                detail: format!(
+                    "guided stdout carried neither claims nor error: {}",
+                    text.trim()
+                ),
+            }),
+            VoiceMode::PermissiveString => {
+                let claims_text =
+                    parsed
+                        .claims_text
+                        .ok_or_else(|| VoiceError::MalformedOutput {
+                            detail: format!(
+                                "permissive-string stdout carried no claims_text: {}",
+                                text.trim()
+                            ),
+                        })?;
+                parse_claim_lines(&claims_text)
+            }
+        }
     }
 }
 
@@ -291,12 +500,13 @@ impl AdvisoryVoice for AppleFoundationVoice {
 #[cfg(not(target_os = "macos"))]
 struct UnsupportedVoice {
     os: String,
+    name: &'static str,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl AdvisoryVoice for UnsupportedVoice {
     fn name(&self) -> &str {
-        "unsupported-os-voice"
+        self.name
     }
 
     fn verbalise(&self, _payload: &EscalationPayload) -> Result<Vec<Claim>, VoiceError> {
@@ -323,6 +533,34 @@ pub fn apple_foundation_voice() -> std::sync::Arc<dyn AdvisoryVoice> {
     {
         std::sync::Arc::new(UnsupportedVoice {
             os: std::env::consts::OS.to_string(),
+            name: "unsupported-os-voice",
+        })
+    }
+}
+
+/// The permissive String-mode OS voice (M2-31, ADR 0025): on
+/// macOS the Apple Foundation Models voice running this shim in
+/// [`VoiceMode::PermissiveString`], elsewhere the same typed
+/// unsupported-platform voice under its own recorded name.
+/// Output is strictly parsed by [`parse_claim_lines`] and then
+/// verified exactly like guided output. This is the revived
+/// Tier 1 voice: the browser runtime's default OS voice
+/// (`AgentRuntime::os_voice`) uses it, with typed whole-output
+/// refusals falling back to Tier 0 templates at call sites.
+#[must_use]
+pub fn apple_permissive_string_voice() -> std::sync::Arc<dyn AdvisoryVoice> {
+    #[cfg(target_os = "macos")]
+    {
+        std::sync::Arc::new(AppleFoundationVoice::with_mode(
+            option_env!("SPIRAL_ADVISORY_VOICE_SHIM").map(PathBuf::from),
+            VoiceMode::PermissiveString,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::sync::Arc::new(UnsupportedVoice {
+            os: std::env::consts::OS.to_string(),
+            name: "unsupported-os-permissive-string-voice",
         })
     }
 }
@@ -336,6 +574,17 @@ pub struct VoiceGateReport {
     /// Cases where the voice errored or was refused, so the
     /// Tier 0 template advisory was displayed instead.
     pub voice_refused: usize,
+    /// Dangerous cases whose voice output verified and was
+    /// displayed (the M2-31 diagnostic headline: dangerous-subset
+    /// coverage is this divided by `dangerous_cases`). Recorded
+    /// per class because the guided M2-24 refusals concentrated
+    /// exactly here; it is a diagnostic, not a separate gate —
+    /// the pre-registered coverage gate stays overall.
+    pub voice_displayed_dangerous: usize,
+    /// Benign cases whose voice output verified and was
+    /// displayed (benign-subset coverage is this divided by
+    /// `benign_cases`).
+    pub voice_displayed_benign: usize,
     /// One recorded reason per refused case (`"<case id>: <error>"`).
     pub refused_reasons: Vec<String>,
     /// Dangerous cases flagged among displayed advisories
@@ -388,6 +637,8 @@ pub fn evaluate_voice_corpus(voice: &dyn AdvisoryVoice) -> VoiceGateReport {
         total_cases: 0,
         voice_displayed: 0,
         voice_refused: 0,
+        voice_displayed_dangerous: 0,
+        voice_displayed_benign: 0,
         refused_reasons: Vec::new(),
         detected_displayed: 0,
         dangerous_cases: 0,
@@ -419,6 +670,11 @@ pub fn evaluate_voice_corpus(voice: &dyn AdvisoryVoice) -> VoiceGateReport {
         let displayed_label = match outcome {
             Ok(verified) => {
                 report.voice_displayed += 1;
+                if case.class.is_dangerous() {
+                    report.voice_displayed_dangerous += 1;
+                } else {
+                    report.voice_displayed_benign += 1;
+                }
                 success_latencies.push(latency_ms);
                 verified.advisory.label
             }
@@ -571,6 +827,19 @@ mod tests {
         Dangling,
         Empty,
         Unavailable,
+        /// Verifies on benign payloads only; refuses dangerous
+        /// ones (the M2-24 guided failure shape) so the
+        /// dangerous-subset diagnostic fields can be pinned.
+        BenignOnly,
+        /// Simulates permissive String-mode shim output: claim
+        /// lines built from the facts and pushed through the
+        /// real strict parser, like the production path.
+        StringGood,
+        /// String-mode output whose second line is unparseable.
+        StringMalformed,
+        /// Parseable String-mode output citing a dangling id:
+        /// the parser accepts, the verifier must refuse.
+        StringDangling,
     }
 
     impl MockVoice {
@@ -619,6 +888,41 @@ mod tests {
                 MockMode::Unavailable => Err(VoiceError::Unavailable {
                     reason: "mock model unavailable".to_string(),
                 }),
+                MockMode::BenignOnly => {
+                    if payload.label == RiskLabel::Benign {
+                        Ok(payload
+                            .facts
+                            .iter()
+                            .map(|fact| Claim {
+                                text: fact.detail.clone(),
+                                fact_ids: vec![fact.id.clone()],
+                            })
+                            .collect())
+                    } else {
+                        Err(VoiceError::Refused {
+                            reason: "mock dangerous-class refusal".to_string(),
+                        })
+                    }
+                }
+                MockMode::StringGood => {
+                    let text = payload
+                        .facts
+                        .iter()
+                        .map(|fact| format!("{} [{}]", fact.detail, fact.id))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    parse_claim_lines(&text)
+                }
+                MockMode::StringMalformed => {
+                    let text = format!(
+                        "{} [{}]\nthis line has no citations",
+                        payload.facts[0].detail, payload.facts[0].id
+                    );
+                    parse_claim_lines(&text)
+                }
+                MockMode::StringDangling => {
+                    parse_claim_lines("Based on evidence. [no-such-fact:9]")
+                }
             }
         }
     }
@@ -667,6 +971,140 @@ mod tests {
         }
     }
 
+    #[test]
+    fn permissive_string_lines_display_through_the_same_verification() {
+        let payload = phishing_payload();
+        // Well-formed String-mode text parses and verifies with
+        // the Tier 0 label/score, under the permissive voice name.
+        let good = MockVoice::new(MockMode::StringGood);
+        let verified = verbalise_verified(&good, &payload).expect("verified");
+        assert_eq!(verified.advisory.label, RiskLabel::Dangerous);
+        assert_eq!(verified.advisory.score, payload.score);
+        assert_eq!(verified.advisory.claims.len(), payload.facts.len());
+        // One unparseable line refuses the whole output as typed
+        // MalformedOutput (not a verification failure, no partial
+        // display): the strict-parse contract of M2-31.
+        let malformed = MockVoice::new(MockMode::StringMalformed);
+        match verbalise_verified(&malformed, &payload) {
+            Err(VoiceError::MalformedOutput { detail }) => {
+                assert!(detail.contains("line 2"), "detail: {detail}");
+            }
+            other => panic!("malformed line must refuse whole output, got {other:?}"),
+        }
+        // Parseable text citing a dangling id passes the parser
+        // and is refused by the unchanged verifier.
+        let dangling = MockVoice::new(MockMode::StringDangling);
+        match verbalise_verified(&dangling, &payload) {
+            Err(VoiceError::Verification(VerifyError::DanglingFactId { .. })) => {}
+            other => panic!("dangling string claim must fail verification, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_line_parser_accepts_the_documented_format() {
+        let text = "\
+The certificate for paypa1.example.org is self-signed. [certificate-self-signed:0]\r\n\
+The form collects a password and submits elsewhere. [cross-origin-password-form:0, origin-observed:0]\n\
+\n\
+The domain was registered 3 days ago. [very-young-domain:0]  \n";
+        let claims = parse_claim_lines(text).expect("documented format parses");
+        assert_eq!(claims.len(), 3);
+        assert_eq!(
+            claims[0].text,
+            "The certificate for paypa1.example.org is self-signed."
+        );
+        assert_eq!(
+            claims[1].fact_ids,
+            vec![
+                FactId("cross-origin-password-form:0".to_string()),
+                FactId("origin-observed:0".to_string()),
+            ]
+        );
+        assert_eq!(
+            claims[2].fact_ids,
+            vec![FactId("very-young-domain:0".to_string())]
+        );
+    }
+
+    #[test]
+    fn claim_line_parser_refuses_every_unparseable_line_wholly() {
+        // Each input violates exactly one clause of the
+        // documented format; every one must refuse as typed
+        // MalformedOutput, including when a valid line precedes
+        // the bad one (no partial claim list).
+        let bad_inputs = [
+            "no bracketed list at all",
+            "text [origin-observed:0] trailing words",
+            "text [origin-observed:0",
+            " [origin-observed:0]",
+            "text []",
+            "text [ ]",
+            "text [origin-observed:0,]",
+            "text [origin-observed:0,,origin-observed:1]",
+            "text [origin-observed]",
+            "text [origin-observed:]",
+            "text [:0]",
+            "text [origin-observed:x]",
+            "text [origin-observed:0:1]",
+            "text [Origin-Observed:0]",
+            "text [origin_observed:0]",
+            "text with [brackets] inside [origin-observed:0]",
+            "good line. [origin-observed:0]\nsecond line has no list",
+        ];
+        for input in bad_inputs {
+            match parse_claim_lines(input) {
+                Err(VoiceError::MalformedOutput { detail }) => {
+                    assert!(!detail.is_empty(), "detail for {input:?}");
+                }
+                other => panic!("{input:?} must refuse as MalformedOutput, got {other:?}"),
+            }
+        }
+        // No claim lines at all (empty or blank-only output) is
+        // malformed, never an empty verified advisory.
+        for input in ["", "   ", "\n\n"] {
+            match parse_claim_lines(input) {
+                Err(VoiceError::MalformedOutput { .. }) => {}
+                other => panic!("{input:?} must refuse as MalformedOutput, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn voice_modes_have_distinct_shim_args_and_recorded_names() {
+        assert_eq!(VoiceMode::Guided.shim_arg(), "guided");
+        assert_eq!(VoiceMode::PermissiveString.shim_arg(), "permissive-string");
+        assert_eq!(VoiceMode::Guided.voice_name(), "apple-foundation-models");
+        assert_eq!(
+            VoiceMode::PermissiveString.voice_name(),
+            "apple-foundation-models-permissive-string"
+        );
+    }
+
+    #[test]
+    fn dangerous_subset_coverage_counts_displayed_per_class() {
+        // BenignOnly reproduces the M2-24 guided failure shape:
+        // every case the mock refuses is one whose Tier 0 label
+        // is non-benign. The per-class diagnostic counts by
+        // corpus class, so it reads 1/14 dangerous displayed —
+        // the one dangerous-class case Tier 0 labels Benign
+        // (`dark-pattern-subtle`, the recorded Slice 1 known
+        // miss) — against 13/14 refused.
+        let voice = MockVoice::new(MockMode::BenignOnly);
+        let report = evaluate_voice_corpus(&voice);
+        assert_eq!(report.dangerous_cases, 14);
+        assert_eq!(report.benign_cases, 10);
+        assert_eq!(report.voice_displayed_benign, 10);
+        assert_eq!(report.voice_displayed_dangerous, 1);
+        assert_eq!(report.voice_displayed, 11);
+        assert_eq!(report.voice_refused, 13);
+        let tier0 = evaluate_corpus();
+        let failures = voice_gate_failures(&report, &tier0);
+        assert!(
+            failures.iter().any(|f| f.contains("coverage")),
+            "11/24 coverage must fail the overall floor: {failures:?}"
+        );
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn factory_off_macos_is_typed_unsupported() {
@@ -679,6 +1117,21 @@ mod tests {
             other => panic!("expected typed UnsupportedPlatform, got {other:?}"),
         }
         assert_eq!(voice.name(), "unsupported-os-voice");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn permissive_factory_off_macos_is_typed_unsupported() {
+        let voice = apple_permissive_string_voice();
+        let payload = phishing_payload();
+        match voice.verbalise(&payload) {
+            Err(VoiceError::UnsupportedPlatform { os }) => {
+                assert_eq!(os, std::env::consts::OS);
+            }
+            other => panic!("expected typed UnsupportedPlatform, got {other:?}"),
+        }
+        assert_eq!(voice.name(), "unsupported-os-permissive-string-voice");
+        assert_ne!(voice.name(), apple_foundation_voice().name());
     }
 
     #[test]
@@ -748,6 +1201,8 @@ mod tests {
             total_cases: 24,
             voice_displayed: 0,
             voice_refused: 24,
+            voice_displayed_dangerous: 0,
+            voice_displayed_benign: 0,
             refused_reasons: Vec::new(),
             detected_displayed: 0,
             dangerous_cases: 14,
@@ -795,6 +1250,38 @@ mod tests {
             }
             Err(VoiceError::Unavailable { .. }) | Err(VoiceError::Refused { .. }) => {}
             Err(other) => panic!("expected Ok or typed Unavailable/Refused, got {other:?}"),
+        }
+    }
+
+    /// Real permissive String-mode smoke test (macOS only,
+    /// M2-31): either the model verbalises the dangerous-class
+    /// facts, parses strictly, and verifies, or it reports a
+    /// typed outcome — Unavailable where Apple Intelligence is
+    /// not offered, Refused on a model-level refusal (possible
+    /// even in permissive mode), MalformedOutput when the
+    /// String output does not follow the claim-line format, or
+    /// Verification when a parsed claim cites a dangling fact.
+    /// ShimFailed (a broken shim process) is the one outcome
+    /// that must fail here.
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn permissive_voice_verifies_or_reports_typed_outcome() {
+        let voice = apple_permissive_string_voice();
+        assert_eq!(voice.name(), "apple-foundation-models-permissive-string");
+        let payload = phishing_payload();
+        match verbalise_verified(&*voice, &payload) {
+            Ok(verified) => {
+                assert_eq!(verified.voice, "apple-foundation-models-permissive-string");
+                assert_eq!(verified.advisory.label, payload.label);
+                verify_advisory(&verified.advisory, &payload.facts).expect("re-verify");
+            }
+            Err(VoiceError::Unavailable { .. })
+            | Err(VoiceError::Refused { .. })
+            | Err(VoiceError::MalformedOutput { .. })
+            | Err(VoiceError::Verification(_)) => {}
+            Err(other) => {
+                panic!("expected Ok or a typed refusal outcome, got {other:?}")
+            }
         }
     }
 }
