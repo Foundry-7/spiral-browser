@@ -1,9 +1,9 @@
 ---
 id: M2-23
 title: Cache/token heuristics and spend-window math
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-23
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-18
 owns:
