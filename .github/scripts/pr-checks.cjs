@@ -107,21 +107,34 @@ const DESCRIPTION_IMAGE = /!\[[^\]]*\]\(\s*https?:\/\/|<img\s[^>]*src=["']?https
 const stripComments = (text) => {
   const lines = String(text).split("\n");
   let fence = null;
+  let inComment = false;
   return lines
     .map((line) => {
-      const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        if (fence === null) fence = fenceMatch[1][0];
-        else if (fenceMatch[1][0] === fence) fence = null;
-        return line;
+      if (!inComment) {
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+        if (fenceMatch) {
+          if (fence === null) fence = fenceMatch[1][0];
+          else if (fenceMatch[1][0] === fence) fence = null;
+          return line;
+        }
       }
-      if (fence !== null) return line;
+      if (fence !== null && !inComment) return line;
       let out = "";
       let i = 0;
       while (i < line.length) {
+        if (inComment) {
+          const close = line.indexOf("-->", i);
+          if (close === -1) return out.trimEnd();
+          inComment = false;
+          i = close + 3;
+          continue;
+        }
         if (line.startsWith("<!--", i)) {
           const close = line.indexOf("-->", i + 4);
-          if (close === -1) return out.trimEnd();
+          if (close === -1) {
+            inComment = true;
+            return out.trimEnd();
+          }
           i = close + 3;
           continue;
         }

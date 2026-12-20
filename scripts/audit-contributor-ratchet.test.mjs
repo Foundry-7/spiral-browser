@@ -2,7 +2,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { countFindings, findGrowth, lineCount, sizeViolation, SIZE_LIMIT } from "./audit-contributor-ratchet.mjs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import {
+  countFindings,
+  findGrowth,
+  gitExecutable,
+  lineCount,
+  runRatchet,
+  sizeViolation,
+  SIZE_LIMIT,
+} from "./audit-contributor-ratchet.mjs";
 
 test("clean library code counts zero on every rule", () => {
   assert.deepEqual(countFindings("pub fn f() -> Result<(), E> { Ok(()) }\n"), {
@@ -44,6 +57,52 @@ test("files over the size limit may shrink but not grow; new files at the limit 
   assert.equal(sizeViolation(SIZE_LIMIT + 100, SIZE_LIMIT + 99), false);
   assert.equal(sizeViolation(0, SIZE_LIMIT), false);
   assert.equal(sizeViolation(0, SIZE_LIMIT + 1), true);
+});
+
+test("integration test files are test code, not library code", () => {
+  const source = "fn f() { g().unwrap(); }\nconst S: &str = include_str!(\"../src/lib.rs\");";
+  const counts = countFindings(source, "crates/spiral-fmt/tests/html.rs");
+  assert.equal(counts["unwrap-lib"], 0);
+  assert.equal(counts["source-text-test"], 1);
+});
+
+test("git resolves per platform instead of hardcoding one absolute path", () => {
+  assert.equal(gitExecutable("win32", {}, () => true), "git");
+  assert.equal(gitExecutable("linux", {}, () => true), "git");
+  assert.equal(gitExecutable("darwin", {}, () => true), "/usr/bin/git");
+  assert.equal(gitExecutable("darwin", {}, () => false), "git");
+  assert.equal(gitExecutable("linux", { GIT_BIN: "/custom/git" }, () => true), "/custom/git");
+});
+
+test("endpoint comparison uses the merge-base, so main moving on does not charge the branch", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "ratchet-"));
+  const git = (...args) => execFileSync(gitExecutable(), args, { cwd: root, encoding: "utf8" });
+  const write = (text) => writeFileSync(path.join(root, "src/lib.rs"), text);
+  try {
+    mkdirSync(path.join(root, "src"));
+    git("init", "-q", "-b", "main");
+    write("pub fn a() { x().unwrap(); y().unwrap(); }\n");
+    git("add", "-A");
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base");
+    // Contributor branch from the old base: no new findings.
+    git("branch", "contrib");
+    // Main cleans both unwraps up after the branch point.
+    write("pub fn a() -> Result<(), E> { Ok(()) }\n");
+    git("add", "-A");
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cleanup");
+    assert.deepEqual(runRatchet({ base: "main", head: "contrib", root }), []);
+    // A branch that does add a finding still fails against the same base.
+    git("checkout", "-q", "contrib");
+    write("pub fn a() { x().unwrap(); y().unwrap(); z().unwrap(); }\n");
+    git("add", "-A");
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "bad");
+    const violations = runRatchet({ base: "main", head: "contrib", root });
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0].rule, "unwrap-lib");
+    assert.equal(violations[0].added, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("lineCount ignores a single trailing newline", () => {

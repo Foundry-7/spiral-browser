@@ -185,6 +185,18 @@ Commands run, with outcomes:
 - `cargo deny check` — not run: no dependency or manifest changes
   (deny job covers it in CI).
 
+Cross-vendor review round 1 (antigravity-cli/Gemini, review_critical)
+requested changes with four reproducible defects; all four fixed by
+the author and regression-tested: multi-line HTML comments now strip
+across lines in `pr-checks.cjs` (the template's own Known-problems
+comment reproduced the false block), the ratchet compares against the
+merge-base instead of endpoints (divergent-main scenario tested in a
+scratch repo), integration-test paths count as test code, and git
+resolves per platform instead of a hardcoded `/usr/bin/git`. Node
+suites now 24 pass. The round's one non-defect note (tool-coverage in
+the review sandbox, where the runner resets `AGENTS.md` to `origin/main`)
+was verified against the PR diff; local `just check` is green.
+
 Left open, no silent drops: required-check settings change above
 (post-merge owner step); issue-side intake and GitHub PR limits
 (deferred in ADR 0027); live-fire test on a real fork PR once the

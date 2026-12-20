@@ -138,6 +138,26 @@ test("AI disclosure must be a typed yes or no with the fields filled", () => {
   assert.deepEqual(checks.evaluateAiDisclosure({ pr: pr(no) }).problems, []);
 });
 
+test("a multi-line comment under Known problems does not read as a problem (review repro)", () => {
+  const body = GOOD_BODY.replace(
+    "## Known problems\n\nNone",
+    "## Known problems\n\nNone\n\n<!-- A problem you noticed while building is checked and fixed in this PR,\n     or listed here and the PR is not ready. Keep `None` when there are none. -->",
+  );
+  const result = checks.evaluateSurfaceProof({ pr: pr(body), files: files("crates/spiral-fmt/src/html.rs") });
+  assert.deepEqual(result, { unproven: [], knownProblems: false });
+});
+
+test("proof hidden across a multi-line comment does not count", () => {
+  const body = GOOD_BODY.replace(
+    "Ran the WPT parser harness; 43.2% unchanged, crash case passes.",
+    "<!--\nRan the WPT parser harness.\n-->",
+  );
+  assert.deepEqual(
+    checks.evaluateSurfaceProof({ pr: pr(body), files: files("crates/spiral-fmt/src/html.rs") }).unproven,
+    ["Conformance and fuzz (Fmt, Vortex)"],
+  );
+});
+
 test("a removed label with its marker present reads as waived", () => {
   const check = checks.MISSING_VISUAL;
   const comments = [{ user: { type: "Bot" }, body: `${check.marker}\nPlease add one.` }];

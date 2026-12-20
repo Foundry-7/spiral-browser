@@ -36,9 +36,14 @@ const stripTestModule = (content) => {
   return marker === -1 ? content : content.slice(0, marker);
 };
 
-export function countFindings(content) {
-  const library = stripTestModule(content);
-  const testPart = content.slice(library.length);
+const isTestPath = (filename) => /(^|\/)tests?\//.test(filename ?? "");
+
+export function countFindings(content, filename = "") {
+  // Integration-test files are test code wherever their #[cfg(test)]
+  // modules sit: library rules never apply to them, and the
+  // source-text rule applies to the whole file.
+  const library = isTestPath(filename) ? "" : stripTestModule(content);
+  const testPart = isTestPath(filename) ? content : content.slice(library.length);
   return {
     "unwrap-lib": (library.match(/\.unwrap\(\)/g) ?? []).length,
     "unsafe-block": (library.match(/\bunsafe\s*(\{|fn\b|impl\b)/g) ?? []).length,
@@ -77,8 +82,20 @@ const RULE_HINTS = {
   "source-text-test": "test the behaviour, not the spelling of the source",
 };
 
+// macOS agent bin/ folders can shadow `git` with a broken shim (see
+// AGENTS.md §1), so prefer the system git there; elsewhere PATH git is
+// correct, including Git Bash on Windows where /usr/bin/git may not be
+// the git that understands the checkout.
+export function gitExecutable(platform = process.platform, env = process.env, exists = existsSync) {
+  if (env.GIT_BIN) return env.GIT_BIN;
+  if (platform === "darwin" && exists("/usr/bin/git")) return "/usr/bin/git";
+  return "git";
+}
+
+const GIT = gitExecutable();
+
 const git = (args, root) =>
-  execFileSync("/usr/bin/git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  execFileSync(GIT, args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 
 const gitOrNull = (args, root) => {
   try {
@@ -94,7 +111,7 @@ function changedRustFiles(base, head, root) {
   // (the intake workflow passes a fetched pull ref and runs no head code).
   const diffArgs = ["diff", "--name-status", "-z", "--find-renames", base];
   if (head !== "WORKTREE") diffArgs.push(head);
-  const raw = execFileSync("/usr/bin/git", diffArgs, {
+  const raw = execFileSync(GIT, diffArgs, {
     cwd: root,
     maxBuffer: 64 * 1024 * 1024,
   }).toString("utf8");
@@ -114,13 +131,18 @@ function changedRustFiles(base, head, root) {
 }
 
 export function runRatchet({ base, head, root }) {
+  // Compare against the merge-base, not the endpoint: a base that has
+  // moved on since the branch point carries cleanups the branch never
+  // made, and endpoint comparison would charge them to the branch.
+  const headRef = head === "WORKTREE" ? "HEAD" : head;
+  const effectiveBase = gitOrNull(["merge-base", base, headRef], root)?.trim() || base;
   const totals = (side) => {
     const sums = { "unwrap-lib": 0, "unsafe-block": 0, placeholder: 0, "primitive-as-cast": 0, "source-text-test": 0 };
     const sizes = [];
-    for (const entry of changedRustFiles(base, head, root)) {
+    for (const entry of changedRustFiles(effectiveBase, head, root)) {
       let content = null;
       if (side === "base") {
-        if (entry.status !== "A") content = gitOrNull(["show", `${base}:${entry.from}`], root);
+        if (entry.status !== "A") content = gitOrNull(["show", `${effectiveBase}:${entry.from}`], root);
       } else if (entry.status === "D") {
         content = null;
       } else if (head === "WORKTREE") {
@@ -130,7 +152,7 @@ export function runRatchet({ base, head, root }) {
         content = gitOrNull(["show", `${head}:${entry.to}`], root);
       }
       if (content === null) continue;
-      const counts = countFindings(content);
+      const counts = countFindings(content, side === "base" ? entry.from : entry.to);
       for (const rule of Object.keys(sums)) sums[rule] += counts[rule];
       sizes.push({ file: side === "base" ? entry.from : entry.to, lines: lineCount(content), side });
     }
@@ -140,7 +162,7 @@ export function runRatchet({ base, head, root }) {
   const currentSide = totals("head");
   const violations = findGrowth(baseSide.sums, currentSide.sums);
   for (const current of currentSide.sizes.filter((entry) => entry.lines > SIZE_LIMIT)) {
-    const renamed = changedRustFiles(base, head, root).find((entry) => entry.to === current.file);
+    const renamed = changedRustFiles(effectiveBase, head, root).find((entry) => entry.to === current.file);
     const baseEntry = baseSide.sizes.find((entry) => entry.file === (renamed?.from ?? current.file));
     if (sizeViolation(baseEntry?.lines ?? 0, current.lines)) {
       violations.push({ rule: "file-size", file: current.file, base: baseEntry?.lines ?? 0, current: current.lines });
@@ -217,7 +239,7 @@ if (isMain) {
       process.exit(2);
     }
     if (violations.length === 0) {
-      console.log(`ratchet: no new findings against ${base} (head: ${head})`);
+      console.log(`ratchet: no new findings against the merge-base of ${base} and ${head}`);
       process.exit(0);
     }
     for (const v of violations) {
