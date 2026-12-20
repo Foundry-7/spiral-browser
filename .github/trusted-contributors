@@ -1,0 +1,6 @@
+# Trusted contributors for the Spiral review bot (ADR 0029).
+# One GitHub login per line; blank lines and #-comments ignored.
+# Listed authors are reviewed under maintainer-adjacent rules:
+# product decisions agreed with the maintainer outside GitHub are
+# not findings (named in the review's maintainer line instead).
+# The bot reads this file from the BASE branch only.
