@@ -32,6 +32,15 @@ use thiserror::Error;
 /// One ledger line (on disk and in memory). `payload_sha256` is
 /// the only trace of the payload; `subject` is a host, tool
 /// name, or provider id — never a URL query or message text.
+///
+/// Spend entries (kind `"spend"`, recorded by
+/// [`EgressLedger::append_spend_at`]) additionally carry the
+/// priced amount and the token counters it was derived from.
+/// Those numbers are not payload content, so they are stored
+/// as typed fields rather than digests: the spend tracker
+/// rebuilds its rolling windows from the ledger alone (the
+/// audit source), across process restarts. Non-spend entries
+/// leave them `None` and serialise exactly as before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
     pub seq: u64,
@@ -42,6 +51,12 @@ pub struct LedgerEntry {
     pub payload_sha256: String,
     pub outcome: String,
     pub entry_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_microusd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_output_tokens: Option<u64>,
 }
 
 /// Ledger failures.
@@ -57,8 +72,12 @@ pub enum LedgerError {
 
 type LedgerResult<T> = Result<T, LedgerError>;
 
+fn opt_material(value: &Option<u64>) -> String {
+    value.map_or_else(String::new, |n| n.to_string())
+}
+
 fn entry_hash(entry: &LedgerEntry) -> String {
-    let material = format!(
+    let base = format!(
         "spiral-ledger-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         entry.seq,
         entry.prev_hash,
@@ -68,6 +87,22 @@ fn entry_hash(entry: &LedgerEntry) -> String {
         entry.payload_sha256,
         entry.outcome
     );
+    // Spend fields extend the hashed material only when
+    // present, so chains written before spend entries existed
+    // keep verifying byte-for-byte under the legacy formula.
+    let carries_spend = entry.spend_microusd.is_some()
+        || entry.spend_input_tokens.is_some()
+        || entry.spend_output_tokens.is_some();
+    let material = if carries_spend {
+        format!(
+            "{base}\nspend-v1\n{}\n{}\n{}",
+            opt_material(&entry.spend_microusd),
+            opt_material(&entry.spend_input_tokens),
+            opt_material(&entry.spend_output_tokens)
+        )
+    } else {
+        base
+    };
     Crypto.sha256_hex(material.as_bytes())
 }
 
@@ -175,7 +210,48 @@ impl EgressLedger {
         outcome: &str,
         timestamp: u64,
     ) -> LedgerResult<LedgerEntry> {
+        self.append_record(kind, subject, payload, outcome, timestamp, None)
+    }
+
+    /// Append one priced spend event at an explicit timestamp:
+    /// kind `"spend"`, subject the grant id, outcome
+    /// `"complete"`, with the micro-USD amount and token
+    /// counters stored as typed fields. This is the write half
+    /// of the spend tracker's audit source (see
+    /// `crate::spend_window`); the empty payload contributes
+    /// only the digest of no bytes.
+    pub fn append_spend_at(
+        &self,
+        grant_id: &str,
+        spend_microusd: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        timestamp: u64,
+    ) -> LedgerResult<LedgerEntry> {
+        self.append_record(
+            "spend",
+            grant_id,
+            b"",
+            "complete",
+            timestamp,
+            Some((spend_microusd, input_tokens, output_tokens)),
+        )
+    }
+
+    fn append_record(
+        &self,
+        kind: &str,
+        subject: &str,
+        payload: &[u8],
+        outcome: &str,
+        timestamp: u64,
+        spend: Option<(u64, u64, u64)>,
+    ) -> LedgerResult<LedgerEntry> {
         let mut state = self.state.lock().expect("ledger mutex poisoned");
+        let (spend_microusd, spend_input_tokens, spend_output_tokens) = match spend {
+            Some((microusd, input, output)) => (Some(microusd), Some(input), Some(output)),
+            None => (None, None, None),
+        };
         let mut entry = LedgerEntry {
             seq: state.seq,
             prev_hash: state.prev_hash.clone(),
@@ -185,6 +261,9 @@ impl EgressLedger {
             payload_sha256: Crypto.sha256_hex(payload),
             outcome: outcome.to_string(),
             entry_hash: String::new(),
+            spend_microusd,
+            spend_input_tokens,
+            spend_output_tokens,
         };
         entry.entry_hash = entry_hash(&entry);
         let line = serde_json::to_string(&entry)
@@ -368,6 +447,54 @@ mod tests {
             .collect();
         std::fs::write(&path, format!("{}\n{}\n", lines[0], lines[2])).expect("rewrite");
         let err = EgressLedger::open(&path).expect_err("must refuse");
+        assert!(matches!(err, LedgerError::Tampered { .. }), "{err:?}");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn spend_entries_carry_typed_amounts_and_keep_legacy_hashes() {
+        let path = temp_ledger("spend");
+        let ledger = EgressLedger::open(&path).expect("open");
+        let plain = ledger
+            .append_at("provider_response", "api.example.com", b"x", "complete", 10)
+            .expect("plain append");
+        // Legacy entries hash under the pre-spend formula and
+        // serialise without spend keys (migration invariant).
+        let legacy_material = format!(
+            "spiral-ledger-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            plain.seq,
+            plain.prev_hash,
+            plain.timestamp,
+            plain.kind,
+            plain.subject,
+            plain.payload_sha256,
+            plain.outcome
+        );
+        assert_eq!(
+            plain.entry_hash,
+            Crypto.sha256_hex(legacy_material.as_bytes())
+        );
+        assert_eq!(plain.spend_microusd, None);
+        let spend = ledger
+            .append_spend_at("grant-7", 12_500, 3000, 200, 20)
+            .expect("spend append");
+        assert_eq!(spend.kind, "spend");
+        assert_eq!(spend.subject, "grant-7");
+        assert_eq!(spend.spend_microusd, Some(12_500));
+        assert_eq!(spend.spend_input_tokens, Some(3000));
+        assert_eq!(spend.spend_output_tokens, Some(200));
+        assert_eq!(spend.prev_hash, plain.entry_hash);
+        assert_eq!(ledger.verify().expect("verify"), 2);
+        let entries = ledger.entries().expect("read entries");
+        assert_eq!(entries[1].spend_microusd, Some(12_500));
+        // Editing a spend amount breaks the chain like any
+        // other edit.
+        drop(ledger);
+        let raw = std::fs::read_to_string(&path).expect("read file");
+        let edited = raw.replacen("12500", "12501", 1);
+        assert_ne!(edited, raw, "fixture must contain the amount");
+        std::fs::write(&path, edited).expect("rewrite");
+        let err = EgressLedger::open(&path).expect_err("tampered spend must refuse");
         assert!(matches!(err, LedgerError::Tampered { .. }), "{err:?}");
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
