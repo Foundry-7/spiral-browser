@@ -1,9 +1,9 @@
 ---
 id: M2-24
 title: Advisory Tier 1 spike — Apple Foundation Models voice via Swift shim
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-24
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-19
 owns:
