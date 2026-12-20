@@ -185,6 +185,15 @@ Commands run, with outcomes:
 - `cargo deny check` — not run: no dependency or manifest changes
   (deny job covers it in CI).
 
+Cross-vendor review round 2 (same reviewer, fresh head) requested
+changes on two further defects, both fixed and regression-tested:
+intake now also triggers on label/unlabel events so a maintainer
+waiver clears the failing status immediately instead of waiting for a
+push; and test-code splitting brace-matches each `#[cfg(test)]` item
+instead of slicing at the first attribute, which had exempted all
+production code after mid-file test helpers (`policy.rs:94`,
+`websocket.rs:121` reproduced). Node suites now 27 pass.
+
 Cross-vendor review round 1 (antigravity-cli/Gemini, review_critical)
 requested changes with four reproducible defects; all four fixed by
 the author and regression-tested: multi-line HTML comments now strip

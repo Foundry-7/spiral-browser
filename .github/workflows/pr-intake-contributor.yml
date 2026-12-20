@@ -25,7 +25,9 @@ name: contributor-intake
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+    # labeled/unlabeled included so a maintainer removing a check label
+    # to waive it re-runs intake and clears the failing status at once.
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
   issue_comment:
     types: [created]
 

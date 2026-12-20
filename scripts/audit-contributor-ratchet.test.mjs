@@ -59,6 +59,38 @@ test("files over the size limit may shrink but not grow; new files at the limit 
   assert.equal(sizeViolation(0, SIZE_LIMIT + 1), true);
 });
 
+test("a mid-file cfg(test) helper does not exempt the production code after it (review repro)", () => {
+  const source = [
+    "#[cfg(test)]",
+    "fn helper() { g().unwrap(); }",
+    "pub fn prod() { h().unwrap(); }",
+    "#[cfg(test)]",
+    "mod tests { fn t() { i().unwrap(); } }",
+    "pub fn prod2() { j().unwrap(); }",
+  ].join("\n");
+  assert.equal(countFindings(source)["unwrap-lib"], 2);
+});
+
+test("braces inside strings and raw strings in a test module do not end it early", () => {
+  const source = [
+    "#[cfg(test)]",
+    'mod tests { fn t() { let s = "}"; let r = r#"} "#; u().unwrap(); } }',
+    "pub fn prod() { h().unwrap(); }",
+  ].join("\n");
+  assert.equal(countFindings(source)["unwrap-lib"], 1);
+});
+
+test("an indented cfg(test) method inside an impl is test code", () => {
+  const source = [
+    "impl X {",
+    "    #[cfg(test)]",
+    "    fn helper() { g().unwrap(); }",
+    "    pub fn prod(&self) { h().unwrap(); }",
+    "}",
+  ].join("\n");
+  assert.equal(countFindings(source)["unwrap-lib"], 1);
+});
+
 test("integration test files are test code, not library code", () => {
   const source = "fn f() { g().unwrap(); }\nconst S: &str = include_str!(\"../src/lib.rs\");";
   const counts = countFindings(source, "crates/spiral-fmt/tests/html.rs");

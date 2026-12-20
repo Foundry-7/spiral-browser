@@ -31,10 +31,123 @@ import { fileURLToPath } from "node:url";
 
 export const SIZE_LIMIT = 800;
 
-const stripTestModule = (content) => {
-  const marker = content.indexOf("#[cfg(test)]");
-  return marker === -1 ? content : content.slice(0, marker);
-};
+// Split Rust source into library code and #[cfg(test)] items. A
+// cfg(test) item is not always a trailing `mod tests`: files place
+// cfg(test) helpers and impl methods mid-file (spiral-network's
+// policy.rs and websocket.rs), and slicing at the first attribute
+// would exempt every production line after it. Each attribute's item
+// (mod block, fn block, or statement) is removed by brace matching
+// that skips strings, raw strings, char literals and comments.
+export function splitTestCode(content) {
+  const n = content.length;
+  const skipLineComment = (j) => {
+    const end = content.indexOf("\n", j);
+    return end === -1 ? n : end;
+  };
+  const skipBlockComment = (j) => {
+    let depth = 0;
+    while (j < n) {
+      if (content.startsWith("/*", j)) { depth += 1; j += 2; }
+      else if (content.startsWith("*/", j)) { depth -= 1; j += 2; if (depth === 0) return j; }
+      else j += 1;
+    }
+    return n;
+  };
+  const skipString = (j) => {
+    j += 1;
+    while (j < n) {
+      if (content[j] === "\\") j += 2;
+      else if (content[j] === '"') return j + 1;
+      else j += 1;
+    }
+    return n;
+  };
+  const rawHashesAt = (j) => {
+    if (content[j] !== "r" || (j > 0 && /[\w]/.test(content[j - 1]))) return -1;
+    const match = /^r(#*)"/.exec(content.slice(j, j + 8));
+    return match ? match[1].length : -1;
+  };
+  const skipRawString = (j, hashes) => {
+    const end = `"${"#".repeat(hashes)}`;
+    const at = content.indexOf(end, j);
+    return at === -1 ? n : at + end.length;
+  };
+  const charLengthAt = (j) => {
+    const match = /^'(\\.|[^'\\\n])'/.exec(content.slice(j, j + 6));
+    return match ? match[0].length : 0;
+  };
+  // Advance past one lexical unit at j when j sits on a string,
+  // comment or char literal; return j unchanged otherwise.
+  const skipLexical = (j) => {
+    if (content.startsWith("//", j)) return skipLineComment(j);
+    if (content.startsWith("/*", j)) return skipBlockComment(j);
+    const hashes = rawHashesAt(j);
+    if (hashes >= 0) return skipRawString(j + 1 + hashes + 1, hashes);
+    if (content[j] === '"') return skipString(j);
+    if (content[j] === "'") {
+      const len = charLengthAt(j);
+      if (len > 0) return j + len;
+    }
+    return j;
+  };
+  const findMatchingBrace = (open) => {
+    let depth = 0;
+    let j = open;
+    while (j < n) {
+      const skipped = skipLexical(j);
+      if (skipped !== j) { j = skipped; continue; }
+      if (content[j] === "{") depth += 1;
+      else if (content[j] === "}") {
+        depth -= 1;
+        if (depth === 0) return j + 1;
+      }
+      j += 1;
+    }
+    return n;
+  };
+  const findItemEnd = (start) => {
+    let j = start;
+    while (j < n) {
+      const skipped = skipLexical(j);
+      if (skipped !== j) { j = skipped; continue; }
+      if (content[j] === ";") return j + 1;
+      if (content[j] === "{") return findMatchingBrace(j);
+      j += 1;
+    }
+    return n;
+  };
+  const skipTrivia = (j) => {
+    for (;;) {
+      if (j < n && /\s/.test(content[j])) { j += 1; continue; }
+      const skipped = skipLexical(j);
+      if (skipped !== j && content.startsWith("/", j)) { j = skipped; continue; }
+      return j;
+    }
+  };
+  let library = "";
+  let testCode = "";
+  let i = 0;
+  while (i < n) {
+    const skipped = skipLexical(i);
+    if (skipped !== i) {
+      library += content.slice(i, skipped);
+      i = skipped;
+      continue;
+    }
+    const attr = /^#\[\s*cfg\s*\(\s*test\s*\)\s*\]/.exec(content.slice(i, i + 24));
+    if (attr) {
+      const itemStart = skipTrivia(i + attr[0].length);
+      const end = findItemEnd(itemStart);
+      testCode += content.slice(i, end);
+      library += " ";
+      i = end;
+      continue;
+    }
+    library += content[i];
+    i += 1;
+  }
+  return { library, testCode };
+}
 
 const isTestPath = (filename) => /(^|\/)tests?\//.test(filename ?? "");
 
@@ -42,8 +155,9 @@ export function countFindings(content, filename = "") {
   // Integration-test files are test code wherever their #[cfg(test)]
   // modules sit: library rules never apply to them, and the
   // source-text rule applies to the whole file.
-  const library = isTestPath(filename) ? "" : stripTestModule(content);
-  const testPart = isTestPath(filename) ? content : content.slice(library.length);
+  const split = isTestPath(filename) ? { library: "", testCode: content } : splitTestCode(content);
+  const library = split.library;
+  const testPart = split.testCode;
   return {
     "unwrap-lib": (library.match(/\.unwrap\(\)/g) ?? []).length,
     "unsafe-block": (library.match(/\bunsafe\s*(\{|fn\b|impl\b)/g) ?? []).length,
