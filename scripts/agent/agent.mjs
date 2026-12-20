@@ -467,7 +467,7 @@ export function reviewPrompt(template, { tierRules, pr, sha, reviewer }) {
 
 /** Appended on the one verdict retry: the derailment this guards against is probing global config outside the worktree until headless permissions reject it (DeepSeek, PR #104 rounds, 2026-12-20). */
 export const REVIEW_RETRY_REMINDER =
-  '\n\nRetry note: the previous attempt ended without writing .agent/verdict.md. Stay strictly inside this worktree: never read ~/.config/opencode or any home-directory config (the agent and rule files you need are in .agent/trusted/ and the checkout). If a tool call is rejected, continue with in-worktree files and write the verdict; do not probe the rejected path.';
+  ' Retry note: the previous attempt ended without writing .agent/verdict.md. Stay strictly inside this worktree: never read ~/.config/opencode or any home-directory config (the agent and rule files you need are in .agent/trusted/ and the checkout). If a tool call is rejected, continue with in-worktree files and write the verdict; do not probe the rejected path.';
 
 /** A rule file as it is on origin/main (fetch first), whatever branch the runner's own checkout is on. */
 export const trustedFile = (parts) => {

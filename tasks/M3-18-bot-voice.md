@@ -9,6 +9,7 @@ owns:
   - scripts/agent/agent.mjs
   - scripts/agent/env.mjs
   - scripts/agent-runner.test.mjs
+  - scripts/agent-review-tiers.test.mjs
   - agents/prompts/review.md
   - agents/skills/spiral-review/SKILL.md
   - .opencode/agent/spiral-review-bot.md
@@ -96,6 +97,14 @@ Commands run, with outcomes:
 - `bash scripts/doctor.sh` — healthy.
 - `just check` — ALL GREEN.
 - Ratchet vs merge-base — no new findings (verified at PR time).
+
+Cross-vendor review round 1 (DeepSeek) caught a real break:
+`agent-review-tiers.test.mjs` greps the review launch line,
+which the retry loop renamed — CI's script-tier step would
+have gone red while `just check` stayed green. Fixed by
+updating the grep expectation (owns widened above) and
+dropping the leading newlines from the retry reminder
+(Windows argv safety). Full node suites re-run green below.
 
 Left open, no silent drops: the retry only fires on a
 *missing* verdict — a reviewer that writes a verdict after
