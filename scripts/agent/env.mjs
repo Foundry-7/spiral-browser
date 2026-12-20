@@ -44,6 +44,18 @@ export function toolEnv(extra = {}) {
 }
 
 /**
+ * Environment for a headless harness launch. For opencode, strip OPENCODE_CONFIG: the desktop app's
+ * managed config (V2 permissions) leaks through process.env and the headless V1 CLI dies on it
+ * ("V2 permissions are not supported by OpenCode V1") — dispatchers previously needed a manual
+ * `env -u OPENCODE_CONFIG` (see spiral-orchestrate skill). Other harnesses keep the full env.
+ */
+export function harnessLaunchEnv(h, extraEnv = {}) {
+  const env = toolEnv({ ...(h.env ?? {}), ...extraEnv });
+  if (h.name === 'opencode') delete env.OPENCODE_CONFIG;
+  return env;
+}
+
+/**
  * Git for Windows' POSIX tools (sh, grep), which the script tests call. A PowerShell-launched agent has only
  * git's cmd folder on PATH. Appended, not prepended, so Git's find and sort never shadow the Windows ones.
  */

@@ -54,7 +54,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { IS_WIN, isMain, ROOT, toolEnv } from './env.mjs';
+import { harnessLaunchEnv, IS_WIN, isMain, ROOT, toolEnv } from './env.mjs';
 import { parseToml } from './toml.mjs';
 import { ship } from './ship.mjs';
 import { choose, headroom, readUsage, summary } from './usage.mjs';
@@ -464,6 +464,10 @@ export function reviewPrompt(template, { tierRules, pr, sha, reviewer }) {
     .replaceAll('{sha}', sha)
     .replaceAll('{reviewer}', String(reviewer));
 }
+
+/** Appended on the one verdict retry: the derailment this guards against is probing global config outside the worktree until headless permissions reject it (DeepSeek, PR #104 rounds, 2026-12-20). */
+export const REVIEW_RETRY_REMINDER =
+  '\n\nRetry note: the previous attempt ended without writing .agent/verdict.md. Stay strictly inside this worktree: never read ~/.config/opencode or any home-directory config (the agent and rule files you need are in .agent/trusted/ and the checkout). If a tool call is rejected, continue with in-worktree files and write the verdict; do not probe the rejected path.';
 
 /** A rule file as it is on origin/main (fetch first), whatever branch the runner's own checkout is on. */
 export const trustedFile = (parts) => {
@@ -919,13 +923,13 @@ function launch(h, prompt, cwd, logName, timeoutMin, extraEnv) {
   const child = IS_WIN
     ? spawn([cmd, ...rest].map(winQuote).join(' '), {
         cwd,
-        env: toolEnv({ ...h.env, ...extraEnv }),
+        env: harnessLaunchEnv(h, extraEnv),
         shell: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
     : spawn(cmd, rest, {
         cwd,
-        env: toolEnv({ ...h.env, ...extraEnv }),
+        env: harnessLaunchEnv(h, extraEnv),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
   // The Antigravity CLI reports success and denied tool calls in a JSON envelope, so keep its output for agyOutcome.
@@ -1829,28 +1833,42 @@ async function review(
     mkdirSync(join(hand, 'trusted'), { recursive: true });
     for (const [from, to] of TRUSTED_RULES)
       writeFileSync(join(hand, 'trusted', to), trustedFile(from));
-    const prompt = reviewPrompt(trustedFile(['agents', 'prompts', 'review.md']), {
+    let promptText = reviewPrompt(trustedFile(['agents', 'prompts', 'review.md']), {
       tierRules: `${TIER_RULES[tier] ?? TIER_RULES.review} ${roundRule(priorRequests)}`.trim(),
       pr,
       sha: info.headRefOid,
       reviewer: h.id,
     });
-    const spend = await spendBefore(h, { cmd: 'review', pr, timeout, wt });
-    const code = await launch(h, prompt, wt, `review-${pr}-${h.name}`, timeout, {
-      SPIRAL_AGENT_HARNESS: h.name,
-    });
-    spend.after = await spendReading(h);
-    log(`${h.name} exited ${code}`);
     const vf = join(hand, 'verdict.md');
-    const state = existsSync(vf) ? parseVerdict(readFileSync(vf, 'utf8')) : undefined;
-    const spendEntry = spendRow(h, spend, {
-      cmd: 'review',
-      pr,
-      head: info.headRefOid,
-      diff: gitNumstat(wt, `origin/${info.baseRefName}...${info.headRefOid}`),
-      outcome: state === 'success' ? 'approve' : state === 'failure' ? 'changes' : 'none',
-    });
-    appendSpendRow(spendEntry);
+    let state;
+    let spendEntry;
+    let code = 1;
+    // One retry on a missing verdict: a derailed first attempt (e.g. probing
+    // global config outside the worktree until permissions reject it) should
+    // not cost the whole dispatch. Each attempt is spend-logged.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const spend = await spendBefore(h, { cmd: 'review', pr, timeout, wt });
+      code = await launch(h, promptText, wt, `review-${pr}-${h.name}`, timeout, {
+        SPIRAL_AGENT_HARNESS: h.name,
+      });
+      spend.after = await spendReading(h);
+      log(`${h.name} exited ${code}`);
+      state = existsSync(vf) ? parseVerdict(readFileSync(vf, 'utf8')) : undefined;
+      spendEntry = spendRow(h, spend, {
+        cmd: 'review',
+        pr,
+        head: info.headRefOid,
+        diff: gitNumstat(wt, `origin/${info.baseRefName}...${info.headRefOid}`),
+        outcome: state === 'success' ? 'approve' : state === 'failure' ? 'changes' : 'none',
+      });
+      appendSpendRow(spendEntry);
+      if (state) break;
+      if (attempt === 1) {
+        log('no valid .agent/verdict.md on attempt 1; retrying once with strict in-worktree reminder');
+        promptText += REVIEW_RETRY_REMINDER;
+        rmSync(vf, { force: true });
+      }
+    }
     if (!state) {
       log(`no valid .agent/verdict.md (first line APPROVE or REQUEST CHANGES); nothing posted`);
       process.exitCode = 1;

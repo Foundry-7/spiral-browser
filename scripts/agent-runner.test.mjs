@@ -19,11 +19,12 @@ import {
   commitHeaderProblem,
   frontmatter,
   resultProblem,
+  REVIEW_RETRY_REMINDER,
   pickModel,
   promptLine,
   verifySection,
 } from './agent/agent.mjs';
-import { gitUsrBin, ROOT } from './agent/env.mjs';
+import { gitUsrBin, harnessLaunchEnv, ROOT } from './agent/env.mjs';
 import { parseToml } from './agent/toml.mjs';
 
 const toolchain = () => parseToml(readFileSync(join(ROOT, 'agents', 'toolchain.toml'), 'utf8'));
@@ -128,6 +129,27 @@ describe('runner verification', () => {
       assert.doesNotMatch(line, /[%^&|<>`"]/, name);
       assert.ok(line.length < 8000, `${name} fits a cmd.exe command line`);
     }
+  });
+});
+
+describe('headless launch env (M3-18)', () => {
+  it('strips OPENCODE_CONFIG for opencode only', () => {
+    const prev = process.env.OPENCODE_CONFIG;
+    process.env.OPENCODE_CONFIG = '/managed/opencode.managed.json';
+    try {
+      const oc = harnessLaunchEnv({ name: 'opencode', env: [] }, {});
+      assert.equal(oc.OPENCODE_CONFIG, undefined);
+      const other = harnessLaunchEnv({ name: 'claude-code', env: [] }, {});
+      assert.equal(other.OPENCODE_CONFIG, '/managed/opencode.managed.json');
+    } finally {
+      if (prev === undefined) delete process.env.OPENCODE_CONFIG;
+      else process.env.OPENCODE_CONFIG = prev;
+    }
+  });
+
+  it('retry reminder forbids global-config probing', () => {
+    assert.match(REVIEW_RETRY_REMINDER, /never read ~\/\.config\/opencode/);
+    assert.match(REVIEW_RETRY_REMINDER, /do not probe the rejected path/);
   });
 });
 

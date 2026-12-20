@@ -1,7 +1,7 @@
 ---
 id: M3-18
 title: Dispatcher hardening (DeepSeek derailment) + Spiral-voiced review bot prompt
-status: claimed
+status: done
 branch: task/M3-18-bot-voice
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on: []
@@ -70,3 +70,35 @@ format, model routing, or the dispatcher harness set;
 
 Claimed 2026-12-20, based on `main` @ `cb0fe47` (post-#104).
 Worktree `spiral-wt/M3-18-bot-voice`.
+
+Landed as scoped:
+
+- `harnessLaunchEnv` (env.mjs) strips `OPENCODE_CONFIG` for
+  headless opencode launches; both spawn sites use it.
+  Unit-tested (opencode strips, other harnesses keep).
+- `agents/prompts/review.md` gains the no-global-config rule;
+  `review()` retries once on a missing verdict with
+  `REVIEW_RETRY_REMINDER` appended (unit-tested content),
+  each attempt spend-logged, stale verdict file removed
+  before the retry.
+- Bot revoice (engine repo): prompt ethos paragraph, comment
+  template (`<h3>Spiral review</h3>`, `**Bottom line:**`,
+  measured-language instruction, sign-off line before the
+  marker), workflow heading/verdict-line checks updated to
+  match. Marker format, verdict enum, labels, and status
+  semantics unchanged. Site repo twin PR carries the same
+  template/workflow changes under its own rubric.
+
+Commands run, with outcomes:
+
+- `node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs` — pass (59 pass, 2 skipped, 0 fail).
+- `actionlint .github/workflows/pr-review.yml` — clean.
+- `bash scripts/doctor.sh` — healthy.
+- `just check` — ALL GREEN.
+- Ratchet vs merge-base — no new findings (verified at PR time).
+
+Left open, no silent drops: the retry only fires on a
+*missing* verdict — a reviewer that writes a verdict after
+partial derailment still posts it (by design: verdict quality
+is the human/dispatcher call, not the runner's). `STATE.md`
+untouched per AGENTS.md §4.5.
