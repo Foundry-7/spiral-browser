@@ -25,7 +25,7 @@
 //! boundary only. Engine rendering inside it lands with the
 //! windowed shell (M3); M2-13 owns spawn, handshake, and routing.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashMap;
 use std::process::ExitCode;
 

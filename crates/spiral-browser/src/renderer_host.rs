@@ -40,10 +40,10 @@
 //! recorded as a leftover beyond the Windows transport work
 //! (ADR 0027) — this host spawns via `Command` on both platforms.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ use log::warn;
 #[cfg(any(unix, windows))]
 use spiral_core::{BrowserToRenderer, HelloMessage};
 use spiral_core::{Error, IPCMessage, Result, TabId, Url};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
 
 #[cfg(windows)]
