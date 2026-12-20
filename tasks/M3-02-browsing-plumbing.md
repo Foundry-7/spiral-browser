@@ -79,3 +79,21 @@ Left open (recorded, ADR 0031 consequences): IME/text-input
 cross-node find spans, Content-Disposition download naming,
 loading indicators for blocking navigations, settings/
 downloads UI surfaces beyond the keyboard triggers.
+
+Review round 1 (spiral-bot, BLOCKED on c5b6b5d) fixed:
+
+- **Blocker (Windows download traversal)**: `suggested_filename`
+  now reduces to a single path component on every platform —
+  splits on `\` as well as `/`, drops a drive prefix, replaces
+  any remaining separator/`:` byte — with a hostile-segment
+  unit test (bot finding 1). Recorded residual: this is
+  filename reduction, not a `spiral-sandbox` policy join.
+- **Nit**: `ShellApp::new` restored `BrowserUi::add_tab` +
+  URL-bar seeding from M3-01 (the M3-02 constructor rewrite
+  had dropped the tab surface's only consumer).
+- **Recorded, not wired**: `download_agent_driven` has no
+  production caller yet (no agent tool triggers downloads);
+  the ledger guarantee is latent surface until an agent
+  download tool lands (bot non-blocker 2). `Cargo.lock`
+  changed outside `owns:` as the mechanical consequence of
+  the new `spiral-storage` dependency edge (bot nit).

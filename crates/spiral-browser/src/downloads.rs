@@ -73,15 +73,43 @@ pub struct DownloadRecord {
 /// query/fragment stripped. Falls back to `download` when the
 /// URL has no usable segment (bare authority, trailing slash,
 /// or a segment that is only dots).
+///
+/// The result is a single path component on every platform:
+/// the shell joins it onto the downloads directory, and a
+/// page URL must never steer that outside the directory
+/// (Windows separator/drive traversal collapses here; see
+/// the inline notes in the body). Filename reduction, not a
+/// sandbox — `spiral-sandbox`'s path policy stays the place
+/// for a policy-checked join when one is wired in.
 #[must_use]
 pub fn suggested_filename(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let last = path.rsplit('/').next().unwrap_or("");
+    // Split on '\\' too: Windows treats it as a separator, so a
+    // traversal segment must collapse to its final component
+    // here rather than survive into a `Path::join`.
+    let last = path.rsplit(['/', '\\']).next().unwrap_or("");
     let last = last.trim();
-    if last.is_empty() || last.chars().all(|c| c == '.') {
+    // Drop a leading drive prefix (`C:`).
+    let without_drive = if last.len() >= 2
+        && last.as_bytes()[0].is_ascii_alphabetic()
+        && last.as_bytes()[1] == b':'
+    {
+        &last[2..]
+    } else {
+        last
+    };
+    let sanitised: String = without_drive
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' => '_',
+            _ => ch,
+        })
+        .collect();
+    let sanitised = sanitised.trim_matches(|ch| ch == '.' || ch == ' ');
+    if sanitised.is_empty() || sanitised.chars().all(|c| c == '.') {
         "download".to_string()
     } else {
-        last.to_string()
+        sanitised.to_string()
     }
 }
 
@@ -280,6 +308,34 @@ mod tests {
         assert_eq!(suggested_filename("https://example.org/"), "download");
         assert_eq!(suggested_filename("https://example.org/a/.."), "download");
         assert_eq!(suggested_filename("https://example.org"), "example.org");
+    }
+
+    #[test]
+    fn suggested_filename_collapses_hostile_traversal_segments() {
+        // Windows separators and drive prefixes must not
+        // survive into a `downloads_dir.join(name)` on any
+        // platform (review blocker, PR #109 round 1).
+        for hostile in [
+            "http://host/\\..\\..\\evil.exe",
+            "http://host/a/..\\..\\evil.exe",
+            "http://host/C:evil.exe",
+            "http://host/..%5cevil.exe",
+        ] {
+            let name = suggested_filename(hostile);
+            assert!(!name.contains('/'), "{hostile} -> {name}");
+            assert!(!name.contains('\\'), "{hostile} -> {name}");
+            assert!(!name.contains(':'), "{hostile} -> {name}");
+            assert_ne!(name, "..", "{hostile} -> {name}");
+            assert_ne!(name, ".", "{hostile} -> {name}");
+            // Joining stays inside the downloads directory.
+            let joined = Path::new("/downloads").join(&name);
+            assert_eq!(joined.parent(), Some(Path::new("/downloads")), "{hostile}");
+        }
+        assert_eq!(
+            suggested_filename("http://host/\\..\\..\\evil.exe"),
+            "evil.exe"
+        );
+        assert_eq!(suggested_filename("http://host/C:evil.exe"), "evil.exe");
     }
 
     #[tokio::test]

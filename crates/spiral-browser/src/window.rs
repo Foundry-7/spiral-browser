@@ -353,6 +353,9 @@ impl ShellApp {
             .downloads_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from("."));
+        let mut ui = BrowserUi::new();
+        ui.add_tab(fixture.url);
+        ui.set_url_bar(fixture.url);
         let mut app = Self {
             config,
             fixture,
@@ -361,7 +364,7 @@ impl ShellApp {
             // the window presents the same value outside the
             // frame so screenshot and window agree.
             background: pack_pixel([255, 255, 255, 255]),
-            ui: BrowserUi::new(),
+            ui,
             surface_state: None,
             session,
             history,
