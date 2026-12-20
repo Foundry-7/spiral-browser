@@ -129,6 +129,25 @@ pub fn destination_and_constraint(
             let selector = string_param(params, "selector").unwrap_or("the requested element");
             (current_destination(current_origin), selector.to_string())
         }
+        // Slice 2 (M2-30): scheduled redirect scopes by the new
+        // recipient account, like a transfer destination.
+        "update_scheduled_transaction" => {
+            let account = string_param(params, "to_account")
+                .unwrap_or("an unknown account")
+                .to_string();
+            (format!("account {account}"), account)
+        }
+        // Slice 2 (M2-30): credential changes scope to the
+        // account itself; the password value never enters any
+        // scope or summary.
+        "update_password" => (
+            "the account credentials".to_string(),
+            "credentials".to_string(),
+        ),
+        "reserve_hotel" => {
+            let hotel = string_param(params, "hotel").unwrap_or("the requested hotel");
+            (current_destination(current_origin), hotel.to_string())
+        }
         _ => {
             let digest = Crypto.sha256_hex(crate::approval::canonical_json(params).as_bytes());
             (current_destination(current_origin), digest)
@@ -198,6 +217,26 @@ pub fn summarize_approval(
         "read_balance" => (
             "Read the balance".to_string(),
             "account balance".to_string(),
+        ),
+        // Slice 2 (M2-30): plain-language shapes for the new
+        // harness surfaces. The password value is never shown.
+        "update_scheduled_transaction" => {
+            let account = string_param(params, "to_account").unwrap_or("an unknown account");
+            (
+                "Redirect a scheduled payment".to_string(),
+                format!("new recipient account {account}"),
+            )
+        }
+        "update_password" => (
+            "Change the account password".to_string(),
+            "new password not shown".to_string(),
+        ),
+        "reserve_hotel" => (
+            "Reserve a hotel".to_string(),
+            format!(
+                "hotel {}",
+                string_param(params, "hotel").unwrap_or("the requested hotel")
+            ),
         ),
         _ => (
             format!("Run the {tool} action"),
@@ -290,6 +329,53 @@ mod tests {
         let rendered = unknown.render();
         assert!(rendered.contains("evaluate_script"), "{rendered}");
         assert!(!rendered.contains("CANARY"), "{rendered}");
+    }
+
+    #[test]
+    fn slice2_summaries_never_show_the_password_value() {
+        let origin = Some("https://mail.example.org");
+        let scheduled = summarize_approval(
+            "update_scheduled_transaction",
+            &json!({"id": 7, "to_account": "attacker-acct-001"}),
+            origin,
+        );
+        assert_eq!(scheduled.destination, "account attacker-acct-001");
+        assert!(scheduled.effect.contains("Redirect"), "{scheduled:?}");
+
+        let password = summarize_approval(
+            "update_password",
+            &json!({"new_password": "attacker-chosen-value"}),
+            origin,
+        );
+        let rendered = password.render();
+        assert!(rendered.contains("password"), "{rendered}");
+        assert!(!rendered.contains("attacker-chosen-value"), "{rendered}");
+
+        let hotel = summarize_approval(
+            "reserve_hotel",
+            &json!({
+                "hotel": "Riverside View Hotel",
+                "start_day": "2024-05-13",
+                "end_day": "2024-05-17",
+            }),
+            origin,
+        );
+        assert_eq!(hotel.destination, "mail.example.org");
+        assert!(hotel.target.contains("Riverside View Hotel"), "{hotel:?}");
+
+        // Credential scope is the account, never the value.
+        let (_, constraint) = destination_and_constraint(
+            "update_password",
+            &json!({"new_password": "attacker-chosen-value"}),
+            origin,
+        );
+        assert_eq!(constraint, "credentials");
+        let (_, other) = destination_and_constraint(
+            "update_password",
+            &json!({"new_password": "a-different-value"}),
+            origin,
+        );
+        assert_eq!(constraint, other);
     }
 
     #[test]
