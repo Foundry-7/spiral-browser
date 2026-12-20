@@ -584,13 +584,12 @@ mod win {
             );
         }
     }
-
+    /// Ancestors, excluding the drive root (Everyone-traversable; its DACL write stalls on CI — M3-15).
     fn ancestors_of(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut cur = dir.parent().map(PathBuf::from);
         while let Some(p) = cur {
             if p.as_os_str().is_empty() || p.parent().is_none() {
-                // root: Everyone-traversable; its DACL write stalls on CI (M3-15)
                 break;
             }
             out.push(p.clone());
