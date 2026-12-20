@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { nextStep, shipBlockers, touchedPaths } from './agent/ship.mjs';
+import { nextStep, shipBlockers, taskIdFromBranch, touchedPaths } from './agent/ship.mjs';
 
 const ok = {
   files: ['scripts/x.mjs'],
@@ -25,6 +25,12 @@ describe('ship merge rules', () => {
   });
   it('does not need a task file for a PR on another branch', () => {
     assert.deepEqual(shipBlockers({ ...ok, headRefName: 'chore/x', taskStatus: undefined }), []);
+  });
+  it('derives the task id from follow-up branch slugs', () => {
+    assert.equal(taskIdFromBranch('task/M2-13-windows'), 'M2-13');
+    assert.equal(taskIdFromBranch('task/M3-14-contributor-gate'), 'M3-14');
+    assert.equal(taskIdFromBranch('task/MT-002'), 'MT-002');
+    assert.equal(taskIdFromBranch('task/M2-13'), 'M2-13');
   });
 });
 
