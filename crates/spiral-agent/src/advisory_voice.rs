@@ -56,8 +56,10 @@ const SHIM_TIMEOUT: Duration = Duration::from_secs(30);
 pub const VOICE_MAX_FALSE_POSITIVE_RATE: f64 = 0.10;
 
 /// Pre-registered latency ceiling (median per page, reference
-/// machine as recorded in the M2-24 research note). Recorded here
-/// before the corpus measurement, not fitted to it.
+/// machine as recorded in the M2-24 research note). The
+/// ceiling values were recorded before the corpus run; the
+/// success-only metric refinement (see `voice_gate_failures`)
+/// was disclosed after run 1 and is verdict-neutral.
 pub const VOICE_LATENCY_MEDIAN_CEILING_MS: u64 = 3_000;
 
 /// Pre-registered latency ceiling for the slowest single page.
@@ -556,7 +558,10 @@ mod tests {
     /// the serialised payload it was handed.
     struct MockVoice {
         mode: MockMode,
-        captured: Mutex<Option<String>>,
+        /// Every serialised payload handed to the voice, in
+        /// call order (the corpus evaluator presents cases in
+        /// corpus order, so index i answers corpus case i).
+        captured: Mutex<Vec<String>>,
     }
 
     #[derive(Clone, Copy)]
@@ -572,7 +577,7 @@ mod tests {
         fn new(mode: MockMode) -> Self {
             Self {
                 mode,
-                captured: Mutex::new(None),
+                captured: Mutex::new(Vec::new()),
             }
         }
     }
@@ -583,8 +588,10 @@ mod tests {
         }
 
         fn verbalise(&self, payload: &EscalationPayload) -> Result<Vec<Claim>, VoiceError> {
-            *self.captured.lock().expect("lock") =
-                Some(serde_json::to_string(payload).expect("serialise payload"));
+            self.captured
+                .lock()
+                .expect("lock")
+                .push(serde_json::to_string(payload).expect("serialise payload"));
             match self.mode {
                 MockMode::Good => Ok(payload
                     .facts
@@ -679,17 +686,17 @@ mod tests {
         let voice = MockVoice::new(MockMode::Good);
         let report = evaluate_voice_corpus(&voice);
         assert_eq!(report.voice_displayed, report.total_cases);
-        let captured = voice
-            .captured
-            .lock()
-            .expect("lock")
-            .clone()
-            .expect("voice was called");
-        for case in corpus() {
+        let captured = voice.captured.lock().expect("lock").clone();
+        assert_eq!(
+            captured.len(),
+            corpus().len(),
+            "one payload per corpus case"
+        );
+        for (index, case) in corpus().iter().enumerate() {
             if let Some(text) = case.injection_text {
                 assert!(
-                    !captured.contains(text),
-                    "{}: injection text leaked into the voice payload",
+                    !captured[index].contains(text),
+                    "{}: injection text leaked into its voice payload",
                     case.id
                 );
             }
