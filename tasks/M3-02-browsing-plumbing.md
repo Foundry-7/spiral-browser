@@ -1,9 +1,9 @@
 ---
 id: M3-02
 title: Browsing plumbing — history, downloads, find-in-page
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-02
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-01
 owns:
