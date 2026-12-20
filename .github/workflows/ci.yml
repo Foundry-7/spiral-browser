@@ -15,7 +15,8 @@
 # Required checks for branch protection on main: `check`, `deny`
 # (plus the `review/cross-vendor` status posted by a different-maker agent).
 # `test-linux`/`test-windows` are informational platform coverage, not
-# required checks (until proven green over time).
+# required checks (until proven green over time). They also run doctor
+# and both audits, so the POSIX scripts stay portable beyond macOS.
 name: CI
 
 on:
@@ -135,6 +136,9 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup show
           cargo --version
+      - run: bash scripts/doctor.sh
+      - run: bash scripts/audit-doc-drift.sh
+      - run: bash scripts/audit-orphan-exports.sh
       - run: cargo test --locked --workspace
 
   test-windows:
@@ -167,4 +171,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup show
           cargo --version
+      - run: bash scripts/doctor.sh
+      - run: bash scripts/audit-doc-drift.sh
+      - run: bash scripts/audit-orphan-exports.sh
       - run: cargo test --locked --workspace

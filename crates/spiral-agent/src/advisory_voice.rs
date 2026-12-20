@@ -55,6 +55,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
 use thiserror::Error;
 
