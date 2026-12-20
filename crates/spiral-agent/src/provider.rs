@@ -900,6 +900,79 @@ impl LlmProvider for OllamaProvider {
     }
 }
 
+/// llama.cpp `llama-server` via its OpenAI-compatible endpoint
+/// (M2-25 Tier 2 spike): the server surface behind the M2-18
+/// provider trait for local Bonsai GGUF components. Wire format,
+/// streaming and completion parsing delegate to
+/// [`OpenAiProvider`] exactly as [`OllamaProvider`] does; the
+/// provider id recorded in the ledger is `"llama.cpp"`. The
+/// advisory voice path itself is the subprocess in
+/// `crate::advisory_bonsai` (measured in this spike); this
+/// adapter serves chat-shaped local use of the same server.
+#[derive(Clone, Debug)]
+pub struct LlamaCppProvider {
+    inner: OpenAiProvider,
+}
+
+impl LlamaCppProvider {
+    /// Local `llama-server` at its default loopback address and
+    /// port (`http://127.0.0.1:8080/v1`). Note the confined
+    /// egress policy refuses loopback by default; a local
+    /// llama-server needs an explicit policy that allows it
+    /// (see [`ProviderClient::with_egress`]) — a deliberate
+    /// operator choice, never a silent default.
+    #[must_use]
+    pub fn local(model: impl Into<String>) -> Self {
+        Self {
+            inner: OpenAiProvider::new("http://127.0.0.1:8080/v1", model, None)
+                .with_id("llama.cpp"),
+        }
+    }
+
+    /// A llama-server at an explicit base URL (no key is sent;
+    /// a server started with an API key is out of scope here).
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            inner: OpenAiProvider::new(base_url, model, None).with_id("llama.cpp"),
+        }
+    }
+}
+
+impl LlmProvider for LlamaCppProvider {
+    fn provider_id(&self) -> &str {
+        "llama.cpp"
+    }
+
+    fn endpoint(&self) -> String {
+        self.inner.endpoint()
+    }
+
+    fn host(&self) -> String {
+        self.inner.host()
+    }
+
+    fn headers(&self) -> Vec<(String, String)> {
+        self.inner.headers()
+    }
+
+    fn build_body(&self, req: &ChatRequest, stream: bool) -> Value {
+        self.inner.build_body(req, stream)
+    }
+
+    fn parse_completion(&self, body: &Value) -> Result<ChatResponse, ProviderError> {
+        self.inner.parse_completion(body)
+    }
+
+    fn parse_stream_event(
+        &self,
+        event_type: &str,
+        data: &str,
+    ) -> Result<Option<StreamEvent>, ProviderError> {
+        self.inner.parse_stream_event(event_type, data)
+    }
+}
+
 /// Host portion of a URL string for allowlists. Uses the WHATWG
 /// parser (`spiral_core::Url`) so IDNA/literal handling matches
 /// the rest of the browser — never substring splitting.
@@ -1410,6 +1483,39 @@ mod tests {
         );
         assert!(provider.headers().iter().all(|(k, _)| k != "authorization"));
         assert_eq!(provider.host(), "127.0.0.1");
+    }
+
+    #[test]
+    fn llama_cpp_uses_openai_compatible_shape_without_key() {
+        // Default local server: llama-server's loopback port, no
+        // key header, recorded under the llama.cpp provider id.
+        let provider = LlamaCppProvider::local("bonsai-1bit-4b");
+        assert_eq!(provider.provider_id(), "llama.cpp");
+        assert_eq!(
+            provider.endpoint(),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(provider.host(), "127.0.0.1");
+        assert!(provider.headers().iter().all(|(k, _)| k != "authorization"));
+        // Explicit base URL keeps the id and compiles the
+        // OpenAI-compatible body shape.
+        let explicit = LlamaCppProvider::new("http://127.0.0.1:9999/v1/", "m");
+        assert_eq!(explicit.provider_id(), "llama.cpp");
+        assert_eq!(
+            explicit.endpoint(),
+            "http://127.0.0.1:9999/v1/chat/completions"
+        );
+        let body = explicit.build_body(&ChatRequest::simple("m", "hi"), false);
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["messages"][0]["content"], "hi");
+        // Response parsing delegates to the OpenAI shape.
+        let completion = json!({
+            "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+        });
+        let response = explicit.parse_completion(&completion).expect("parse");
+        assert_eq!(response.message.text_content(), "done");
+        assert_eq!(response.usage.output_tokens, 3);
     }
 
     #[tokio::test]

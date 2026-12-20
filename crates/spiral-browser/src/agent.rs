@@ -16,13 +16,14 @@ use std::sync::Arc;
 
 use serde_json::json;
 use spiral_agent::{
-    apple_foundation_voice, apple_permissive_string_voice, assess, build_payload, candidate_models,
-    escalate, evaluate_corpus, evaluate_voice_corpus, gate_failures, verbalise_verified,
-    voice_gate_failures, ActionKind, AdvisoryVoice, AnthropicProvider, ApprovalBroker,
-    ApprovalSummary, Assessment, ChatResponse, Consent, EnforcementGate, EscalationError, KeyVault,
-    LedgerError, LlmProvider, ModelCandidate, OpenAiProvider, PageSignals, ProviderClient,
-    ProviderError, RegistryError, ToolRegistry, ToolSpec, VaultError, VerifiedVoiceAdvisory,
-    VerifyError, VoiceError, VoiceGateReport,
+    apple_foundation_voice, apple_permissive_string_voice, assess, bonsai_candidate, bonsai_voice,
+    build_payload, candidate_models, escalate, evaluate_corpus, evaluate_voice_corpus,
+    gate_failures, verbalise_verified, voice_gate_failures, ActionKind, AdvisoryVoice,
+    AnthropicProvider, ApprovalBroker, ApprovalSummary, Assessment, ChatResponse, Consent,
+    EnforcementGate, EscalationError, KeyVault, LedgerError, LlamaCppProvider, LlmProvider,
+    ModelCandidate, OpenAiProvider, PageSignals, ProviderClient, ProviderError, RegistryError,
+    ToolRegistry, ToolSpec, VaultError, VerifiedVoiceAdvisory, VerifyError, VoiceError,
+    VoiceGateReport,
 };
 use spiral_core::Resolver;
 use thiserror::Error;
@@ -340,6 +341,75 @@ impl AgentRuntime {
             &evaluate_corpus(),
         )
     }
+
+    // --- Advisory Tier 2 component voice (ADR 0013, M2-25 spike) -
+    // A pinned Bonsai component download run through upstream
+    // llama.cpp. Component download only, never bundled: the
+    // caller names the downloaded file and the llama-completion
+    // binary, and the voice refuses unpinned bytes (size/digest
+    // mismatch) before running anything. Advisory only, exactly
+    // like Tier 1: label and score stay Tier 0's, every claim is
+    // verified, and a typed VoiceError means "display the Tier 0
+    // template advisory and record the reason".
+
+    /// The component voice for one pinned candidate id over the
+    /// downloaded file at `model_path`, run by the
+    /// `llama_completion` binary. Construction verifies the
+    /// file against its pin; an unknown candidate id, a missing
+    /// component, or unpinned bytes are typed [`VoiceError`]s.
+    pub fn component_voice(
+        &self,
+        candidate_id: &str,
+        model_path: impl AsRef<Path>,
+        llama_completion: impl AsRef<Path>,
+    ) -> Result<Arc<dyn AdvisoryVoice>, VoiceError> {
+        let candidate = bonsai_candidate(candidate_id).ok_or_else(|| VoiceError::Unavailable {
+            reason: format!("unknown Bonsai candidate {candidate_id:?}"),
+        })?;
+        bonsai_voice(
+            candidate,
+            model_path.as_ref().to_path_buf(),
+            llama_completion.as_ref().to_path_buf(),
+        )
+    }
+
+    /// Verbalise a verified Tier 0 assessment through the Tier 2
+    /// component voice named by `candidate_id`. Every emitted
+    /// claim is verified against the assessment's facts before
+    /// this returns `Ok`; any failure is a typed [`VoiceError`],
+    /// never a partial advisory.
+    pub fn verbalise_assessment_component(
+        &self,
+        assessment: &Assessment,
+        candidate_id: &str,
+        model_path: impl AsRef<Path>,
+        llama_completion: impl AsRef<Path>,
+    ) -> Result<VerifiedVoiceAdvisory, VoiceError> {
+        let payload = build_payload(assessment);
+        let voice = self.component_voice(candidate_id, model_path, llama_completion)?;
+        verbalise_verified(&*voice, &payload)
+    }
+
+    /// Ledgered client for a local llama-server (`llama.cpp`
+    /// provider trait, M2-25) on loopback `port`. The loopback
+    /// egress allowance is explicit here — an operator-chosen
+    /// local server, confined to that one host and port — where
+    /// the default confined policy would refuse it.
+    pub fn llama_cpp_client(
+        &self,
+        port: u16,
+        model: impl Into<String>,
+    ) -> Result<ProviderClient, ProviderError> {
+        let provider: Arc<dyn LlmProvider> = Arc::new(LlamaCppProvider::new(
+            format!("http://127.0.0.1:{port}/v1"),
+            model,
+        ));
+        let policy = spiral_net::EgressPolicy::confined()
+            .with_allowed_hosts(["127.0.0.1"])
+            .with_allowed_ports([port])
+            .with_loopback_allowed(true);
+        Ok(ProviderClient::with_egress(provider, policy)?.with_ledger(self.ledger.clone()))
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +708,48 @@ mod tests {
         // The permissive accessor and the default OS voice
         // are the same revived voice (ADR 0025).
         assert_eq!(permissive_name, runtime.os_voice().name());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn component_voice_refuses_unknown_candidate_and_missing_component() {
+        let (runtime, dir) = temp_runtime("tier2-component");
+        let assessment = runtime
+            .assess_page(&phishing_signals())
+            .expect("tier 0 assessment");
+        let absent_model = dir.join("Bonsai-4B-Q1_0.gguf");
+        let absent_binary = dir.join("llama-completion");
+        // Unknown candidate ids are typed unavailable, naming
+        // the id the caller asked for.
+        match runtime.component_voice("bonsai-1bit-27b", &absent_model, &absent_binary) {
+            Ok(_) => panic!("unknown candidate must not open a voice"),
+            Err(spiral_agent::VoiceError::Unavailable { reason }) => {
+                assert!(reason.contains("bonsai-1bit-27b"), "{reason}")
+            }
+            Err(other) => panic!("unknown candidate must be typed Unavailable, got {other:?}"),
+        }
+        // A known candidate whose component was never downloaded
+        // is typed unavailable too (explicit binary path missing
+        // surfaces first), never a panic or a silent fallback.
+        match runtime.verbalise_assessment_component(
+            &assessment,
+            "bonsai-1bit-4b",
+            &absent_model,
+            &absent_binary,
+        ) {
+            Err(spiral_agent::VoiceError::Unavailable { .. }) => {}
+            other => panic!("missing component must be typed Unavailable, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llama_cpp_client_is_ledgered_under_the_llama_cpp_provider_id() {
+        let (runtime, dir) = temp_runtime("tier2-client");
+        let client = runtime
+            .llama_cpp_client(18080, "bonsai-1bit-4b")
+            .expect("llama.cpp client builds");
+        assert_eq!(client.provider_id(), "llama.cpp");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
