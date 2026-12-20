@@ -1,0 +1,75 @@
+---
+id: M3-15
+title: Winlaunch CI timeout — helper hangs before ready signal on windows-latest
+status: claimed
+branch: task/M3-15-winlaunch-ci-timeout
+agent: opencode/openrouter/meta/muse-ember-1.1
+depends_on: []
+owns:
+  - crates/spiral-sandbox/src/confinement/spawn.rs
+  - crates/spiral-sandbox-winlaunch/src/main.rs
+  - crates/spiral-sandbox-winlaunch/tests/winlaunch_spawn.rs
+  - tasks/M3-15-winlaunch-ci-timeout.md
+accept:
+  - "bash scripts/doctor.sh"
+  - "just check"
+  - "cargo check --locked --target x86_64-pc-windows-msvc -p spiral-sandbox -p spiral-sandbox-winlaunch --all-targets"
+  - "CI test-windows job on this PR succeeds (the 4 winlaunch_spawn tests pass)"
+---
+
+# M3-15 — Winlaunch CI timeout (windows-latest)
+
+The four `winlaunch_spawn` integration tests
+(`crates/spiral-sandbox-winlaunch/tests/winlaunch_spawn.rs`) pass
+in ~3s on a native Windows desktop (M2-13 record) but time out
+deterministically on GitHub `windows-latest`: the winlaunch
+helper never writes its ready file, `spawn_confined` hits its
+120s deadline (`spawn.rs`), kills the helper and fails closed.
+Reproduced identically on PR #99 branch runs 50613951158 and
+50612959347, on `main` run 50614965180, and on its rerun
+(attempt 2, 2026-12-20). Everything else in the workspace
+passes on Windows. PR #99 merged anyway because
+`test-windows` is informational, not a required check
+(`ci.yml`).
+
+Root-cause candidates, in order: (1) parallel DACL-write
+contention — each spawn uses a fresh AppContainer SID, so the
+already-granted fast path never hits and every spawn rewrites
+~15 ACLs (`SetNamedSecurityInfoW`) on shared Temp/`D:\a`
+ancestors, four helpers at once; (2) AppContainer profile
+creation or `CreateProcessAsUserW` stalling on the Server
+edition runner. The helper already has trace points
+(`SPIRAL_WINLAUNCH_DEBUG`, incl. per-`grant_acl` start lines),
+but the parent discards helper stderr on the timeout path, so
+CI logs never showed where it hung.
+
+Scope, in order:
+
+1. **Preserve diagnostics:** on the 120s timeout path in
+   `spawn.rs`, drain the helper's stderr after killing it and
+   include its tail in the typed `Error::Sandbox`, matching the
+   other failure paths.
+2. **Trace in CI:** set `SPIRAL_WINLAUNCH_DEBUG=1` in the
+   integration test's `init()` so helper trace lines reach the
+   CI log (forwarded after ready, and now surfaced on timeout).
+3. **Serialise the integration tests:** one spawn at a time
+   via a static lock in `run_probe`, removing the parallel
+   DACL-write contention hypothesis. Test-only change.
+4. **Pinpoint then fix:** read the trace from this PR's CI
+   `test-windows` job; the last trace line names the stage.
+   Apply the targeted fix inside `owns:` (grant scope in
+   `main.rs` is the expected landing spot if a specific
+   `grant_acl` call is the hang) and re-verify in CI.
+
+Out of scope: changing the per-spawn-profile security design
+(ADR 0028) beyond what the trace indicts; making
+`test-windows` a required check (owner settings call, recorded
+in the Result either way).
+
+## Result
+
+Claimed 2026-12-20. Worktree `spiral-wt/M3-15-winlaunch-timeout`
+in the pillar repo (the common-store repo whose other task
+worktrees live in `spiral-wt/`); the session's own clone at
+`~/Spiral Browser` carries unrelated uncommitted edits and is
+left untouched.
