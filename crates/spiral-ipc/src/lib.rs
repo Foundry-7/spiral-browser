@@ -403,7 +403,9 @@ pub mod pipe {
         /// single open attempt is made, mirroring `UnixTransport::connect`.
         /// Kept `async` for symmetry with the Unix backend even though
         /// tokio's client open is synchronous.
-        #[allow(clippy::async_without_await)]
+        // `async_without_await` was renamed `unused_async`; allow both
+        // spellings (plus unknown_lints) so either clippy accepts it.
+        #[allow(unknown_lints, clippy::async_without_await, clippy::unused_async)]
         pub async fn connect(pipe_name: &str) -> Result<Self> {
             let client = ClientOptions::new()
                 .open(pipe_name)

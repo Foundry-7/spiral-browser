@@ -38,8 +38,11 @@
 //! rewrites the workspace lockfile outside this task's `owns:`;
 //! recorded as a leftover in the task Result.
 
+#[cfg(unix)]
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -48,6 +51,7 @@ use log::warn;
 #[cfg(unix)]
 use spiral_core::{BrowserToRenderer, HelloMessage};
 use spiral_core::{Error, IPCMessage, Result, TabId, Url};
+#[cfg(unix)]
 use spiral_ipc::IpcTransport;
 
 #[cfg(unix)]
@@ -171,7 +175,11 @@ struct RendererHandle {
 /// windowed shell). Off Unix the host fails closed: classification
 /// still works, spawning returns an error and starts nothing.
 pub struct RendererHost {
+    // Only the Unix spawn path reads these; off Unix the host fails
+    // closed without spawning, so the fields would be dead there.
+    #[cfg(unix)]
     program: PathBuf,
+    #[cfg(unix)]
     runtime_dir: PathBuf,
     trusted_hosts: Vec<String>,
     #[cfg(unix)]
@@ -192,6 +200,8 @@ impl RendererHost {
         trusted_hosts: Vec<String>,
     ) -> Result<Self> {
         std::fs::create_dir_all(runtime_dir.as_ref())?;
+        #[cfg(not(unix))]
+        let _ = program.as_ref();
         #[cfg(unix)]
         let state = HostState {
             renderers: HashMap::new(),
@@ -199,7 +209,9 @@ impl RendererHost {
             spawn_counter: 0,
         };
         Ok(Self {
+            #[cfg(unix)]
             program: program.as_ref().to_path_buf(),
+            #[cfg(unix)]
             runtime_dir: runtime_dir.as_ref().to_path_buf(),
             trusted_hosts,
             #[cfg(unix)]

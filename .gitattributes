@@ -1,0 +1,7 @@
+# Shell scripts and the justfile are executed by bash on macOS, Linux and
+# Windows (Git Bash): CRLF line endings break them (`set: -\r: invalid
+# option`), so pin LF on every checkout regardless of core.autocrlf.
+# Deliberately scoped: tracked test fixtures (e.g. tests/test262-smoke)
+# keep their original bytes.
+*.sh text eol=lf
+justfile text eol=lf

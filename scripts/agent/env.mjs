@@ -19,8 +19,11 @@ export function toolEnv(extra = {}) {
     join(homedir(), '.local', 'bin'), // agy
     join(homedir(), '.npm-global'), // agent CLIs on Windows (npm -g --prefix ~/.npm-global)
   ].filter(existsSync);
-  // /usr/bin first: agent bin/ folders on the owner Mac can shadow git with a broken shim (see scripts/doctor.sh).
-  env[pathKey] = ['/usr/bin', '/bin', ...dirs, env[pathKey], ...gitUsrBin(env[pathKey])].join(delimiter);
+  // /usr/bin first on macOS/Linux: agent bin/ folders on the owner Mac can shadow git with a broken shim
+  // (see scripts/doctor.sh). On Windows those POSIX dirs are meaningless segments, so skip them and let
+  // gitUsrBin append Git for Windows' tools instead.
+  const systemDirs = IS_WIN ? [] : ['/usr/bin', '/bin'];
+  env[pathKey] = [...systemDirs, ...dirs, env[pathKey], ...gitUsrBin(env[pathKey])].join(delimiter);
   const out = { ...env, ...extra };
   // Persisted API keys for headless runs (chmod 600, owner machine only): values already in the
   // environment win; the file only fills gaps (see STATE.md owner setup item).

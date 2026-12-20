@@ -24,7 +24,9 @@ just test-fast spiral-fmt parse   # one crate mid-work, no full build
 cargo run -p spiral-browser -- --hello   # render the demo frame to a PNG
 ```
 
-You need Rust (pinned by `rust-toolchain.toml`), `just`, and `gh`. `node` is only needed for the agent-runner scripts, not for building the browser. CI runs on GitHub-hosted runners: `check` on macOS, `deny`/`test-linux` on Linux and `test-windows` on Windows, so fork PRs are safe and run the same gate you'll run locally.
+You need Rust (pinned by `rust-toolchain.toml`), `just`, `gh`, and Python 3 (the doc-drift audit's link check). `node` is only needed for the agent-runner scripts, not for building the browser. CI runs on GitHub-hosted runners: `check` on macOS, `deny`/`test-linux` on Linux and `test-windows` on Windows, so fork PRs are safe and run the same gate you'll run locally.
+
+Platform notes: the gate scripts are POSIX shell, so on Windows run them in Git Bash (from Git for Windows) or WSL2 — not PowerShell or cmd — and install `just` with `cargo install just` so it is on PATH in that shell. Shell scripts are pinned to LF line endings by `.gitattributes`; if a script fails with `set: -\r: invalid option`, your checkout converted them (re-clone, or set `core.autocrlf=input` and re-checkout). In WSL2, clone into the Linux filesystem (`~/…`) rather than `/mnt/…` for build speed and correct file semantics. `bash scripts/doctor.sh` resolves tools per platform (system git on macOS, PATH git/python3 elsewhere) and prints the exact fix for anything missing.
 
 ## Making a change
 

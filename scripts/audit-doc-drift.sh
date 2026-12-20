@@ -20,6 +20,29 @@ FINDINGS=""
 note() { FINDINGS="${FINDINGS}$1:$2: $3
 "; }
 
+# Portable tool resolution (macOS, Linux, Windows Git Bash): system git
+# on Darwin, PATH git elsewhere; python3 then python, probe-verified so
+# stubs (e.g. the Microsoft Store python3 shim) do not count.
+resolve_git() {
+  if [ "$(uname -s 2>/dev/null || echo unknown)" = "Darwin" ] && [ -x /usr/bin/git ]; then
+    printf '%s' /usr/bin/git
+    return 0
+  fi
+  command -v git 2>/dev/null || true
+}
+resolve_python() {
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" --version >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+GIT_BIN=$(resolve_git)
+PYTHON_BIN=$(resolve_python || true)
+
 check_ssot() {
   local f
   for f in STATE.md PLAN.md AGENTS.md docs/architecture.md docs/decisions/README.md; do
@@ -60,16 +83,28 @@ check_tasks() {
 }
 
 check_owner() {
-  local hits
-  hits=$(/usr/bin/git grep -n "foundryseven/spiral-browser" -- ':!archive' ':!scripts/doctor.sh' ':!scripts/audit-doc-drift.sh' 2>/dev/null || true)
-  [ -z "$hits" ] || note "$(printf '%s' "$hits" | head -1 | cut -d: -f1)" 1 "live files reference the pre-transfer owner URL: $(printf '%s' "$hits" | head -1)"
-  hits=$(/usr/bin/git grep -n "your-org" -- ':!archive' ':!scripts/doctor.sh' ':!scripts/audit-doc-drift.sh' 2>/dev/null || true)
-  [ -z "$hits" ] || note "$(printf '%s' "$hits" | head -1 | cut -d: -f1)" 1 "placeholder your-org still present: $(printf '%s' "$hits" | head -1)"
+  local hits rc
+  if [ -z "$GIT_BIN" ] || ! "$GIT_BIN" --version >/dev/null 2>&1; then
+    note scripts/audit-doc-drift.sh 1 "working git missing; owner-URL check cannot run (install git; on Windows use Git Bash)"
+    return
+  fi
+  # git grep exits 0 on match, 1 on no match, >1 on error: only the
+  # no-match case may pass silently.
+  rc=0; hits=$("$GIT_BIN" grep -n "foundryseven/spiral-browser" -- ':!archive' ':!scripts/doctor.sh' ':!scripts/audit-doc-drift.sh' 2>/dev/null) || rc=$?
+  if [ "$rc" -gt 1 ]; then note scripts/audit-doc-drift.sh 1 "owner-URL git grep failed (exit $rc)"
+  elif [ -n "$hits" ]; then note "$(printf '%s' "$hits" | head -1 | cut -d: -f1)" 1 "live files reference the pre-transfer owner URL: $(printf '%s' "$hits" | head -1)"; fi
+  rc=0; hits=$("$GIT_BIN" grep -n "your-org" -- ':!archive' ':!scripts/doctor.sh' ':!scripts/audit-doc-drift.sh' 2>/dev/null) || rc=$?
+  if [ "$rc" -gt 1 ]; then note scripts/audit-doc-drift.sh 1 "your-org git grep failed (exit $rc)"
+  elif [ -n "$hits" ]; then note "$(printf '%s' "$hits" | head -1 | cut -d: -f1)" 1 "placeholder your-org still present: $(printf '%s' "$hits" | head -1)"; fi
 }
 
 check_vendored() {
   local hits
-  hits=$(/usr/bin/git ls-files | grep -E '(^|/)node_modules/|\.miton/' || true)
+  if [ -z "$GIT_BIN" ] || ! "$GIT_BIN" --version >/dev/null 2>&1; then
+    note scripts/audit-doc-drift.sh 1 "working git missing; vendored-state check cannot run (install git; on Windows use Git Bash)"
+    return
+  fi
+  hits=$("$GIT_BIN" ls-files | grep -E '(^|/)node_modules/|\.miton/' || true)
   [ -z "$hits" ] || note .gitignore 1 "tracked vendored/tool state present: $(printf '%s' "$hits" | head -1)"
 }
 
@@ -81,13 +116,17 @@ check_toolchain() {
 # links); untracked files are not checked (tracked-tree gate by design).
 check_links() {
   local out hit
-  if [ ! -x /usr/bin/python3 ]; then
-    note scripts/audit-doc-drift.sh 1 "python3 missing; links check cannot run (fix: xcode-select --install)"
+  if [ -z "$PYTHON_BIN" ]; then
+    note scripts/audit-doc-drift.sh 1 "python3/python missing; links check cannot run (fix: install Python 3 — xcode-select --install on macOS, python3 package on Linux, python.org on Windows)"
     return
   fi
-  out=$(/usr/bin/python3 - <<'PY'
-import pathlib, re, subprocess
-files = subprocess.check_output(['/usr/bin/git', 'ls-files'], text=True).splitlines()
+  if [ -z "$GIT_BIN" ] || ! "$GIT_BIN" --version >/dev/null 2>&1; then
+    note scripts/audit-doc-drift.sh 1 "working git missing; links check cannot run (install git; on Windows use Git Bash)"
+    return
+  fi
+  out=$("$PYTHON_BIN" - "$GIT_BIN" <<'PY'
+import pathlib, re, subprocess, sys
+files = subprocess.check_output([sys.argv[1], 'ls-files'], text=True).splitlines()
 bad = []
 for f in files:
     if not f.endswith('.md') or f.startswith('archive/'):
