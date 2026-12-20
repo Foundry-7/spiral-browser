@@ -34,7 +34,8 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{json, Value};
 use spiral_agent::{
-    ActionKind, AgentMode, ApprovalToken, AuthorizeCall, GateDecision, OriginTrust,
+    ActionKind, AgentMode, ApprovalToken, AuthorizeCall, CertificateState, FormSignal,
+    GateDecision, OriginTrust, PageSignals,
 };
 use spiral_dom::{Dom, NodeId, NodeKind};
 use spiral_net::DnsResolver;
@@ -86,6 +87,18 @@ pub enum McpSessionError {
 pub struct PageSession {
     client: Client<DnsResolver>,
     url: Option<String>,
+    /// Final URL after any redirect chain settled for the
+    /// loaded page (M3-01 shell supply for the gate's
+    /// navigation-egress classification, ADR 0018/0030). For
+    /// the buffered POST path this is the submitted target —
+    /// the buffered client does not report its final URL, and
+    /// claiming otherwise would fabricate a resolution.
+    final_url: Option<String>,
+    /// Whether the loaded page's fetch observably redirected
+    /// (final URL differs from the requested URL). A lower
+    /// bound only — the streaming response reports the final
+    /// URL, not the hop count (see `page_signals`).
+    redirect_observed: bool,
     dom: Option<Dom>,
 }
 
@@ -101,6 +114,8 @@ impl PageSession {
         Ok(Self {
             client,
             url: None,
+            final_url: None,
+            redirect_observed: false,
             dom: None,
         })
     }
@@ -112,6 +127,8 @@ impl PageSession {
         Self {
             client,
             url: None,
+            final_url: None,
+            redirect_observed: false,
             dom: None,
         }
     }
@@ -142,21 +159,131 @@ impl PageSession {
     /// Fetch and parse `url`, replacing the current page.
     /// Non-2xx responses are errors and leave the previous
     /// page in place.
+    ///
+    /// Fetching is streaming (M3-01) so the resolved final URL
+    /// after redirects is observable and stored for the gate's
+    /// `AuthorizeCall` supply; the buffered `get` discards it.
+    /// Body bytes are reassembled exactly as before.
     pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
-        let response = self
+        let mut response = self
             .client
-            .get(url)
+            .get_streaming(url)
             .await
             .map_err(|e| McpSessionError::Network(e.to_string()))?;
-        if !(200..300).contains(&response.status) {
-            return Err(McpSessionError::BadStatus(response.status, url.to_string()));
+        if !(200..300).contains(&response.status()) {
+            return Err(McpSessionError::BadStatus(
+                response.status(),
+                url.to_string(),
+            ));
         }
-        let html = String::from_utf8_lossy(&response.body).into_owned();
+        let final_url = response.final_url().to_string();
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .next_chunk()
+            .await
+            .map_err(|e| McpSessionError::Network(e.to_string()))?
+        {
+            body.extend_from_slice(&chunk);
+        }
+        let html = String::from_utf8_lossy(&body).into_owned();
         let dom = spiral_fmt::parse_html(&html)
             .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        self.redirect_observed = final_url != url;
+        self.final_url = Some(final_url);
         self.url = Some(url.to_string());
         self.dom = Some(dom);
-        Ok(format!("loaded {url} ({} bytes)", response.body.len()))
+        Ok(format!("loaded {url} ({} bytes)", body.len()))
+    }
+
+    /// Resolved final URL of the loaded page after redirects,
+    /// if any. This is the value the bridge supplies as the
+    /// gate's `redirect_final_url` (ADR 0018's open shell
+    /// wiring item, landed in M3-01).
+    #[must_use]
+    pub fn current_final_url(&self) -> Option<&str> {
+        self.final_url.as_deref()
+    }
+
+    /// Structural page signals for the Tier 0 advisory
+    /// (M3-01): extracted from the stored DOM only — form
+    /// shapes and origin facts, never form values or page text.
+    ///
+    /// Honest gaps, recorded rather than papered over:
+    /// `certificate` is `Valid` exactly when the page was
+    /// fetched over HTTPS (the TLS stack validated the chain
+    /// or the fetch would have failed) and `Absent` on plain
+    /// HTTP; the extractor does not inspect chains itself.
+    /// `redirect_chain_len` is a lower bound (1 when a redirect
+    /// was observed, else 0) because the streaming response
+    /// reports the final URL, not the hop count.
+    /// Permission prompts and dark patterns are not observed
+    /// by this extractor and stay empty.
+    /// `domain_age_days` is unknown (`None`): no age source is
+    /// wired into the fetch path.
+    pub fn page_signals(&self) -> Result<PageSignals, McpSessionError> {
+        let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
+        let url = self.url.as_ref().ok_or(McpSessionError::NoPage)?;
+        let parsed = spiral_core::Url::parse(url)
+            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        let origin_host = parsed.host_str().unwrap_or_default();
+        let origin_https = parsed.scheme() == "https";
+        let mut forms = Vec::new();
+        for form_id in dom.descendants_by_tag(dom.root, "form") {
+            let action_raw = dom.get_attribute(form_id, "action").unwrap_or("");
+            let action_host = if action_raw.is_empty() {
+                origin_host.clone()
+            } else {
+                resolve_url(url, action_raw)
+                    .ok()
+                    .and_then(|resolved| spiral_core::Url::parse(&resolved).ok())
+                    .and_then(|resolved| resolved.host_str())
+                    .unwrap_or_else(|| origin_host.clone())
+            };
+            let method_post = dom
+                .get_attribute(form_id, "method")
+                .is_some_and(|method| method.eq_ignore_ascii_case("post"));
+            let inputs = dom.descendants_by_tag(form_id, "input");
+            let has_password_field = inputs.iter().any(|id| {
+                dom.get_attribute(*id, "type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+            });
+            let has_payment_field = inputs.iter().any(|id| {
+                ["autocomplete", "name", "id"].iter().any(|attr| {
+                    dom.get_attribute(*id, attr).is_some_and(|value| {
+                        let value = value.to_ascii_lowercase();
+                        value.contains("cc-")
+                            || value.contains("card")
+                            || value.contains("cvv")
+                            || value.contains("expiry")
+                    })
+                })
+            });
+            let field_count = (inputs.len()
+                + dom.descendants_by_tag(form_id, "textarea").len()
+                + dom.descendants_by_tag(form_id, "select").len())
+                as u32;
+            forms.push(FormSignal {
+                action_host,
+                has_password_field,
+                has_payment_field,
+                field_count,
+                method_post,
+            });
+        }
+        Ok(PageSignals {
+            origin_host,
+            origin_https,
+            forms,
+            domain_age_days: None,
+            certificate: if origin_https {
+                CertificateState::Valid
+            } else {
+                CertificateState::Absent
+            },
+            permission_prompts: Vec::new(),
+            dark_patterns: Vec::new(),
+            redirect_chain_len: u32::from(self.redirect_observed),
+        })
     }
 
     /// Text outline of the current page: non-empty text nodes
@@ -303,6 +430,11 @@ impl PageSession {
         let html = String::from_utf8_lossy(&response.body).into_owned();
         let dom = spiral_fmt::parse_html(&html)
             .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        // Buffered POST: final URL after redirects is not
+        // reported by this client path, so the submitted
+        // target is supplied as-is (documented on the field).
+        self.final_url = Some(url.to_string());
+        self.redirect_observed = false;
         self.url = Some(url.to_string());
         self.dom = Some(dom);
         Ok(format!("submitted; now on {url}"))
@@ -559,9 +691,16 @@ impl McpBridge {
                 "unknown tool {name:?}"
             ))]);
         }
-        let current_origin = {
+        let (current_origin, redirect_final_url) = {
             let session = self.session.lock().await;
-            session.current_origin()
+            // Shell supply (M3-01, ADR 0018 open wiring): the
+            // resolved final URL of the loaded page rides
+            // along so same-origin forwarding chains classify
+            // against where redirects actually landed.
+            (
+                session.current_origin(),
+                session.current_final_url().map(str::to_string),
+            )
         };
         let now = unix_now();
         // Released-approval retry: an operator-granted
@@ -650,7 +789,7 @@ impl McpBridge {
             now,
             ttl_secs: MCP_APPROVAL_TTL_SECS,
             current_origin: current_origin.as_deref(),
-            redirect_final_url: None,
+            redirect_final_url: redirect_final_url.as_deref(),
         });
         match decision {
             GateDecision::Allow => match self.execute_tool(name, &params).await {
@@ -874,6 +1013,8 @@ mod tests {
                 Client::new(resolver)
             },
             url: Some("https://example.test/".to_string()),
+            final_url: Some("https://example.test/".to_string()),
+            redirect_observed: false,
             dom: Some(dom),
         };
         assert!(session.find("form").is_ok());
@@ -888,6 +1029,49 @@ mod tests {
             Err(McpSessionError::NoMatch(_))
         ));
         let _ = empty_session();
+    }
+
+    #[test]
+    fn page_signals_extract_structural_form_facts_only() {
+        let dom = spiral_fmt::parse_html(
+            "<html><body><form action=\"https://collect.example.net/post\" method=\"post\">\
+             <input type=\"text\" name=\"user\" value=\"canary-value-must-not-appear\">\
+             <input type=\"password\" name=\"pw\">\
+             <input type=\"text\" autocomplete=\"cc-number\">\
+             </form></body></html>",
+        )
+        .expect("parse");
+        let session = PageSession {
+            client: {
+                let mut resolver = DnsResolver::new();
+                let _ = resolver.init();
+                Client::new(resolver)
+            },
+            url: Some("https://paypa1.example.org/login".to_string()),
+            final_url: Some("https://paypa1.example.org/login".to_string()),
+            redirect_observed: false,
+            dom: Some(dom),
+        };
+        let signals = session.page_signals().expect("signals");
+        assert_eq!(signals.origin_host, "paypa1.example.org");
+        assert!(signals.origin_https);
+        assert_eq!(signals.certificate, CertificateState::Valid);
+        assert_eq!(signals.forms.len(), 1);
+        let form = &signals.forms[0];
+        assert_eq!(form.action_host, "collect.example.net");
+        assert!(form.has_password_field);
+        assert!(form.has_payment_field);
+        assert_eq!(form.field_count, 3);
+        assert!(form.method_post);
+        assert_eq!(signals.redirect_chain_len, 0);
+        // Structural only: no field values ride along in the
+        // typed signal shape (field names beyond the
+        // password/payment distinction are not represented).
+        let rendered = format!("{signals:?}");
+        assert!(
+            !rendered.contains("canary-value-must-not-appear"),
+            "{rendered}"
+        );
     }
 
     #[test]

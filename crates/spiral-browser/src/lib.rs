@@ -9,12 +9,14 @@ pub mod display_list;
 pub mod event_loop;
 pub mod mcp;
 pub mod renderer_host;
+pub mod settings;
 pub mod shell;
 pub mod slice;
 pub mod tab;
 pub mod theme;
+pub mod window;
 
-pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError};
+pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError, DEFAULT_ASK_BUDGET};
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
 pub use mcp::{HttpListenConfig, McpBridge, McpHandler, McpSessionError, PageSession};
@@ -22,12 +24,20 @@ pub use renderer_host::{
     classify_url, site_key, EnsureOutcome, IsolationClass, RendererHost, HANDSHAKE_TIMEOUT,
     OUTBOUND_CAPACITY,
 };
+pub use settings::{
+    bonsai_component_status, provider_picker, AgentSettingsView, BonsaiComponentStatus,
+    ProviderPickerRow,
+};
 pub use shell::DEFAULT_RENDER_PATH;
 pub use shell::{BrowserShell, RenderError, RenderResult};
 pub use slice::DEFAULT_SLICE_RENDER_PATH;
 pub use slice::{
-    fetch_and_render, fetch_render_and_write, render_html, slice_config, SliceError, SliceOutput,
-    SliceResult,
+    fetch_and_render, fetch_render_and_write, render_html, render_html_frame, slice_config,
+    SliceError, SliceOutput, SliceResult,
 };
 pub use tab::{TabRegistry, TabState};
 pub use theme::BrowserTheme;
+pub use window::{
+    fixture_by_name, render_fixture_frame, run_window, screenshot_png, WindowConfig, WindowError,
+    WindowResult, FIXTURE_CORPUS,
+};

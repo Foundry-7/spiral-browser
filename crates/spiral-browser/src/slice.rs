@@ -95,12 +95,25 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
     render_html(&html, url)
 }
 
-/// Parse and render `html` (the slice URL is used only for logging).
+/// Parse and render `html` to a software framebuffer (the slice
+/// URL is used only for logging).
 ///
 /// This is the fetch-free core of [`fetch_and_render`], exercised
 /// directly by the integration tests so layout/paint/render behaviour
-/// is proven without a server.
-pub fn render_html(html: &str, _url: &str) -> SliceResult<SliceOutput> {
+/// is proven without a server. The windowed shell (M3-01) presents
+/// this framebuffer directly; [`render_html`] is the PNG-encoding
+/// wrapper the headless slice has always used, and both share this
+/// one pipeline so window and PNG can never diverge.
+pub fn render_html_frame(html: &str, url: &str) -> SliceResult<spiral_render::SoftwareRenderer> {
+    Ok(render_html_core(html, url)?.0)
+}
+
+/// One rendered frame plus the display-list op count that produced
+/// it (the count is a logging/observable property of the PNG path).
+fn render_html_core(
+    html: &str,
+    _url: &str,
+) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let dom = spiral_fmt::parse_html(html)
         .map_err(|e| SliceError::Parse(format!("HTML parse failed for {html:?}: {e}")))?;
 
@@ -132,10 +145,16 @@ pub fn render_html(html: &str, _url: &str) -> SliceResult<SliceOutput> {
     let renderer = cache
         .render(&list, vw as u32, vh as u32, [bg.r, bg.g, bg.b, 255], &dirty)
         .map_err(SliceError::Renderer)?;
-    let png = encode_png(&renderer).map_err(SliceError::Png)?;
+    Ok((renderer, list.ops.len()))
+}
 
+/// Parse and render `html` and PNG-encode the framebuffer. The
+/// fetch-free core for headless callers; see [`render_html_frame`].
+pub fn render_html(html: &str, url: &str) -> SliceResult<SliceOutput> {
+    let (renderer, op_count) = render_html_core(html, url)?;
+    let png = encode_png(&renderer).map_err(SliceError::Png)?;
     Ok(SliceOutput {
-        op_count: list.ops.len(),
+        op_count,
         png,
         status: 200,
     })

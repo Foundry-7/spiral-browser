@@ -9,11 +9,17 @@ description = "Main browser process for Spiral Browser"
 [dependencies]
 spiral-core.workspace = true
 spiral-ipc.workspace = true
-# ADR 0010 (M2-01): `spiral-ui` is frozen `pub(crate)` with no
-# consumer (the shell's own tab types do the work today), so the
-# browser no longer depends on it; M2-14 re-wires it when the
-# windowed shell lands.
+# M3-01: the windowed shell is `spiral-ui`'s first real consumer
+# (ADR 0010's freeze ends when the shell lands); chrome state
+# (tabs, URL bar) lives there and the window module drives it.
+spiral-ui.workspace = true
 spiral-theme.workspace = true
+# M3-01 windowed shell slice (ADR 0030): winit owns the macOS
+# window/event loop; softbuffer presents the software
+# framebuffer through the tile seam. GPU presentation stays
+# behind that seam for M3-12.
+winit = "0.30"
+softbuffer = "0.4"
 spiral-paint.workspace = true
 spiral-render.workspace = true
 spiral-imagedecoder.workspace = true
