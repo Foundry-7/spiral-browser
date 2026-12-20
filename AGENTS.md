@@ -91,12 +91,16 @@ scanning and push protection are enabled (free public-repo tier).
    `status: done` in the PR when every `accept:` item passes. **Don't
    edit `STATE.md` in a task PR**: the orchestrator updates it once per
    wave, confirms done flips, and records the merge/CI evidence.
-6. **Open a PR** to `main`. An agent running a **different maker's model**
-   than the author reviews it and posts the `review/cross-vendor` status
-   (`gh api -X POST repos/{owner}/{repo}/statuses/{head_sha}` with
-   `context=review/cross-vendor`). Changes requested go back to a
-   same-maker agent, then need a fresh review on the new head. The owner
-   merges; agents never merge red required checks.
+6. **Open a PR** to `main`. The `spiral-review-bot` GitHub App
+   (ADR 0029) reviews it read-only and posts the `review/cross-vendor`
+   status when its routed reviewer maker differs from the author's
+   (`vendor:` label, else maintainer ⇒ meta, else contributor);
+   `bash scripts/agent.sh review <pr> --agent auto` is the fallback
+   for `review:automation-failed` heads (it reuses an existing bot
+   verdict at the same HEAD instead of re-reviewing). Changes
+   requested go back to a same-maker agent, then need a fresh
+   review on the new head. The owner merges; agents never merge
+   red required checks.
 7. **Never claim** a check passed that you didn't run. If blocked, set
    `status: blocked`, write the reason and the next action, commit, stop.
 
@@ -150,8 +154,13 @@ Dormant bot-workflow model pins are not live routing.
   fork-PR code must never execute on the owner's machine. CI uses
   GitHub-hosted ephemeral runners only (fork PRs are safe there). No
   secrets in workflows until an environment-protection design
-  exists. Workflow permissions are `contents: read` unless a task's
-  `accept:` says otherwise.
+  exists — the sole exception is the review bot
+  (`pr-review.yml`/`label-merge-conflict.yml`, ADR 0029): secrets
+  live in the `pr-review` GitHub Environment (main-branch policy),
+  are minted as short-lived least-privilege app tokens per step,
+  and are never passed to the reviewer agent process. Workflow
+  permissions are `contents: read` unless a task's `accept:` says
+  otherwise.
 - GitHub Actions are pinned to commit SHAs (see `ci.yml`); bump
   deliberately, with the version in a comment.
 - AU English in docs, comments, and commit messages (`initialise`,
