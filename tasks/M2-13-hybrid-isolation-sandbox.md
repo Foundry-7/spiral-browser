@@ -232,7 +232,9 @@ What changed:
   `SetEntriesInAclW` (the `icacls` route measured 67s on
   `%TEMP%` and hung once) with an already-granted fast path.
   A `jobonly` diagnostic mode remains for reproducing the probe
-  evidence; production spawn always requests `appcontainer`.
+  evidence (env-gated: refused unless
+  `SPIRAL_WINLAUNCH_ALLOW_JOBONLY=1`); production spawn always
+  requests `appcontainer`.
 - **`spiral-browser` renderer host on Windows.**
   `PlatformListener` (Unix socket / named pipe) with boxed
   transports; `spiral-renderer` connects over the pipe with

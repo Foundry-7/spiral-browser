@@ -20,7 +20,8 @@
 //!
 //! ```text
 //! spiral-sandbox-winlaunch \
-//!   --ready-file <path> --mode jobonly|appcontainer \
+//!   --ready-file <path> --mode jobonly|appcontainer \  (jobonly is
+//!   diagnostic-only and refused unless SPIRAL_WINLAUNCH_ALLOW_JOBONLY=1)
 //!   --appcontainer-name <name> --network-capability none|internet \
 //!   --max-processes <n|--none> --kill-on-close <0|1> \
 //!   [--job-memory <bytes>] [--disable-privilege <SeName>]... \
@@ -729,6 +730,18 @@ mod win {
     }
 
     fn run_inner(cfg: &Config) -> Result<u32, String> {
+        // `jobonly` is a diagnostic mode for reproducing the ADR
+        // 0027 probe-gate evidence; it does not confine writes or
+        // network traffic. Refuse it unless explicitly enabled.
+        if cfg.mode == Mode::JobOnly
+            && std::env::var("SPIRAL_WINLAUNCH_ALLOW_JOBONLY").as_deref() != Ok("1")
+        {
+            return Err(
+                "jobonly diagnostic mode is disabled (it does not confine writes or network); \
+                 set SPIRAL_WINLAUNCH_ALLOW_JOBONLY=1 to use it for probe reproduction"
+                    .to_string(),
+            );
+        }
         unsafe {
             let job = create_job(cfg)?;
             match cfg.mode {

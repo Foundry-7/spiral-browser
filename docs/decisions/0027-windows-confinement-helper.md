@@ -94,9 +94,10 @@ an already-granted fast path that skips the rewrite.
 4. **`jobonly` mode is diagnostic only.** `spawn_confined` always
    requests `appcontainer` mode. The helper's `jobonly` mode
    (Job + restricted token from `RestrictedTokenSpec`) exists
-   solely to reproduce the probe-gate evidence above and must
-   never be selected by production callers; it does not confine
-   writes or network traffic.
+   solely to reproduce the probe-gate evidence above, is refused
+   unless `SPIRAL_WINLAUNCH_ALLOW_JOBONLY=1` is set in the
+   helper's environment, and must never be selected by production
+   callers; it does not confine writes or network traffic.
 5. **Renderer host on Windows** spawns over the named-pipe
    transport (`PlatformListener` in `renderer_host.rs`), with
    the renderer binary retrying its connect until the host's
