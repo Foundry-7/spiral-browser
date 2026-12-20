@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Contributor gate (M3-14, ADR 0027).** Outside PRs now pass deterministic intake before review: size labels, an evidence contract parsed from the PR template (surface proof rows, visual evidence, AI-assistance disclosure), a `contributor-intake` commit status, trust-boundary routing to human review, and an anti-slop ratchet (`scripts/audit-contributor-ratchet.mjs`, `just ratchet`) that fails only on new low-evidence findings over the base. Maintainer PRs on the internal task loop are exempt and unchanged.
+
 ### Changed
 - **OpenRouter model order (2026-12-17, PR #14).** Dispatcher opencode tiers move to OpenRouter in owner order Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash (toolchain: Ember standard/review/heavy, DeepSeek light/docs; wave.sh fallback chain adds GLM), with muse = meta maker mapping. OpenRouter is pay-as-you-go: Go-subscription headroom no longer gates the opencode harness (unknown fails closed for `--agent auto`; named runs warn and proceed).
 - **Wave update (2026-12-17, PR #12).** M0-05 marked done after the PR #11 auto-merge and green `main` run 49917797384; dispatcher adopted, with the live-dispatch owner setup item (standalone opencode login) recorded in STATE.

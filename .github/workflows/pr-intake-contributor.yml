@@ -1,0 +1,318 @@
+# Contributor intake: deterministic checks for outside pull requests.
+#
+# Scope is contributors only (ADR 0027, task M3-14). A maintainer author
+# (admin/maintain permission) skips every check and gets a success
+# status, so the owner's internal task loop is untouched. For a
+# contributor PR this workflow:
+#   - puts a size label (XS to XXL) from counted lines,
+#   - enforces the PR evidence contract in .github/scripts/pr-checks.cjs
+#     (proof rows per touched surface, visual evidence, no committed
+#     evidence files, AI-assistance disclosure),
+#   - runs the anti-slop ratchet from the base checkout against the
+#     fetched head as passive git data,
+#   - routes trust-boundary paths to human review, and
+#   - posts one `contributor-intake` commit status on the head SHA.
+# A failing check posts one marker comment and one label. Removing the
+# label waives that check for that PR (the marker stays as the record);
+# passing cleanly retires the marker so the check re-arms.
+#
+# Safety: pull_request_target runs with base-repo secrets and GITHUB_TOKEN
+# write scopes limited to this job. Nothing from the head is installed,
+# built, tested or executed: this file and pr-checks.cjs come from the
+# base checkout, the head arrives via `git fetch` of the pull ref only.
+
+name: contributor-intake
+
+on:
+  pull_request_target:
+    # labeled/unlabeled included so a maintainer removing a check label
+    # to waive it re-runs intake and clears the failing status at once.
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    name: Collect pull requests
+    if: ${{ github.repository == 'Foundry-7/spiral-browser' }}
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.collect.outputs.targets }}
+    steps:
+      - id: collect
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            if (context.eventName === "pull_request_target") {
+              const pr = context.payload.pull_request;
+              core.setOutput("targets", JSON.stringify([{ number: pr.number, user: pr.user.login }]));
+              return;
+            }
+            const issue = context.payload.issue;
+            const body = context.payload.comment?.body ?? "";
+            if (!issue?.pull_request || !body.startsWith("/recheck-intake")) {
+              core.setOutput("targets", "[]");
+              return;
+            }
+            core.setOutput("targets", JSON.stringify([{ number: issue.number, user: issue.user.login }]));
+
+  intake:
+    name: Intake PR ${{ matrix.target.number }}
+    needs: collect
+    if: ${{ needs.collect.outputs.targets != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    concurrency:
+      group: contributor-intake-${{ matrix.target.number }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.collect.outputs.targets) }}
+    steps:
+      - name: Checkout base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run contributor intake checks
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ matrix.target.number }}
+        with:
+          script: |
+            const { execFileSync, spawnSync } = require("node:child_process");
+            const {
+              SIZE_LABELS, sizeLabelFor,
+              COMMITTED_ARTIFACTS, MISSING_VISUAL, UNPROVEN_SURFACE,
+              MISSING_AI_DISCLOSURE, RATCHET_FAILURE, HUMAN_REVIEW,
+              evaluateSurfaceProof, evaluateVisualEvidence, evaluateSecurityPaths,
+              evaluateAiDisclosure, hasMarkerComment, isWaived, isMaintainer, listPullFiles,
+            } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-checks.cjs`);
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const number = Number(process.env.PR_NUMBER);
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            const headSha = pr.head.sha;
+
+            const postStatus = async (state, description) => {
+              await github.rest.repos.createCommitStatus({
+                owner, repo, sha: headSha, context: "contributor-intake", state,
+                description: description.slice(0, 140),
+              });
+            };
+
+            const ensureLabel = async (label) => {
+              try {
+                const { data: existing } = await github.rest.issues.getLabel({ owner, repo, name: label.name });
+                if (existing.color !== label.color || (existing.description ?? "") !== label.description) {
+                  await github.rest.issues.updateLabel({ owner, repo, name: label.name, color: label.color, description: label.description });
+                }
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                try {
+                  await github.rest.issues.createLabel({ owner, repo, name: label.name, color: label.color, description: label.description });
+                } catch (createError) {
+                  if (createError.status !== 422) throw createError;
+                }
+              }
+            };
+
+            const allChecks = [COMMITTED_ARTIFACTS, MISSING_VISUAL, UNPROVEN_SURFACE, MISSING_AI_DISCLOSURE, RATCHET_FAILURE, HUMAN_REVIEW];
+            for (const label of [...SIZE_LABELS, ...allChecks.map((c) => c.label)]) await ensureLabel(label);
+
+            const removeLabel = (name) =>
+              github.rest.issues.removeLabel({ owner, repo, issue_number: number, name }).catch((error) => {
+                if (error.status !== 404) throw error;
+              });
+
+            // Maintainer authors use the existing internal mechanism; intake
+            // posts success so the status is safe to require for everyone.
+            let maintainer = false;
+            try {
+              maintainer = await isMaintainer({ github, owner, repo, username: pr.user.login });
+            } catch (error) {
+              core.warning(`Maintainer check failed for PR #${number}: ${error.message}`);
+            }
+            if (maintainer) {
+              for (const check of allChecks) await removeLabel(check.label.name);
+              await postStatus("success", "Maintainer PR: contributor intake not applied.");
+              core.info(`PR #${number}: maintainer author, intake skipped.`);
+              return;
+            }
+
+            // Size label from counted lines (tests, fixtures, lockfiles excluded).
+            const headRef = `refs/remotes/contributor-intake/${number}`;
+            execFileSync("git", ["fetch", "--no-tags", "origin", pr.base.sha], { stdio: "inherit" });
+            execFileSync("git", ["fetch", "--no-tags", "origin", `+refs/pull/${number}/head:${headRef}`], { stdio: "inherit" });
+            const sumNumstat = (text) =>
+              text.split("\n").filter(Boolean).reduce((total, line) => {
+                const [added = "0", deleted = "0"] = line.split("\t");
+                const a = added === "-" ? 0 : Number.parseInt(added, 10) || 0;
+                const d = deleted === "-" ? 0 : Number.parseInt(deleted, 10) || 0;
+                return total + a + d;
+              }, 0);
+            const diffArgs = ["diff", "--numstat", "--ignore-all-space", "--ignore-blank-lines", `${pr.base.sha}...${headSha}`];
+            const totalLines = sumNumstat(execFileSync("git", diffArgs, { encoding: "utf8" }));
+            let countedLines = totalLines;
+            try {
+              countedLines = sumNumstat(execFileSync("git", [...diffArgs, "--", ".",
+                ":(glob,exclude)**/tests/**", ":(glob,exclude)**/test/**",
+                ":(glob,exclude)**/*.snap", ":(glob,exclude)Cargo.lock"], { encoding: "utf8" }));
+            } catch (error) {
+              core.warning(`Counted-lines diff failed, using total: ${error.message}`);
+            }
+            const sizeLabel = sizeLabelFor(countedLines, totalLines);
+            const currentNames = pr.labels.map((label) => label.name);
+            for (const label of SIZE_LABELS) {
+              if (label.name !== sizeLabel && currentNames.includes(label.name)) await removeLabel(label.name);
+            }
+            if (!currentNames.includes(sizeLabel)) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [sizeLabel] });
+            }
+
+            if (pr.draft) {
+              await postStatus("success", "Draft: contributor intake deferred until ready for review.");
+              core.info(`PR #${number}: draft, size ${sizeLabel}, checks deferred.`);
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: number, per_page: 100,
+            });
+            const comment = (body) => github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            const retireMarker = async (marker) => {
+              for (const item of comments) {
+                if (!hasMarkerComment([item], marker)) continue;
+                await github.rest.issues.updateComment({
+                  owner, repo, comment_id: item.id,
+                  body: item.body.replaceAll(marker, marker.replace(" -->", "-lifted -->")),
+                });
+              }
+            };
+
+            const files = await listPullFiles({ github, owner, repo, pr });
+            const evidence = evaluateVisualEvidence({ pr, files });
+            const proof = evaluateSurfaceProof({ pr, files });
+            const security = evaluateSecurityPaths({ files });
+            const disclosure = evaluateAiDisclosure({ pr });
+
+            const ratchetRun = spawnSync("node", [
+              "scripts/audit-contributor-ratchet.mjs",
+              "--base", pr.base.sha, "--head", headRef,
+            ], { cwd: process.env.GITHUB_WORKSPACE, encoding: "utf8" });
+            const ratchetLines = `${ratchetRun.stdout ?? ""}\n${ratchetRun.stderr ?? ""}`
+              .split("\n").map((line) => line.trim()).filter(Boolean);
+            if (ratchetRun.status !== 0 && ratchetRun.status !== 1) {
+              core.warning(`Ratchet exited ${ratchetRun.status}: ${ratchetLines.join(" ")}`);
+            }
+            const ratchetFailing = ratchetRun.status === 1;
+
+            const checksToRun = [
+              {
+                check: COMMITTED_ARTIFACTS,
+                failing: evidence.committedArtifacts.length > 0,
+                body: () => [
+                  "This PR commits evidence files to the branch:",
+                  "",
+                  ...evidence.committedArtifacts.slice(0, 10).map((file) => `- \`${file}\``),
+                  "",
+                  "Screenshots, recordings and logs go in the PR description; committed, they ship in every clone. Review starts once these files are gone from the branch.",
+                ],
+              },
+              {
+                check: MISSING_VISUAL,
+                failing: evidence.missingVisual,
+                body: () => "This PR changes rendered output, and its description has no image. Add before and after evidence (a rendered PNG counts) in the description. Review starts once it is there; if the change shows nothing on screen, say why and a maintainer will lift the label.",
+              },
+              {
+                check: UNPROVEN_SURFACE,
+                failing: proof.unproven.length > 0 || proof.knownProblems,
+                body: () => [
+                  ...(proof.unproven.length > 0
+                    ? [`The affected-surfaces table does not prove ${proof.unproven.join(", ")}. Run the change there and write what you did and saw in its row. A command name without a result is not evidence.`, ""]
+                    : []),
+                  ...(proof.knownProblems
+                    ? ["The Known problems section lists something. A problem you found is fixed in this PR, with how you checked it; the section reads `None` when the PR is ready.", ""]
+                    : []),
+                  "Review starts once the description is updated; the label comes off on its own.",
+                ],
+              },
+              {
+                check: MISSING_AI_DISCLOSURE,
+                failing: disclosure.problems.length > 0,
+                body: () => [
+                  "The AI-assistance disclosure is missing or incomplete:",
+                  "",
+                  ...disclosure.problems.map((problem) => `- ${problem}`),
+                  "",
+                  "Fill the three fields in the PR template's AI assistance section. Substantial means a tool wrote or rewrote non-trivial code or tests, or shaped an API, security or architecture decision.",
+                ],
+              },
+              {
+                check: RATCHET_FAILURE,
+                failing: ratchetFailing,
+                body: () => [
+                  "The anti-slop ratchet found new low-evidence findings over the base:",
+                  "",
+                  ...ratchetLines.slice(0, 10).map((line) => `- ${line}`),
+                  "",
+                  "Fix the new findings; the pre-existing backlog stays out of scope. Run `node scripts/audit-contributor-ratchet.mjs` locally for the same report.",
+                ],
+              },
+              {
+                check: HUMAN_REVIEW,
+                failing: security.securityPaths.length > 0,
+                body: () => [
+                  "This PR touches trust-boundary paths, so a maintainer must clear it:",
+                  "",
+                  ...security.securityPaths.slice(0, 10).map((file) => `- \`${file}\``),
+                  "",
+                  "The contributor-intake status stays failing until a maintainer removes the `human-review-required` label, which records the clearance. Expect the critical review tier.",
+                ],
+              },
+            ];
+
+            const failingNames = [];
+            const waivedNames = [];
+            for (const { check, failing, body } of checksToRun) {
+              const labeled = pr.labels.some((label) => label.name === check.label.name);
+              const waived = failing && isWaived(comments, pr.labels, check);
+              if (failing && waived) {
+                waivedNames.push(check.label.name);
+                continue;
+              }
+              if (failing) {
+                failingNames.push(check.label.name);
+                if (!labeled) {
+                  await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [check.label.name] });
+                }
+                if (!hasMarkerComment(comments, check.marker)) {
+                  const produced = body();
+                  const text = Array.isArray(produced) ? produced.join("\n") : produced;
+                  await comment([check.marker, text].join("\n"));
+                }
+              } else {
+                if (labeled) await removeLabel(check.label.name);
+                await retireMarker(check.marker);
+              }
+            }
+
+            if (failingNames.length > 0) {
+              await postStatus("failure", `Contributor intake: fix ${failingNames.join(", ")}.`);
+            } else if (waivedNames.length > 0) {
+              await postStatus("success", `Contributor intake passed; waived by maintainer: ${waivedNames.join(", ")}.`);
+            } else {
+              await postStatus("success", "Contributor intake passed.");
+            }
+            core.info(`PR #${number}: ${sizeLabel}; failing=${failingNames.join(",") || "none"}; waived=${waivedNames.join(",") || "none"}`);
