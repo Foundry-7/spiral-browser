@@ -200,3 +200,63 @@ Commands run (fix round, exact, with outcomes):
 - `git status --porcelain` — modifications only under
   `crates/spiral-sandbox/` (five test files) plus this task
   file; no lockfile change.
+
+### Windows follow-up (2026-12-20, branch `task/M2-13-windows`, local review)
+
+The "Linux/Windows kernel applicators" leftover above is now
+closed for Windows (Linux still fails closed). Local branch only
+from `main` @ `51e0343`; not pushed, no PR. Full rationale and
+measured probe evidence in ADR 0027
+(`docs/decisions/0027-windows-confinement-helper.md`).
+
+What changed:
+
+- **`spiral-sandbox` spec-as-data.** `windows.rs` gains
+  `WindowsAppContainerSpec` (profile name, internet-client
+  capability only when the profile allows the network, writable
+  roots) with tests. Probe gate measured first: Job Object +
+  restricted token alone confines only process count — a
+  confined probe wrote outside its scratch root and connected
+  to loopback (both exit 0). AppContainer mode blocks all three
+  (outside write refused, loopback/LAN refused with unsandboxed
+  controls connecting, child exec refused at job limit 1).
+- **New crate `spiral-sandbox-winlaunch`** (workspace member;
+  lockfile deviation recorded in ADR 0027): the single
+  designated Win32 FFI holder. `spawn_confined` on Windows
+  drives its supervisor binary (ready-file handshake, typed
+  `Error::Sandbox` on any applicator failure, child killed);
+  `spiral-sandbox`/`spiral-browser` stay zero-`unsafe`.
+  `CreateAppContainerToken` is resolved dynamically from
+  `kernelbase.dll` (no `windows` 0.62 wrapper; absent from this
+  SDK's `advapi32.lib`). ACL grants use native
+  `SetEntriesInAclW` (the `icacls` route measured 67s on
+  `%TEMP%` and hung once) with an already-granted fast path.
+  A `jobonly` diagnostic mode remains for reproducing the probe
+  evidence; production spawn always requests `appcontainer`.
+- **`spiral-browser` renderer host on Windows.**
+  `PlatformListener` (Unix socket / named pipe) with boxed
+  transports; `spiral-renderer` connects over the pipe with
+  connect-retry; `renderer_host_spawn` now runs on Windows
+  (`per_site_spawn_reuse_and_teardown … ok`, real binary).
+- **Tests:** `crates/spiral-sandbox-winlaunch/tests/winlaunch_spawn.rs`
+  (4 tests: writes inside/outside, loopback with control,
+  exec-child forbidden, `TokenIsAppContainer=1` with control);
+  `spawn_confined_fails_closed_off_macos` now excludes Windows
+  (new `spawn_confined_windows_fails_closed_without_helper` +
+  invalid-profile test cover the Windows fail-closed paths).
+  One-line deviation outside `owns:`: `spiral-agent`'s
+  `serde::Deserialize` import cfg-gated to macOS (pre-existing
+  Track 1 clippy failure; required for the scoped clippy gate).
+
+Commands run (native Windows, this branch):
+
+- `cargo test -p spiral-sandbox-winlaunch` — 4 integration
+  tests passed (~3s).
+- `cargo test -p spiral-sandbox -p spiral-browser -p spiral-ipc
+  -p spiral-sandbox-winlaunch` — all passed (sandbox 24+2,
+  browser 44+1+1+1+1+7 incl. `renderer_host_spawn` on Windows,
+  ipc 21+1 incl. `pipe_echo_round_trip`).
+- `cargo clippy -p spiral-sandbox -p spiral-browser -p
+  spiral-ipc -p spiral-sandbox-winlaunch --all-targets
+  -- -D warnings` — clean. Full-workspace clippy also clean.
+- `cargo fmt --all -- --check` — clean.

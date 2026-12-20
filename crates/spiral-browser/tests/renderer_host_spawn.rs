@@ -6,7 +6,7 @@
 //! trusted-host sharing, bounded-queue backpressure, and
 //! last-tab-close process teardown.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::path::PathBuf;
 use std::time::Duration;

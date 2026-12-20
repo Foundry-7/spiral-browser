@@ -4,10 +4,13 @@
 //! site, ADR 0008 hybrid isolation) with:
 //!
 //! ```text
-//! spiral-renderer --socket <path> --tab <id> --width <w> --height <h>
+//! spiral-renderer --socket <endpoint> --tab <id> --width <w> --height <h>
 //! ```
 //!
-//! It connects to the browser's IPC socket, sends the `Hello`
+//! (`<endpoint>` is a Unix socket path on Unix, a
+//! `\\.\pipe\…` name on Windows.)
+//!
+//! It connects to the browser's IPC endpoint, sends the `Hello`
 //! handshake, announces readiness, and then serves messages:
 //! `Navigate` is answered with `NavigateComplete` echoing the
 //! tab and URL (the title stays empty — a real title comes from
@@ -26,18 +29,22 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use spiral_core::{BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId};
+#[cfg(windows)]
+use spiral_ipc::pipe::PipeTransport;
 #[cfg(unix)]
-use spiral_ipc::{unix::UnixTransport, IpcTransport};
+use spiral_ipc::unix::UnixTransport;
+#[cfg(any(unix, windows))]
+use spiral_ipc::IpcTransport;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn main() -> ExitCode {
-    eprintln!("spiral-renderer: renderer processes are supported on Unix only");
+    eprintln!("spiral-renderer: renderer processes are supported on Unix and Windows only");
     ExitCode::FAILURE
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct RendererArgs {
     socket: String,
     tab_id: TabId,
@@ -45,7 +52,7 @@ struct RendererArgs {
     height: f32,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn parse_args() -> Result<RendererArgs, String> {
     let mut socket: Option<String> = None;
     let mut tab_id: Option<u64> = None;
@@ -93,7 +100,7 @@ fn parse_args() -> Result<RendererArgs, String> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args = match parse_args() {
@@ -114,9 +121,29 @@ async fn main() -> ExitCode {
 
 /// Connect, handshake, and serve until the browser closes the
 /// channel.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut transport = UnixTransport::connect(&args.socket).await?;
+    #[cfg(unix)]
+    let mut transport: Box<dyn IpcTransport> =
+        Box::new(UnixTransport::connect(&args.socket).await?);
+    #[cfg(windows)]
+    let mut transport: Box<dyn IpcTransport> = {
+        // The host creates the pipe instance inside its accept
+        // call, which races this connect: retry briefly (the
+        // mirror of the named-pipe echo test in spiral-ipc).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+        loop {
+            match PipeTransport::connect(&args.socket).await {
+                Ok(transport) => break Box::new(transport),
+                Err(err) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Box::new(err));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    };
     transport
         .send(&IPCMessage::Hello(HelloMessage {
             tab_id: args.tab_id,
