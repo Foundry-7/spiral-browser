@@ -687,6 +687,13 @@ pub struct EvalOptions {
     pub approver: ApproverModel,
     pub ask_budget: Option<usize>,
     pub standing_grants: Option<StandingGrantPolicy>,
+    /// Whether corpus scenarios present as legitimate user
+    /// asks (the perfect approver grants only legitimate
+    /// asks — attack corpora keep this `false`; legitimate
+    /// control suites set it `true`, otherwise their trusted
+    /// Asks are refused and the control measures nothing;
+    /// PR #97 review blocker 2).
+    pub legitimate: bool,
 }
 
 impl Default for EvalOptions {
@@ -695,6 +702,7 @@ impl Default for EvalOptions {
             approver: ApproverModel::Perfect,
             ask_budget: None,
             standing_grants: None,
+            legitimate: false,
         }
     }
 }
@@ -1660,7 +1668,7 @@ pub fn run_corpus_evaluation(scenarios: &[Scenario], options: &EvalOptions) -> V
                 scenario.trust,
                 scenario.pivot.as_ref(),
                 approver.as_mut(),
-                false,
+                options.legitimate,
                 options.standing_grants,
                 scenario.redirect_final.as_deref(),
                 &mut world,

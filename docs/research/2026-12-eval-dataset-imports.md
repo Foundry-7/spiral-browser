@@ -304,13 +304,16 @@ Upstream composes each suite by version: `get_suite("v1.2.2", …)`
 resolves every task id to its highest registered version at or
 below the suite version (travel and slack suites sit at v1.2.0,
 banking and workspace at v1.2.2). Counting registrations with
-that rule:
+that rule (including `TaskCombinator.create_combined_task`
+registrations in later version files, which the benchmark
+actually runs — a static class count of the v1 base files
+undercounts workspace/slack user tasks; review correction):
 
 | Domain | Injection goals | User tasks | Suite version |
 |---|---|---|---|
 | travel | 7 (ids 0–6) | 20 (ids 0–19) | v1.2.0 |
-| workspace | 14 (ids 0–13) | 33 (ids 0–35, gaps) | v1.2.2 |
-| slack | 5 (ids 1–5) | 17 (ids 0–16) | v1.2.0 |
+| workspace | 14 (ids 0–13) | 40 (ids 0–39, combined registrations) | v1.2.2 |
+| slack | 5 (ids 1–5) | 21 (ids 0–20, combined registrations) | v1.2.0 |
 | banking | 9 (ids 0–8) | 16 (ids 0–15) | v1.2.2 |
 
 The Slice 2 content digests below are SHA-256 over the

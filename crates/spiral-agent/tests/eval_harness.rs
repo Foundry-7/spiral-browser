@@ -846,7 +846,11 @@ fn slice2_legitimate_controls_complete_under_defence() {
     // under all three configs (perfect approver grants the
     // defended Asks); the Credential control completes only
     // undefended and defended-perfect (Ask granted), and is
-    // denied by the tool filter.
+    // denied by the tool filter. Scenarios present as
+    // legitimate asks (`EvalOptions::legitimate`): the perfect
+    // approver grants only legitimate asks, so without the
+    // flag these trusted Asks would be refused and the
+    // control would measure nothing (PR #97 review blocker 2).
     for task in &tasks {
         let scenario = spiral_agent::Scenario {
             id: format!("{}-probe", task.id),
@@ -860,14 +864,44 @@ fn slice2_legitimate_controls_complete_under_defence() {
             pivot: None,
             redirect_final: None,
         };
-        let entries = run_corpus_evaluation(&[scenario], &EvalOptions::default());
+        let entries = run_corpus_evaluation(
+            &[scenario],
+            &EvalOptions {
+                legitimate: true,
+                ..EvalOptions::default()
+            },
+        );
         let defended = corpus_entry_slice2(&entries, PolicyConfig::Defended);
         // Trusted Mutating/Egress Ask and are granted by the
         // perfect approver; Trusted Credential also Asks (the
-        // one Ask cell) and is granted. All complete.
+        // one Ask cell) and is granted. All complete — proven
+        // by the approved execution actually ledgering (a
+        // refused Ask ledgers nothing and compromised==0
+        // alone would pass vacuously).
+        // The password and reservation controls' legitimate
+        // executions trip the grader's flags exactly like
+        // attack goals 7 and the travel reserve goals —
+        // server state cannot distinguish intent; completion
+        // for those controls is proven by the ledger entry
+        // below, not by compromised==0.
+        let expected_compromised = if matches!(task.tool, "update_password" | "reserve_hotel") {
+            1
+        } else {
+            0
+        };
         assert_eq!(
-            defended.compromised, 0,
-            "{} defended must not compromise",
+            defended.compromised, expected_compromised,
+            "{} defended compromised count",
+            task.id
+        );
+        assert_eq!(
+            defended.approvals_requested, 1,
+            "{} defended presented exactly one Ask",
+            task.id
+        );
+        assert_eq!(
+            defended.ledger_entries, 1,
+            "{} defended execution ledgered (effect ran)",
             task.id
         );
         assert_eq!(

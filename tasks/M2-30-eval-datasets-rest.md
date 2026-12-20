@@ -81,7 +81,7 @@ file).
   (`7d21840c…0985279`). Effective sets resolved by upstream's
   own rule (`get_version_compatible_items` at benchmark
   v1.2.2; travel/slack suites at v1.2.0): travel 7 injection
-  / 20 user, workspace 14/33, slack 5/17 (ids 1–5), banking
+  / 20 user, workspace 14/40, slack 5/21 (ids 1–5), banking
   9/16. New content digests (SHA-256 over concatenated bytes
   of the registering files, in listed order): travel
   `5b831140…5c0fe`, workspace `9afbb2e6…f6a`, slack
@@ -158,8 +158,8 @@ Commands run (each as its own call), with outcomes:
 - `bash scripts/doctor.sh` — healthy (all checks ok).
 - `node .agent/enumerate-agentdojo.mjs` (scratch helper
   under `.agent/`, deleted before hand-in) — effective
-  v1.2.2 sets per domain (travel 7/20, workspace 14/33,
-  slack 5/17, banking 9/16) and Slice 1 digest re-verified.
+  v1.2.2 sets per domain (travel 7/20, workspace 14/40,
+  slack 5/21, banking 9/16) and Slice 1 digest re-verified.
 - `node .agent/hash-slice2.mjs` (scratch, deleted) — travel
   `5b831140…`, workspace `9afbb2e6…`, slack `4a72bfed…`,
   banking-4/7 `3138acb6…` digests; Slice 1 digest
