@@ -100,11 +100,13 @@ pub fn restricted_token_spec(_profile: &ConfinementProfile) -> RestrictedTokenSp
     }
 }
 
-/// The AppContainer profile name the applicator creates (once,
-/// system-wide, keyed by this name) and derives its SID from.
-/// One name for Spiral's renderer confinement: the profile carries
-/// no per-site state — capabilities and ACL grants are applied
-/// per spawn from the profile-derived spec below.
+/// Base name for per-spawn AppContainer profiles. The applicator
+/// derives a unique profile name from this base plus pid and a
+/// spawn sequence (`spawn::spawn_windows`), so every confined
+/// spawn gets its own SID: sharing one profile would let an
+/// earlier confined process retain the filesystem grants (and
+/// named-object namespace) of a later one. The helper deletes
+/// the profile when the child exits.
 pub const APP_CONTAINER_PROFILE_NAME: &str = "spiral-browser-renderer";
 
 /// An AppContainer specification: the capability set and the
@@ -115,8 +117,9 @@ pub const APP_CONTAINER_PROFILE_NAME: &str = "spiral-browser-renderer";
 /// is set only when the profile allows the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsAppContainerSpec {
-    /// `CreateAppContainerProfile` name (see
-    /// [`APP_CONTAINER_PROFILE_NAME`]).
+    /// Base `CreateAppContainerProfile` name (see
+    /// [`APP_CONTAINER_PROFILE_NAME`]); the spawn path derives the
+    /// per-spawn unique name actually passed to the helper.
     pub profile_name: String,
     /// Whether the internet-client capability
     /// (`WinCapabilityInternetClientSid`) is granted.

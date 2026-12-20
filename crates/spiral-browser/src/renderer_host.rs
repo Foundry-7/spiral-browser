@@ -63,6 +63,13 @@ use spiral_ipc::unix::UnixListener;
 #[cfg(any(unix, windows))]
 use tokio::process::{Child, Command};
 
+/// Process-wide pipe sequence: Windows pipe names must be unique
+/// per spawn across every `RendererHost` instance in the process
+/// (the per-instance counter restarts at 1 for each host, and pipe
+/// names ignore the per-host runtime directory).
+#[cfg(windows)]
+static PIPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Maximum queued outbound messages per renderer before
 /// [`RendererHost::queue_message`] refuses more (backpressure).
 pub const OUTBOUND_CAPACITY: usize = 64;
@@ -371,7 +378,12 @@ impl RendererHost {
             // after the child spawns); the renderer retries its
             // connect until the instance exists, mirroring the
             // named-pipe echo test in spiral-ipc.
-            let pipe_name = format!(r"\\.\pipe\spiral-renderer-{}-{counter}", std::process::id());
+            let pipe_seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pipe_name = format!(
+                r"\\.\pipe\spiral-renderer-{}-{pipe_seq}",
+                std::process::id()
+            );
+            let _ = counter;
             let listener = PipeListener::bind(&pipe_name)?;
             (pipe_name, PlatformListener::Pipe(listener))
         };

@@ -204,9 +204,9 @@ Commands run (fix round, exact, with outcomes):
 ### Windows follow-up (2026-12-20, branch `task/M2-13-windows`, local review)
 
 The "Linux/Windows kernel applicators" leftover above is now
-closed for Windows (Linux still fails closed). Local branch only
-from `main` @ `51e0343`; not pushed, no PR. Full rationale and
-measured probe evidence in ADR 0027
+closed for Windows (Linux still fails closed). Branch
+`task/M2-13-windows`, rebased onto `main` @ `7137a6e`, open as
+PR #99. Full rationale and measured probe evidence in ADR 0027
 (`docs/decisions/0027-windows-confinement-helper.md`).
 
 What changed:
@@ -246,9 +246,16 @@ What changed:
   `spawn_confined_fails_closed_off_macos` now excludes Windows
   (new `spawn_confined_windows_fails_closed_without_helper` +
   invalid-profile test cover the Windows fail-closed paths).
-  One-line deviation outside `owns:`: `spiral-agent`'s
-  `serde::Deserialize` import cfg-gated to macOS (pre-existing
-  Track 1 clippy failure; required for the scoped clippy gate).
+  Deviation outside `owns:` (recorded here per AGENTS.md §4.3):
+  `tests/test262-smoke/src/lib.rs` (commit `6a6ebe2`) — the
+  harness located its binary by the extensionless name only, so
+  every supervised case failed not-run on Windows; it now tries
+  the `.exe` spelling too and cfg-gates the Unix-only
+  `signal_name`. Outside `owns:` because the Windows CI gate
+  cannot run the harness without it; the change is test-harness
+  plumbing, no engine behaviour. (An earlier `spiral-agent`
+  deviation from the pre-rebase branch dropped out with the
+  rebase onto `7137a6e` and is not in this diff.)
 
 Commands run (native Windows, this branch):
 
@@ -262,3 +269,31 @@ Commands run (native Windows, this branch):
   spiral-ipc -p spiral-sandbox-winlaunch --all-targets
   -- -D warnings` — clean. Full-workspace clippy also clean.
 - `cargo fmt --all -- --check` — clean.
+
+Cross-vendor review round 1 (antigravity-cli/Gemini, review_critical)
+requested changes; fixes landed on this branch:
+
+- **Program RX grant.** `setup_appcontainer` now grants
+  read+execute on the program itself (best-effort), not only
+  traverse on ancestors: binaries under user directories carry no
+  default AppContainer RX, which is what failed `test-windows`
+  in CI (`CreateProcessAsUserW` access denied).
+- **Per-spawn AppContainer profiles.** `spawn_windows` derives a
+  unique profile name per spawn (base name + pid + process-wide
+  sequence) and the helper deletes the profile after the child
+  exits, so grants from one spawn cannot leak into another
+  profile's confined process. `acl_already_grants` now rejects
+  inherit-only ACEs (`0x8`), which do not apply to the object
+  itself.
+- **`stderr` deadlock.** The helper's stderr pipe is drained on a
+  forwarding thread in the parent once the child is resumed, so
+  a chatty confined child can no longer block on a full pipe
+  while the caller waits.
+- **Collision races.** Ready-file names and Windows renderer pipe
+  names now carry process-wide atomic sequences (the pipe name
+  previously restarted at 1 per `RendererHost` instance).
+- **Strict helper flags and ready signalling.** `--kill-on-close`
+  / `--breakaway-ok` accept only `0`/`1`; a failed ready-file
+  write now terminates the suspended child instead of resuming
+  it unsignalled. Probe binary: null-SID guard plus handle and
+  SID-string cleanup. `try_wait` error path kills and waits.

@@ -61,7 +61,8 @@ mod win {
         TRUSTEE_W,
     };
     use windows::Win32::Security::Isolation::{
-        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+        DeriveAppContainerSidFromAppContainerName,
     };
     use windows::Win32::Security::{
         CreateRestrictedToken, CreateWellKnownSid, LookupPrivilegeValueW,
@@ -206,11 +207,23 @@ mod win {
                 }
                 "--kill-on-close" => {
                     let v = value(&argv, &mut i, "--kill-on-close")?;
-                    kill_on_close = v.to_string_lossy() == "1";
+                    kill_on_close = match v.to_string_lossy().as_ref() {
+                        "1" => true,
+                        "0" => false,
+                        other => {
+                            return Err(format!("bad --kill-on-close {other:?} (expected 0 or 1)"))
+                        }
+                    };
                 }
                 "--breakaway-ok" => {
                     let v = value(&argv, &mut i, "--breakaway-ok")?;
-                    breakaway_ok = v.to_string_lossy() == "1";
+                    breakaway_ok = match v.to_string_lossy().as_ref() {
+                        "1" => true,
+                        "0" => false,
+                        other => {
+                            return Err(format!("bad --breakaway-ok {other:?} (expected 0 or 1)"))
+                        }
+                    };
                 }
                 "--job-memory" => {
                     let v = value(&argv, &mut i, "--job-memory")?;
@@ -270,18 +283,19 @@ mod win {
         }
     }
 
-    fn write_ready(cfg: &Config, content: &str) {
+    fn write_ready(cfg: &Config, content: &str) -> Result<(), String> {
         let tmp = cfg
             .ready_file
             .with_extension(format!("tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, content).is_ok() {
-            let _ = std::fs::rename(&tmp, &cfg.ready_file);
-        }
+        std::fs::write(&tmp, content)
+            .map_err(|e| format!("writing ready file {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &cfg.ready_file)
+            .map_err(|e| format!("publishing ready file {}: {e}", cfg.ready_file.display()))
     }
 
     fn fail(cfg: &Config, message: String) -> ExitCode {
         eprintln!("spiral-sandbox-winlaunch: {message}");
-        write_ready(cfg, &format!("ERR {message}\n"));
+        let _ = write_ready(cfg, &format!("ERR {message}\n"));
         ExitCode::from(2)
     }
 
@@ -455,6 +469,11 @@ mod win {
             if ace.Header.AceType != 0 {
                 continue;
             }
+            // INHERIT_ONLY_ACE (0x8) applies to children, not to this
+            // object: it must never satisfy a direct grant check.
+            if ace.Header.AceFlags & 0x8 != 0 {
+                continue;
+            }
             if (ace.Mask & rights) != rights {
                 continue;
             }
@@ -579,6 +598,19 @@ mod win {
         out
     }
 
+    /// Best-effort AppContainer profile deletion, run once the
+    /// confined child has exited (and on setup failure): per-spawn
+    /// profile names are never reused, and deleting the profile
+    /// retires its SID so no later spawn can inherit this spawn's
+    /// ACL grants. Failure is traced, never fatal: the child is
+    /// already gone, and an orphaned profile grants nothing new.
+    unsafe fn delete_appcontainer_profile(name: &str) {
+        let name_wide = wide(std::ffi::OsStr::new(name));
+        if let Err(e) = DeleteAppContainerProfile(PCWSTR(name_wide.as_ptr())) {
+            trace(&format!("DeleteAppContainerProfile({name}) skipped: {e}"));
+        }
+    }
+
     /// AppContainer token plus the profile SID (LocalFree'd by the
     /// caller once the child has been created; the token copies
     /// what it needs at creation time).
@@ -588,11 +620,12 @@ mod win {
     }
 
     /// Prepare AppContainer process creation: profile (created with
-    /// the reviewed capabilities, or reused if it already exists),
-    /// scratch-root ACL grants for the AppContainer SID, traverse
-    /// grants on ancestors of the scratch roots and the program,
-    /// and the SECURITY_CAPABILITIES handed to CreateProcessAsUser
-    /// via PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES.
+    /// the reviewed capabilities under the per-spawn unique name the
+    /// caller passes), scratch-root ACL grants for the AppContainer
+    /// SID, traverse grants on ancestors of the scratch roots and
+    /// the program, a read+execute grant on the program itself, and
+    /// the AppContainer token built from SECURITY_CAPABILITIES via
+    /// the dynamically resolved CreateAppContainerToken.
     unsafe fn setup_appcontainer(cfg: &Config) -> WinResult<AppContainerSetup> {
         trace("setup_appcontainer start");
         // Capability SID buffer (internet client only when asked).
@@ -673,6 +706,20 @@ mod win {
             // modified by the user but are Everyone-traversable by
             // default; the writable-root grant stays fatal.
             grant_traverse_best_effort(parent, profile_sid);
+        }
+        // The program itself needs read+execute for the AppContainer
+        // SID: traverse on ancestors is not enough, and binaries in
+        // user directories (including CI workspaces) carry no
+        // default ALL APPLICATION PACKAGES / Everyone RX grant, so
+        // CreateProcessAsUserW would fail access-denied. Best-effort
+        // for the same System32 reason as the traverse grants.
+        if let Err(e) = grant_acl(
+            &program_path,
+            profile_sid,
+            FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
+            0,
+        ) {
+            trace(&format!("program RX grant skipped: {e}"));
         }
         let mut cap_token_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if cfg.network_internet {
@@ -756,11 +803,13 @@ mod win {
                 }
                 Mode::AppContainer => {
                     let setup = setup_appcontainer(cfg).inspect_err(|_| {
+                        delete_appcontainer_profile(&cfg.appcontainer_name);
                         let _ = CloseHandle(job);
                     })?;
                     let result = spawn_suspended(cfg, Some(setup.token), job);
                     let _ = CloseHandle(setup.token);
                     local_free(setup.profile_sid.0);
+                    delete_appcontainer_profile(&cfg.appcontainer_name);
                     let _ = CloseHandle(job);
                     result
                 }
@@ -827,7 +876,16 @@ mod win {
             return Err(format!("AssignProcessToJobObject: {e}"));
         }
         trace("spawn_suspended created+assigned, writing ready");
-        write_ready(cfg, &format!("OK {}\n", pi.dwProcessId));
+        if let Err(e) = write_ready(cfg, &format!("OK {}\n", pi.dwProcessId)) {
+            // Never resume a child the parent was not told about:
+            // the parent would wait 120s for a ready file that failed
+            // to publish, then kill the helper. Terminate instead and
+            // let the Err path publish the failure.
+            let _ = TerminateProcess(pi.hProcess, 1);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            return Err(format!("signalling readiness: {e}"));
+        }
         ResumeThread(pi.hThread);
         WaitForSingleObject(pi.hProcess, u32::MAX);
         let mut code: u32 = 0;

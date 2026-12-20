@@ -35,6 +35,13 @@ use std::process::Child;
 #[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
 
+/// Process-wide spawn sequence: ready-file names, AppContainer
+/// profile names and (in `spiral-browser`) pipe names must be unique
+/// per spawn within a process, including concurrent spawns on
+/// sibling threads that share a clock tick.
+#[cfg(windows)]
+static SPAWN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 use spiral_core::{Error, Result};
 
 #[cfg(target_os = "macos")]
@@ -161,14 +168,24 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
         .clone()
         .unwrap_or_else(|| PathBuf::from(program));
 
+    let seq = SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let ready_file = std::env::temp_dir().join(format!(
-        "spiral-winlaunch-ready-{}-{nanos}.txt",
+        "spiral-winlaunch-ready-{}-{seq}-{nanos}.txt",
         std::process::id()
     ));
+    // Per-spawn AppContainer profile: sharing one profile (and its
+    // SID) across spawns would let an earlier confined process keep
+    // the filesystem grants of a later one, and vice versa. The
+    // helper deletes the profile when the child exits.
+    let profile_name = format!(
+        "{}-{}-{seq}",
+        windows_spec::APP_CONTAINER_PROFILE_NAME,
+        std::process::id()
+    );
     let _ = std::fs::remove_file(&ready_file);
 
     let mut command = Command::new(&helper);
@@ -178,7 +195,7 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
         .arg("--mode")
         .arg("appcontainer")
         .arg("--appcontainer-name")
-        .arg(&appcontainer.profile_name)
+        .arg(&profile_name)
         .arg("--network-capability")
         .arg(if appcontainer.network_internet_capability {
             "internet"
@@ -235,6 +252,26 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
         if let Ok(content) = std::fs::read_to_string(&ready_file) {
             let _ = std::fs::remove_file(&ready_file);
             if content.starts_with("OK") {
+                // Drain the helper's stderr pipe on a thread: the
+                // confined child inherits its write end
+                // (CreateProcessAsUserW with bInheritHandles), so an
+                // unread pipe deadlocks any child that writes more
+                // than the pipe buffer while the caller waits.
+                // Forwarded verbatim, like inherited stderr on macOS.
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = std::thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            match pipe.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let _ = std::io::stderr().write_all(&buf[..n]);
+                                }
+                            }
+                        }
+                    });
+                }
                 return Ok(child);
             }
             let _ = child.kill();
@@ -273,6 +310,8 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = std::fs::remove_file(&ready_file);
                 return Err(Error::Sandbox(format!(
                     "waiting for winlaunch helper for {program}: {e}"

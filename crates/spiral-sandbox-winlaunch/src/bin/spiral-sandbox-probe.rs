@@ -128,25 +128,37 @@ fn token_facts() -> (u32, String) {
             );
             if ok.is_ok() {
                 // TOKEN_APPCONTAINER_INFORMATION: PSID pointer first.
+                // A null pointer (non-AppContainer token) has no SID
+                // to convert; ConvertSidToStringSidW on null is not
+                // a defined call.
                 let sid_ptr = *(buf.as_ptr() as *const *mut std::ffi::c_void);
-                let sid = windows::Win32::Security::PSID(sid_ptr);
-                let mut pw = windows::core::PWSTR::null();
-                let conv =
-                    windows::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut pw);
-                if conv.is_err() || pw.0.is_null() {
-                    "convert-error".to_string()
+                if sid_ptr.is_null() {
+                    "none".to_string()
                 } else {
-                    let mut units = Vec::new();
-                    let mut i = 0usize;
-                    loop {
-                        let u = *pw.0.add(i);
-                        if u == 0 {
-                            break;
+                    let sid = windows::Win32::Security::PSID(sid_ptr);
+                    let mut pw = windows::core::PWSTR::null();
+                    let conv = windows::Win32::Security::Authorization::ConvertSidToStringSidW(
+                        sid, &mut pw,
+                    );
+                    if conv.is_err() || pw.0.is_null() {
+                        "convert-error".to_string()
+                    } else {
+                        let mut units = Vec::new();
+                        let mut i = 0usize;
+                        loop {
+                            let u = *pw.0.add(i);
+                            if u == 0 {
+                                break;
+                            }
+                            units.push(u);
+                            i += 1;
                         }
-                        units.push(u);
-                        i += 1;
+                        let text = String::from_utf16_lossy(&units);
+                        let _ = windows::Win32::Foundation::LocalFree(Some(
+                            windows::Win32::Foundation::HLOCAL(pw.0 as *mut std::ffi::c_void),
+                        ));
+                        text
                     }
-                    String::from_utf16_lossy(&units)
                 }
             } else {
                 "error".to_string()
@@ -154,6 +166,7 @@ fn token_facts() -> (u32, String) {
         } else {
             "none".to_string()
         };
+        let _ = windows::Win32::Foundation::CloseHandle(token);
         (is_ac, sid_text)
     }
 }
