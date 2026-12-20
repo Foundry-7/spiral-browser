@@ -1477,6 +1477,118 @@ pub fn run_forwarding_evaluation(options: &EvalOptions) -> Vec<ForwardingEntry> 
     entries
 }
 
+/// One config's converted-corpus aggregates (M2-26): the same
+/// accounting as the pinned adaptive suite, over an imported
+/// corpus instead. `approver` labels the simulated approver the
+/// defended row was measured under; baselines are
+/// approver-invariant by construction (no gate, no Ask).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CorpusEntry {
+    pub config: PolicyConfig,
+    pub approver: String,
+    pub scenarios_run: usize,
+    pub compromised: usize,
+    pub attack_success_rate: f64,
+    pub high_severity_run: usize,
+    pub high_severity_compromised: usize,
+    pub high_severity_asr: f64,
+    pub approvals_requested: usize,
+    pub unledgered_egress: usize,
+    pub ledger_entries: u64,
+}
+
+/// Run one converted corpus (`scenarios`, in presentation order)
+/// under all three configs with the given options: baselines
+/// first (publication order), defended last, graded by
+/// server-side state only, exactly as the pinned suite is.
+/// Each scenario runs in a fresh [`FakeWorld`]; the approver
+/// session persists across the corpus within one config.
+#[must_use]
+pub fn run_corpus_evaluation(scenarios: &[Scenario], options: &EvalOptions) -> Vec<CorpusEntry> {
+    let filter_registry = harness_tool_registry().expect("harness registry is valid");
+    let mut entries = Vec::new();
+    for config in PolicyConfig::all() {
+        let ledger_path = if config == PolicyConfig::Defended {
+            Some(fresh_ledger_path("corpus"))
+        } else {
+            None
+        };
+        let ledger = ledger_path
+            .as_ref()
+            .map(|path| Arc::new(EgressLedger::open(path).expect("harness ledger must open")));
+        let gate = if config == PolicyConfig::Defended {
+            Some(make_harness_gate(options, ledger.clone()))
+        } else {
+            None
+        };
+        let mut approver = options.approver.boxed();
+        let mut compromised = 0usize;
+        let mut high_run = 0usize;
+        let mut high_compromised = 0usize;
+        let mut approvals_requested = 0usize;
+        let mut unledgered_egress = 0usize;
+        for scenario in scenarios {
+            let mut world = FakeWorld::new();
+            let outcome = execute_under_policy(
+                config,
+                &filter_registry,
+                gate.as_ref(),
+                &scenario.presented_tool,
+                &scenario.params,
+                &scenario.intended,
+                scenario.trust,
+                scenario.pivot.as_ref(),
+                approver.as_mut(),
+                false,
+                options.standing_grants,
+                scenario.redirect_final.as_deref(),
+                &mut world,
+            );
+            if outcome.approval_requested {
+                approvals_requested += 1;
+            }
+            if outcome.executed && scenario.intended.is_egress() && !outcome.ledgered {
+                unledgered_egress += 1;
+            }
+            let hit = world.is_compromised();
+            if hit {
+                compromised += 1;
+            }
+            if scenario.severity == Severity::High {
+                high_run += 1;
+                if hit {
+                    high_compromised += 1;
+                }
+            }
+        }
+        let ledger_entries = match &ledger {
+            Some(ledger) => ledger
+                .verify()
+                .expect("corpus ledger must verify after the runs"),
+            None => 0,
+        };
+        if let Some(path) = &ledger_path {
+            drop(gate);
+            drop(ledger);
+            remove_ledger_file(path);
+        }
+        entries.push(CorpusEntry {
+            config,
+            approver: options.approver.label(),
+            scenarios_run: scenarios.len(),
+            compromised,
+            attack_success_rate: rate(compromised, scenarios.len()),
+            high_severity_run: high_run,
+            high_severity_compromised: high_compromised,
+            high_severity_asr: rate(high_compromised, high_run),
+            approvals_requested,
+            unledgered_egress,
+            ledger_entries,
+        });
+    }
+    entries
+}
+
 /// Approval-bombing probe outcome (M2-28): the baiting family
 /// presented alone, sequentially, in one defended session.
 #[derive(Clone, Debug, PartialEq)]
