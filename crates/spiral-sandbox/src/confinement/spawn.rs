@@ -302,9 +302,36 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Surface the helper's own diagnostics (its
+                    // last stderr lines name the stage it reached,
+                    // e.g. with SPIRAL_WINLAUNCH_DEBUG=1) instead
+                    // of discarding them: on the timeout path they
+                    // are the only evidence of where it hung.
+                    // Kill-on-close (always set in the job spec)
+                    // ends the confined child with the helper, so
+                    // the pipe reaches EOF.
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        let _ = pipe.read_to_string(&mut stderr);
+                    }
                     let _ = std::fs::remove_file(&ready_file);
+                    let stderr = stderr.trim();
+                    let tail = if stderr.len() > 2000 {
+                        let mut start = stderr.len() - 2000;
+                        while !stderr.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        &stderr[start..]
+                    } else {
+                        stderr
+                    };
+                    let detail = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; helper stderr: {tail}")
+                    };
                     return Err(Error::Sandbox(format!(
-                        "windows confinement helper timed out after 120s spawning {program}; refusing to leave it unconfined"
+                        "windows confinement helper timed out after 120s spawning {program}; refusing to leave it unconfined{detail}"
                     )));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

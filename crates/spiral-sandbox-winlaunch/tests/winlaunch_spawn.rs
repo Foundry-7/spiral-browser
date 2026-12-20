@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 use spiral_sandbox::confinement::spawn::spawn_confined;
 use spiral_sandbox::confinement::ConfinementProfile;
@@ -30,8 +30,24 @@ fn init() {
             "SPIRAL_SANDBOX_WINLAUNCH",
             env!("CARGO_BIN_EXE_spiral-sandbox-winlaunch"),
         );
+        // Helper trace (`grant_acl start`, setup stages) goes to
+        // the helper's stderr, which `spawn_confined` forwards
+        // after readiness and surfaces on failure. On CI this is
+        // the only record of where a hung spawn stopped (M3-15).
+        std::env::set_var("SPIRAL_WINLAUNCH_DEBUG", "1");
     });
 }
+
+/// Serialise confined spawns across the tests in this binary.
+///
+/// Every spawn carries a fresh AppContainer SID, so the
+/// already-granted ACL fast path never hits and each spawn
+/// rewrites DACLs on shared ancestors (Temp chain, workspace
+/// chain). Four helpers doing that at once contend on the same
+/// security descriptors; on `windows-latest` that wedged every
+/// spawn past the 120s ready deadline (M3-15). One spawn at a
+/// time removes the contention without touching the applicator.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 fn probe_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_spiral-sandbox-probe"))
@@ -82,6 +98,9 @@ fn probe_profile(scratch: &Scratch) -> ConfinementProfile {
 }
 
 fn run_probe(profile: &ConfinementProfile, args: &[&str]) -> ExitStatus {
+    let _spawn_guard = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     init();
     let probe = probe_path();
     let probe_str = probe.to_string_lossy().into_owned();
