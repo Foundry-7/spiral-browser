@@ -1,6 +1,6 @@
 # Decisions (ADRs)
 
-New ADRs start at **0026** and live here. (0008 = three pillars
+New ADRs start at **0027** and live here. (0008 = three pillars
 and bet dispositions; 0009 = Miton salvage grant and
 dispositions; 0010 = crate consolidation; 0011 = Bet-1/Bet-4
 measurement programme results; 0012 = single-owner URL/IDNA;
@@ -51,7 +51,11 @@ facts; Tier 0 templates remain; M2-24),
 follow-on: permissive String generation passes every
 pre-registered gate at 100% verified coverage; guided
 write-off stands; M2-31),
-so 0026 onward is free (the archived bot
+0026 advisory Tier 2 Bonsai component outcome (pinned
+1-bit/ternary downloads on upstream llama.cpp pass the
+pre-registered gates; 1-bit 4B recommended; PrismML fork
+rejected for the pinned files; M2-25),
+so 0027 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

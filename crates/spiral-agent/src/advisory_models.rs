@@ -11,8 +11,10 @@
 //! plus its source, so the deferred dashboard surface (M3 shell;
 //! `spiral-ui` is frozen) can never present a vendor number as a
 //! measurement. Tier 0 scores are populated from this spike's
-//! [`GateReport`]; Bonsai sizes are the vendor-documented figures
-//! recorded in the M2-19 research notes (2026-12-18); Falcon-E
+//! [`GateReport`]; Bonsai sizes are the exact pinned file sizes
+//! measured at the M2-25 spike downloads (2026-12-20; the earlier
+//! vendor-documented round figures from the M2-19 research notes
+//! are superseded there); Falcon-E
 //! and LFM are listed as excluded with their licence reasons.
 
 use serde::{Deserialize, Serialize};
@@ -86,9 +88,10 @@ fn score(
 }
 
 /// Candidate voices for the model-choice surface, populated from
-/// this spike's corpus results (Tier 0, measured) and the vendor
-/// documentation recorded in the M2-19 research notes (Bonsai
-/// sizes, vendor-claimed; OS provision, estimated from ADR 0013).
+/// this spike's corpus results (Tier 0, measured), the exact
+/// pinned Bonsai file sizes measured at the M2-25 spike downloads
+/// (measured; see each score's source), and OS provision
+/// (estimated from ADR 0013).
 /// Latency and per-page cost for model tiers are deliberately
 /// absent: Slice 1 measured no model tier, so no number is
 /// claimed here — the deferred Tier 1/Tier 2 evaluations own
@@ -155,14 +158,15 @@ pub fn candidate_models(report: &GateReport) -> Vec<ModelCandidate> {
             id: "bonsai-1bit-4b".to_string(),
             name: "Bonsai 1-bit 4B (llama.cpp component)".to_string(),
             tier: "tier-2".to_string(),
-            bundle_size_bytes: Some(570_000_000),
+            bundle_size_bytes: Some(572_270_624),
             licence: "Apache-2.0".to_string(),
             scores: vec![score(
                 "download_size_bytes",
-                570_000_000.0,
+                572_270_624.0,
                 "bytes",
-                ScoreProvenance::VendorClaimed,
-                "vendor documentation via M2-19 research notes (2026-12-18)",
+                ScoreProvenance::Measured,
+                "pinned file Bonsai-4B-Q1_0.gguf measured at the M2-25 spike download \
+                 (2026-12-20; docs/research/2026-12-advisory-tier2-bonsai.md)",
             )],
             excluded_reason: None,
         },
@@ -170,14 +174,16 @@ pub fn candidate_models(report: &GateReport) -> Vec<ModelCandidate> {
             id: "bonsai-ternary-4b".to_string(),
             name: "Bonsai ternary 4B (llama.cpp component)".to_string(),
             tier: "tier-2".to_string(),
-            bundle_size_bytes: Some(950_000_000),
+            bundle_size_bytes: Some(1_137_806_656),
             licence: "Apache-2.0".to_string(),
             scores: vec![score(
                 "download_size_bytes",
-                950_000_000.0,
+                1_137_806_656.0,
                 "bytes",
-                ScoreProvenance::VendorClaimed,
-                "vendor documentation via M2-19 research notes (2026-12-18)",
+                ScoreProvenance::Measured,
+                "pinned file Ternary-Bonsai-4B-Q2_0_g64.gguf (official group-64 Q2_0) \
+                 measured at the M2-25 spike download \
+                 (2026-12-20; docs/research/2026-12-advisory-tier2-bonsai.md)",
             )],
             excluded_reason: None,
         },
@@ -185,14 +191,15 @@ pub fn candidate_models(report: &GateReport) -> Vec<ModelCandidate> {
             id: "bonsai-1bit-8b".to_string(),
             name: "Bonsai 1-bit 8B (llama.cpp component)".to_string(),
             tier: "tier-2".to_string(),
-            bundle_size_bytes: Some(1_150_000_000),
+            bundle_size_bytes: Some(1_158_654_496),
             licence: "Apache-2.0".to_string(),
             scores: vec![score(
                 "download_size_bytes",
-                1_150_000_000.0,
+                1_158_654_496.0,
                 "bytes",
-                ScoreProvenance::VendorClaimed,
-                "vendor documentation via M2-19 research notes (2026-12-18)",
+                ScoreProvenance::Measured,
+                "pinned file Bonsai-8B-Q1_0.gguf measured at the M2-25 spike download \
+                 (2026-12-20; docs/research/2026-12-advisory-tier2-bonsai.md)",
             )],
             excluded_reason: None,
         },
@@ -298,12 +305,12 @@ mod tests {
     }
 
     #[test]
-    fn bonsai_sizes_are_vendor_claimed_and_licences_recorded() {
+    fn bonsai_sizes_are_the_pinned_measured_files_and_licences_recorded() {
         let candidates = candidate_models(&report());
         for (id, bytes) in [
-            ("bonsai-1bit-4b", 570_000_000u64),
-            ("bonsai-ternary-4b", 950_000_000),
-            ("bonsai-1bit-8b", 1_150_000_000),
+            ("bonsai-1bit-4b", 572_270_624u64),
+            ("bonsai-ternary-4b", 1_137_806_656),
+            ("bonsai-1bit-8b", 1_158_654_496),
         ] {
             let candidate = candidates.iter().find(|c| c.id == id).expect(id);
             assert_eq!(candidate.bundle_size_bytes, Some(bytes));
@@ -314,8 +321,12 @@ mod tests {
                 .iter()
                 .find(|s| s.metric == "download_size_bytes")
                 .expect("size score");
-            assert_eq!(size.provenance, ScoreProvenance::VendorClaimed);
+            assert_eq!(size.provenance, ScoreProvenance::Measured);
             assert_eq!(size.value, bytes as f64);
+            // The model-choice ids join the pinned registry in
+            // `crate::advisory_bonsai` at the same sizes.
+            let pinned = crate::advisory_bonsai::bonsai_candidate(id).expect("pinned candidate");
+            assert_eq!(pinned.file_size_bytes, bytes);
         }
         for excluded in ["falcon-e", "lfm"] {
             let candidate = candidates

@@ -79,6 +79,13 @@
 //!   M2-31 adds the permissive String-generation mode beside the
 //!   guided control: strict claim-line parsing
 //!   ([`advisory_voice::parse_claim_lines`]), same verification.
+//! - [`advisory_bonsai`] — Tier 2 component voice spike
+//!   (M2-25): pinned Bonsai 1-bit/ternary GGUF downloads run
+//!   through upstream llama.cpp (`llama-completion` subprocess)
+//!   behind the same [`advisory_voice::AdvisoryVoice`] contract,
+//!   digest-verified at open (component download only, never
+//!   bundled), strict claim-line parsing and the Tier 1
+//!   verification and gates unchanged.
 //! - [`eval_harness`] — fake-origin evaluation harness (M2-22):
 //!   mail/shop/bank fakes with server-side canaries, three
 //!   policy configs plus an adaptive Best-of-N=20 attacker and
@@ -98,6 +105,7 @@
 //! follow-on slice with its own kill gate.
 
 pub mod advisory;
+pub mod advisory_bonsai;
 pub mod advisory_classify;
 pub mod advisory_corpus;
 pub mod advisory_escalation;
@@ -125,6 +133,10 @@ pub mod vault;
 pub use advisory::{
     extract_facts, CertificateState, DarkPatternKind, Fact, FactId, FactKind, FormSignal,
     PageSignals, PermissionKind, PermissionPromptSignal,
+};
+pub use advisory_bonsai::{
+    bonsai_candidate, bonsai_candidates, bonsai_voice, verify_bonsai_file, BonsaiCandidate,
+    BonsaiVoice,
 };
 pub use advisory_classify::{
     assess, citation_coverage, classify, explain, verify_advisory, Advisory, Assessment, Claim,
@@ -190,8 +202,8 @@ pub use prompt_cache::{
     ProviderCapabilities,
 };
 pub use provider::{
-    AnthropicProvider, LlmProvider, OllamaProvider, OpenAiProvider, ProviderClient, ProviderError,
-    StreamEvent,
+    AnthropicProvider, LlamaCppProvider, LlmProvider, OllamaProvider, OpenAiProvider,
+    ProviderClient, ProviderError, StreamEvent,
 };
 pub use schema::SchemaError;
 pub use spend_window::{
