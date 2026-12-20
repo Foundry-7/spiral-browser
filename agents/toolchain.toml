@@ -122,14 +122,6 @@ model = "openrouter/meta/muse-ember-1.1"
 model_review = "openrouter/meta/muse-ember-1.1"
 # Doc and record reviews go to DeepSeek Flash via OpenRouter (cheapest strong model).
 model_review_docs = "openrouter/deepseek/deepseek-v4.1-flash"
-# Local Tier-0 worker (NOT a toolchain tier above): Qwen4-35B-A3B Q2 via
-# LiteRT-LM (`litert/qwen4-q2`, http://127.0.0.1:8080/v1), dispatched only
-# through bin/spiral-dispatch-local.sh for CAREFULLY SCOPED fixer iterations
-# and reviewer first-passes. Gate on `litert-qwen4 doctor` (server up,
-# iogpu.wired_limit_mb=12288, no other session using the single-threaded
-# server); if unhealthy, skip this tier. Scoping discipline, prompt spec and
-# escalation rules: agents/skills/spiral-task-loop/SKILL.md § "Local Qwen
-# Tier-0". Explicit --model at dispatch overrides agent frontmatter.
 # A DeepSeek-written PR cannot be reviewed by Flash (same maker): use Ember via opencode, Claude, or agy (Codex is retired).
 budget_five_hour = 80
 budget_weekly = 90 # Last Light owner 2026-12-06: same weekly limit as Claude and Codex (was 80)

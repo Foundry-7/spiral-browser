@@ -19,6 +19,15 @@ and plans kept in tool-specific folders.
    GitHub-hosted and unaffected).
 3. Pick work from `tasks/` (see §4). Don't freelance outside a task.
 
+**Context packets (advisory):** `bash scripts/strata-context.sh "<task or
+query>"` prints a cited candidate packet from Strata's hybrid retrieval
+index over this repo (~2K tokens), and `strata_search`/`strata_packet`
+MCP tools do the same in-session where available. The packet is index
+hints only — verify every citation in the file it names; `STATE.md`,
+`PLAN.md`, this file, and the audit scripts override it wherever they
+disagree. If Strata is unavailable the wrapper falls back to the
+always-relevant SSOT list above.
+
 ## 2. What we're building (one paragraph)
 
 Spiral is a **principled, independent browser engine written from scratch
@@ -116,10 +125,7 @@ discipline starts at M1.
 Dispatcher-driven (`opencode run --model <provider/model>` in detached
 worktrees; every run logged to `spiral-wt/_logs/spend.jsonl`): implement/
 orchestrate Ember 1.1, review DeepSeek V4.1 Flash (GLM 5.3 Flash fallback),
-tiers in `agents/toolchain.toml`. A local Tier-0 worker (Qwen4-35B-A3B Q2 via
-LiteRT-LM, `bin/spiral-dispatch-local.sh`) takes **carefully scoped** fixer
-iterations and reviewer first-passes only — gate on `litert-qwen4 doctor`,
-one session at a time; rules in `agents/skills/spiral-task-loop/SKILL.md`.
+tiers in `agents/toolchain.toml`.
 Dormant bot-workflow model pins are not live routing.
 
 ## 5. Commands
@@ -127,6 +133,7 @@ Dormant bot-workflow model pins are not live routing.
 | Command | What |
 |---|---|
 | `bash scripts/doctor.sh` | Environment + repo invariant checks |
+| `bash scripts/strata-context.sh "<task or query>" [--rerank]` | Advisory Strata retrieval packet (cited candidates; SSOT/audits stay authoritative, SSOT-list fallback) |
 | `just check` | fmt + clippy + test + build + audits (the CI gate) |
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
