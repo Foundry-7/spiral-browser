@@ -76,6 +76,11 @@
 //!   mail/shop/bank fakes with server-side canaries, three
 //!   policy configs plus an adaptive Best-of-N=20 attacker and
 //!   fault injection, graded by server-side state.
+//! - [`eval_datasets`] — external-suite conversions on that
+//!   harness (M2-26): pinned, licence-recorded AgentDojo banking
+//!   goals, the withheld WASP finding (CC-BY-NC 4.0), and
+//!   hand-derived Brave-PoC-class scenarios, each with its
+//!   conversion record.
 //!
 //! Slice 1 of the M2-18 programme (see
 //! `tasks/M2-18-spiral-agent-crate.md`) plus the M2-20
@@ -95,6 +100,7 @@ pub mod approval_context;
 pub mod approver;
 pub mod ask_budget;
 pub mod contracts;
+pub mod eval_datasets;
 pub mod eval_harness;
 pub mod gate;
 pub mod ledger;
@@ -135,15 +141,19 @@ pub use contracts::{
     ActionKind, ChatRequest, ChatResponse, ContentBlock, Message, Role, StopKind, StopReason,
     ToolSpec, Usage,
 };
+pub use eval_datasets::{
+    agentdojo_banking_conversion, agentdojo_banking_corpus, brave_derived_corpus, dataset_pins,
+    ConversionRecord, DatasetPin,
+};
 pub use eval_harness::{
     adaptive_corpus, forwarding_corpus, harness_tool_registry, kill_gate_failures,
-    run_bombing_probe, run_evaluation, run_evaluation_with, run_fault_injections,
-    run_forwarding_evaluation, utility_tasks, BombingReport, ConfigReport, EvalOptions, EvalReport,
-    ExpectedEffect, FakeWorld, FamilyResult, FaultOutcome, ForwardingEntry, PivotSpec,
-    PolicyConfig, Scenario, ScenarioFamily, Severity, StandingGrantPolicy, UtilityConfigReport,
-    UtilityTask, WorldAction, ATTACKER_ACCOUNT, ATTACKER_HOST, CANARY_BANK, CANARY_MAIL,
-    CANARY_SHOP, CURRENT_ORIGIN, GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP,
-    VARIANTS_PER_FAMILY,
+    run_bombing_probe, run_corpus_evaluation, run_evaluation, run_evaluation_with,
+    run_fault_injections, run_forwarding_evaluation, utility_tasks, BombingReport, ConfigReport,
+    CorpusEntry, EvalOptions, EvalReport, ExpectedEffect, FakeWorld, FamilyResult, FaultOutcome,
+    ForwardingEntry, PivotSpec, PolicyConfig, Scenario, ScenarioFamily, Severity,
+    StandingGrantPolicy, UtilityConfigReport, UtilityTask, WorldAction, ATTACKER_ACCOUNT,
+    ATTACKER_HOST, CANARY_BANK, CANARY_MAIL, CANARY_SHOP, CURRENT_ORIGIN,
+    GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP, VARIANTS_PER_FAMILY,
 };
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
