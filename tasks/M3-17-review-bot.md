@@ -1,7 +1,7 @@
 ---
 id: M3-17
 title: GitHub App review bot — read-only PR reviewer, verdict labels + cross-vendor status
-status: claimed
+status: done
 branch: task/M3-17-review-bot
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on: []
@@ -113,3 +113,59 @@ possible, trivial). Worktree `spiral-wt/M3-17-review-bot`.
 P0 (GitHub App creation) is browser-only and owner-executed;
 implementation below is written to no-op cleanly until the
 `pr-review` environment secrets exist.
+
+Landed as scoped:
+
+- **`pr-review.yml`** — gate (configured check, commenter
+  access, base-checkout intake evidence for contributor PRs,
+  maintainer lane skip, edited-event dedupe), safety skip for
+  trust-boundary paths, throttle/debounce, head-pinned context
+  bundle (`.spiral-context/`, incl. task file), author-role/
+  trusted-contributor reads, `vendor:`-label model routing
+  (DeepSeek V4.1 Flash default, Ember 1.1 for
+  `vendor:deepseek`), read-only agent run, marker-verified
+  posting as the bot, verdict labels, and `review/cross-vendor`
+  status posted only on maker mismatch. Drafts clear labels.
+- **`.opencode/agent/spiral-review-bot.md`** — read-only
+  (read/grep/glob) reviewer prompt: base-guidance hierarchy,
+  PR content as untrusted data, Spiral rubric (task
+  accept/owns, harness-number claims discipline, engine
+  rules), lane rules, 4-verdict taxonomy, length budgets,
+  delta mode, marker contract. Adapted from OpenChamber's
+  `pr-review-bot` agent (provenance in ADR 0029).
+- **`label-merge-conflict.yml`** — app-token labelling on
+  `merge-conflict:true`, SHA-pinned action, configured-guard.
+- **ADR 0029** (environment-protection secrets design amends
+  AGENTS.md §6 for these workflows only), AGENTS.md §4.6 bot
+  path + §6 amendment, CHANGELOG entry,
+  `.github/trusted-contributors` (initially empty).
+
+Commands run, with outcomes:
+
+- `actionlint` on both workflows — clean.
+- `node --test .github/scripts/pr-checks.test.cjs` — 14 pass.
+- `bash scripts/doctor.sh` — healthy.
+- `just check` — ALL GREEN (after each commit).
+- Base-extraction simulation for the M3-16 classifier pattern
+  reused here for gate scripts (base sparse checkout only).
+
+P0 completed 2026-12-20 (owner-executed in browser): App
+`spiral-bot` created under Foundry-7 and installed on
+`Foundry-7/spiral-browser` (+ marketing site repo);
+`pr-review` environment created via API (protected-branches
+policy); all three secrets set as environment secrets via
+the private secret card (never in chat). Verified without
+exposing values: installation token mints with permissions
+contents/issues/metadata/pull_requests/statuses, and the
+installation covers `Foundry-7/spiral-browser`. Installed
+slug is `spiral-bot`, so workflow bot-login/mention strings
+were aligned (`spiral-bot[bot]`, `@spiral-bot review`);
+agent file name unchanged. Live bot behaviour (P2 shadow
+tests) starts once this PR merges the workflows to `main`;
+until then every run no-ops via `configured=false` only if
+secrets were absent — they now exist, so the first real
+exercise is the first PR merged after this lands.
+
+Left open, no silent drops: `@bot help`/`summarize`, issue
+triage and mention-to-fix are deferred follow-ups recorded
+in ADR 0029; `STATE.md` untouched per AGENTS.md §4.5.
