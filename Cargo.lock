@@ -4013,6 +4013,7 @@ dependencies = [
  "spiral-network",
  "spiral-paint",
  "spiral-render",
+ "spiral-storage",
  "spiral-theme",
  "spiral-ui",
  "thiserror 2.0.21",

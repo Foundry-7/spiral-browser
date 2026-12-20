@@ -48,12 +48,14 @@
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod history;
 pub mod idb;
 pub mod opfs;
 
 pub use config::{ProfileMode, QuotaConfig, SessionId};
 pub use engine::{StorageEngine, StorageEstimate};
 pub use error::{Result, StorageError};
+pub use history::{HistoryEntry, HistoryStore, MAX_HISTORY_ENTRIES};
 pub use idb::{IdbKey, IdbKeyRange, IdbStoreOptions};
 pub use opfs::{OpfsEntry, OpfsNodeKind};
 pub use spiral_context::{StorageDurability, StorageKey};

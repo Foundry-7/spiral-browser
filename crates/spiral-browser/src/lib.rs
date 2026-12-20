@@ -6,7 +6,9 @@
 
 pub mod agent;
 pub mod display_list;
+pub mod downloads;
 pub mod event_loop;
+pub mod find;
 pub mod mcp;
 pub mod renderer_host;
 pub mod settings;
@@ -18,7 +20,12 @@ pub mod window;
 
 pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError, DEFAULT_ASK_BUDGET};
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
+pub use downloads::{
+    suggested_filename, DownloadError, DownloadManager, DownloadRecord, DownloadResult,
+    DownloadState,
+};
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
+pub use find::{find_in_dom, FindMatch, FindSession};
 pub use mcp::{HttpListenConfig, McpBridge, McpHandler, McpSessionError, PageSession};
 pub use renderer_host::{
     classify_url, site_key, EnsureOutcome, IsolationClass, RendererHost, HANDSHAKE_TIMEOUT,
@@ -32,8 +39,8 @@ pub use shell::DEFAULT_RENDER_PATH;
 pub use shell::{BrowserShell, RenderError, RenderResult};
 pub use slice::DEFAULT_SLICE_RENDER_PATH;
 pub use slice::{
-    fetch_and_render, fetch_render_and_write, render_html, render_html_frame, slice_config,
-    SliceError, SliceOutput, SliceResult,
+    fetch_and_render, fetch_render_and_write, render_dom_frame, render_html, render_html_frame,
+    slice_config, SliceError, SliceOutput, SliceResult,
 };
 pub use tab::{TabRegistry, TabState};
 pub use theme::BrowserTheme;

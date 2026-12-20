@@ -39,6 +39,9 @@ rmcp.workspace = true
 axum.workspace = true
 spiral-dom.workspace = true
 spiral-filter.workspace = true
+# M3-02: profile-partitioned history lives in spiral-storage
+# beside the profiles it partitions by.
+spiral-storage.workspace = true
 spiral-fmt.workspace = true
 spiral-gyre.workspace = true
 tokio.workspace = true

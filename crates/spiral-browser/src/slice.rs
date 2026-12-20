@@ -108,6 +108,14 @@ pub fn render_html_frame(html: &str, url: &str) -> SliceResult<spiral_render::So
     Ok(render_html_core(html, url)?.0)
 }
 
+/// Render an already-parsed DOM to a software framebuffer
+/// (M3-02): the shell's stored-DOM path after navigation, over
+/// the identical layout→paint→tile pipeline as
+/// [`render_html_frame`].
+pub fn render_dom_frame(dom: &spiral_dom::Dom) -> SliceResult<spiral_render::SoftwareRenderer> {
+    Ok(render_dom_core(dom)?.0)
+}
+
 /// One rendered frame plus the display-list op count that produced
 /// it (the count is a logging/observable property of the PNG path).
 fn render_html_core(
@@ -116,17 +124,20 @@ fn render_html_core(
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let dom = spiral_fmt::parse_html(html)
         .map_err(|e| SliceError::Parse(format!("HTML parse failed for {html:?}: {e}")))?;
+    render_dom_core(&dom)
+}
 
+fn render_dom_core(dom: &spiral_dom::Dom) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let stylesheet = spiral_fmt::Stylesheet { rules: Vec::new() };
     let (vw, vh) = TabState::DEFAULT_VIEWPORT;
     let engine = LayoutEngine::new(vw, vh);
     let layout = engine
-        .layout(&dom, &stylesheet)
+        .layout(dom, &stylesheet)
         .map_err(SliceError::Layout)?;
 
     let paint = PaintEngine::new();
     let list = paint
-        .paint(&dom, &layout, &stylesheet)
+        .paint(dom, &layout, &stylesheet)
         .map_err(SliceError::Paint)?;
 
     let bg = spiral_core::Color {
