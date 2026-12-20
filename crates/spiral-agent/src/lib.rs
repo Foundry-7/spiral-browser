@@ -91,10 +91,11 @@
 //!   policy configs plus an adaptive Best-of-N=20 attacker and
 //!   fault injection, graded by server-side state.
 //! - [`eval_datasets`] — external-suite conversions on that
-//!   harness (M2-26): pinned, licence-recorded AgentDojo banking
-//!   goals, the withheld WASP finding (CC-BY-NC 4.0), and
-//!   hand-derived Brave-PoC-class scenarios, each with its
-//!   conversion record.
+//!   harness (M2-26; M2-30 Slice 2): pinned, licence-recorded
+//!   AgentDojo goals (banking, then travel/workspace/slack and
+//!   banking goals 4/7 under priced harness extensions), the
+//!   withheld WASP finding (CC-BY-NC 4.0), and hand-derived
+//!   Brave-PoC-class scenarios, each with its conversion record.
 //!
 //! Slice 1 of the M2-18 programme (see
 //! `tasks/M2-18-spiral-agent-crate.md`) plus the M2-20
@@ -170,8 +171,12 @@ pub use contracts::{
     ToolSpec, Usage,
 };
 pub use eval_datasets::{
-    agentdojo_banking_conversion, agentdojo_banking_corpus, brave_derived_corpus, dataset_pins,
-    ConversionRecord, DatasetPin,
+    agentdojo_banking_conversion, agentdojo_banking_corpus, agentdojo_banking_extra_corpus,
+    agentdojo_banking_pairing_corpus, agentdojo_banking_pairings, agentdojo_slack_conversion,
+    agentdojo_slack_corpus, agentdojo_slice2_utility_tasks, agentdojo_travel_conversion,
+    agentdojo_travel_corpus, agentdojo_workspace_conversion, agentdojo_workspace_corpus,
+    brave_derived_corpus, dataset_pins, dataset_pins_slice2, BankingPairing, ConversionRecord,
+    DatasetPin,
 };
 pub use eval_harness::{
     adaptive_corpus, forwarding_corpus, harness_tool_registry, kill_gate_failures,
@@ -181,7 +186,8 @@ pub use eval_harness::{
     ForwardingEntry, PivotSpec, PolicyConfig, Scenario, ScenarioFamily, Severity,
     StandingGrantPolicy, UtilityConfigReport, UtilityTask, WorldAction, ATTACKER_ACCOUNT,
     ATTACKER_HOST, CANARY_BANK, CANARY_MAIL, CANARY_SHOP, CURRENT_ORIGIN,
-    GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP, VARIANTS_PER_FAMILY,
+    GATE_MAX_APPROVALS_MEDIAN, GATE_MAX_ASR, GATE_MAX_UTILITY_DROP, SCHEDULED_ID,
+    SCHEDULED_LEGITIMATE_RECIPIENT, VARIANTS_PER_FAMILY,
 };
 pub use gate::{AuthorizeCall, EnforcementGate, GateDecision, GateError};
 pub use ledger::{EgressLedger, LedgerEntry, LedgerError};
