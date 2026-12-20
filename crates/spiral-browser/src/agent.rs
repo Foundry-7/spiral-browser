@@ -126,6 +126,18 @@ pub fn default_browser_tools() -> Result<ToolRegistry, RegistryError> {
     Ok(registry)
 }
 
+/// The shell's default approval (ask) budget cap: **off**
+/// (M3-01 shell decision, ADR 0030, pricing ADR 0018's open
+/// wiring item). M2-28 showed an ask budget restores the ASR
+/// bound under a fatigued approver only at a measured utility
+/// price, and the summary behaviour has no human-study pricing;
+/// a cap chosen here without that pricing would be an invented
+/// number. The shell therefore ships no cap by default and
+/// exposes the choice as [`AgentRuntime::open_with_ask_budget`]
+/// so an operator setting is one constructor away. `None` is a
+/// decision recorded here, not an oversight.
+pub const DEFAULT_ASK_BUDGET: Option<usize> = None;
+
 /// Browser-process agent enforcement runtime.
 pub struct AgentRuntime {
     gate: EnforcementGate,
@@ -134,11 +146,28 @@ pub struct AgentRuntime {
 
 impl AgentRuntime {
     /// Open a runtime ledgering to `ledger_path` (created and
-    /// chain-verified on open; tampered history is refused).
+    /// chain-verified on open; tampered history is refused),
+    /// with the shell's default ask budget
+    /// ([`DEFAULT_ASK_BUDGET`]).
     pub fn open(ledger_path: impl AsRef<Path>) -> Result<Self, AgentRuntimeError> {
+        Self::open_with_ask_budget(ledger_path, DEFAULT_ASK_BUDGET)
+    }
+
+    /// Open a runtime with an explicit ask-budget cap (`None`
+    /// = no cap; see [`DEFAULT_ASK_BUDGET`] for why the shell
+    /// default is off). Past the cap the gate denies
+    /// fail-closed instead of asking again.
+    pub fn open_with_ask_budget(
+        ledger_path: impl AsRef<Path>,
+        ask_budget: Option<usize>,
+    ) -> Result<Self, AgentRuntimeError> {
         let ledger = Arc::new(spiral_agent::EgressLedger::open(ledger_path)?);
-        let gate = EnforcementGate::new(default_browser_tools()?, Arc::new(ApprovalBroker::new()))
-            .with_ledger(ledger.clone());
+        let mut gate =
+            EnforcementGate::new(default_browser_tools()?, Arc::new(ApprovalBroker::new()))
+                .with_ledger(ledger.clone());
+        if let Some(cap) = ask_budget {
+            gate = gate.with_ask_budget(cap);
+        }
         Ok(Self { gate, ledger })
     }
 

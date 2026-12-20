@@ -8,5 +8,3 @@ description = "Browser chrome UI for Spiral Browser"
 
 [dependencies]
 spiral-core.workspace = true
-log.workspace = true
-thiserror.workspace = true

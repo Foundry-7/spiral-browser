@@ -59,6 +59,10 @@ rejected for the pinned files; M2-25),
 contract, anti-slop ratchet; internal loop exempt; M3-14),
 0028 Windows confinement applicator (dedicated winlaunch helper crate,
 AppContainer + Job Object; M2-13 follow-up),
+0030 windowed shell slice (winit + softbuffer over the tile seam,
+spiral-ui unfrozen, regenerated screenshot gate, navigate-seam
+live wiring incl. redirect-final supply, ask-budget default off;
+M3-01),
 so 0029 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
