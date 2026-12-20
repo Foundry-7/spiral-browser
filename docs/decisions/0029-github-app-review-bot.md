@@ -89,6 +89,19 @@ OpenChamber's); this ADR adopts the review half.
    Until the environment secrets exist, both bot workflows
    no-op cleanly (`configured=false`), so this lands safely
    before the App is created.
+7. **Actions event policy (found live, 2026-12-20).** GitHub
+   blocks `pull_request_target` on public repositories by
+   default since 2026-12-02: runs end in `startup_failure`
+   with zero jobs unless a repo Actions policy names the
+   workflow path and allows the event. Both repos carry one
+   (spiral-browser policy extended from the M3-14 intake
+   policy; spiralbrowser.com policy created for the bot
+   workflows), each restricted to the bot/intake workflow
+   paths and the events `pull_request_target`,
+   `issue_comment`, `pull_request_review_comment`. Without
+   it, manual commands still work but automatic reviews
+   silently never start — the symptom that surfaced this.
+   Environment branch policies do not substitute for it.
 
 ## Consequences
 
