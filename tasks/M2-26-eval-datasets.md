@@ -1,9 +1,9 @@
 ---
 id: M2-26
 title: Eval dataset imports — AgentDojo/WASP/Brave-PoC replays on the M2-22 harness
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M2-26
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-22
 owns:
