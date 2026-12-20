@@ -1,0 +1,22 @@
+---
+id: M3-06
+title: Measurement closure — Speedometer + WPT harnesses
+status: todo
+branch:
+agent:
+depends_on:
+  - M3-01
+owns:
+  - tests/
+  - crates/spiral-browser/
+  - docs/research/
+  - docs/decisions/
+accept:
+  - "cargo test -p spiral-browser"
+  - "bash scripts/audit-doc-drift.sh"
+  - "just check"
+---
+
+# M3-06 — Measurement closure — Speedometer + WPT harnesses
+
+Close the M2 measurement debt: (1) Speedometer harness + recorded baseline on this machine (needs the M3-01 windowed shell; ADR 0011's NOT MEASURED becomes a number or an explicit permanent deferral with reason); (2) WPT harnesses that do not exist yet — layout reftests, css-cascade/css-variables, url/, http-state/csp/security-policy, storage subsets — each landing as baseline.tsv-gated standalone harnesses like parser-wpt; (3) Test262 expansion beyond the 326-case smoke subset, staged by failure cluster. No percentage is claimed for any area before its harness lands.

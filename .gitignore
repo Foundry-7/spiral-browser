@@ -1,5 +1,6 @@
 # Rust
 /target/
+tests/*/target/
 **/*.rs.bk
 # Cargo.lock is tracked: this is a binary workspace.
 
