@@ -170,8 +170,11 @@ struct RendererHandle {
     #[cfg(unix)]
     socket_path: PathBuf,
     /// The endpoint argument handed to the renderer: a socket
-    /// path on Unix, a `\\.\pipe\…` name on Windows.
-    endpoint: String,
+    /// path on Unix, a `\\.\pipe\…` name on Windows. Retained
+    /// for diagnostics; only the Windows teardown path reads it
+    /// (named pipes have no file to clean up), hence the
+    /// underscore on Unix builds.
+    _endpoint: String,
     child: Child,
     transport: Box<dyn IpcTransport>,
     queued: VecDeque<IPCMessage>,
@@ -401,7 +404,7 @@ impl RendererHost {
             RendererHandle {
                 #[cfg(unix)]
                 socket_path,
-                endpoint,
+                _endpoint: endpoint,
                 child,
                 transport,
                 queued: VecDeque::new(),
@@ -643,7 +646,7 @@ async fn shutdown_handle(handle: &mut RendererHandle) {
         );
     }
     #[cfg(windows)]
-    let _ = &handle.endpoint;
+    let _ = &handle._endpoint;
 }
 
 #[cfg(not(any(unix, windows)))]
