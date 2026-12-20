@@ -1,7 +1,7 @@
 ---
 id: M3-15
 title: Winlaunch CI timeout — helper hangs before ready signal on windows-latest
-status: claimed
+status: done
 branch: task/M3-15-winlaunch-ci-timeout
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on: []
@@ -10,6 +10,7 @@ owns:
   - crates/spiral-sandbox-winlaunch/src/main.rs
   - crates/spiral-sandbox-winlaunch/tests/winlaunch_spawn.rs
   - tasks/M3-15-winlaunch-ci-timeout.md
+  - CHANGELOG.md
 accept:
   - "bash scripts/doctor.sh"
   - "just check"
@@ -85,5 +86,24 @@ spawns clear it only after ~90s. ACL contention was not the
 cause (grants themselves are the stall, at the root only).
 `ancestors_of` now stops before the drive/filesystem root —
 Everyone-traversable by default, so the best-effort write
-there never added anything. CI re-verification follows on
-this branch.
+there never added anything.
+
+Scope widening recorded per AGENTS.md §4.3: `CHANGELOG.md`
+joined `owns:` after the PR template checklist required an
+`[Unreleased]` entry; one Fixed bullet, no other change.
+
+Commands run, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo check --locked --target x86_64-pc-windows-msvc -p spiral-sandbox -p spiral-sandbox-winlaunch --all-targets` — clean (both fix commits).
+- `cargo clippy --locked --target x86_64-pc-windows-msvc -p spiral-sandbox -p spiral-sandbox-winlaunch --all-targets -- -D warnings` — clean.
+- `just check` — ALL GREEN on Mac (fmt, clippy `-D warnings`, full tests, build, orphan-exports + tool-coverage, doc-drift 0 findings), after each fix commit.
+- CI run 50618378379 (head `27a6923`): `check`/`deny`/`test-linux`/CodeQL/intake pass; `test-windows` FAIL — 2 passed, 2 failed (505.60s), the trace evidence above.
+- CI run 50620440048 (head `f3e6b66`, root-skip fix): **all jobs pass**, incl. `test-windows` (10m24s): `confined_child_is_really_an_appcontainer ... ok`, `cannot_exec_when_forbidden ... ok`, `cannot_reach_loopback ... ok`, `writes_inside_but_not_outside ... ok` (binary 11:50:40–11:51:17, ~37s serialised).
+
+Left open, no silent drops: making `test-windows` a required
+check is an owner settings call (it is informational today,
+`ci.yml`); the serialised spawn lock and always-on helper
+trace in the integration tests stay — both are cheap and the
+trace is what localised this. `STATE.md` untouched per
+AGENTS.md §4.5 (orchestrator wave update).

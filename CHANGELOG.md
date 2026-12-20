@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Winlaunch CI timeout (M3-15).** The `winlaunch_spawn` integration tests deterministically timed out on GitHub `windows-latest` (helper never signalled readiness within 120s; native Windows passed in ~3s). Trace evidence pinpointed the best-effort traverse grant on the drive root (`grant_acl(C:\)` stalls ~90s+ on CI runners); `ancestors_of` now stops before the root, which is Everyone-traversable by default. The parent now surfaces helper stderr on spawn timeout, the tests enable helper tracing and serialise spawns. `test-windows` passes in CI with this fix (all 4 winlaunch tests ok).
+
 ### Added
 - **Contributor gate (M3-14, ADR 0027).** Outside PRs now pass deterministic intake before review: size labels, an evidence contract parsed from the PR template (surface proof rows, visual evidence, AI-assistance disclosure), a `contributor-intake` commit status, trust-boundary routing to human review, and an anti-slop ratchet (`scripts/audit-contributor-ratchet.mjs`, `just ratchet`) that fails only on new low-evidence findings over the base. Maintainer PRs on the internal task loop are exempt and unchanged.
 
