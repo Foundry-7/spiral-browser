@@ -1,6 +1,6 @@
 # Decisions (ADRs)
 
-New ADRs start at **0024** and live here. (0008 = three pillars
+New ADRs start at **0025** and live here. (0008 = three pillars
 and bet dispositions; 0009 = Miton salvage grant and
 dispositions; 0010 = crate consolidation; 0011 = Bet-1/Bet-4
 measurement programme results; 0012 = single-owner URL/IDNA;
@@ -44,7 +44,10 @@ against Usage, ledger-sourced rolling per-grant budgets;
 M2-23),
 0023 MCP loopback HTTP transport (off by default,
 loopback-only bind with Host/Origin allowlists; M2-29),
-so 0024 onward is free (the archived bot
+0024 advisory Tier 1 OS voice spike outcome (Apple Foundation
+Models gate fails on guardrail coverage over dangerous-class
+facts; Tier 0 templates remain; M2-24),
+so 0025 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

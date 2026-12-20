@@ -72,6 +72,10 @@
 //! - [`advisory_models`] — provenance-labelled model-choice data
 //!   (measured / estimated / vendor-claimed) for the deferred
 //!   dashboard surface.
+//! - [`advisory_voice`] — Tier 1 OS voice spike (M2-24): Apple
+//!   Foundation Models behind a Swift shim, guided generation
+//!   into the claim schema, every claim verified against Tier 0
+//!   facts before display; typed unavailable errors off macOS.
 //! - [`eval_harness`] — fake-origin evaluation harness (M2-22):
 //!   mail/shop/bank fakes with server-side canaries, three
 //!   policy configs plus an adaptive Best-of-N=20 attacker and
@@ -95,6 +99,7 @@ pub mod advisory_classify;
 pub mod advisory_corpus;
 pub mod advisory_escalation;
 pub mod advisory_models;
+pub mod advisory_voice;
 pub mod approval;
 pub mod approval_context;
 pub mod approver;
@@ -129,6 +134,14 @@ pub use advisory_escalation::{
     build_chat_request, build_payload, escalate, Consent, EscalationError, EscalationPayload,
 };
 pub use advisory_models::{candidate_models, CandidateScore, ModelCandidate, ScoreProvenance};
+#[cfg(target_os = "macos")]
+pub use advisory_voice::AppleFoundationVoice;
+pub use advisory_voice::{
+    apple_foundation_voice, evaluate_voice_corpus, verbalise_verified, voice_gate_failures,
+    AdvisoryVoice, VerifiedVoiceAdvisory, VoiceError, VoiceGateReport,
+    VOICE_LATENCY_MAX_CEILING_MS, VOICE_LATENCY_MEDIAN_CEILING_MS, VOICE_MAX_FALSE_POSITIVE_RATE,
+    VOICE_MIN_COVERAGE,
+};
 
 pub use approval::{canonical_json, ApprovalBroker, ApprovalError, ApprovalToken};
 pub use approval_context::{destination_and_constraint, summarize_approval, ApprovalSummary};
