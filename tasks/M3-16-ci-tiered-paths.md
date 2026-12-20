@@ -1,7 +1,7 @@
 ---
 id: M3-16
 title: Tiered CI — path-aware fast paths for docs/script PRs, scoped platform jobs
-status: claimed
+status: done
 branch: task/M3-16-ci-tiered-paths
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on: []
@@ -89,3 +89,49 @@ whoever merges second resolves a trivial table conflict.
 
 Claimed 2026-12-20, based on `main` @ `aaa817f` (post-#101).
 Worktree `spiral-wt/M3-16-ci-tiered` in the pillar repo.
+
+Landed as scoped:
+
+- **`scripts/ci-tier.sh`** classifies a diff into
+  `tier`/`rust`/`manifests`/`windows_full`/`linux_full`
+  (see header for the exact rules; unknown paths and
+  unresolvable bases fail toward `full`).
+- **`changes` job** in `ci.yml` runs the classifier from the
+  **base** ref on PRs and declares the outputs; `check`,
+  `deny`, `test-linux`, `test-windows` `needs: changes` and
+  condition their heavy steps on those outputs, always
+  reporting under their existing names. Script tier also runs
+  the node dispatcher/ratchet suites in `check`.
+- **`AGENTS.md`** §5 command-table row (tool-coverage);
+  **CHANGELOG** Fixed/Added entry under `[Unreleased]`
+  (Added: tiered CI).
+
+Commands run, with outcomes:
+
+- `bash scripts/ci-tier.sh --self-test` — all pass (10 fixtures).
+- `actionlint .github/workflows/ci.yml` — clean.
+- `bash scripts/doctor.sh` — healthy.
+- `node --test` (7 script suites) — 131 pass, 0 fail, 2 skipped.
+- `just check` — ALL GREEN (after each commit).
+- Ratchet vs merge-base — no new findings.
+- CI run 50623454643 (head `f345d42`, pre-hardening classifier
+  from head): `changes` pass 4s; `check` pass in 58s with
+  toolchain/cargo steps skipped and audits + node suites run;
+  `deny` pass in 4s (manifests skip); `test-linux` pass;
+  `test-windows` pass (full, `ci.yml` is platform-relevant).
+- Base-extraction hardening (head `41a6e7e`): classifier now
+  runs from the base ref on PRs, so a head cannot edit
+  `ci-tier.sh` to skip its own required `check` suite;
+  simulated locally both ways (base without classifier →
+  full defaults; base with classifier → tiered outputs).
+  This PR therefore classifies `full` in CI by design;
+  tiering takes effect from the first PR after merge.
+
+Left open, no silent drops: making `test-windows` a required
+check remains an owner settings call; the first post-merge
+docs/script PR should confirm the fast paths in its CI logs
+(and PR #102, branched before this lands, merges under the
+old always-full workflow — whoever merges second between
+#102 and this PR resolves the trivial AGENTS.md §5/table or
+CHANGELOG adjacency if GitHub flags it). `STATE.md`
+untouched per AGENTS.md §4.5.
