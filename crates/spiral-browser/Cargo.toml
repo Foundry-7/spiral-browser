@@ -30,6 +30,7 @@ spiral-net.workspace = true
 spiral-agent.workspace = true
 serde_json.workspace = true
 rmcp.workspace = true
+axum.workspace = true
 spiral-dom.workspace = true
 spiral-filter.workspace = true
 spiral-fmt.workspace = true
@@ -38,3 +39,6 @@ tokio.workspace = true
 log.workspace = true
 env_logger.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

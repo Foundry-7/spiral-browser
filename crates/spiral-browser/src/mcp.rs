@@ -78,6 +78,8 @@ pub enum McpSessionError {
     NoMatch(String),
     #[error("unsupported selector {0:?} (supported: tag, #id, .class)")]
     BadSelector(String),
+    #[error("invalid MCP server configuration: {0}")]
+    InvalidConfig(String),
 }
 
 /// The browser-process page session tools act on.
@@ -404,6 +406,31 @@ fn form_encode(fields: &[(String, String)]) -> String {
         .join("&")
 }
 
+/// Loopback HTTP listen configuration (M2-29). Port 0 binds an
+/// ephemeral loopback port (tests); production callers pass an
+/// explicit loopback address. Non-loopback binds are refused
+/// by [`McpBridge::serve_http_loopback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpListenConfig {
+    pub bind: std::net::SocketAddr,
+}
+
+impl HttpListenConfig {
+    /// Loopback on the given port (0 = ephemeral).
+    #[must_use]
+    pub fn loopback(port: u16) -> Self {
+        Self {
+            bind: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        }
+    }
+}
+
+impl Default for HttpListenConfig {
+    fn default() -> Self {
+        Self::loopback(0)
+    }
+}
+
 /// The bridge between the MCP transport and the browser
 /// process: owns the gate authorisations and pending approval
 /// references; an operator grant (browser process only) is
@@ -669,6 +696,68 @@ impl McpBridge {
     #[must_use]
     pub fn handler(self: &Arc<Self>) -> McpHandler {
         McpHandler(self.clone())
+    }
+
+    /// Bind and serve the loopback Streamable HTTP transport
+    /// (M2-29, ADR 0022). **Off by default**: nothing listens
+    /// until a caller invokes this. The bind address must be
+    /// loopback; Host values are allowlisted to the bound
+    /// loopback names and Origin headers (when present) to
+    /// the matching loopback origins, enforced by rmcp's
+    /// config validation before any MCP handling. Returns the
+    /// actual bound address (port 0 resolves) and the serve
+    /// task handle; aborting the handle stops the server.
+    pub async fn serve_http_loopback(
+        self: &Arc<Self>,
+        config: HttpListenConfig,
+    ) -> Result<
+        (
+            std::net::SocketAddr,
+            tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
+        ),
+        McpSessionError,
+    > {
+        if !config.bind.ip().is_loopback() {
+            return Err(McpSessionError::InvalidConfig(format!(
+                "HTTP transport binds loopback only, got {}",
+                config.bind
+            )));
+        }
+        let listener = tokio::net::TcpListener::bind(config.bind)
+            .await
+            .map_err(|e| McpSessionError::InvalidConfig(format!("bind {}: {e}", config.bind)))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| McpSessionError::InvalidConfig(format!("local addr: {e}")))?;
+        let port = addr.port();
+        let bridge = self.clone();
+        let service =
+            rmcp::transport::streamable_http_server::tower::StreamableHttpService::new(
+                move || Ok(McpHandler(bridge.clone())),
+                std::sync::Arc::new(
+                    rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+                ),
+                rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig::default()
+                    .with_allowed_hosts([
+                        format!("127.0.0.1:{port}"),
+                        format!("localhost:{port}"),
+                        format!("[::1]:{port}"),
+                    ])
+                    .with_allowed_origins([
+                        format!("http://127.0.0.1:{port}"),
+                        format!("http://localhost:{port}"),
+                        format!("http://[::1]:{port}"),
+                    ])
+                    .enforce_origin_validation()
+                    .with_max_request_body_bytes(1024 * 1024),
+            );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        });
+        Ok((addr, handle))
     }
 
     /// Serve stdio until the client disconnects.
