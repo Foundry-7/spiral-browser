@@ -220,7 +220,10 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
         .stderr(std::process::Stdio::piped());
     log::debug!("spawning {program} confined via {}", helper.display());
     let mut child = command.spawn().map_err(|e| {
-        Error::Sandbox(format!("failed to spawn winlaunch helper {}: {e}", helper.display()))
+        Error::Sandbox(format!(
+            "failed to spawn winlaunch helper {}: {e}",
+            helper.display()
+        ))
     })?;
 
     // Ready-file handshake: the helper writes OK/ERR before the

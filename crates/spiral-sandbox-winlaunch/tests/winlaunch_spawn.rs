@@ -55,7 +55,11 @@ impl Scratch {
         let outside = root.join("outside");
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        Self { root, inside, outside }
+        Self {
+            root,
+            inside,
+            outside,
+        }
     }
 }
 
@@ -92,18 +96,12 @@ fn confined_child_writes_inside_but_not_outside() {
     let profile = probe_profile(&scratch);
 
     let ok_file = scratch.inside.join("ok.txt");
-    let status = run_probe(
-        &profile,
-        &["write", ok_file.to_string_lossy().as_ref()],
-    );
+    let status = run_probe(&profile, &["write", ok_file.to_string_lossy().as_ref()]);
     assert!(status.success(), "inside write failed: {status:?}");
     assert!(ok_file.exists());
 
     let evil_file = scratch.outside.join("evil.txt");
-    let status = run_probe(
-        &profile,
-        &["write", evil_file.to_string_lossy().as_ref()],
-    );
+    let status = run_probe(&profile, &["write", evil_file.to_string_lossy().as_ref()]);
     assert!(!status.success(), "outside write must be blocked");
     assert!(!evil_file.exists(), "confined child wrote outside its root");
 }

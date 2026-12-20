@@ -56,17 +56,18 @@ mod win {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
         GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+        TRUSTEE_W,
     };
     use windows::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
     use windows::Win32::Security::{
-        CreateRestrictedToken, CreateWellKnownSid, LookupPrivilegeValueW, ACL, ACE_FLAGS,
-        DACL_SECURITY_INFORMATION, PSID, PSECURITY_DESCRIPTOR, SECURITY_CAPABILITIES,
-        SID_AND_ATTRIBUTES, WinCapabilityInternetClientSid, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
-        LUID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES_ATTRIBUTES,
-        TOKEN_QUERY,
+        CreateRestrictedToken, CreateWellKnownSid, LookupPrivilegeValueW,
+        WinCapabilityInternetClientSid, ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION,
+        DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
 
     // NOTE: `windows` 0.62 has no CreateAppContainerToken wrapper,
@@ -102,19 +103,20 @@ mod win {
             ))
         }
     }
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
-    };
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Storage::FileSystem::{
         FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION,
     };
-    use windows::core::{PCWSTR, PWSTR};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -165,7 +167,9 @@ mod win {
         while i < argv.len() {
             let flag = argv[i].to_string_lossy().into_owned();
             match flag.as_str() {
-                "--ready-file" => ready_file = Some(PathBuf::from(value(&argv, &mut i, "--ready-file")?)),
+                "--ready-file" => {
+                    ready_file = Some(PathBuf::from(value(&argv, &mut i, "--ready-file")?))
+                }
                 "--mode" => {
                     let v = value(&argv, &mut i, "--mode")?;
                     mode = match v.to_string_lossy().as_ref() {
@@ -193,7 +197,10 @@ mod win {
                     max_processes = if s == "none" {
                         None
                     } else {
-                        Some(s.parse::<u32>().map_err(|_| format!("bad --max-processes {s:?}"))?)
+                        Some(
+                            s.parse::<u32>()
+                                .map_err(|_| format!("bad --max-processes {s:?}"))?,
+                        )
                     };
                 }
                 "--kill-on-close" => {
@@ -213,8 +220,11 @@ mod win {
                     );
                 }
                 "--disable-privilege" => {
-                    disabled_privileges
-                        .push(value(&argv, &mut i, "--disable-privilege")?.to_string_lossy().into_owned());
+                    disabled_privileges.push(
+                        value(&argv, &mut i, "--disable-privilege")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                 }
                 "--writable" => {
                     writable_dirs.push(PathBuf::from(value(&argv, &mut i, "--writable")?));
@@ -280,7 +290,7 @@ mod win {
 
     fn quote_arg(arg: &OsString) -> String {
         let s = arg.to_string_lossy().into_owned();
-        if !s.is_empty() && !s.contains(|c| c == ' ' || c == '\t' || c == '"') {
+        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
             return s;
         }
         // Standard Windows command-line quoting.
@@ -386,7 +396,11 @@ mod win {
             current,
             DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
             None,
-            if privs.is_empty() { None } else { Some(privs.as_slice()) },
+            if privs.is_empty() {
+                None
+            } else {
+                Some(privs.as_slice())
+            },
             None,
             &mut new_token,
         );
@@ -416,15 +430,20 @@ mod win {
     /// (on this machine, sometimes very slow) DACL rewrite can be
     /// skipped. Reads are cheap; writes on huge directories like
     /// %TEMP% took 67s in the probe log.
-    unsafe fn acl_already_grants(acl: *const ACL, sid: PSID, rights: u32, inheritance: u32) -> bool {
-        use windows::Win32::Security::{ACCESS_ALLOWED_ACE, GetAce, GetLengthSid};
+    unsafe fn acl_already_grants(
+        acl: *const ACL,
+        sid: PSID,
+        rights: u32,
+        inheritance: u32,
+    ) -> bool {
+        use windows::Win32::Security::{GetAce, GetLengthSid, ACCESS_ALLOWED_ACE};
         if acl.is_null() {
             return false;
         }
         let sid_len = GetLengthSid(sid) as usize;
         // ACL header: AclRevision(1) Sbz1(1) AclSize(2) AceCount(2) Sbz2(2) = 8 bytes.
-        let ace_count = *(acl as *const u8).add(4) as usize
-            | ((*(acl as *const u8).add(5) as usize) << 8);
+        let ace_count =
+            *(acl as *const u8).add(4) as usize | ((*(acl as *const u8).add(5) as usize) << 8);
         for i in 0..ace_count {
             let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             if GetAce(acl, i as u32, &mut ace_ptr).is_err() || ace_ptr.is_null() {
@@ -472,7 +491,11 @@ mod win {
             &mut sd,
         );
         if err != ERROR_SUCCESS {
-            return Err(format!("GetNamedSecurityInfoW({}): WIN32_ERROR({})", dir.display(), err.0));
+            return Err(format!(
+                "GetNamedSecurityInfoW({}): WIN32_ERROR({})",
+                dir.display(),
+                err.0
+            ));
         }
         if acl_already_grants(dacl, sid, rights, inheritance) {
             trace(&format!("grant_acl already present {}", dir.display()));
@@ -495,7 +518,11 @@ mod win {
         let mut new_dacl: *mut ACL = std::ptr::null_mut();
         let err = SetEntriesInAclW(Some(&[ea]), Some(dacl), &mut new_dacl);
         let result = if err != ERROR_SUCCESS {
-            Err(format!("SetEntriesInAclW({}): WIN32_ERROR({})", dir.display(), err.0))
+            Err(format!(
+                "SetEntriesInAclW({}): WIN32_ERROR({})",
+                dir.display(),
+                err.0
+            ))
         } else {
             let err2 = SetNamedSecurityInfoW(
                 PCWSTR(wide_name.as_ptr()),
@@ -509,7 +536,11 @@ mod win {
             if err2 == ERROR_SUCCESS {
                 Ok(())
             } else {
-                Err(format!("SetNamedSecurityInfoW({}): WIN32_ERROR({})", dir.display(), err2.0))
+                Err(format!(
+                    "SetNamedSecurityInfoW({}): WIN32_ERROR({})",
+                    dir.display(),
+                    err2.0
+                ))
             }
         };
         local_free(new_dacl as *mut std::ffi::c_void);
@@ -527,11 +558,14 @@ mod win {
     /// net effect. The writable-root grant itself stays fatal.
     unsafe fn grant_traverse_best_effort(dir: &Path, sid: PSID) {
         if let Err(e) = grant_acl(dir, sid, FILE_TRAVERSE.0, 0) {
-            eprintln!("spiral-sandbox-winlaunch: traverse grant skipped for {}: {e}", dir.display());
+            eprintln!(
+                "spiral-sandbox-winlaunch: traverse grant skipped for {}: {e}",
+                dir.display()
+            );
         }
     }
 
-    fn ancestors_of(dir: &PathBuf) -> Vec<PathBuf> {
+    fn ancestors_of(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut cur = dir.parent().map(PathBuf::from);
         while let Some(p) = cur {
@@ -578,12 +612,18 @@ mod win {
         }
         let name_wide = wide(std::ffi::OsStr::new(&cfg.appcontainer_name));
         let display_wide = wide(std::ffi::OsStr::new("Spiral renderer sandbox"));
-        let desc_wide = wide(std::ffi::OsStr::new("Spiral per-site renderer confinement (ADR 0027)"));
+        let desc_wide = wide(std::ffi::OsStr::new(
+            "Spiral per-site renderer confinement (ADR 0027)",
+        ));
         let profile_sid = match CreateAppContainerProfile(
             PCWSTR(name_wide.as_ptr()),
             PCWSTR(display_wide.as_ptr()),
             PCWSTR(desc_wide.as_ptr()),
-            if cap_attrs.is_empty() { None } else { Some(cap_attrs.as_slice()) },
+            if cap_attrs.is_empty() {
+                None
+            } else {
+                Some(cap_attrs.as_slice())
+            },
         ) {
             Ok(sid) => sid,
             Err(e) if e.code().0 as u32 == 0x8007_00B7u32 => {
@@ -625,7 +665,7 @@ mod win {
         }
         let program_path = PathBuf::from(&cfg.program);
         if let Some(parent) = program_path.parent() {
-            for anc in ancestors_of(&parent.to_path_buf()) {
+            for anc in ancestors_of(parent) {
                 grant_traverse_best_effort(&anc, profile_sid);
             }
             // Best-effort: system program dirs (System32) can't be
@@ -693,9 +733,8 @@ mod win {
             let job = create_job(cfg)?;
             match cfg.mode {
                 Mode::JobOnly => {
-                    let token = restricted_token(cfg).map_err(|e| {
+                    let token = restricted_token(cfg).inspect_err(|_| {
                         let _ = CloseHandle(job);
-                        e
                     })?;
                     let result = spawn_suspended(cfg, Some(token), job);
                     let _ = CloseHandle(token);
@@ -703,9 +742,8 @@ mod win {
                     result
                 }
                 Mode::AppContainer => {
-                    let setup = setup_appcontainer(cfg).map_err(|e| {
+                    let setup = setup_appcontainer(cfg).inspect_err(|_| {
                         let _ = CloseHandle(job);
-                        e
                     })?;
                     let result = spawn_suspended(cfg, Some(setup.token), job);
                     let _ = CloseHandle(setup.token);
@@ -731,15 +769,19 @@ mod win {
             cmdline_string.push(' ');
             cmdline_string.push_str(&quote_arg(arg));
         }
-        let mut cmdline_wide: Vec<u16> =
-            cmdline_string.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut cmdline_wide: Vec<u16> = cmdline_string
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let program_wide = wide(cfg.program.as_os_str());
         let cwd_wide: Vec<u16> = match &cfg.cwd {
             Some(dir) => wide(dir.as_os_str()),
             None => Vec::new(),
         };
-        let mut startup = STARTUPINFOW::default();
-        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
         let creation_flags = CREATE_SUSPENDED;
         let mut pi = PROCESS_INFORMATION::default();
         let res = CreateProcessAsUserW(
@@ -760,7 +802,10 @@ mod win {
             &mut pi,
         );
         if let Err(e) = res {
-            return Err(format!("CreateProcessAsUserW({}): {e}", cfg.program.to_string_lossy()));
+            return Err(format!(
+                "CreateProcessAsUserW({}): {e}",
+                cfg.program.to_string_lossy()
+            ));
         }
         if let Err(e) = AssignProcessToJobObject(job, pi.hProcess) {
             let _ = TerminateProcess(pi.hProcess, 1);

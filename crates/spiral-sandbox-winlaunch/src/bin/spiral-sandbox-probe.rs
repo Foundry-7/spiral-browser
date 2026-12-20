@@ -100,7 +100,7 @@ fn main() -> ExitCode {
 fn token_facts() -> (u32, String) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
-        GetTokenInformation, TOKEN_QUERY, TokenAppContainerSid, TokenIsAppContainer,
+        GetTokenInformation, TokenAppContainerSid, TokenIsAppContainer, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {
