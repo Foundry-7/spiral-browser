@@ -297,3 +297,18 @@ requested changes; fixes landed on this branch:
   write now terminates the suspended child instead of resuming
   it unsignalled. Probe binary: null-SID guard plus handle and
   SID-string cleanup. `try_wait` error path kills and waits.
+- **Ship parser bug (deviation outside `owns:`, recorded per
+  AGENTS.md §4.3).** `scripts/agent/ship.mjs` derived the task id
+  from the whole branch suffix, so this follow-up branch
+  (`task/M2-13-windows`) matched no task file and ship blocked
+  with `status: unknown` on a `status: done` file. `taskIdFromBranch`
+  now takes the leading `letters[digits]-digits` segment
+  (`M2-13-windows` -> `M2-13`), unit-tested in
+  `scripts/agent-ship.test.mjs` (`node --test
+  scripts/agent-ship.test.mjs` — 12 pass). Gate infrastructure
+  rather than sandbox code; landed on this branch because ship
+  could not merge the branch without it.
+- **ADR renumber.** This branch's ADR was drafted as 0027 before
+  the contributor-gate ADR took 0027 on merge; it is now ADR 0028
+  (`docs/decisions/0028-windows-confinement-helper.md`), references
+  updated throughout.
