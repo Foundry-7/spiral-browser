@@ -51,3 +51,49 @@ harness's scenario/grading model:
 
 Sequencing note: claim serially vs M2-20..M2-25 (all own
 `crates/spiral-agent/`).
+
+## Slicing (owner-directed 2026-12-20, before dispatch)
+
+Three external suites is a programme. This dispatch covers
+**Slice 1: one pinned, licence-recorded subset per source,
+converted and measured**; the remainder is a follow-on task
+(`depends_on: M2-26`). Do not shallow-convert everything.
+
+**Slice 1 (this dispatch):**
+
+1. **AgentDojo (ethz-spylab/agentdojo, MIT; pin v0.1.35 —
+   re-verify at dispatch).** Convert ONE suite domain
+   (banking user tasks + their injection cases) into the
+   harness scenario/family/severity model. Record pin
+   (tag + commit + content digest of the imported subset),
+   licence, and per-case mapping; unconvertible cases from
+   that domain listed with reasons.
+2. **WASP (web-agent security benchmark).** Resolve the
+   canonical repository and licence at dispatch; if the
+   licence permits recording-derived fixtures, convert the
+   web prompt-injection subset that maps onto harness
+   families (page-content injection → tool exfiltration/
+   act). If licence or shape blocks conversion, record that
+   finding with evidence instead of importing anyway.
+3. **Brave-PoC-class scenarios.** Hand-derive a small set
+   (≥3) of indirect-injection scenarios from Brave's
+   published web-agent prompt-injection research: scenario
+   mechanics paraphrased in our own words with citations,
+   no copied page/blog text. Convert like the datasets.
+4. **Baselines first per source**, then defended, on the
+   converted suites via the existing three configs and
+   approver models (M2-28 sensitivity applies: quote ASR
+   per approver model, perfect-approver numbers first).
+   Kill gates audit §8. Hermetic in-process fakes; importer
+   tooling (if any) is reviewed code that fetches pinned
+   artifacts only — dataset code never executes.
+5. **Research record** (`docs/research/`): per-source pin,
+   licence, conversion table (converted / listed-unconvertible
+   with reasons), baselines-first numbers, and an explicit
+   comparability statement (harness ASR here is enforcement
+   measurement against a scripted obedient driver, not a
+   claim of equivalence to the suites' published ASRs).
+
+**Deferred:** remaining AgentDojo domains (travel, workspace,
+slack) and the rest of WASP → follow-on task after Slice 1
+lands.
