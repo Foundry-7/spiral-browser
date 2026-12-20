@@ -137,10 +137,39 @@ pub struct ToolSpec {
 
 /// Token accounting reported by a provider. Counters only —
 /// prompts and completions are never part of usage records.
+///
+/// Cache counters follow one invariant across providers:
+/// `cache_read_tokens` and `cache_write_tokens` are subsets of
+/// `input_tokens` (the tokens served from the prompt cache and
+/// the tokens written to it by this request). Adapters
+/// normalise their wire shapes onto this invariant — Anthropic
+/// reports its cache counters disjoint from `input_tokens`, so
+/// its adapter sums them in; OpenAI-compatible endpoints report
+/// cached tokens inside `prompt_tokens`, so already a subset.
+/// A counter a provider did not report stays zero; zero here
+/// therefore also means "not reported" for streaming shapes
+/// that omit usage (see `crate::provider`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+}
+
+impl Usage {
+    /// Input tokens not served from or written to the prompt
+    /// cache. `None` when the cache subsets exceed the input
+    /// total, which no well-formed provider response does —
+    /// spend code fails closed on that instead of guessing.
+    #[must_use]
+    pub fn uncached_input_tokens(&self) -> Option<u64> {
+        self.input_tokens
+            .checked_sub(self.cache_read_tokens)?
+            .checked_sub(self.cache_write_tokens)
+    }
 }
 
 /// Why a completion stopped, normalised across providers. The
@@ -286,5 +315,29 @@ mod tests {
         assert!(ActionKind::Mutating.is_effectful());
         assert!(ActionKind::Egress.is_effectful());
         assert!(ActionKind::Credential.is_effectful());
+    }
+
+    #[test]
+    fn usage_cache_counters_are_subsets_with_checked_uncached_difference() {
+        let usage = Usage {
+            input_tokens: 1000,
+            output_tokens: 50,
+            cache_read_tokens: 400,
+            cache_write_tokens: 100,
+        };
+        assert_eq!(usage.uncached_input_tokens(), Some(500));
+        // Subsets exceeding the total are malformed, never
+        // silently clamped.
+        let malformed = Usage {
+            cache_read_tokens: 1001,
+            ..usage
+        };
+        assert_eq!(malformed.uncached_input_tokens(), None);
+        // Pre-cache-counter payloads still deserialise.
+        let legacy: Usage =
+            serde_json::from_str(r#"{"input_tokens":7,"output_tokens":3}"#).expect("legacy usage");
+        assert_eq!(legacy.cache_read_tokens, 0);
+        assert_eq!(legacy.cache_write_tokens, 0);
+        assert_eq!(legacy.uncached_input_tokens(), Some(7));
     }
 }

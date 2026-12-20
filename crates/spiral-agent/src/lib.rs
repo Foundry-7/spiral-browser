@@ -33,7 +33,15 @@
 //!   budgets (fail-closed past the cap) and scoped standing
 //!   grants generalised from executed approvals (M2-28).
 //! - [`ledger`] — append-only hash-chained egress ledger;
-//!   payloads recorded as SHA-256 digests only.
+//!   payloads recorded as SHA-256 digests only; spend entries
+//!   additionally carry typed amount/counter fields so the
+//!   ledger is the spend audit source.
+//! - [`prompt_cache`] + [`token_estimates`] + [`spend_window`]
+//!   — stable-prefix cache planning (capability-metadata
+//!   gated, never provider-id matching), labelled-estimate
+//!   token heuristics reconciled against provider counters,
+//!   and rolling per-grant spend windows with typed,
+//!   ledgered refusals (M2-23).
 //! - [`models_dev`] — models.dev catalogue client (M2-20):
 //!   typed provider/model metadata with ETag/304 disk cache,
 //!   stale-on-error serving, and a bundled snapshot fallback,
@@ -71,11 +79,11 @@
 //!
 //! Slice 1 of the M2-18 programme (see
 //! `tasks/M2-18-spiral-agent-crate.md`) plus the M2-20
-//! models.dev follow-on slice shipped in [`models_dev`]; the
-//! MCP server, cache/spend heuristics, and the fake-origin
-//! eval harness are follow-on slices with their own kill
-//! gates (the eval harness has since landed as
-//! [`eval_harness`]).
+//! models.dev follow-on slice shipped in [`models_dev`], the
+//! M2-23 cache/spend slice in [`prompt_cache`] /
+//! [`token_estimates`] / [`spend_window`], and the fake-origin
+//! eval harness in [`eval_harness`]; the MCP server remains a
+//! follow-on slice with its own kill gate.
 
 pub mod advisory;
 pub mod advisory_classify;
@@ -92,9 +100,12 @@ pub mod gate;
 pub mod ledger;
 pub mod models_dev;
 pub mod policy;
+pub mod prompt_cache;
 pub mod provider;
 pub mod schema;
+pub mod spend_window;
 pub mod standing_grants;
+pub mod token_estimates;
 pub mod vault;
 
 pub use advisory::{
@@ -148,10 +159,24 @@ pub use policy::{
     capability, navigation_as_egress, navigation_chain_as_egress, AgentMode, Capability,
     OriginTrust, RegistryError, ToolRegistry,
 };
+pub use prompt_cache::{
+    plan_prompt_cache, split_conversation, BreakpointTarget, CachePolicy, PromptCachePlan,
+    ProviderCapabilities,
+};
 pub use provider::{
     AnthropicProvider, LlmProvider, OllamaProvider, OpenAiProvider, ProviderClient, ProviderError,
     StreamEvent,
 };
 pub use schema::SchemaError;
+pub use spend_window::{
+    price_projected, price_usage, project_request_microusd, SpendError, SpendEvent, SpendSnapshot,
+    SpendTracker, SpendWindow,
+};
 pub use standing_grants::{StandingGrant, StandingGrantStore};
+pub use token_estimates::{
+    calibration_summary, estimate_message_tokens, estimate_request_tokens, estimate_text_tokens,
+    estimate_tools_tokens, reconcile_usage, CalibrationSummary, EstimateBasis,
+    ReconciliationStatus, TokenEstimate, UsageReconciliation, MESSAGE_OVERHEAD_TOKENS,
+    TOOL_OVERHEAD_TOKENS,
+};
 pub use vault::{KeyVault, MockVault, SystemKeyringVault, VaultError};
