@@ -501,6 +501,7 @@ pub fn run_one_file(path: &Path) -> Result<(), String> {
 }
 
 /// Name a Unix signal number for failure messages.
+#[cfg(unix)]
 fn signal_name(code: i32) -> String {
     match code {
         6 => "SIGABRT (stack overflow abort)".to_string(),
@@ -524,9 +525,13 @@ pub fn harness_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?.to_path_buf();
     for _ in 0..5 {
-        let candidate = dir.join("test262-smoke");
-        if candidate.is_file() {
-            return Some(candidate);
+        // Windows binaries carry `.exe`; accept either spelling
+        // on every platform so the search stays portable.
+        for name in ["test262-smoke.exe", "test262-smoke"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
         match dir.parent() {
             Some(parent) => dir = parent.to_path_buf(),
