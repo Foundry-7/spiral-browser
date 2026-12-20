@@ -16,12 +16,13 @@ use std::sync::Arc;
 
 use serde_json::json;
 use spiral_agent::{
-    apple_foundation_voice, assess, build_payload, candidate_models, escalate, evaluate_corpus,
-    evaluate_voice_corpus, gate_failures, verbalise_verified, voice_gate_failures, ActionKind,
-    AdvisoryVoice, AnthropicProvider, ApprovalBroker, ApprovalSummary, Assessment, ChatResponse,
-    Consent, EnforcementGate, EscalationError, KeyVault, LedgerError, LlmProvider, ModelCandidate,
-    OpenAiProvider, PageSignals, ProviderClient, ProviderError, RegistryError, ToolRegistry,
-    ToolSpec, VaultError, VerifiedVoiceAdvisory, VerifyError, VoiceError, VoiceGateReport,
+    apple_foundation_voice, apple_permissive_string_voice, assess, build_payload, candidate_models,
+    escalate, evaluate_corpus, evaluate_voice_corpus, gate_failures, verbalise_verified,
+    voice_gate_failures, ActionKind, AdvisoryVoice, AnthropicProvider, ApprovalBroker,
+    ApprovalSummary, Assessment, ChatResponse, Consent, EnforcementGate, EscalationError, KeyVault,
+    LedgerError, LlmProvider, ModelCandidate, OpenAiProvider, PageSignals, ProviderClient,
+    ProviderError, RegistryError, ToolRegistry, ToolSpec, VaultError, VerifiedVoiceAdvisory,
+    VerifyError, VoiceError, VoiceGateReport,
 };
 use spiral_core::Resolver;
 use thiserror::Error;
@@ -255,12 +256,17 @@ impl AgentRuntime {
     // caller displays the Tier 0 template advisory instead and
     // records the reason. There is no silent tier fallback.
 
-    /// The macOS-first default OS voice (Apple Foundation
-    /// Models where the platform offers it; a typed
-    /// unsupported-platform voice elsewhere).
+    /// The default OS voice: the revived Tier 1 voice in
+    /// permissive String mode (ADR 0025 — measured over the
+    /// M2-19 corpus at 100% verified coverage with every
+    /// pre-registered gate passing, guided control 6/24 in the
+    /// same session). Typed refusals mean "display the Tier 0
+    /// template advisory and record the reason", never a
+    /// partial voice advisory. The guided M2-24 voice remains
+    /// the control behind `advisory_tier1_report` below.
     #[must_use]
     pub fn os_voice(&self) -> Arc<dyn AdvisoryVoice> {
-        apple_foundation_voice()
+        apple_permissive_string_voice()
     }
 
     /// Verbalise a verified Tier 0 assessment through the OS
@@ -276,9 +282,11 @@ impl AgentRuntime {
     }
 
     /// Measured Tier 1 gate report for the current corpus,
-    /// running the OS voice over every case. Slow on macOS (one
-    /// model call per page); a measurement entry point, not a
-    /// per-page path.
+    /// running the guided (M2-24 control) OS voice over every
+    /// case. Slow on macOS (one model call per page); a
+    /// measurement entry point, not a per-page path. For the
+    /// revived permissive default voice, see
+    /// `advisory_tier1_permissive_string_report`.
     #[must_use]
     pub fn advisory_tier1_report(&self) -> VoiceGateReport {
         evaluate_voice_corpus(&*apple_foundation_voice())
@@ -289,6 +297,48 @@ impl AgentRuntime {
     #[must_use]
     pub fn advisory_tier1_gate_failures(&self) -> Vec<String> {
         voice_gate_failures(&self.advisory_tier1_report(), &evaluate_corpus())
+    }
+
+    /// The permissive String-mode OS voice (M2-31, ADR 0025):
+    /// the same Apple Foundation Models shim in permissive
+    /// String generation, strictly parsed and verified exactly
+    /// like the guided voice. This is the runtime's default OS
+    /// voice ([`Self::os_voice`]); this accessor names the mode
+    /// explicitly for measurement call sites.
+    #[must_use]
+    pub fn os_permissive_string_voice(&self) -> Arc<dyn AdvisoryVoice> {
+        apple_permissive_string_voice()
+    }
+
+    /// Verbalise a verified Tier 0 assessment through the
+    /// permissive String-mode voice. Unparseable String output
+    /// refuses as typed [`VoiceError::MalformedOutput`]; parsed
+    /// claims must still pass the same claim verification.
+    pub fn verbalise_assessment_permissive_string(
+        &self,
+        assessment: &Assessment,
+    ) -> Result<VerifiedVoiceAdvisory, VoiceError> {
+        let payload = build_payload(assessment);
+        verbalise_verified(&*self.os_permissive_string_voice(), &payload)
+    }
+
+    /// Measured Tier 1 gate report for the permissive
+    /// String-mode voice over the current corpus. A measurement
+    /// entry point, not a per-page path.
+    #[must_use]
+    pub fn advisory_tier1_permissive_string_report(&self) -> VoiceGateReport {
+        evaluate_voice_corpus(&*apple_permissive_string_voice())
+    }
+
+    /// Pre-registered Tier 1 gate failures for the permissive
+    /// String-mode voice (empty = every gate passed; the gates
+    /// are the same constants as the guided control).
+    #[must_use]
+    pub fn advisory_tier1_permissive_string_gate_failures(&self) -> Vec<String> {
+        voice_gate_failures(
+            &self.advisory_tier1_permissive_string_report(),
+            &evaluate_corpus(),
+        )
     }
 }
 
@@ -521,23 +571,73 @@ mod tests {
         let assessment = runtime
             .assess_page(&phishing_signals())
             .expect("tier 0 assessment");
-        // On macOS the model may or may not be offered; off macOS
-        // the voice is a typed unsupported-platform error. Either
-        // way the outcome is typed and a verified advisory keeps
-        // the Tier 0 label — never a panic, never silent fallback.
+        // The default OS voice is permissive String mode
+        // (ADR 0025). On macOS the model may or may not be
+        // offered; off macOS the voice is a typed
+        // unsupported-platform error. Either way the outcome is
+        // typed and a verified advisory keeps the Tier 0 label
+        // under the permissive voice name — never a panic,
+        // never silent fallback, never partial display.
         match runtime.verbalise_assessment(&assessment) {
             Ok(verified) => {
                 assert_eq!(verified.advisory.label, assessment.classification.label);
                 assert_eq!(verified.advisory.score, assessment.classification.score);
+                assert_eq!(
+                    verified.voice,
+                    spiral_agent::VoiceMode::PermissiveString.voice_name()
+                );
                 spiral_agent::verify_advisory(&verified.advisory, &assessment.facts)
                     .expect("voice advisory verifies");
             }
             Err(spiral_agent::VoiceError::Unavailable { .. })
             | Err(spiral_agent::VoiceError::UnsupportedPlatform { .. })
-            | Err(spiral_agent::VoiceError::Refused { .. }) => {}
+            | Err(spiral_agent::VoiceError::Refused { .. })
+            | Err(spiral_agent::VoiceError::MalformedOutput { .. })
+            | Err(spiral_agent::VoiceError::Verification(_)) => {}
             Err(other) => panic!("unexpected voice error shape: {other:?}"),
         }
-        assert!(!runtime.os_voice().name().is_empty());
+        assert_eq!(
+            runtime.os_voice().name(),
+            runtime.os_permissive_string_voice().name()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permissive_string_voice_verbalises_with_tier0_label_or_typed_refusal() {
+        let (runtime, dir) = temp_runtime("tier1-permissive");
+        let assessment = runtime
+            .assess_page(&phishing_signals())
+            .expect("tier 0 assessment");
+        // Same typed-outcome contract as the guided voice, plus
+        // the String mode's own refusals: unparseable claim
+        // lines (MalformedOutput) and parsed-but-unverifiable
+        // claims (Verification) are typed whole-output refusals,
+        // never partial advisories.
+        match runtime.verbalise_assessment_permissive_string(&assessment) {
+            Ok(verified) => {
+                assert_eq!(verified.advisory.label, assessment.classification.label);
+                assert_eq!(verified.advisory.score, assessment.classification.score);
+                assert_eq!(
+                    verified.voice,
+                    spiral_agent::VoiceMode::PermissiveString.voice_name()
+                );
+                spiral_agent::verify_advisory(&verified.advisory, &assessment.facts)
+                    .expect("voice advisory verifies");
+            }
+            Err(spiral_agent::VoiceError::Unavailable { .. })
+            | Err(spiral_agent::VoiceError::UnsupportedPlatform { .. })
+            | Err(spiral_agent::VoiceError::Refused { .. })
+            | Err(spiral_agent::VoiceError::MalformedOutput { .. })
+            | Err(spiral_agent::VoiceError::Verification(_)) => {}
+            Err(other) => panic!("unexpected voice error shape: {other:?}"),
+        }
+        let permissive_voice = runtime.os_permissive_string_voice();
+        let permissive_name = permissive_voice.name();
+        assert!(!permissive_name.is_empty());
+        // The permissive accessor and the default OS voice
+        // are the same revived voice (ADR 0025).
+        assert_eq!(permissive_name, runtime.os_voice().name());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
