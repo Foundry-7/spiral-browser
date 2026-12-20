@@ -16,7 +16,7 @@ accept:
   - "actionlint .github/workflows/ci.yml"
   - "bash scripts/doctor.sh"
   - "just check"
-  - "CI on this PR: check job logs tier=script and skips the cargo steps; test-windows/test-linux run full (ci.yml is platform-relevant by construction)"
+  - "CI on this PR: changes job classifies full (base has no classifier yet — by design); tiering takes effect from the next PR after merge, verified there"
 ---
 
 # M3-16 — Tiered CI fast paths
@@ -66,6 +66,14 @@ Job behaviour by tier:
 `workflow_dispatch` and unresolvable bases classify as
 `full` (fail toward more testing, never less). Pushes to
 `main` diff `before..after`.
+
+The classifier runs from the **base** ref on PRs (`git show
+<base>:scripts/ci-tier.sh`), never the head copy: a PR head
+must not be able to edit the classifier to skip its own
+required `check` suite. Where the base has no classifier yet
+(this PR), PRs classify `full`; pushes to `main` (trusted,
+post-merge) may use the head copy. Tiering therefore takes
+effect from the first PR after this one merges.
 
 Out of scope: making the platform jobs required checks (owner
 settings call); caching changes; splitting `check` into

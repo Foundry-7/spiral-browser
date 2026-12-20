@@ -19,7 +19,8 @@
 # and both audits, so the POSIX scripts stay portable beyond macOS.
 #
 # Tiered steps (M3-16): the `changes` job runs scripts/ci-tier.sh over
-# the diff; downstream jobs conditionally skip heavy steps from its
+# the diff (from the base ref on PRs, so a head cannot classify itself
+# into a cheaper tier); downstream jobs conditionally skip heavy steps from its
 # declared outputs — docs-only diffs run audits only, script-only diffs
 # run audits (+ node script suites in `check`), Rust diffs run
 # everything, and the platform jobs run their full suite only for
@@ -69,10 +70,24 @@ jobs:
       - name: Classify diff (scripts/ci-tier.sh)
         id: tier
         run: |
+          # The classifier runs from the BASE ref, never the PR
+          # head: a head could otherwise edit ci-tier.sh to
+          # classify itself into the cheapest tier and skip the
+          # required `check` suite. Where the base has no
+          # classifier yet (the PR introducing it), a PR
+          # classifies full; pushes to main (trusted, post-merge)
+          # may use the head copy.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            bash scripts/ci-tier.sh "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"
+            base="${{ github.event.pull_request.base.sha }}"
           elif [ "${{ github.event_name }}" = "push" ]; then
-            bash scripts/ci-tier.sh "${{ github.event.before }}" "${{ github.sha }}"
+            base="${{ github.event.before }}"
+          else
+            base=""
+          fi
+          if [ -n "$base" ] && git show "$base:scripts/ci-tier.sh" > ci-tier-base.sh 2>/dev/null; then
+            bash ci-tier-base.sh "$base" "${{ github.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            bash scripts/ci-tier.sh "$base" "${{ github.sha }}"
           else
             bash scripts/ci-tier.sh "0000000000000000000000000000000000000000" "${{ github.sha }}"
           fi
