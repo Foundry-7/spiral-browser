@@ -73,3 +73,17 @@ in the pillar repo (the common-store repo whose other task
 worktrees live in `spiral-wt/`); the session's own clone at
 `~/Spiral Browser` carries unrelated uncommitted edits and is
 left untouched.
+
+Trace evidence (PR #101 CI run 50618378379, first fix commit):
+serialising the tests moved the result from 0/4 to 2/4 —
+`writes_inside_but_not_outside` and `cannot_reach_loopback`
+pass, `cannot_exec_when_forbidden` and `is_really_an_appcontainer`
+still time out. Both failing helpers' surfaced stderr ends at
+`grant_acl start C:\`: they hang inside the drive-root
+traverse grant (the first ancestor chain), while passing
+spawns clear it only after ~90s. ACL contention was not the
+cause (grants themselves are the stall, at the root only).
+`ancestors_of` now stops before the drive/filesystem root —
+Everyone-traversable by default, so the best-effort write
+there never added anything. CI re-verification follows on
+this branch.

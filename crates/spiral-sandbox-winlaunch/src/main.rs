@@ -592,6 +592,17 @@ mod win {
             if p.as_os_str().is_empty() {
                 break;
             }
+            // Stop before the drive/filesystem root (`C:\`, `D:\`):
+            // roots are Everyone-traversable by default, so a
+            // traverse grant there adds nothing — and the DACL
+            // write itself stalls ~90s+ on GitHub windows runners
+            // (M3-15 trace: helpers hung inside `grant_acl(C:\)`,
+            // past the parent's 120s ready deadline). A granting
+            // user who could modify the root DACL never needs the
+            // ACE; one who cannot gets no effect from the attempt.
+            if p.parent().is_none() {
+                break;
+            }
             out.push(p.clone());
             cur = p.parent().map(PathBuf::from);
         }
