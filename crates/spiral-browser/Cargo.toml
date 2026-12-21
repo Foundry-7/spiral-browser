@@ -31,6 +31,10 @@ spiral-imagedecoder.workspace = true
 # consumers of the slice do not need it again.
 spiral-network.workspace = true
 spiral-net.workspace = true
+# M3-34 (ADR 0039): the renderer socket broker hands connected
+# sockets to renderers; broker tokens come from the CSPRNG facade.
+spiral-socket-handoff.workspace = true
+spiral-crypto.workspace = true
 # M3-08: RendererHost spawns every renderer through
 # `spiral-sandbox::confinement::spawn::spawn_confined` (the
 # pre-approved browser->sandbox edge, ADR 0033 rule 4 / ADR 0037).

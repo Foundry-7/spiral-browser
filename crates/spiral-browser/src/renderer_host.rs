@@ -46,6 +46,15 @@
 //! platform applicator refuses is an error here and starts
 //! nothing — the host never falls back to an unconfined
 //! `Command` spawn.
+//!
+//! Since M3-34 (ADR 0039) a renderer never dials: each spawn also
+//! gets a socket broker channel (a second unix socket / named pipe,
+//! granted to the sandbox like the main one, authenticated by a
+//! per-spawn token on the renderer's argv). The host serves it on
+//! a task ([`crate::broker::serve_broker`]) and opens the tab's
+//! navigation grant for each `Navigate`/`Reload` it sends,
+//! completing one per `NavigateComplete` and revoking them on tab
+//! close.
 
 #[cfg(any(unix, windows))]
 use std::collections::{HashMap, VecDeque};
@@ -58,12 +67,18 @@ use std::time::Duration;
 use log::warn;
 
 #[cfg(any(unix, windows))]
-use spiral_core::{BrowserToRenderer, HelloMessage};
+use spiral_core::{BrowserToRenderer, HelloMessage, RendererToBrowser};
 use spiral_core::{Error, IPCMessage, Result, TabId, Url};
 #[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
+use spiral_net::EgressPolicy;
 #[cfg(any(unix, windows))]
-use spiral_sandbox::confinement::spawn::spawn_confined;
+use spiral_sandbox::confinement::spawn::spawn_confined_child;
+#[cfg(any(unix, windows))]
+use spiral_socket_handoff::HandoffChannel;
+
+#[cfg(any(unix, windows))]
+use crate::broker::{new_token, serve_broker, NavigationGrants};
 #[cfg(any(unix, windows))]
 use spiral_sandbox::{ConfinementProfile, NetworkAccess};
 
@@ -87,6 +102,12 @@ pub const OUTBOUND_CAPACITY: usize = 64;
 /// and complete the `Hello` handshake before the spawn is refused
 /// and the child killed.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a spawned renderer may take to connect its socket
+/// broker channel. Generous: the renderer connects it after the
+/// main handshake, and the Windows applicator's first spawn is
+/// slow (ADR 0028); an idle broker endpoint costs nothing.
+pub const BROKER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where a URL's content is allowed to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +226,46 @@ struct RendererHandle {
     child: std::process::Child,
     transport: Box<dyn IpcTransport>,
     queued: VecDeque<IPCMessage>,
+    /// Navigations this renderer may dial for (M3-34).
+    grants: NavigationGrants,
+    /// The task serving this renderer's socket broker channel;
+    /// aborted on teardown.
+    broker: tokio::task::JoinHandle<()>,
+    /// The broker socket path (Unix; removed on teardown).
+    #[cfg(unix)]
+    broker_path: PathBuf,
+}
+
+/// The broker endpoint a spawned renderer connects to, before it
+/// has connected.
+#[cfg(any(unix, windows))]
+enum BrokerListener {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+    #[cfg(windows)]
+    Pipe(tokio::net::windows::named_pipe::NamedPipeServer),
+}
+
+#[cfg(any(unix, windows))]
+impl BrokerListener {
+    /// Accept the renderer's one connection. On Windows the
+    /// channel duplicates sockets into `renderer_pid`, which the
+    /// sandbox launcher reported (never a pid the renderer claims).
+    async fn accept(self, renderer_pid: u32) -> std::io::Result<HandoffChannel> {
+        match self {
+            #[cfg(unix)]
+            BrokerListener::Unix(listener) => {
+                let _ = renderer_pid;
+                let (stream, _) = listener.accept().await?;
+                Ok(HandoffChannel::new(stream))
+            }
+            #[cfg(windows)]
+            BrokerListener::Pipe(server) => {
+                server.connect().await?;
+                Ok(HandoffChannel::new(server, Some(renderer_pid)))
+            }
+        }
+    }
 }
 
 /// The listening endpoint a spawned renderer connects to: a Unix
@@ -262,6 +323,10 @@ pub struct RendererHost {
     #[cfg(unix)]
     runtime_dir: PathBuf,
     trusted_hosts: Vec<String>,
+    /// Egress policy the socket broker applies to every resolved
+    /// address set (M3-34). `None` (the default) matches the
+    /// renderer's previous unrestricted client.
+    broker_egress: Option<EgressPolicy>,
     #[cfg(any(unix, windows))]
     state: HostState,
 }
@@ -297,9 +362,16 @@ impl RendererHost {
             #[cfg(unix)]
             runtime_dir: runtime_dir.as_ref().to_path_buf(),
             trusted_hosts,
+            broker_egress: None,
             #[cfg(any(unix, windows))]
             state,
         })
+    }
+
+    /// Set the egress policy the socket broker enforces for
+    /// renderers spawned from now on (M3-34).
+    pub fn set_broker_egress_policy(&mut self, policy: Option<EgressPolicy>) {
+        self.broker_egress = policy;
     }
 
     /// The isolation class this host assigns to `url`.
@@ -363,6 +435,7 @@ impl RendererHost {
         }
         let site = site_key(url).unwrap_or_else(|| format!("tab:{tab_id}"));
         if let Some(handle) = self.state.renderers.get_mut(&site) {
+            handle.grants.open(tab_id);
             handle
                 .transport
                 .send(&IPCMessage::BrowserToRenderer(
@@ -409,6 +482,24 @@ impl RendererHost {
             let listener = UnixListener::bind(&socket_arg)?;
             (socket_arg, PlatformListener::Unix(listener), socket_path)
         };
+        // The socket broker endpoint (M3-34): bound now, accepted
+        // by the broker task once the renderer's pid is known.
+        #[cfg(unix)]
+        let (broker_arg, broker_listener, broker_path) = {
+            let broker_path = self
+                .runtime_dir
+                .join(format!("sb-{}-{counter}.sock", std::process::id()));
+            let broker_arg = broker_path.to_string_lossy().into_owned();
+            if broker_arg.len() >= 104 {
+                return Err(Error::Ipc(format!(
+                    "renderer broker socket path {broker_arg:?} is too long for a Unix socket (104-byte limit); use a shorter runtime directory"
+                )));
+            }
+            let _ = std::fs::remove_file(&broker_path);
+            let listener = tokio::net::UnixListener::bind(&broker_path)
+                .map_err(|e| Error::Ipc(format!("broker socket bind {broker_arg:?}: {e}")))?;
+            (broker_arg, BrokerListener::Unix(listener), broker_path)
+        };
         #[cfg(windows)]
         let (endpoint, listener) = {
             // No filesystem endpoint on Windows: the pipe instance
@@ -424,6 +515,23 @@ impl RendererHost {
             let _ = counter;
             let listener = PipeListener::bind(&pipe_name)?;
             (pipe_name, PlatformListener::Pipe(listener))
+        };
+        // The socket broker pipe (M3-34): the first and only
+        // instance, created now so winlaunch can grant the
+        // AppContainer SID on its handle (WRITE_DAC) before the
+        // renderer runs.
+        #[cfg(windows)]
+        let (broker_arg, broker_listener, broker_pipe_handle) = {
+            use std::os::windows::io::AsRawHandle;
+            let pipe_seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!(r"\\.\pipe\spiral-broker-{}-{pipe_seq}", std::process::id());
+            let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .write_dac(true)
+                .create(&name)
+                .map_err(|e| Error::Ipc(format!("broker pipe {name:?}: {e}")))?;
+            let handle = server.as_raw_handle() as usize as u64;
+            (name, BrokerListener::Pipe(server), handle)
         };
         // Confined spawn (M3-08, ADR 0037): the renderer runs
         // under the platform applicator's profile with a
@@ -447,20 +555,34 @@ impl RendererHost {
             ))
         })?;
         #[cfg(unix)]
-        let ipc_socket = Some(socket_path.clone());
+        let ipc_sockets = vec![socket_path.clone(), broker_path.clone()];
         #[cfg(windows)]
-        let ipc_socket = Some(PathBuf::from(endpoint.clone()));
+        let ipc_sockets = vec![PathBuf::from(&endpoint), PathBuf::from(&broker_arg)];
         #[cfg(windows)]
-        let ipc_pipe_handle = listener.instance_handle().await;
+        let ipc_pipe_handles: Vec<u64> = listener
+            .instance_handle()
+            .await
+            .into_iter()
+            .chain(std::iter::once(broker_pipe_handle))
+            .collect();
         #[cfg(not(windows))]
-        let ipc_pipe_handle: Option<u64> = None;
+        let ipc_pipe_handles: Vec<u64> = Vec::new();
         let profile = renderer_confinement_profile(
             &scratch_dir,
             &self.program,
-            ipc_socket.as_deref(),
-            ipc_pipe_handle,
+            &ipc_sockets,
+            &ipc_pipe_handles,
             self.profile_dir.as_deref(),
         )?;
+        let token = new_token()?;
+        let direct = {
+            let mut resolver = spiral_net::DnsResolver::new();
+            resolver
+                .init()
+                .map_err(|e| Error::Ipc(format!("broker dns resolver init failed: {e}")))?;
+            spiral_network::DirectConnector::new(resolver)
+                .with_egress_policy(self.broker_egress.clone())
+        };
         let program_string = profile
             .program
             .clone()
@@ -476,14 +598,18 @@ impl RendererHost {
             viewport.0.to_string(),
             "--height".to_string(),
             viewport.1.to_string(),
+            "--broker".to_string(),
+            broker_arg.clone(),
+            "--broker-token".to_string(),
+            token.clone(),
         ];
         if let Some(dir) = &self.profile_dir {
             args.push("--profile-dir".to_string());
             args.push(dir.to_string_lossy().into_owned());
         }
-        let mut child = tokio::task::spawn_blocking(move || {
+        let confined = tokio::task::spawn_blocking(move || {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            spawn_confined(&profile, &program_string, &arg_refs)
+            spawn_confined_child(&profile, &program_string, &arg_refs)
         })
         .await
         .map_err(|e| Error::Ipc(format!("renderer spawn task failed: {e}")))?
@@ -493,11 +619,53 @@ impl RendererHost {
                 self.program.display()
             )),
             other => other,
-        })?;
+        });
+        let confined = match confined {
+            Ok(confined) => confined,
+            Err(err) => {
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&broker_path);
+                return Err(err);
+            }
+        };
+        let mut child = confined.child;
+        let grants = NavigationGrants::default();
+        let broker = {
+            let grants = grants.clone();
+            let pid = confined.pid;
+            tokio::spawn(async move {
+                let channel =
+                    match tokio::time::timeout(BROKER_ACCEPT_TIMEOUT, broker_listener.accept(pid))
+                        .await
+                    {
+                        Ok(Ok(channel)) => channel,
+                        Ok(Err(err)) => {
+                            warn!("renderer broker accept failed: {err}");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(
+                            "renderer did not connect its broker within {BROKER_ACCEPT_TIMEOUT:?}"
+                        );
+                            return;
+                        }
+                    };
+                if let Err(err) = serve_broker(channel, &token, grants, direct).await {
+                    warn!("renderer broker closed: {err}");
+                }
+            })
+        };
+        // The initial navigation is in flight from here.
+        grants.open(tab_id);
 
         let transport = match self.finish_spawn(&listener, &mut child, tab_id, url).await {
             Ok(transport) => transport,
-            Err(err) => return Err(err),
+            Err(err) => {
+                broker.abort();
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&broker_path);
+                return Err(err);
+            }
         };
         self.state.tab_sites.insert(tab_id, site.clone());
         self.state.renderers.insert(
@@ -510,6 +678,10 @@ impl RendererHost {
                 child,
                 transport,
                 queued: VecDeque::new(),
+                grants,
+                broker,
+                #[cfg(unix)]
+                broker_path,
             },
         );
         Ok(EnsureOutcome::Spawned { site, tab_id })
@@ -630,7 +802,14 @@ impl RendererHost {
             .renderers
             .get_mut(site)
             .ok_or_else(|| Error::Ipc(format!("no renderer for site {site:?}")))?;
-        handle.transport.recv().await
+        let msg = handle.transport.recv().await?;
+        if let IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+            tab_id, ..
+        }) = &msg
+        {
+            handle.grants.complete(*tab_id);
+        }
+        Ok(msg)
     }
 
     /// Queue `msg` for the renderer serving `tab_id` without
@@ -679,6 +858,12 @@ impl RendererHost {
             .ok_or_else(|| Error::Ipc(format!("no renderer for site {site:?}")))?;
         let mut sent = 0usize;
         while let Some(msg) = handle.queued.pop_front() {
+            if let IPCMessage::BrowserToRenderer(
+                BrowserToRenderer::Navigate { tab_id, .. } | BrowserToRenderer::Reload { tab_id },
+            ) = &msg
+            {
+                handle.grants.open(*tab_id);
+            }
             match handle.transport.send(&msg).await {
                 Ok(()) => sent += 1,
                 Err(err) => {
@@ -697,6 +882,9 @@ impl RendererHost {
         let Some(site) = self.state.tab_sites.remove(&tab_id) else {
             return Ok(false);
         };
+        if let Some(handle) = self.state.renderers.get(&site) {
+            handle.grants.revoke(tab_id);
+        }
         if self.state.tab_sites.values().any(|s| s == &site) {
             return Ok(true);
         }
@@ -728,8 +916,8 @@ fn kill_child(child: &mut std::process::Child) {
 
 /// Build the confinement profile for one spawned renderer
 /// (M3-08, ADR 0037): the deny-default renderer preset rooted
-/// at the per-renderer scratch directory, with the IPC socket
-/// exception on Unix, the profile directory read/write when
+/// at the per-renderer scratch directory, with the IPC and socket
+/// broker endpoint exceptions, the profile directory read/write when
 /// the host carries one (the renderer's HSTS store lives
 /// there, M3-22), and network access allowed.
 ///
@@ -747,8 +935,8 @@ fn kill_child(child: &mut std::process::Child) {
 fn renderer_confinement_profile(
     scratch_dir: &Path,
     program: &Path,
-    ipc_socket: Option<&Path>,
-    ipc_pipe_handle: Option<u64>,
+    ipc_sockets: &[PathBuf],
+    ipc_pipe_handles: &[u64],
     profile_dir: Option<&Path>,
 ) -> Result<ConfinementProfile> {
     let program = if program.is_absolute() {
@@ -765,10 +953,10 @@ fn renderer_confinement_profile(
     };
     let mut profile =
         ConfinementProfile::renderer(scratch_dir, &program).with_network(NetworkAccess::Allow);
-    if let Some(socket) = ipc_socket {
+    for socket in ipc_sockets {
         profile = profile.with_ipc_socket(socket);
     }
-    if let Some(handle) = ipc_pipe_handle {
+    for &handle in ipc_pipe_handles {
         profile = profile.with_ipc_pipe_handle(handle);
     }
     if let Some(dir) = profile_dir {
@@ -797,6 +985,7 @@ fn renderer_confinement_profile(
 /// process outlives the handle that owned it.
 #[cfg(any(unix, windows))]
 async fn shutdown_handle(handle: &mut RendererHandle) {
+    handle.broker.abort();
     if let Err(err) = handle.transport.close().await {
         warn!("renderer transport close failed: {err}");
     }
@@ -815,6 +1004,13 @@ async fn shutdown_handle(handle: &mut RendererHandle) {
         warn!(
             "renderer socket cleanup failed for {}: {err}",
             handle.socket_path.display()
+        );
+    }
+    #[cfg(unix)]
+    if let Err(err) = std::fs::remove_file(&handle.broker_path) {
+        warn!(
+            "renderer broker socket cleanup failed for {}: {err}",
+            handle.broker_path.display()
         );
     }
     #[cfg(windows)]

@@ -126,17 +126,18 @@ pub struct ConfinementProfile {
     /// binary (required when `allow_child_processes` is false so
     /// the exec deny can name it literally).
     pub program: Option<PathBuf>,
-    /// The browser IPC endpoint a confined renderer may connect
-    /// to even when `network` is [`NetworkAccess::Deny`]: the
-    /// unix socket path on Unix (macOS Seatbelt renders a
+    /// The browser IPC endpoints a confined renderer may connect
+    /// to even when `network` is [`NetworkAccess::Deny`] (the main
+    /// channel and, since M3-34, the socket broker channel): each
+    /// a unix socket path on Unix (macOS Seatbelt renders a
     /// unix-socket exception for exactly this path; Landlock
     /// grants socket connect rights on it) and the named-pipe
     /// path on Windows (rendered profiles must never widen
     /// TCP/IP).
-    pub ipc_socket: Option<PathBuf>,
-    /// Windows only: the raw handle value, *in the spawning
-    /// (browser) process*, of the named-pipe server instance
-    /// named by `ipc_socket`. The winlaunch helper duplicates
+    pub ipc_sockets: Vec<PathBuf>,
+    /// Windows only: the raw handle values, *in the spawning
+    /// (browser) process*, of the named-pipe server instances
+    /// named by `ipc_sockets`. The winlaunch helper duplicates
     /// it into its own process and grants the derived
     /// AppContainer SID on the handle before resuming the
     /// child — by-name security APIs do not work on pipes
@@ -144,7 +145,7 @@ pub struct ConfinementProfile {
     /// as kernel object; measured on `test-windows`, M3-08).
     /// A plain integer crosses the API so no `unsafe` enters
     /// `spiral-ipc` or `spiral-browser`.
-    pub ipc_pipe_handle: Option<u64>,
+    pub ipc_pipe_handles: Vec<u64>,
     /// The base policy the Seatbelt rendering starts from
     /// (see [`BasePolicy`]). Defaults to
     /// [`BasePolicy::AllowDefault`]; the renderer preset enables
@@ -162,8 +163,8 @@ impl ConfinementProfile {
             network: NetworkAccess::Deny,
             allow_child_processes: false,
             program: None,
-            ipc_socket: None,
-            ipc_pipe_handle: None,
+            ipc_sockets: Vec::new(),
+            ipc_pipe_handles: Vec::new(),
             base_policy: BasePolicy::AllowDefault,
         }
     }
@@ -185,8 +186,8 @@ impl ConfinementProfile {
             network: NetworkAccess::Deny,
             allow_child_processes: false,
             program: Some(program.as_ref().to_path_buf()),
-            ipc_socket: None,
-            ipc_pipe_handle: None,
+            ipc_sockets: Vec::new(),
+            ipc_pipe_handles: Vec::new(),
             base_policy: BasePolicy::DenyDefault,
         }
     }
@@ -227,19 +228,19 @@ impl ConfinementProfile {
         self
     }
 
-    /// Name the one IPC unix socket the confined process may
-    /// connect to while the network is denied.
+    /// Add an IPC endpoint the confined process may connect to
+    /// while the network is denied (see [`Self::ipc_sockets`]).
     #[must_use]
     pub fn with_ipc_socket(mut self, socket: impl AsRef<Path>) -> Self {
-        self.ipc_socket = Some(socket.as_ref().to_path_buf());
+        self.ipc_sockets.push(socket.as_ref().to_path_buf());
         self
     }
 
-    /// Name the raw handle value of the Windows named-pipe
-    /// server instance (see [`Self::ipc_pipe_handle`]).
+    /// Add the raw handle value of a Windows named-pipe server
+    /// instance (see [`Self::ipc_pipe_handles`]).
     #[must_use]
     pub fn with_ipc_pipe_handle(mut self, handle: u64) -> Self {
-        self.ipc_pipe_handle = Some(handle);
+        self.ipc_pipe_handles.push(handle);
         self
     }
 
@@ -264,7 +265,7 @@ impl ConfinementProfile {
             .iter()
             .chain(self.writable_dirs.iter())
             .chain(self.program.iter())
-            .chain(self.ipc_socket.iter())
+            .chain(self.ipc_sockets.iter())
         {
             validate_absolute_dir(dir, &self.readable_dirs, &self.writable_dirs)?;
         }
@@ -380,10 +381,11 @@ mod tests {
             .with_program(std::env::current_exe().unwrap())
             .with_network(NetworkAccess::Allow)
             .with_child_processes_allowed(true)
-            .with_ipc_socket(&socket);
+            .with_ipc_socket(&socket)
+            .with_ipc_socket(temp.join("broker.sock"));
         assert_eq!(profile.network, NetworkAccess::Allow);
         assert!(profile.allow_child_processes);
-        assert_eq!(profile.ipc_socket, Some(socket));
+        assert_eq!(profile.ipc_sockets, vec![socket, temp.join("broker.sock")]);
         assert!(profile.validate().is_ok());
     }
 }

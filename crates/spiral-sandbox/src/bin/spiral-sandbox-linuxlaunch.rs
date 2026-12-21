@@ -88,7 +88,7 @@ mod linux {
         ready_file: Option<PathBuf>,
         readable_dirs: Vec<PathBuf>,
         writable_dirs: Vec<PathBuf>,
-        ipc_socket: Option<PathBuf>,
+        ipc_sockets: Vec<PathBuf>,
         network: NetworkAccess,
         allow_child_processes: bool,
         program_profile_path: Option<PathBuf>,
@@ -100,7 +100,7 @@ mod linux {
         let mut ready_file = None;
         let mut readable_dirs = Vec::new();
         let mut writable_dirs = Vec::new();
-        let mut ipc_socket = None;
+        let mut ipc_sockets = Vec::new();
         let mut network = NetworkAccess::Deny;
         let mut allow_child_processes = false;
         let mut program_profile_path = None;
@@ -122,7 +122,7 @@ mod linux {
                     writable_dirs.push(PathBuf::from(next(&mut iter, "--writable")?));
                 }
                 Some("--ipc-socket") => {
-                    ipc_socket = Some(PathBuf::from(next(&mut iter, "--ipc-socket")?));
+                    ipc_sockets.push(PathBuf::from(next(&mut iter, "--ipc-socket")?));
                 }
                 Some("--program") => {
                     program_profile_path = Some(PathBuf::from(next(&mut iter, "--program")?));
@@ -157,7 +157,7 @@ mod linux {
             ready_file,
             readable_dirs,
             writable_dirs,
-            ipc_socket,
+            ipc_sockets,
             network,
             allow_child_processes,
             program_profile_path,
@@ -478,8 +478,8 @@ mod linux {
                     .clone()
                     .unwrap_or_else(|| args.program.clone()),
             ),
-            ipc_socket: args.ipc_socket.clone(),
-            ipc_pipe_handle: None,
+            ipc_sockets: args.ipc_sockets.clone(),
+            ipc_pipe_handles: Vec::new(),
             base_policy: Default::default(),
         };
         if let Err(reason) = profile.validate() {

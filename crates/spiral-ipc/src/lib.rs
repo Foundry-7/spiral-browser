@@ -77,6 +77,91 @@ fn decode_payload(payload: &[u8]) -> Result<IPCMessage> {
     Ok(msg)
 }
 
+/// Socket broker payloads (M3-34, ADR 0039). The broker channel
+/// carries [`spiral_core::BrokerRequest`] / [`spiral_core::BrokerReply`]
+/// inside `spiral-socket-handoff` frames (which bound the length
+/// and carry the socket); these encode and strictly decode the
+/// payload with the same postcard flavour as [`IPCMessage`].
+pub mod broker {
+    use spiral_core::{BrokerReply, BrokerRequest, Error, Result};
+
+    fn encode<T: serde::Serialize>(msg: &T) -> Result<Vec<u8>> {
+        postcard::to_allocvec(msg).map_err(|e| Error::Serialization(e.to_string()))
+    }
+
+    fn decode<'a, T: serde::Deserialize<'a>>(payload: &'a [u8]) -> Result<T> {
+        let (msg, rest) =
+            postcard::take_from_bytes(payload).map_err(|e| Error::Serialization(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(Error::Serialization(format!(
+                "Trailing bytes after broker payload: {} unconsumed",
+                rest.len()
+            )));
+        }
+        Ok(msg)
+    }
+
+    /// Encode a renderer → browser broker request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Serialization`] if postcard fails.
+    pub fn encode_request(msg: &BrokerRequest) -> Result<Vec<u8>> {
+        encode(msg)
+    }
+
+    /// Decode a broker request, refusing trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Serialization`] for malformed payloads.
+    pub fn decode_request(payload: &[u8]) -> Result<BrokerRequest> {
+        decode(payload)
+    }
+
+    /// Encode a browser → renderer broker reply.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Serialization`] if postcard fails.
+    pub fn encode_reply(msg: &BrokerReply) -> Result<Vec<u8>> {
+        encode(msg)
+    }
+
+    /// Decode a broker reply, refusing trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Serialization`] for malformed payloads.
+    pub fn decode_reply(payload: &[u8]) -> Result<BrokerReply> {
+        decode(payload)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use spiral_core::{BrokerPurpose, TabId};
+
+        #[test]
+        fn round_trip_and_strictness() {
+            let request = BrokerRequest::Connect {
+                id: 1,
+                tab_id: TabId(2),
+                host: "example.com".into(),
+                port: 80,
+                purpose: BrokerPurpose::Navigation,
+            };
+            let mut bytes = encode_request(&request).unwrap();
+            assert_eq!(decode_request(&bytes).unwrap(), request);
+            bytes.push(0);
+            assert!(decode_request(&bytes).is_err(), "trailing bytes refused");
+            let reply = BrokerReply::Connected { id: 1 };
+            assert_eq!(decode_reply(&encode_reply(&reply).unwrap()).unwrap(), reply);
+            assert!(decode_reply(&[0xff]).is_err());
+        }
+    }
+}
+
 /// Encode an `IPCMessage` into a length-prefixed, checksummed frame.
 ///
 /// # Errors

@@ -174,9 +174,9 @@ impl<R: Resolver> DirectConnector<R> {
             ));
         }
         if let Some(policy) = &self.egress_policy {
-            policy.check_addresses(host, &addresses).map_err(|deny| {
-                ConnectError::new(ConnectErrorKind::Denied, format!("egress denied: {deny}"))
-            })?;
+            policy
+                .check_addresses(host, &addresses)
+                .map_err(|deny| ConnectError::new(ConnectErrorKind::Denied, deny.to_string()))?;
         }
         Ok(addresses)
     }
