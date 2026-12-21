@@ -93,17 +93,19 @@ pub enum IsolationClass {
 
 /// Classify `url` for isolation.
 ///
-/// `about:` URLs and URLs whose host exactly matches an entry of
-/// `trusted_hosts` (case-insensitive) are shared-trusted.
-/// Everything else is a per-site process — including empty,
-/// unparseable, and non-network URLs. Failing closed here means a
-/// classification bug can over-isolate, never under-isolate.
+/// `about:` and `spiral-fixture://` URLs (trusted in-tree
+/// surfaces: built-in pages and the named fixture corpus) and
+/// URLs whose host exactly matches an entry of `trusted_hosts`
+/// (case-insensitive) are shared-trusted. Everything else is a
+/// per-site process — including empty, unparseable, and
+/// non-network URLs. Failing closed here means a classification
+/// bug can over-isolate, never under-isolate.
 #[must_use]
 pub fn classify_url(url: &str, trusted_hosts: &[String]) -> IsolationClass {
     let Ok(parsed) = Url::parse(url) else {
         return IsolationClass::PerSiteProcess;
     };
-    if parsed.scheme() == "about" {
+    if parsed.scheme() == "about" || parsed.scheme() == "spiral-fixture" {
         return IsolationClass::SharedTrusted;
     }
     if let Some(host) = parsed.host_str() {
@@ -732,6 +734,10 @@ mod tests {
         );
         assert_eq!(
             classify_url("about:blank", &trusted),
+            IsolationClass::SharedTrusted
+        );
+        assert_eq!(
+            classify_url("spiral-fixture://alpha/", &trusted),
             IsolationClass::SharedTrusted
         );
         assert_eq!(

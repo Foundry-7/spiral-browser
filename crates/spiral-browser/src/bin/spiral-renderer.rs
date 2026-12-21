@@ -13,7 +13,7 @@
 //! It connects to the browser's IPC endpoint, sends the `Hello`
 //! handshake, announces readiness, and then serves messages.
 //! `Navigate` runs the real fetch → filter → parse → layout →
-//! paint → rasterise pipeline in this process (M3-19 slice 1):
+//! paint → rasterise pipeline in this process (M3-19 slices 1+3):
 //! a [`PageSession`] over a filtered client fetches and parses
 //! the page, the slice's retained display-list pipeline renders
 //! it, and the finished RGBA pixels go back as
@@ -294,6 +294,58 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     None => {
                         send_bare_complete(&mut transport, tab_id, String::new()).await?;
                     }
+                }
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::FindText {
+                tab_id,
+                request_id,
+                query,
+            }) => {
+                let (current, total) = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.find_text(&query).unwrap_or((0, 0)),
+                    None => (0, 0),
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::FindResult {
+                            tab_id,
+                            request_id,
+                            current,
+                            total,
+                        },
+                    ))
+                    .await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::FindAdvance {
+                tab_id,
+                request_id,
+                step,
+            }) => {
+                let (current, total) = match sessions.get_mut(&tab_id) {
+                    Some(session) => {
+                        if step >= 0 {
+                            let _ = session.find_next();
+                        } else {
+                            let _ = session.find_previous();
+                        }
+                        session.find_status()
+                    }
+                    None => (0, 0),
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::FindResult {
+                            tab_id,
+                            request_id,
+                            current,
+                            total,
+                        },
+                    ))
+                    .await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::FindClear { tab_id }) => {
+                if let Some(session) = sessions.get_mut(&tab_id) {
+                    session.clear_find();
                 }
             }
             IPCMessage::BrowserToRenderer(_) => {

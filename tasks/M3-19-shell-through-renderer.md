@@ -1,8 +1,8 @@
 ---
 id: M3-19
 title: Shell renders through per-site renderer processes
-status: claimed
-branch: task/M3-19-renderer-renders
+status: done
+branch: task/M3-19-remove-inprocess
 agent: opencode/muse-ember-1.1
 depends_on:
   - M3-01
@@ -103,3 +103,36 @@ compile-required wiring, behaviour-equivalent for existing paths.
   `Frame` + caps/validation in `spiral-core`; `spiral-renderer`
   runs fetch/filter/parse/layout/paint and returns RGBA frames;
   `renderer_host_spawn` now drives real loopback fetches.
+- Slice 2 (`task/M3-19-shell-routes`, PR #120): `ShellApp`
+  classifies URLs (fixtures/`about:` shared-trusted in-process,
+  everything else per-site), routes remote navigations through
+  `RendererHost` off the event loop, polls for validated frames,
+  presents them and records history from renderer reports.
+- Slice 3 (`task/M3-19-remove-inprocess`): `window.rs` no longer
+  holds a network `Client`, resolves DNS, or calls
+  `session.navigate` — its `PageSession` serves trusted surfaces
+  only. Find-in-page for remote pages goes over IPC
+  (`FindText`/`FindAdvance`/`FindClear` → `FindResult`) against
+  the renderer's DOM; downloads use the shell-tracked URL. The
+  host moved to a persistent worker thread owning the
+  `RendererHost` and its runtime for the shell's life
+  (transports are runtime-bound; a per-navigation runtime
+  invalidated them on reuse — caught by the second-navigation
+  assertion in `shell_isolation`).
+- Commands (slice 3, this branch): `cargo test -p
+  spiral-browser --test shell_isolation` — 2 passed (remote page
+  spawns exactly one renderer, frame over IPC, session-load
+  counting seam unchanged by remote navigations,
+  find (1,2)→(2,2), second-navigation reuse; fixture/`about:`
+  spawn nothing). Post-review follow-ups (findings on the
+  slice-2 head, fixed here): generation guard drops stale
+  navigation results, counting seam counts every shell-session
+  load (fixture opens included, unlike the earlier about-only
+  counter), `about_to_wait` polls on a 50 ms wait-until deadline
+  while a navigation is in flight so frames present on arrival. `cargo test -p spiral-browser --test
+  renderer_host_spawn` — passed (slice 1). `just check` — ALL
+  GREEN (recorded on the slice PR).
+- Left over: none new. The production spawn profile's network
+  allowance is owned by M3-08 (depends on M3-19 + M3-25); OS
+  confinement wiring is not part of this task. Find round-trips
+  are synchronous local IPC by design (navigations stay async).

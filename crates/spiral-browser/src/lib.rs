@@ -45,6 +45,6 @@ pub use slice::{
 pub use tab::{TabRegistry, TabState};
 pub use theme::BrowserTheme;
 pub use window::{
-    fixture_by_name, render_fixture_frame, run_window, screenshot_png, WindowConfig, WindowError,
-    WindowResult, FIXTURE_CORPUS,
+    fixture_by_name, render_fixture_frame, run_window, screenshot_png, ShellApp, WindowConfig,
+    WindowError, WindowResult, FIXTURE_CORPUS,
 };
