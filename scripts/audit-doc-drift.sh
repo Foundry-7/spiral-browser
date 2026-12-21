@@ -100,12 +100,50 @@ fm_list() { # frontmatter list items under key, one per line, quotes stripped
 }
 
 # An accept entry is generic when it would pass whether or not the
-# task's own goal is reached: the project gates, or a crate- or
-# workspace-wide test run with no test filter (any mix of scope and
-# build flags, no `--test <name>`, no name filter, no harness path).
-# Entries are whitespace-normalised before matching.
-CARGO_TEST_SCOPE='( --locked| --workspace| --lib| --bins| --tests| --all-targets| --all-features| --release| --no-fail-fast| -q| --quiet| (-p|--package) [A-Za-z0-9_-]+)*'
-GENERIC_ACCEPT="^(just check|just deny|just test|cargo deny check|bash scripts/doctor\.sh|bash scripts/audit-doc-drift\.sh|cargo test${CARGO_TEST_SCOPE}( --)?)$"
+# task's own goal is reached: a project gate, or a test run that names
+# no test. The test-run rule is inverted on purpose (review round 2):
+# a `cargo test` / `cargo nextest run` / `just test-fast` entry is
+# specific only if it names a test target (`--test`, `--bench`,
+# `--example`), a harness manifest (`--manifest-path`), or a test-name
+# filter (a positional argument, before or after `--`). Every scope,
+# build or output flag leaves it generic, however many are added.
+GENERIC_GATES='^(just (check|deny|test|build|wiring|tool-coverage)|cargo (deny check|check|build|clippy)( .*)?|bash scripts/(doctor|audit-doc-drift|audit-orphan-exports)\.sh( .*)?)$'
+
+accept_is_generic() { # $1 = whitespace-normalised accept entry
+  local entry="$1" tok after_sep="" skip_value="" rest
+  printf '%s' "$entry" | grep -Eq "$GENERIC_GATES" && return 0
+  case "$entry" in
+    "just test-fast "*)
+      # recipe args: <crate> [pattern]; a pattern makes it specific
+      rest=${entry#just test-fast }
+      set -- $rest
+      [ "$#" -ge 2 ] && return 1 || return 0 ;;
+    "cargo test"|"cargo test "*) rest=${entry#cargo test} ;;
+    "cargo nextest run"|"cargo nextest run "*) rest=${entry#cargo nextest run} ;;
+    *) return 1 ;;  # any other command is task-specific by construction
+  esac
+  set -f
+  for tok in $rest; do
+    if [ -n "$skip_value" ]; then skip_value=""; continue; fi
+    if [ -z "$after_sep" ]; then
+      case "$tok" in
+        --) after_sep=yes ;;
+        --test|--test=*|--bench|--bench=*|--example|--example=*|--manifest-path|--manifest-path=*) set +f; return 1 ;;
+        -p|--package|-F|--features|--target|--target-dir|-j|--jobs|--config|--profile|--color|--message-format|-Z|--bin|-E|--filter-expr|--partition) skip_value=yes ;;
+        -*) ;;
+        *) set +f; return 1 ;;  # positional: a test-name filter
+      esac
+    else
+      case "$tok" in
+        --skip|--test-threads|--format|--color|-Z|--logfile|--shuffle-seed|--report-time) skip_value=yes ;;
+        -*) ;;
+        *) set +f; return 1 ;;  # filter passed to the test binary
+      esac
+    fi
+  done
+  set +f
+  return 0
+}
 
 check_accept() {
   local f status item specific
@@ -117,11 +155,48 @@ check_accept() {
     while IFS= read -r item; do
       [ -n "$item" ] || continue
       item=$(printf '%s' "$item" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
-      printf '%s' "$item" | grep -Eq "$GENERIC_ACCEPT" || { specific=yes; break; }
+      accept_is_generic "$item" || { specific=yes; break; }
     done < <(fm_list accept "$f")
     [ -n "$specific" ] || note "$f" 1 "accept: has only generic gates; add a task-specific check that proves the stated exit (AGENTS.md section 4)"
     grep -q '^## Reachability' "$f" || note "$f" 1 "missing '## Reachability' section: the planned call path from the binary, or the task that wires it (AGENTS.md section 4)"
   done
+}
+
+# The classifier's own regression table (review rounds 1 and 2 each
+# found an unfiltered form it let through): G = generic, S = specific.
+check_accept_rules() {
+  local want entry got
+  while IFS='|' read -r want entry; do
+    [ -n "$want" ] || continue
+    if accept_is_generic "$entry"; then got=G; else got=S; fi
+    [ "$got" = "$want" ] || note scripts/audit-doc-drift.sh 1 "accept classifier: '$entry' classed $got, expected $want"
+  done <<'ROWS'
+G|cargo test
+G|cargo test -p spiral-browser --tests
+G|cargo test --locked -p a -p b --lib
+G|cargo test --workspace --all-targets
+G|cargo test -p spiral-browser --frozen
+G|cargo test -p spiral-browser --offline
+G|cargo test -p spiral-browser --doc
+G|cargo test -p spiral-browser -- --nocapture
+G|cargo test --package=spiral-browser
+G|cargo test -p a,b --features x --target aarch64-apple-darwin -j 4 --no-default-features
+G|cargo test -p a -- --test-threads 1 --nocapture
+G|cargo test -p a -- --skip slow
+G|just test-fast spiral-browser
+G|just check
+G|cargo clippy --locked -p spiral-browser --all-targets -- -D warnings
+G|bash scripts/doctor.sh
+S|cargo test -p spiral-browser --test shell_isolation
+S|cargo test -p spiral-browser --lib downloads::tests::x
+S|cargo test -p a -- --ignored foo
+S|cargo test --manifest-path wpt/Cargo.toml
+S|cargo test -p spiral-browser --test=mcp_http http_requires_bearer_token
+S|just test-fast spiral-browser downloads
+S|cargo nextest run -p a page_script
+S|bash scripts/screenshot-gate.sh
+S|cargo test -p spiral-browser -- shell_isolation --exact
+ROWS
 }
 
 check_gates() {
@@ -251,12 +326,12 @@ $out
 EOF
 }
 
-ALL="ssot tasks owner vendored toolchain links accept gates claims"
+ALL="ssot tasks owner vendored toolchain links accept accept-rules gates claims"
 run_one() {
   case "$1" in
     ssot) check_ssot ;; tasks) check_tasks ;; owner) check_owner ;;
     vendored) check_vendored ;; toolchain) check_toolchain ;; links) check_links ;;
-    accept) check_accept ;; gates) check_gates ;; claims) check_claims ;;
+    accept) check_accept ;; accept-rules) check_accept_rules ;; gates) check_gates ;; claims) check_claims ;;
     *) echo "error: unknown check '$1' (available: $ALL)" >&2; exit 2 ;;
   esac
 }
