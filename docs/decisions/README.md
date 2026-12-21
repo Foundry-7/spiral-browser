@@ -63,6 +63,10 @@ AppContainer + Job Object; M2-13 follow-up),
 spiral-ui unfrozen, regenerated screenshot gate, navigate-seam
 live wiring incl. redirect-final supply, ask-budget default off;
 M3-01),
+0031 browsing plumbing (profile-partitioned history in
+spiral-storage, confined+ledgered downloads, find-in-page
+over the stored DOM, shell URL-bar/find/downloads wiring;
+M3-02),
 so 0029 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and

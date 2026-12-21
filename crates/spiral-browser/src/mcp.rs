@@ -43,6 +43,7 @@ use spiral_network::Client;
 use thiserror::Error;
 
 use crate::agent::AgentRuntime;
+use crate::find::{FindMatch, FindSession};
 
 /// Gate/ledger grant id presented for MCP-originated calls.
 const MCP_GRANT_ID: &str = "mcp";
@@ -100,6 +101,9 @@ pub struct PageSession {
     /// URL, not the hop count (see `page_signals`).
     redirect_observed: bool,
     dom: Option<Dom>,
+    /// Find-in-page state over the stored DOM (M3-02); cleared
+    /// whenever a new page is stored.
+    find: FindSession,
 }
 
 impl PageSession {
@@ -117,6 +121,7 @@ impl PageSession {
             final_url: None,
             redirect_observed: false,
             dom: None,
+            find: FindSession::new(),
         })
     }
 
@@ -130,6 +135,7 @@ impl PageSession {
             final_url: None,
             redirect_observed: false,
             dom: None,
+            find: FindSession::new(),
         }
     }
 
@@ -186,13 +192,100 @@ impl PageSession {
             body.extend_from_slice(&chunk);
         }
         let html = String::from_utf8_lossy(&body).into_owned();
-        let dom = spiral_fmt::parse_html(&html)
+        let redirect_observed = final_url != url;
+        self.store_page(url, Some(final_url), redirect_observed, &html)?;
+        Ok(format!("loaded {url} ({} bytes)", body.len()))
+    }
+
+    /// Parse `html` and store it as the current page under
+    /// `url` (the shell's fixture path, M3-02; no fetch).
+    /// Find state resets with every stored page.
+    pub fn load_document(&mut self, url: &str, html: &str) -> Result<(), McpSessionError> {
+        self.store_page(url, Some(url.to_string()), false, html)
+    }
+
+    /// Shared store step for navigate/submit/load_document:
+    /// parse first (a parse failure leaves the previous page
+    /// in place), then swap page fields and clear find.
+    fn store_page(
+        &mut self,
+        url: &str,
+        final_url: Option<String>,
+        redirect_observed: bool,
+        html: &str,
+    ) -> Result<(), McpSessionError> {
+        let dom = spiral_fmt::parse_html(html)
             .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
-        self.redirect_observed = final_url != url;
-        self.final_url = Some(final_url);
+        self.redirect_observed = redirect_observed;
+        self.final_url = final_url;
         self.url = Some(url.to_string());
         self.dom = Some(dom);
-        Ok(format!("loaded {url} ({} bytes)", body.len()))
+        self.find.clear();
+        Ok(())
+    }
+
+    /// The stored DOM, if a page is loaded.
+    #[must_use]
+    pub fn dom(&self) -> Option<&Dom> {
+        self.dom.as_ref()
+    }
+
+    /// Document title text (first `<title>`), trimmed, if the
+    /// page has one. Used for history entries (M3-02).
+    #[must_use]
+    pub fn document_title(&self) -> Option<String> {
+        let dom = self.dom.as_ref()?;
+        let title_id = dom
+            .descendants_by_tag(dom.root, "title")
+            .into_iter()
+            .next()?;
+        let mut parts = Vec::new();
+        collect_text(dom, title_id, &mut parts);
+        let joined = parts.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Run a find over the stored DOM; returns the find-bar
+    /// status pair `(current 1-based, total)`.
+    pub fn find_text(&mut self, query: &str) -> Result<(usize, usize), McpSessionError> {
+        let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
+        self.find.set_query(dom, query.to_string());
+        Ok(self.find.status())
+    }
+
+    /// Advance the find position (wrapping). `None` when no
+    /// page is loaded or the query matches nothing.
+    #[must_use]
+    pub fn find_next(&mut self) -> Option<FindMatch> {
+        self.find.next_match()
+    }
+
+    /// Step the find position back (wrapping).
+    #[must_use]
+    pub fn find_previous(&mut self) -> Option<FindMatch> {
+        self.find.previous_match()
+    }
+
+    /// Current find-bar status `(current 1-based, total)`.
+    #[must_use]
+    pub fn find_status(&self) -> (usize, usize) {
+        self.find.status()
+    }
+
+    /// The active find query (empty when find is inactive).
+    #[must_use]
+    pub fn find_query(&self) -> &str {
+        self.find.query()
+    }
+
+    /// Clear find query, matches and position.
+    pub fn clear_find(&mut self) {
+        self.find.clear();
     }
 
     /// Resolved final URL of the loaded page after redirects,
@@ -428,15 +521,10 @@ impl PageSession {
             return Err(McpSessionError::BadStatus(response.status, url.to_string()));
         }
         let html = String::from_utf8_lossy(&response.body).into_owned();
-        let dom = spiral_fmt::parse_html(&html)
-            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
         // Buffered POST: final URL after redirects is not
         // reported by this client path, so the submitted
         // target is supplied as-is (documented on the field).
-        self.final_url = Some(url.to_string());
-        self.redirect_observed = false;
-        self.url = Some(url.to_string());
-        self.dom = Some(dom);
+        self.store_page(url, Some(url.to_string()), false, &html)?;
         Ok(format!("submitted; now on {url}"))
     }
 }
@@ -1016,6 +1104,7 @@ mod tests {
             final_url: Some("https://example.test/".to_string()),
             redirect_observed: false,
             dom: Some(dom),
+            find: FindSession::new(),
         };
         assert!(session.find("form").is_ok());
         assert!(session.find("#login").is_ok());
@@ -1051,6 +1140,7 @@ mod tests {
             final_url: Some("https://paypa1.example.org/login".to_string()),
             redirect_observed: false,
             dom: Some(dom),
+            find: FindSession::new(),
         };
         let signals = session.page_signals().expect("signals");
         assert_eq!(signals.origin_host, "paypa1.example.org");

@@ -21,8 +21,11 @@
 //!
 //! `--window` (M3-01) opens the winit shell presenting a named
 //! fixture corpus page (`--fixture alpha|beta`, default `alpha`)
-//! through the same pipeline as the PNG slice. Live fetch on
-//! navigate is browsing plumbing (M3-02).
+//! or `--url <url>` through the same pipeline as the PNG slice.
+//! M3-02 adds browsing plumbing inside the shell: Cmd/Ctrl+L
+//! URL bar, Cmd/Ctrl+F find-in-page, Cmd/Ctrl+D download of the
+//! current page, and profile history under `--history-dir`
+//! (`--ephemeral` keeps it in memory only).
 //!
 //! `--agent-settings` prints the agent settings surface data
 //! (models.dev provider picker over the bundled snapshot) and
@@ -36,8 +39,12 @@ use spiral_browser::{
 };
 use spiral_core::BrowserConfig;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Synchronous entry point (M3-02): window mode runs the
+/// winit loop on this thread and the shell `block_on`s its
+/// own fetches, so window mode must never start inside a
+/// tokio runtime (nested `block_on` panics). The headless
+/// modes build their runtime explicitly at the end.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +54,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut window = false;
     let mut agent_settings = false;
     let mut fixture_name: Option<String> = None;
+    let mut history_dir: Option<PathBuf> = None;
+    let mut downloads_dir: Option<PathBuf> = None;
+    let mut ephemeral = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -61,6 +71,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 fixture_name = Some(args[i].clone());
             }
+            "--history-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--history-dir requires a path".into());
+                }
+                history_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--downloads-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--downloads-dir requires a path".into());
+                }
+                downloads_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--ephemeral" => ephemeral = true,
             "--out" => {
                 i += 1;
                 if i >= args.len() {
@@ -114,11 +139,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let known: Vec<&str> = FIXTURE_CORPUS.iter().map(|page| page.name).collect();
             format!("unknown fixture {name:?} (corpus: {})", known.join(", "))
         })?;
-        run_window(WindowConfig::default(), fixture)
+        let config = WindowConfig {
+            url: url.clone(),
+            history_dir,
+            downloads_dir,
+            ephemeral,
+            ..WindowConfig::default()
+        };
+        run_window(config, fixture)
             .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
         return Ok(());
     }
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_headless(hello, url, out))
+}
+
+async fn run_headless(
+    hello: bool,
+    url: Option<String>,
+    out: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // The IPC `UnixListener` server arrives with the windowed shell
     // (M3); the slice is headless by design.
     if hello {

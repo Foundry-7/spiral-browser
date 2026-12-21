@@ -17,24 +17,37 @@
 //!
 //! Chrome state (tabs, URL bar) is `spiral_ui::BrowserUi` —
 //! its first real consumer (ADR 0010's freeze ends here).
-//! Interactive URL-bar entry and live fetch on navigate are
-//! browsing plumbing (M3-02); this slice opens on a named
-//! fixture and presents it.
+//! M3-02 adds the browsing plumbing on this shell: a stored-
+//! DOM `PageSession` the window navigates (URL bar entry,
+//! fetch on navigate), find-in-page over that DOM (Cmd/Ctrl+F),
+//! confined downloads of the current page (Cmd/Ctrl+D), and
+//! profile-partitioned history (`HistoryStore`). Fetches run
+//! synchronously on the event-loop thread (slice-scale pages);
+//! everything stateful is a plain method on `ShellApp` so it
+//! tests headlessly — the loop itself is manual-only, as in
+//! M3-01, and CI gates the identical pixels and state.
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use spiral_net::DnsResolver;
+use spiral_network::Client;
 use spiral_render::{encode_png, Rgba, SoftwareRenderer};
+use spiral_storage::{HistoryStore, ProfileMode};
 use spiral_ui::BrowserUi;
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::slice::{render_html_frame, SliceError};
+use crate::downloads::{suggested_filename, DownloadManager, DownloadRecord};
+use crate::mcp::PageSession;
+use crate::slice::{render_dom_frame, render_html_frame, SliceError};
 
 /// Errors from the windowed shell.
 #[derive(Debug, Error)]
@@ -49,6 +62,12 @@ pub enum WindowError {
     Window(String),
     #[error("surface: {0}")]
     Surface(String),
+    #[error("session: {0}")]
+    Session(String),
+    #[error("navigate: {0}")]
+    Navigate(String),
+    #[error("download: {0}")]
+    Download(String),
 }
 
 pub type WindowResult<T> = std::result::Result<T, WindowError>;
@@ -98,6 +117,19 @@ pub struct WindowConfig {
     pub width: u32,
     /// Initial logical height in pixels.
     pub height: u32,
+    /// Initial URL to navigate to on open (M3-02); `None`
+    /// opens the fixture corpus page instead.
+    pub url: Option<String>,
+    /// Profile directory holding the durable history
+    /// snapshot (`history.postcard`); `None` keeps history
+    /// in memory only for this window.
+    pub history_dir: Option<PathBuf>,
+    /// Ephemeral profile: history lives for the window only
+    /// and is never written to disk.
+    pub ephemeral: bool,
+    /// Directory downloads land in; defaults to the process
+    /// working directory.
+    pub downloads_dir: Option<PathBuf>,
 }
 
 impl Default for WindowConfig {
@@ -106,6 +138,10 @@ impl Default for WindowConfig {
             title: "Spiral Browser".to_string(),
             width: 1024,
             height: 768,
+            url: None,
+            history_dir: None,
+            ephemeral: false,
+            downloads_dir: None,
         }
     }
 }
@@ -167,6 +203,20 @@ struct WindowSurface {
     surface: softbuffer::Surface<winit::event_loop::OwnedDisplayHandle, Rc<Window>>,
 }
 
+/// Which chrome editor (if any) owns keyboard input. The
+/// window handler maps physical keys into this state; the
+/// transitions are plain methods so they are testable without
+/// a display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChromeMode {
+    /// Keys are window commands (Cmd/Ctrl+L/F/D, Esc).
+    Normal,
+    /// Typing edits the URL bar; Enter navigates.
+    UrlBar,
+    /// Typing edits the find query live; Enter cycles matches.
+    Find,
+}
+
 struct ShellApp {
     config: WindowConfig,
     fixture: &'static FixturePage,
@@ -174,25 +224,398 @@ struct ShellApp {
     background: u32,
     ui: BrowserUi,
     surface_state: Option<WindowSurface>,
+    /// Stored-DOM page session for the loaded page. The shell
+    /// session is the user's own browsing (unconfined client);
+    /// agent/MCP sessions keep their confined clients.
+    session: PageSession,
+    /// Profile-partitioned history (M3-02).
+    history: HistoryStore,
+    /// Durable history snapshot path, when configured.
+    history_path: Option<PathBuf>,
+    /// Confined download manager (M3-02).
+    downloads: DownloadManager,
+    downloads_dir: PathBuf,
+    /// Runs the blocking fetch work for the event loop's
+    /// synchronous handlers (slice-scale pages; a loading
+    /// indicator is shell polish, not plumbing).
+    runtime: tokio::runtime::Runtime,
+    mode: ChromeMode,
+    /// Text being edited in UrlBar/Find mode.
+    chrome_text: String,
+    modifiers: ModifiersState,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Map a physical key code to the character it types on a US
+/// layout (the slice's documented limitation; IME/text-input
+/// handling is a later shell pass). `shift` uppercases
+/// letters and shifts digit row symbols.
+fn char_for_code(code: KeyCode, shift: bool) -> Option<char> {
+    let ch = match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        KeyCode::Digit1 => '1',
+        KeyCode::Digit2 => '2',
+        KeyCode::Digit3 => '3',
+        KeyCode::Digit4 => '4',
+        KeyCode::Digit5 => '5',
+        KeyCode::Digit6 => '6',
+        KeyCode::Digit7 => '7',
+        KeyCode::Digit8 => '8',
+        KeyCode::Digit9 => '9',
+        KeyCode::Digit0 => '0',
+        KeyCode::Minus => '-',
+        KeyCode::Equal => '=',
+        KeyCode::BracketLeft => '[',
+        KeyCode::BracketRight => ']',
+        KeyCode::Semicolon => ';',
+        KeyCode::Quote => '\'',
+        KeyCode::Comma => ',',
+        KeyCode::Period => '.',
+        KeyCode::Slash => '/',
+        KeyCode::Backslash => '\\',
+        KeyCode::Space => ' ',
+        _ => return None,
+    };
+    if shift && ch.is_ascii_lowercase() {
+        Some(ch.to_ascii_uppercase())
+    } else {
+        Some(ch)
+    }
 }
 
 impl ShellApp {
     fn new(config: WindowConfig, fixture: &'static FixturePage) -> WindowResult<Self> {
-        let frame = render_fixture_frame(fixture)?;
+        let mut resolver = DnsResolver::new();
+        resolver
+            .init()
+            .map_err(|err| WindowError::Session(err.to_string()))?;
+        let session = PageSession::with_client(Client::new(resolver));
+        let downloads =
+            DownloadManager::new().map_err(|err| WindowError::Session(err.to_string()))?;
+        let profile = if config.ephemeral {
+            ProfileMode::Ephemeral
+        } else {
+            ProfileMode::Persistent
+        };
+        let mut history = HistoryStore::new(profile);
+        let history_path = config
+            .history_dir
+            .as_ref()
+            .map(|dir| dir.join("history.postcard"));
+        if let Some(path) = &history_path {
+            if path.is_file() {
+                match std::fs::read(path).map_err(|err| err.to_string()) {
+                    Ok(bytes) => {
+                        if let Err(err) = history.restore_snapshot(&bytes) {
+                            log::warn!("discarding unreadable history snapshot {path:?}: {err}");
+                        }
+                    }
+                    Err(err) => log::warn!("history snapshot read failed {path:?}: {err}"),
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| WindowError::Session(err.to_string()))?;
+        let downloads_dir = config
+            .downloads_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut ui = BrowserUi::new();
         ui.add_tab(fixture.url);
         ui.set_url_bar(fixture.url);
-        Ok(Self {
+        let mut app = Self {
             config,
             fixture,
-            frame,
+            frame: render_fixture_frame(fixture)?,
             // Theme background is the slice's white page canvas;
             // the window presents the same value outside the
             // frame so screenshot and window agree.
             background: pack_pixel([255, 255, 255, 255]),
             ui,
             surface_state: None,
-        })
+            session,
+            history,
+            history_path,
+            downloads,
+            downloads_dir,
+            runtime,
+            mode: ChromeMode::Normal,
+            chrome_text: String::new(),
+            modifiers: ModifiersState::empty(),
+        };
+        app.open_fixture(fixture)?;
+        Ok(app)
+    }
+
+    /// The URL the chrome considers current (loaded page, or
+    /// the opening fixture before any navigation).
+    fn current_url(&self) -> &str {
+        self.session.current_url().unwrap_or(self.fixture.url)
+    }
+
+    /// Load a corpus fixture as the current page (no fetch),
+    /// record it in history, and present its frame.
+    fn open_fixture(&mut self, fixture: &'static FixturePage) -> WindowResult<()> {
+        self.session
+            .load_document(fixture.url, fixture.html)
+            .map_err(|err| WindowError::Session(err.to_string()))?;
+        self.fixture = fixture;
+        self.refresh_frame()?;
+        self.record_history();
+        let current = self.current_url().to_string();
+        self.ui.set_url_bar(&current);
+        self.mode = ChromeMode::Normal;
+        self.chrome_text.clear();
+        Ok(())
+    }
+
+    /// Navigate the stored-DOM session to `url` (blocking the
+    /// event loop for the fetch — slice-scale pages only),
+    /// record history, and present the new frame.
+    fn navigate_to(&mut self, url: &str) -> WindowResult<()> {
+        self.runtime
+            .block_on(self.session.navigate(url))
+            .map_err(|err| WindowError::Navigate(err.to_string()))?;
+        self.refresh_frame()?;
+        self.record_history();
+        let current = self.current_url().to_string();
+        self.ui.set_url_bar(&current);
+        self.mode = ChromeMode::Normal;
+        self.chrome_text.clear();
+        Ok(())
+    }
+
+    fn refresh_frame(&mut self) -> WindowResult<()> {
+        let dom = self
+            .session
+            .dom()
+            .ok_or_else(|| WindowError::Session("no page loaded".to_string()))?;
+        self.frame = render_dom_frame(dom).map_err(WindowError::from)?;
+        Ok(())
+    }
+
+    fn record_history(&mut self) {
+        let url = self
+            .session
+            .current_final_url()
+            .unwrap_or_else(|| self.current_url())
+            .to_string();
+        let title = self.session.document_title().unwrap_or_else(|| url.clone());
+        self.history.record(url, title, unix_now());
+        self.persist_history();
+    }
+
+    fn persist_history(&self) {
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        match self.history.snapshot() {
+            Ok(bytes) => {
+                if let Some(parent) = path.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        log::warn!("history dir create failed for {path:?}");
+                        return;
+                    }
+                }
+                let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                } else {
+                    log::warn!("history snapshot write failed for {path:?}");
+                }
+            }
+            Err(err) => log::warn!("history snapshot failed: {err}"),
+        }
+    }
+
+    /// Focus the URL bar for editing (Cmd/Ctrl+L).
+    fn begin_url_bar(&mut self) {
+        self.mode = ChromeMode::UrlBar;
+        self.chrome_text = self.current_url().to_string();
+        self.ui.set_url_bar(&self.chrome_text);
+    }
+
+    /// Open find (Cmd/Ctrl+F) keeping any existing query.
+    fn begin_find(&mut self) {
+        self.mode = ChromeMode::Find;
+        self.chrome_text = self.session.find_query().to_string();
+    }
+
+    /// Append one typed character to the active editor; find
+    /// re-runs live on every keystroke.
+    fn type_char(&mut self, ch: char) {
+        self.chrome_text.push(ch);
+        self.sync_chrome();
+    }
+
+    /// Delete one character from the active editor.
+    fn backspace(&mut self) {
+        self.chrome_text.pop();
+        self.sync_chrome();
+    }
+
+    fn sync_chrome(&mut self) {
+        match self.mode {
+            ChromeMode::UrlBar => {
+                let text = self.chrome_text.clone();
+                self.ui.set_url_bar(&text);
+            }
+            ChromeMode::Find => {
+                let query = self.chrome_text.clone();
+                let _ = self.session.find_text(&query);
+            }
+            ChromeMode::Normal => {}
+        }
+    }
+
+    /// Enter in the URL bar: load the typed fixture name or
+    /// navigate to the typed URL.
+    fn submit_url_bar(&mut self) -> WindowResult<()> {
+        let text = self.chrome_text.trim().to_string();
+        let fixture_name = text
+            .strip_prefix("spiral-fixture://")
+            .map(|rest| rest.trim_end_matches('/'))
+            .unwrap_or(text.as_str());
+        if let Some(fixture) = fixture_by_name(fixture_name) {
+            return self.open_fixture(fixture);
+        }
+        self.navigate_to(&text)
+    }
+
+    /// Enter in find: cycle matches (forward, or backward
+    /// with Shift held).
+    fn submit_find(&mut self, forward: bool) {
+        if forward {
+            let _ = self.session.find_next();
+        } else {
+            let _ = self.session.find_previous();
+        }
+        let (current, total) = self.session.find_status();
+        log::info!("find: {current} of {total}");
+    }
+
+    /// Esc in an editor: abandon editing (find results clear;
+    /// the URL bar restores the current URL).
+    fn cancel_chrome(&mut self) {
+        match self.mode {
+            ChromeMode::Find => self.session.clear_find(),
+            ChromeMode::UrlBar => {
+                let url = self.current_url().to_string();
+                self.ui.set_url_bar(&url);
+            }
+            ChromeMode::Normal => {}
+        }
+        self.mode = ChromeMode::Normal;
+        self.chrome_text.clear();
+    }
+
+    /// Download the current page URL (Cmd/Ctrl+D) through the
+    /// confined manager into the downloads directory under
+    /// the URL's suggested filename.
+    fn download_current(&mut self) -> WindowResult<DownloadRecord> {
+        let url = self
+            .session
+            .current_url()
+            .ok_or_else(|| WindowError::Download("no page loaded to download".to_string()))?
+            .to_string();
+        if url.starts_with("spiral-fixture://") {
+            return Err(WindowError::Download(format!(
+                "fixture page {url} cannot be downloaded"
+            )));
+        }
+        let dest = self.downloads_dir.join(suggested_filename(&url));
+        self.runtime
+            .block_on(self.downloads.download(&url, &dest))
+            .map_err(|err| WindowError::Download(err.to_string()))
+    }
+
+    fn request_redraw(&self) {
+        if let Some(state) = &self.surface_state {
+            state.window.request_redraw();
+        }
+    }
+
+    /// One pressed key, dispatched by chrome mode. Command
+    /// chords (Cmd on macOS, Ctrl elsewhere — winit reports
+    /// both bits, either satisfies) work in every mode;
+    /// character entry only in UrlBar/Find modes.
+    fn on_key_press(&mut self, event_loop: &ActiveEventLoop, physical_key: &PhysicalKey) {
+        let PhysicalKey::Code(code) = physical_key else {
+            return;
+        };
+        let command = self.modifiers.super_key() || self.modifiers.control_key();
+        let shift = self.modifiers.shift_key();
+        match code {
+            KeyCode::KeyL if command => self.begin_url_bar(),
+            KeyCode::KeyF if command => self.begin_find(),
+            KeyCode::KeyD if command => match self.download_current() {
+                Ok(record) => log::info!(
+                    "downloaded {} ({} bytes) to {}",
+                    record.url,
+                    record.bytes,
+                    record.dest.display()
+                ),
+                Err(err) => log::error!("download failed: {err}"),
+            },
+            KeyCode::Escape => {
+                if self.mode == ChromeMode::Normal {
+                    event_loop.exit();
+                } else {
+                    self.cancel_chrome();
+                }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => match self.mode {
+                ChromeMode::UrlBar => {
+                    if let Err(err) = self.submit_url_bar() {
+                        log::error!("navigation failed: {err}");
+                        self.mode = ChromeMode::Normal;
+                    }
+                    self.request_redraw();
+                }
+                ChromeMode::Find => self.submit_find(!shift),
+                ChromeMode::Normal => {}
+            },
+            KeyCode::Backspace if self.mode != ChromeMode::Normal => self.backspace(),
+            _ if self.mode != ChromeMode::Normal => {
+                if let Some(ch) = char_for_code(*code, shift) {
+                    self.type_char(ch);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn draw(&mut self) {
@@ -257,7 +680,7 @@ impl ApplicationHandler for ShellApp {
             surface,
         });
         log::info!(
-            "windowed shell opened fixture {} ({}, url bar focused: {})",
+            "windowed shell opened {} ({}, url bar focused: {})",
             self.fixture.name,
             self.ui.url_bar(),
             self.ui.url_bar_focused()
@@ -272,11 +695,11 @@ impl ApplicationHandler for ShellApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event: key, .. }
-                if key.state == ElementState::Pressed
-                    && matches!(key.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
-            {
-                event_loop.exit();
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+                self.on_key_press(event_loop, &key.physical_key);
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
                 self.draw();
@@ -286,14 +709,17 @@ impl ApplicationHandler for ShellApp {
     }
 }
 
-/// Open the window presenting `fixture` and run the event loop
-/// until the window closes (Esc or the close button). Must be
-/// called from the main thread (winit platform requirement).
+/// Open the window presenting `fixture` (or `config.url` when
+/// set, M3-02) and run the event loop until the window closes
+/// (Esc in Normal mode, or the close button). Must be called
+/// from the main thread (winit platform requirement).
 pub fn run_window(config: WindowConfig, fixture: &'static FixturePage) -> WindowResult<()> {
     let mut app = ShellApp::new(config, fixture)?;
+    if let Some(url) = app.config.url.clone() {
+        app.navigate_to(&url)?;
+    }
     let event_loop = winit::event_loop::EventLoop::new()
         .map_err(|err| WindowError::EventLoop(err.to_string()))?;
-    app.ui.set_url_bar(fixture.url);
     event_loop
         .run_app(&mut app)
         .map_err(|err| WindowError::EventLoop(err.to_string()))
@@ -378,5 +804,170 @@ mod tests {
         let alpha = screenshot_png(fixture_by_name("alpha").expect("alpha")).expect("alpha png");
         let beta = screenshot_png(fixture_by_name("beta").expect("beta")).expect("beta png");
         assert_ne!(alpha, beta);
+    }
+
+    #[test]
+    fn char_for_code_maps_letters_digits_and_shift() {
+        assert_eq!(char_for_code(KeyCode::KeyA, false), Some('a'));
+        assert_eq!(char_for_code(KeyCode::KeyA, true), Some('A'));
+        assert_eq!(char_for_code(KeyCode::Slash, false), Some('/'));
+        assert_eq!(char_for_code(KeyCode::Digit3, false), Some('3'));
+        assert_eq!(char_for_code(KeyCode::Escape, false), None);
+        assert_eq!(char_for_code(KeyCode::F5, false), None);
+    }
+
+    #[test]
+    fn opening_fixture_records_history() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        assert_eq!(app.current_url(), "spiral-fixture://alpha/");
+        let recent = app.history.recent(10);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].url, "spiral-fixture://alpha/");
+        assert_eq!(recent[0].title, "Alpha fixture");
+    }
+
+    #[test]
+    fn find_mode_types_and_cycles_over_the_fixture() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        app.begin_find();
+        for ch in "alpha".chars() {
+            app.type_char(ch);
+        }
+        let (current, total) = app.session.find_status();
+        assert!(total >= 2, "fixture mentions alpha repeatedly, got {total}");
+        assert_eq!(current, 1);
+        app.submit_find(true);
+        assert_eq!(app.session.find_status().0, 2);
+        app.cancel_chrome();
+        assert_eq!(app.session.find_status(), (0, 0));
+        assert_eq!(app.mode, ChromeMode::Normal);
+    }
+
+    #[test]
+    fn url_bar_submit_loads_named_fixture_and_records_it() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        app.begin_url_bar();
+        app.chrome_text = "beta".to_string();
+        app.submit_url_bar().expect("submit beta");
+        assert_eq!(app.current_url(), "spiral-fixture://beta/");
+        let recent = app.history.recent(10);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].url, "spiral-fixture://beta/");
+        assert_eq!(app.mode, ChromeMode::Normal);
+    }
+
+    #[test]
+    fn url_bar_cancel_restores_current_url() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        app.begin_url_bar();
+        app.type_char('x');
+        app.cancel_chrome();
+        assert_eq!(app.ui.url_bar(), "spiral-fixture://alpha/");
+    }
+
+    #[test]
+    fn history_persists_to_the_profile_dir_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("spiral-m302-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let config = WindowConfig {
+            history_dir: Some(dir.clone()),
+            ..WindowConfig::default()
+        };
+        let app = ShellApp::new(config, alpha).expect("first open");
+        assert!(dir.join("history.postcard").is_file());
+        drop(app);
+        let config = WindowConfig {
+            history_dir: Some(dir.clone()),
+            ..WindowConfig::default()
+        };
+        let reopened =
+            ShellApp::new(config, fixture_by_name("beta").expect("beta")).expect("reopen");
+        // Beta (just opened) plus the restored alpha entry.
+        let urls: Vec<String> = reopened
+            .history
+            .recent(10)
+            .iter()
+            .map(|entry| entry.url.clone())
+            .collect();
+        assert!(
+            urls.contains(&"spiral-fixture://alpha/".to_string()),
+            "{urls:?}"
+        );
+        assert!(
+            urls.contains(&"spiral-fixture://beta/".to_string()),
+            "{urls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_profile_never_writes_history_to_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("spiral-m302-ephemeral-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let config = WindowConfig {
+            history_dir: Some(dir.clone()),
+            ephemeral: true,
+            ..WindowConfig::default()
+        };
+        let app = ShellApp::new(config, alpha).expect("ephemeral open");
+        assert_eq!(app.history.len(), 1, "in-memory only");
+        assert!(!dir.join("history.postcard").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn navigate_to_loopback_records_title_and_history() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let html = "<html><head><title>Loopback Page</title></head>\
+                    <body><p>findable content</p></body></html>";
+        let body = html.as_bytes();
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        let url = format!("http://127.0.0.1:{port}/");
+        app.navigate_to(&url).expect("navigate loopback");
+        assert_eq!(
+            app.session.document_title().as_deref(),
+            Some("Loopback Page")
+        );
+        assert_eq!(app.history.recent(1)[0].url, url);
+        assert_eq!(app.history.recent(1)[0].title, "Loopback Page");
+        // Find runs over the navigated DOM.
+        assert_eq!(app.session.find_text("findable").expect("find"), (1, 1));
+    }
+
+    #[test]
+    fn download_current_refuses_fixture_pages() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        match app.download_current() {
+            Err(WindowError::Download(message)) => {
+                assert!(message.contains("fixture"), "{message}");
+            }
+            other => panic!("expected fixture download refusal, got {other:?}"),
+        }
     }
 }
