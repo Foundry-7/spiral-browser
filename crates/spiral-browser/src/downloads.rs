@@ -178,18 +178,38 @@ fn numbered(dest: &Path, n: u32) -> PathBuf {
 /// Largest suffix tried before a download is refused.
 const MAX_NAME_ATTEMPTS: u32 = 1000;
 
+/// Default `.part` removal after a successful hard link.
+fn remove_part_file(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
 /// Move the finished `part` file to `dest` or its first free
 /// numbered alternative, never replacing an existing file.
 /// `hard_link` fails atomically when the target exists, so a
 /// file created between check and move is not clobbered; on a
 /// filesystem without hard links the fallback checks then
 /// renames (a narrow race, documented).
-fn place_without_clobber(part: &Path, dest: &Path) -> std::io::Result<PathBuf> {
+///
+/// Once the hard link succeeds the file has landed, so a
+/// failing `remove_part` is best-effort only: it is logged and
+/// the landed path is still returned, rather than reporting a
+/// failure for a file that was written (M3-28).
+fn place_without_clobber(
+    part: &Path,
+    dest: &Path,
+    remove_part: fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     for n in 0..MAX_NAME_ATTEMPTS {
         let candidate = numbered(dest, n);
         match std::fs::hard_link(part, &candidate) {
             Ok(()) => {
-                std::fs::remove_file(part)?;
+                if let Err(err) = remove_part(part) {
+                    log::warn!(
+                        "download landed at {} but removing {} failed: {err}",
+                        candidate.display(),
+                        part.display()
+                    );
+                }
                 return Ok(candidate);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -221,6 +241,10 @@ pub struct DownloadManager {
     user_client: Client<DnsResolver>,
     agent_client: Client<DnsResolver>,
     records: Vec<DownloadRecord>,
+    /// Removes the finished `.part` after it is linked into
+    /// place. A seam so tests can inject a removal failure
+    /// without filesystem permission tricks (M3-28).
+    remove_part: fn(&Path) -> std::io::Result<()>,
 }
 
 fn new_client() -> Result<Client<DnsResolver>, DownloadError> {
@@ -244,6 +268,7 @@ impl DownloadManager {
             user_client,
             agent_client,
             records: Vec::new(),
+            remove_part: remove_part_file,
         })
     }
 
@@ -258,6 +283,7 @@ impl DownloadManager {
             user_client,
             agent_client,
             records: Vec::new(),
+            remove_part: remove_part_file,
         }
     }
 
@@ -394,7 +420,7 @@ impl DownloadManager {
             let _ = std::fs::remove_file(&part);
             return Err(err);
         }
-        let written = match place_without_clobber(&part, dest) {
+        let written = match place_without_clobber(&part, dest, self.remove_part) {
             Ok(path) => path,
             Err(err) => {
                 let _ = std::fs::remove_file(&part);
@@ -439,6 +465,34 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}/file.bin"), port)
+    }
+
+    /// Serve a response whose declared `Content-Length` is
+    /// larger than the body actually written, then close the
+    /// socket: the transfer fails mid-body (M3-28).
+    fn serve_truncated_body(declared_len: usize, partial: &'static [u8]) -> (String, u16) {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend_from_slice(partial);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/file.bin"), port)
+    }
+
+    /// `.part` remover that always fails, injected through the
+    /// manager's seam (no permission tricks).
+    fn failing_remove_part(_path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected .part removal failure"))
     }
 
     fn loopback_client(port: u16) -> Client<DnsResolver> {
@@ -648,5 +702,99 @@ mod tests {
         assert_eq!(record.state, DownloadState::Complete);
         assert_eq!(runtime.ledger().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupted_download_leaves_no_files() {
+        // The fixture declares 100 bytes, sends a partial body,
+        // then closes: the transfer fails mid-body and must
+        // leave neither the destination nor the `.part` file.
+        let (url, port) = serve_truncated_body(100, b"partial");
+        let mut manager = loopback_manager(port);
+        let dest = temp_dest("interrupted");
+        assert!(manager.download(&url, &dest).await.is_err());
+        assert!(!dest.exists(), "destination must not exist");
+        assert!(
+            part_files(dest.parent().expect("dir")).is_empty(),
+            ".part file must be cleaned up"
+        );
+        let record = &manager.records()[0];
+        assert!(
+            matches!(record.state, DownloadState::Failed(_)),
+            "{record:?}"
+        );
+        assert_eq!(record.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn agent_download_to_numbered_name_ledgers_written_path() {
+        let (url, port) = serve_bytes(200, b"numbered bytes");
+        let dir = std::env::temp_dir().join(format!(
+            "spiral-download-numbered-ledger-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let runtime = AgentRuntime::open(dir.join("ledger.jsonl")).expect("runtime");
+        let mut manager = loopback_manager(port);
+        let dest = temp_dest("agent-numbered");
+        std::fs::write(&dest, b"precious").expect("seed");
+        let record = manager
+            .download_agent_driven(&url, &dest, &runtime, 43)
+            .await
+            .expect("download");
+        let written = dest.with_file_name("file (1).bin");
+        assert_eq!(record.state, DownloadState::Complete);
+        assert_eq!(record.dest, written);
+        assert_eq!(std::fs::read(&dest).expect("original"), b"precious");
+        assert_eq!(std::fs::read(&written).expect("written"), b"numbered bytes");
+        // The ledger stores only the payload digest, so use a
+        // scratch ledger as the digest oracle for both paths:
+        // the download entry must digest the path actually
+        // written, not the requested destination.
+        let oracle = EgressLedger::open(dir.join("oracle.jsonl")).expect("oracle ledger");
+        let written_text = written.to_string_lossy().into_owned();
+        let dest_text = dest.to_string_lossy().into_owned();
+        let written_digest = oracle
+            .append_at("download", &url, written_text.as_bytes(), "complete", 1)
+            .expect("oracle written")
+            .payload_sha256;
+        let dest_digest = oracle
+            .append_at("download", &url, dest_text.as_bytes(), "complete", 2)
+            .expect("oracle dest")
+            .payload_sha256;
+        assert_ne!(written_digest, dest_digest);
+        let entries = runtime.ledger().entries().expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "download");
+        assert_eq!(entries[0].outcome, "complete");
+        assert_eq!(entries[0].payload_sha256, written_digest);
+        assert_ne!(entries[0].payload_sha256, dest_digest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn landed_file_with_stuck_part_is_recorded_complete() {
+        // The hard link lands the file, then the injected
+        // remover fails: the download is still Complete at the
+        // real destination, with the stuck `.part` left behind.
+        let (url, port) = serve_bytes(200, b"landed bytes");
+        let mut manager = loopback_manager(port);
+        manager.remove_part = failing_remove_part;
+        let dest = temp_dest("stuck-part");
+        let record = manager
+            .download(&url, &dest)
+            .await
+            .expect("landed download must succeed despite the stuck .part");
+        assert_eq!(record.state, DownloadState::Complete);
+        assert_eq!(record.dest, dest);
+        assert_eq!(record.bytes, 12);
+        assert_eq!(std::fs::read(&dest).expect("file"), b"landed bytes");
+        assert_eq!(manager.records().len(), 1);
+        assert_eq!(manager.records()[0].state, DownloadState::Complete);
+        assert_eq!(manager.records()[0].dest, dest);
+        let parts = part_files(dest.parent().expect("dir"));
+        assert_eq!(parts.len(), 1, "stuck .part remains: {parts:?}");
+        let _ = std::fs::remove_dir_all(dest.parent().expect("dir"));
     }
 }

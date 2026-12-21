@@ -107,9 +107,12 @@ fm_list() { # frontmatter list items under key, one per line, quotes stripped
 # `--example`), a harness manifest (`--manifest-path`), or a test-name
 # filter (a positional argument, before or after `--`). Every scope,
 # build or output flag leaves it generic, however many are added.
-GENERIC_GATES='^(just (check|deny|test|build|wiring|tool-coverage)|cargo (deny check|check|build|clippy)( .*)?|bash scripts/(doctor|audit-doc-drift|audit-orphan-exports)\.sh( .*)?)$'
+# A compound entry (`a && b`, `a || b`, `a ; b`, `a | b`) is split on
+# its shell operators first and is specific only if some segment is
+# specific, so `cargo test -p a && just check` stays generic (M3-28).
+GENERIC_GATES='^(just (check|deny|test-fast|test|build|wiring|tool-coverage)|cargo (deny check|check|build|clippy)( .*)?|bash scripts/(doctor|audit-doc-drift|audit-orphan-exports)\.sh( .*)?)$'
 
-accept_is_generic() { # $1 = whitespace-normalised accept entry
+accept_segment_is_generic() { # $1 = whitespace-normalised single command
   local entry="$1" tok after_sep="" skip_value="" rest
   printf '%s' "$entry" | grep -Eq "$GENERIC_GATES" && return 0
   case "$entry" in
@@ -129,7 +132,7 @@ accept_is_generic() { # $1 = whitespace-normalised accept entry
       case "$tok" in
         --) after_sep=yes ;;
         --test|--test=*|--bench|--bench=*|--example|--example=*|--manifest-path|--manifest-path=*) set +f; return 1 ;;
-        -p|--package|-F|--features|--target|--target-dir|-j|--jobs|--config|--profile|--color|--message-format|-Z|--bin|-E|--filter-expr|--partition) skip_value=yes ;;
+        -p|--package|-F|--features|--target|--target-dir|-j|--jobs|--config|--profile|--color|--message-format|-Z|--bin|-E|--filter-expr|--partition|--retries|--test-threads|-P) skip_value=yes ;;
         -*) ;;
         *) set +f; return 1 ;;  # positional: a test-name filter
       esac
@@ -142,6 +145,17 @@ accept_is_generic() { # $1 = whitespace-normalised accept entry
     fi
   done
   set +f
+  return 0
+}
+
+accept_is_generic() { # $1 = accept entry, possibly compound
+  local entry="$1" segment normalised
+  normalised=$(printf '%s' "$entry" | sed 's/&&/;/g; s/||/;/g' | tr ';|' '\n')
+  while IFS= read -r segment || [ -n "$segment" ]; do
+    segment=$(printf '%s' "$segment" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+    [ -n "$segment" ] || continue
+    accept_segment_is_generic "$segment" || return 1
+  done < <(printf '%s\n' "$normalised")
   return 0
 }
 
@@ -196,6 +210,23 @@ S|just test-fast spiral-browser downloads
 S|cargo nextest run -p a page_script
 S|bash scripts/screenshot-gate.sh
 S|cargo test -p spiral-browser -- shell_isolation --exact
+G|just test-fast
+G|cargo nextest run -p a --retries 2
+G|cargo nextest run -p a --profile ci
+G|cargo nextest run -p a --test-threads 2
+G|cargo nextest run -P ci -p a
+S|cargo nextest run -p a --retries 2 foo
+S|cargo nextest run -p a --profile ci foo
+S|cargo nextest run -p a --test-threads 2 foo
+S|cargo nextest run -P ci -p a foo
+G|cargo test -p a && just check
+S|cargo test -p a foo && just check
+G|just check || cargo test -p a
+S|just check || cargo test -p a foo
+G|cargo test -p a ; just check
+S|cargo test -p a foo ; just check
+G|cargo test -p a | just check
+S|cargo test -p a foo | just check
 ROWS
 }
 

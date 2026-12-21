@@ -1,7 +1,7 @@
 ---
 id: M3-28
 title: Review follow-ups from the 2026-12-21 stop-the-line PRs
-status: claimed
+status: done
 branch: task/M3-28
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -78,4 +78,25 @@ Classifier: `just check` → `scripts/audit-doc-drift.sh` →
 
 ## Result
 
-_Not started._
+Done 2026-12-21 (wave I-2 alongside M3-19/M3-25; implemented by a
+dispatched subagent, reviewed and landed by the orchestrator).
+
+- Downloads: `interrupted_download_leaves_no_files` (truncated
+  body leaves neither destination nor `.part`),
+  `agent_download_to_numbered_name_ledgers_written_path` (ledger
+  digests the ` (1)` path actually written),
+  `landed_file_with_stuck_part_is_recorded_complete`
+  (`place_without_clobber` treats a failed `.part` removal after a
+  successful hard link as logged best-effort; injected via a
+  `remove_part` seam, no permission tricks).
+- Accept classifier: entries split on `&&`/`||`/`;`/`|` and are
+  specific only if some segment is; nextest value flags
+  (`--retries`, `--profile`, `--test-threads`, `-P`) skipped
+  correctly; bare `just test-fast` is generic. 17 new
+  accept-rules rows cover both outcomes.
+- Commands: the three named tests pass (1 each);
+  `cargo test -p spiral-browser --lib downloads::` — 14 passed;
+  `bash scripts/audit-doc-drift.sh accept-rules` — OK; `just
+  check` — ALL GREEN.
+- Left over: none. (M3-23's live-run check remains noted in the
+  task Goal for whoever claims M3-23.)
