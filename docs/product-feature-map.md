@@ -1,0 +1,299 @@
+# Product feature map — the full browser, roughly planned (M4+)
+
+_Strategy companion to `PLAN.md`. `PLAN.md` owns phases and exit
+metrics; this file owns the user-facing feature inventory `PLAN.md`
+never spelled out. Status tags are honest: **ticketed** (a
+`tasks/*.md` file exists), **partial** (engine or storage pieces
+exist, no user surface), **candidate** (named here, deliberately
+unticketed until Gate M3 passes or is waived, ADR 0033), and
+**ADR-gated** (no implementation task may be written before its
+decision record). No dates are promised anywhere below; phases exit
+on behaviour, not calendars. Owner direction for the four forks in
+§8 was recorded 2026-12-21 (ADR 0035); each still needs its own
+implementation ADR before dispatch._
+
+## 1. Ethos tests every feature must pass
+
+Derived from `PLAN.md` (Ethos, pillars) and `AGENTS.md` §6. A
+candidate that fails one is redesigned or dropped, not shipped:
+
+1. **No account, no telemetry, no phone-home by default.** The
+   browser is fully usable signed-out and offline-capable for its
+   own plumbing. Anything that contacts a Spiral-operated service
+   by default — suggestions, sync, updates, breach lookups — fails.
+2. **Local-first.** Suggestions, spellcheck, translation and filter
+   lists work from data already on the device or fetched from a
+   user-configured, signed source. Network is opt-in per feature.
+3. **Deterministic security boundaries.** Permission, grant and
+   egress decisions are browser-enforced code (Pillar 1), never a
+   model's judgement. Agents and extensions sit *outside* the
+   credential data class: no code path lets them read passwords,
+   passkeys or payment data, grant or no grant.
+4. **Measured claims only.** No compliance/performance/security
+   claim without a harness number and method, per `PLAN.md`
+   Measurement rules. Features that change memory or speed carry
+   their bench/counterevidence with them.
+5. **Own the engine; vetted crates only.** No runtime dependency on
+   another browser engine; no hand-rolled cryptography (`AGENTS.md`
+   §6). Upstreams may be test oracles, never shipped engine parts.
+
+## 2. Already ticketed or shipped — not re-planned here
+
+| Area | State |
+|---|---|
+| History, downloads, find-in-page | Shipped (M3-02), download safety (M3-21) |
+| Windowed shell, per-site renderers, sandbox profiles | M3-01/19/25 shipped; Linux/Windows applicators M3-08 |
+| Security-policy suite on navigation | M3-22 |
+| Page JavaScript execution | M3-24 |
+| Agent trust from origin, MCP token, sessions in renderer | M3-20, M3-27 |
+| Workers / service workers | M3-03 (parked, rebases after M3-24) |
+| Media evaluation (MSE/ClearKey; Widevine gate) | M3-04 |
+| WebDriver BiDi subset | M3-05 |
+| Measurement closure (corpus, layout WPT, Speedometer) | M3-06 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-10, M3-09, M3-13, M3-12 |
+| Filter pillar conformance/breakage gate | M3-11 |
+
+Everything in §3–§7 is **not** in that table. That absence — not
+engine depth — is the gap this map exists to close.
+
+## 3. Daily-driver spine (candidate, M4)
+
+The features that decide whether anyone can live in the browser.
+Each needs a settings/persistence spine first: today only
+agent-settings *data* exists (`spiral-browser::settings`, M3-01)
+and M3-02 explicitly left settings/downloads UI surfaces open.
+
+- **Profiles and settings store.** Named persistent profiles beside
+  the existing ephemeral mode (`spiral-storage` profiles, M2-09):
+  per-profile history, cookies, storage, settings, downloads dir.
+  A typed settings store with reset/export, backing every UI below.
+  _Exit sketch:_ two profiles coexist; switching never leaks
+  history or storage between them (test proves both directions).
+- **Bookmarks.** Add/edit/move/delete, folders, search, import
+  (§3 import), stored per profile in `spiral-storage`.
+- **Tabs and sessions.** Pinned tabs, tab groups, tab search,
+  session restore after restart, crash recovery (restore last
+  session, mark unclean shutdown), tab discarding/freezing UI over
+  the lifecycle work (Bet 4 stays spike-only, ADR 0011). _Exit:_
+  kill -9 mid-session, relaunch restores the tab set.
+- **Omnibox.** Local suggestions from history/bookmarks/open tabs
+  only; user-selectable search engines (keyword triggers); invalid
+  URL vs search disambiguation. No network suggestions, ever.
+- **Reader, print, zoom.** Reader mode (local extraction, no
+  service), print and print-to-PDF through the paint seam, page
+  zoom and text-only zoom persisting per origin.
+- **Spellcheck.** Local dictionaries per language, underline and
+  suggestions in editable fields; dictionary downloads are
+  user-initiated signed packs, never silent.
+- **Downloads completion.** UI surface (list, pause/resume where
+  the protocol allows, open/save prompts), Content-Disposition
+  naming (left open in M3-02), danger warnings for executable
+  types. Safety rules from M3-21 stay.
+- **Find completion.** Unicode case folding and cross-node spans
+  (left open in M3-02).
+- **Import/export.** One-shot import from Chrome/Firefox/Safari:
+  bookmarks first, then history, then passwords via the OS
+  credential store where the platform permits. Export of the whole
+  profile (bookmarks, settings, history) to a portable archive.
+  Migration friction is an adoption feature, not a nicety.
+- **Private windows.** UI and guarantees over ephemeral profiles:
+  no history, no password-save prompts, no persistent storage;
+  closing the window destroys records (storage engine already
+  refuses snapshots for ephemeral profiles; the shell must stop
+  offering to save).
+
+## 4. Credentials and identity (candidate M4 + ADR-gated passkeys)
+
+The highest-trust surface in the browser; a trust-boundary feature
+per `AGENTS.md` §4, so its implementation task must carry an
+Integration sketch (binary call path, boundary, policy) before
+dispatch. Depends on M3-24 (real form submission semantics).
+
+- **Password vault.** Save/update prompts on successful form
+  submission, vault UI (list/search/reveal-behind-authentication,
+  delete), password generator, per-origin uniqueness. Storage per
+  ADR 0035: OS keychain/keyring integration (macOS Keychain,
+  Windows Credential Manager, Linux Secret Service) **plus** an
+  internal encrypted vault — never plaintext, vetted crates only,
+  locked on idle/lock-screen where the platform signals it.
+- **Autofill rules.** Fill only on explicit user gesture, only the
+  exact origin that saved the credential, never into subresource
+  iframes without the same gesture. Agent/MCP surfaces receive the
+  existing `has_password_field` signal (M2-21) and nothing more.
+- **Passkeys / WebAuthn.** Credential Management and WebAuthn APIs
+  over platform authenticators first; roaming authenticators after.
+  Sequenced as its own spike behind an ADR — the API surface and
+  attestation posture need deciding before code.
+- **Breach checking.** Opt-in only, off by default: a k-anonymity
+  lookup still sends a prefix to a third party, so it is a
+  user-configured choice with the egress shown in the UI, never a
+  default. Alternative: check against a locally held dataset pack.
+- **Provider API keys stay separate.** `spiral-agent`'s keyring
+  vault (M2-18) is a different data class with different grant
+  rules; the password vault must not reuse it silently.
+
+## 5. Site controls: permissions, certificates, data (candidate, M4)
+
+The policy engine exists (M2-11); the user surface does not.
+
+- **Permission prompts and per-site controls.** Camera, microphone,
+  location, notifications, clipboard, and friends: prompt once,
+  remember per origin, revocable in settings; defaults deny.
+  Permissions-Policy parsing (M2-11) sets the ceiling, the prompt
+  sets the grant. No prompt may be raised by an agent/extended
+  surface without the same user decision.
+- **Certificate and error UX.** Certificate viewer (chain, expiry,
+  HSTS state), interstitials for TLS failure, mixed content and
+  CSP refusals with a per-site override path that is explicit and
+  recorded — never a silent downgrade.
+- **Data controls.** Clear history/cookies/storage globally and
+  per site; third-party cookie toggles over the partitioned jar
+  (M2-10); storage usage view per origin (soft-budget data from
+  Pillar 2, displayed honestly as accounting, ADR 0011).
+- **Filter UI.** Blocked-count per site, allowlist, list
+  management (signed lists from user-configured sources) — shipped
+  only through the M3-11 gate; default stays OFF until then.
+
+## 6. Platform completeness beyond the ticketed set
+
+- **Permissions-adjacent APIs** (candidate, sequenced by demand
+  measured from the M3-06 corpus): fullscreen, picture-in-picture,
+  clipboard, notifications, wake lock, gamepad, MIDI — each behind
+  §5 prompts where it needs one.
+- **Canvas 2D, then WebGL/WebGPU** (candidate): sequenced *after*
+  GPU rasterisation (M3-12) proves the tile seam; a spike measures
+  the paint-op gap before any task is written.
+- **PDF** (candidate): print-to-PDF first (§3); a PDF *viewer* is a
+  separate ADR (own renderer subset vs embedded vetted decoder)
+  because it is a second parser for untrusted documents and must
+  live in the renderer sandbox.
+- **WebRTC** (ADR-gated): no work before the M3-04 media ADR's
+  implementation lands; NAT/STUN/TURN egress interacts with the
+  egress ledger and needs its own integration sketch.
+- **Accessibility** (candidate M4 basics, depth later): focus
+  order and visible focus, keyboard-only navigation of chrome,
+  forced-colours and reduced-motion honouring, an accessibility
+  tree for assistive tech, screen-reader labels on shell controls.
+  IME/text input (left open in M3-02) is a prerequisite, not a
+  follow-up.
+- **DevTools** (candidate): minimal first — console output,
+  view-source, element inspection over the stored DOM; full
+  network/inspector panels only after the corpus renders and
+  WebDriver BiDi (M3-05) shows which protocol surface users need.
+- **Translation and feeds** (optional, late): on-device/opt-in
+  translation only (no cloud MT by default); a local RSS reader is
+  ethos-cheap but displaces nothing — it queues behind the spine.
+
+## 7. Agent surfaces the user can see (candidate, M4)
+
+`spiral-agent` and the MCP bridge ship enforcement (M2-18/21/29);
+the human-facing half is partly data-only today.
+
+- **Settings widgets** over the M3-01 settings data: provider/model
+  picker, Bonsai component install UX, ask-budget defaults.
+- **Grants manager:** view/revoke per-task capability grants;
+  **ledger viewer/export:** read the append-only egress ledger in
+  the shell (hash-chained, tamper-evident on open, M2-18).
+- **Per-site agent policy:** allow/deny agents per origin,
+  layered under M3-20's derived trust.
+
+## 8. The four forks (owner direction 2026-12-21, ADR 0035)
+
+Each is ADR-gated: direction recorded now, implementation ADR
+with integration sketch required before any task is claimed.
+
+1. **Extensions — subset spike, not full WebExtensions, not
+   never.** A sandboxed extension process speaking a WebExtensions
+   *subset*, where every extension is capability-granted like an
+   agent (origin × action × data class, ledgered egress) and can
+   never read the credential data class. Signed sideloaded packages
+   only; no Spiral-operated store, installs are user-initiated
+   fetches. The spike's kill criteria (API-surface cost, corpus
+   breakage, filter-pillar interaction per §5) are pre-registered
+   in its ADR. "No extensions ever" remains the fallback if the
+   spike fails its gates — built-in filter/agent/reader features
+   must justify themselves without extension cover.
+2. **Sync — account-free, in three steps.** (a) Encrypted
+   export/import bundle (bookmarks/settings first; passwords under
+   a separate key and separate opt-in). (b) Direct pairing between
+   devices (QR/short-code pairing, device keys, sync over the
+   local network or a user-supplied relay) — no Spiral server.
+   (c) Optional bring-your-own-server protocol for users who run
+   one. Data-class defaults: bookmarks/settings on; history, open
+   tabs and passwords off until explicitly enabled. Conflict
+   policy (per-item last-write-wins vs richer merge) decided in
+   the sync ADR with vetted crypto crates only.
+3. **Mobile — Android spike in M5; iOS by ADR only.** Android
+   first because it permits our own engine: spike = headless
+   fetch→parse→layout→paint on a device under the M3-06 corpus,
+   native shell (Kotlin/Swift-class chrome) over the shared Rust
+   core, touch/IME/viewport-media-query work itemised from
+   measurement. iOS normally mandates the platform WebKit engine,
+   with own-engine routes entitlement- and region-gated, so no
+   iOS task exists until an ADR chooses between an EU
+   alternative-engine attempt and a WebKit shell sharing only
+   profile/sync/agent surfaces (the latter must be marketed
+   honestly as not our engine).
+4. **Credentials — OS keychain plus internal encrypted vault**
+   (§4). External-manager-only was rejected: users who have no
+   manager are exactly who built-in passkeys/passwords serve, and
+   the Credential Management API gives external managers a clean
+   integration point either way.
+
+## 9. Shipping: installers, updates, default browser (M3-close + M4)
+
+- **Auto-update is ticketed now** as M3-31 because Gate M3 lists
+  it as an exit criterion ("sandboxed, auto-updated") and STATE.md
+  requires it ticketed or waived before M3 closes. Direction:
+  signed manifests from a user-configurable source, signature
+  verification before any staged install, rollback on failed
+  launch, checks off until configured (or infrequent and
+  disclosed) — an update check is egress and is treated like it.
+- **Installers and signing:** macOS signed/notarised bundles,
+  Windows signed installers, Linux packages (deb/AppImage/flatpak
+  decided in the desktop task), reproducible-build notes where
+  the harness allows. No installer may bundle a telemetry check-in.
+- **Default-browser and handler registration:** OS default-browser
+  flow, `https`/file associations, and protocol handlers
+  (`web+…`, `mailto:`)behind user confirmation.
+
+## 10. Phasing (behavioural exits, no dates)
+
+- **M3 finish (ticketed work only):** integration waves I-2…I-5,
+  then M3-28/M3-07/M3-09/M3-10/M3-13/M3-11/M3-12/M3-03/M3-26/M3-23,
+  M3-04, M3-05, plus M3-31 auto-update. _Exit: Gate M3 passes —
+  windowed alpha, named real-site corpus with published pass rate,
+  sandboxed, auto-updated._
+- **M4 — daily-driver desktop:** §3 spine, §4 vault (passkeys per
+  its spike), §5 site controls, §6 accessibility/IME and minimal
+  DevTools, §7 agent surfaces, §9 installers/default-browser.
+  Candidate tasks are numbered only once Gate M3 passes or is
+  waived (ADR 0033); trust-boundary items (vault, permissions,
+  filter lists, import of credentials) carry integration sketches.
+  _Exit sketch:_ a named corpus of everyday flows (sign in with a
+  saved password/passkey, bookmark + sync-export + re-import,
+  permission prompt revoke, private window leaves no trace)
+  passes in the windowed shell with hermetic tests per flow.
+- **M5 — reach:** spike outcomes only — extensions subset (§8.1)
+  if its ADR green-lights, sync pairing/self-host (§8.2), Android
+  client alpha (§8.3) after its on-device spike, PDF viewer and
+  WebGL per §6 gates. _Exit sketch:_ each item exits on its own
+  pre-registered gate or is recorded as a no-go with the fallback
+  kept (the JIT/Wasmtime precedent, ADR 0014/0015).
+- **M6+ — depth:** full DevTools, WebRTC, translation, richer
+  media/codecs as the corpus and ADRs demand. Deliberately
+  unplanned beyond this paragraph until M5 evidence exists.
+
+## 11. Non-goals (recorded so they stay decided)
+
+- No Spiral-hosted accounts, sync service, extension store or
+  telemetry pipeline — in any phase. Self-hostable protocols are
+  the ceiling (§8.2/§8.3).
+- No Widevine/DRM conversation before the M3-04 legal/trust ADR;
+  default remains no (`PLAN.md` decision gate).
+- No cloud translation, cloud AI summarisation or third-party
+  breach lookup by default (§4, §6).
+- No shipped feature whose security claim rests on a model, a
+  sandbox that applies nothing, or a capability type with no
+  runtime enforcement (the honest-current-state rule,
+  `docs/architecture.md`).
