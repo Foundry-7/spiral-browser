@@ -100,9 +100,12 @@ fm_list() { # frontmatter list items under key, one per line, quotes stripped
 }
 
 # An accept entry is generic when it would pass whether or not the
-# task's own goal is reached: the project gates, or a crate-wide test
-# run with no test filter.
-GENERIC_ACCEPT='^(just check|just deny|cargo deny check|bash scripts/doctor\.sh|bash scripts/audit-doc-drift\.sh|cargo test( --locked)? --workspace|cargo test( --locked)?( -p [A-Za-z0-9_-]+)+( --lib)?)$'
+# task's own goal is reached: the project gates, or a crate- or
+# workspace-wide test run with no test filter (any mix of scope and
+# build flags, no `--test <name>`, no name filter, no harness path).
+# Entries are whitespace-normalised before matching.
+CARGO_TEST_SCOPE='( --locked| --workspace| --lib| --bins| --tests| --all-targets| --all-features| --release| --no-fail-fast| -q| --quiet| (-p|--package) [A-Za-z0-9_-]+)*'
+GENERIC_ACCEPT="^(just check|just deny|just test|cargo deny check|bash scripts/doctor\.sh|bash scripts/audit-doc-drift\.sh|cargo test${CARGO_TEST_SCOPE}( --)?)$"
 
 check_accept() {
   local f status item specific
@@ -113,6 +116,7 @@ check_accept() {
     specific=""
     while IFS= read -r item; do
       [ -n "$item" ] || continue
+      item=$(printf '%s' "$item" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
       printf '%s' "$item" | grep -Eq "$GENERIC_ACCEPT" || { specific=yes; break; }
     done < <(fm_list accept "$f")
     [ -n "$specific" ] || note "$f" 1 "accept: has only generic gates; add a task-specific check that proves the stated exit (AGENTS.md section 4)"
@@ -164,6 +168,9 @@ RETIRED_CLAIMS='no windowed shell	the M3-01 windowed shell landed (PR #108)
 HTTP/1\.1 today	HTTPS, DNS and TLS landed in M2-10 (PR #56)
 agent-safety grants and advisory copilot described in the README are in design	the enforcement gate and MCP bridge landed (M2-18, M2-21)'
 
+# Tripwire, not a parser: line-based, first hit per pattern, so a
+# retired claim split across lines is not caught. Reviewers still own
+# front-door accuracy; this only stops the known phrases returning.
 check_claims() {
   local f pattern why line
   for f in README.md SECURITY.md; do

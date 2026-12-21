@@ -176,6 +176,7 @@ describe('markdown cells from untrusted text', () => {
     assert.equal(mdCell('a|b'), 'a\\|b');
     assert.equal(mdCell('ends with \\|x'), 'ends with \\\\\\|x');
     assert.equal(mdCell('one\ntwo'), 'one two');
+    assert.equal(mdCell('one\rtwo\r\nthree'), 'one two three');
     assert.equal(mdCell('run `x`'), "run 'x'");
     assert.equal(mdCell(undefined), '');
   });

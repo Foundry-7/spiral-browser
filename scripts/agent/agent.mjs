@@ -1104,7 +1104,7 @@ export function mdCell(text) {
   return String(text ?? '')
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
-    .replace(/\r?\n/g, ' ')
+    .replace(/\r\n?|\n/g, ' ')
     .replace(/`/g, "'");
 }
 
