@@ -11,32 +11,40 @@
 //! `\\.\pipe\…` name on Windows.)
 //!
 //! It connects to the browser's IPC endpoint, sends the `Hello`
-//! handshake, announces readiness, and then serves messages:
-//! `Navigate` is answered with `NavigateComplete` echoing the
-//! tab and URL (the title stays empty — a real title comes from
-//! the document the engine parses, and the headless protocol
-//! process parses none; see the module docs in
-//! `spiral-browser`'s `renderer_host`), `Reload` re-completes the
-//! tab's current URL, and everything else is consumed without
-//! reply. Channel closure (browser exited or closed the tab)
+//! handshake, announces readiness, and then serves messages.
+//! `Navigate` runs the real fetch → filter → parse → layout →
+//! paint → rasterise pipeline in this process (M3-19 slice 1):
+//! a [`PageSession`] over a filtered client fetches and parses
+//! the page, the slice's retained display-list pipeline renders
+//! it, and the finished RGBA pixels go back as
+//! `RendererToBrowser::Frame` followed by `NavigateComplete`
+//! carrying the final URL and document title. `Reload`
+//! re-runs the tab's current URL. A failed fetch or render is
+//! answered with a bare `NavigateComplete` (no frame), so the
+//! shell keeps its previous frame instead of presenting
+//! garbage. Channel closure (browser exited or closed the tab)
 //! ends the process with success.
-//!
-//! This binary is deliberately the protocol-speaking process
-//! boundary only. Engine rendering inside it lands with the
-//! windowed shell (M3); M2-13 owns spawn, handshake, and routing.
 
 #[cfg(any(unix, windows))]
 use std::collections::HashMap;
 use std::process::ExitCode;
 
 #[cfg(any(unix, windows))]
-use spiral_core::{BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId};
+use spiral_browser::PageSession;
+#[cfg(any(unix, windows))]
+use spiral_core::{
+    validate_frame_rgba, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId,
+};
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeTransport;
 #[cfg(unix)]
 use spiral_ipc::unix::UnixTransport;
 #[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
+#[cfg(any(unix, windows))]
+use spiral_net::DnsResolver;
+#[cfg(any(unix, windows))]
+use spiral_network::Client;
 
 #[cfg(not(any(unix, windows)))]
 fn main() -> ExitCode {
@@ -119,6 +127,109 @@ async fn main() -> ExitCode {
     }
 }
 
+/// A page session over a filtered client: the same default
+/// filter policy the headless slice installs, so tracker hosts
+/// are refused before any dial from this process. (Per-hop
+/// `SecurityContext` enforcement on this fetch path is M3-22.)
+#[cfg(any(unix, windows))]
+fn make_session() -> Result<PageSession, String> {
+    let mut resolver = DnsResolver::new();
+    resolver
+        .init()
+        .map_err(|err| format!("dns resolver init failed: {err}"))?;
+    let mut client = Client::new(resolver);
+    client.set_filter(Some(Box::new(spiral_filter::Filter::with_default_policy())));
+    Ok(PageSession::with_client(client))
+}
+
+/// Send a bare completion with no frame (the failure answer:
+/// the shell keeps whatever it was already presenting).
+#[cfg(any(unix, windows))]
+async fn send_bare_complete(
+    transport: &mut Box<dyn IpcTransport>,
+    tab_id: TabId,
+    url: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    transport
+        .send(&IPCMessage::RendererToBrowser(
+            RendererToBrowser::NavigateComplete {
+                tab_id,
+                url,
+                title: String::new(),
+            },
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Fetch, parse, lay out, paint and rasterise `url` in this
+/// process, then answer with `Frame` + `NavigateComplete`.
+/// Any failure along the way degrades to a bare completion.
+#[cfg(any(unix, windows))]
+async fn serve_navigation(
+    transport: &mut Box<dyn IpcTransport>,
+    sessions: &mut HashMap<TabId, PageSession>,
+    tab_id: TabId,
+    url: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::hash_map::Entry;
+    let session = match sessions.entry(tab_id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => match make_session() {
+            Ok(session) => entry.insert(session),
+            Err(err) => {
+                eprintln!("spiral-renderer: {err}");
+                return send_bare_complete(transport, tab_id, url.to_string()).await;
+            }
+        },
+    };
+    if let Err(err) = session.navigate(url).await {
+        eprintln!("spiral-renderer: navigate {url} failed: {err}");
+        return send_bare_complete(transport, tab_id, url.to_string()).await;
+    }
+    let final_url = session.current_final_url().unwrap_or(url).to_string();
+    let title = session.document_title().unwrap_or_default();
+    let Some(dom) = session.dom() else {
+        return send_bare_complete(transport, tab_id, url.to_string()).await;
+    };
+    let frame = match spiral_browser::render_dom_frame(dom) {
+        Ok(frame) => frame,
+        Err(err) => {
+            eprintln!("spiral-renderer: render {url} failed: {err}");
+            return send_bare_complete(transport, tab_id, final_url).await;
+        }
+    };
+    let (width, height) = (frame.width(), frame.height());
+    let mut rgba = Vec::with_capacity(frame.pixels().len() * 4);
+    for pixel in frame.pixels() {
+        rgba.extend_from_slice(pixel);
+    }
+    if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        eprintln!("spiral-renderer: refusing to send invalid frame for {url}: {err}");
+        return send_bare_complete(transport, tab_id, final_url).await;
+    }
+    transport
+        .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+            tab_id,
+            url: final_url.clone(),
+            title: title.clone(),
+            width,
+            height,
+            rgba,
+        }))
+        .await?;
+    transport
+        .send(&IPCMessage::RendererToBrowser(
+            RendererToBrowser::NavigateComplete {
+                tab_id,
+                url: final_url,
+                title,
+            },
+        ))
+        .await?;
+    Ok(())
+}
+
 /// Connect, handshake, and serve until the browser closes the
 /// channel.
 #[cfg(any(unix, windows))]
@@ -160,9 +271,9 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
         ))
         .await?;
 
-    // Current URL per tab served by this process (a site process
-    // may serve several tabs of the same site).
-    let mut current_url: HashMap<TabId, String> = HashMap::new();
+    // One page session per tab served by this process (a site
+    // process may serve several tabs of the same site).
+    let mut sessions: HashMap<TabId, PageSession> = HashMap::new();
     loop {
         let msg = match transport.recv().await {
             Ok(msg) => msg,
@@ -170,33 +281,25 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
         };
         match msg {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { tab_id, url }) => {
-                current_url.insert(tab_id, url.clone());
-                transport
-                    .send(&IPCMessage::RendererToBrowser(
-                        RendererToBrowser::NavigateComplete {
-                            tab_id,
-                            url,
-                            title: String::new(),
-                        },
-                    ))
-                    .await?;
+                serve_navigation(&mut transport, &mut sessions, tab_id, &url).await?;
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id }) => {
-                let url = current_url.get(&tab_id).cloned().unwrap_or_default();
-                transport
-                    .send(&IPCMessage::RendererToBrowser(
-                        RendererToBrowser::NavigateComplete {
-                            tab_id,
-                            url,
-                            title: String::new(),
-                        },
-                    ))
-                    .await?;
+                let url = sessions
+                    .get(&tab_id)
+                    .and_then(|session| session.current_url().map(str::to_string));
+                match url {
+                    Some(url) => {
+                        serve_navigation(&mut transport, &mut sessions, tab_id, &url).await?;
+                    }
+                    None => {
+                        send_bare_complete(&mut transport, tab_id, String::new()).await?;
+                    }
+                }
             }
             IPCMessage::BrowserToRenderer(_) => {
                 // Resize/Log/InputEvent/UpdateDOM/Stop/ScreenshotAck:
-                // consumed; the headless protocol process has no
-                // frame to update yet (M3 engine wiring).
+                // consumed; input handling lands with the shell
+                // routing slice (M3-19 slice 2) and beyond.
             }
             IPCMessage::RendererToBrowser(_) | IPCMessage::Hello(_) => {
                 // The browser never sends these envelopes to a

@@ -138,6 +138,23 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         } => ProcessOutcome::Reply(vec![IPCMessage::BrowserToRenderer(
             BrowserToRenderer::ScreenshotAck { request_id },
         )]),
+        // M3-19 protocol v3: finished pixels. This generic loop
+        // tracks tab chrome state only (the windowed shell owns
+        // presentation), so a frame updates URL/title like
+        // DOMLoaded and is otherwise dropped.
+        RendererToBrowser::Frame {
+            tab_id, url, title, ..
+        } => {
+            if let Some(t) = registry.get_mut(tab_id) {
+                if !url.is_empty() {
+                    t.url = url;
+                }
+                if !title.is_empty() {
+                    t.title = title;
+                }
+            }
+            ProcessOutcome::Idle
+        }
     }
 }
 
