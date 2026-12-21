@@ -31,8 +31,9 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use spiral_core::{validate_frame_rgba, IPCMessage, RendererToBrowser, TabId};
 use spiral_net::DnsResolver;
 use spiral_network::Client;
 use spiral_render::{encode_png, Rgba, SoftwareRenderer};
@@ -50,6 +51,7 @@ use crate::downloads::{
     default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
 };
 use crate::mcp::PageSession;
+use crate::renderer_host::{classify_url, EnsureOutcome, IsolationClass, RendererHost};
 use crate::slice::{render_dom_frame, render_html_frame, SliceError};
 
 /// Errors from the windowed shell.
@@ -221,17 +223,113 @@ enum ChromeMode {
     Find,
 }
 
-struct ShellApp {
+/// Which pipeline produced the currently presented page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageKind {
+    /// Trusted in-process surface (fixture corpus, `about:`):
+    /// parsed and rendered by the shell's own session.
+    Fixture,
+    /// Untrusted web page: fetched, parsed, laid out and painted
+    /// by a per-site renderer process (M3-19); the shell only
+    /// presents the returned pixels.
+    Remote,
+}
+
+/// The shell's single tab identity in the renderer host.
+const SHELL_TAB_ID: TabId = TabId(1);
+
+/// A finished remote frame handed back by a navigation worker.
+struct PresentedFrame {
+    url: String,
+    title: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// What a navigation worker thread sends back to the shell:
+/// ownership of the host (so the next navigation can reuse it)
+/// plus the frame result.
+struct NavOutcome {
+    host: RendererHost,
+    frame: Result<PresentedFrame, String>,
+}
+
+/// Locate the `spiral-renderer` binary for this executable.
+///
+/// `SPIRAL_RENDERER_PATH`, when set, is authoritative. Otherwise
+/// walk the executable directory's ancestors: a shipped binary
+/// finds the renderer beside it immediately, while a test
+/// binary nested under `target/debug/build/<pkg>/<hash>/out/`
+/// (or `deps/`) reaches `target/debug/spiral-renderer` a few
+/// levels up.
+fn renderer_program_path() -> PathBuf {
+    if let Ok(override_path) = std::env::var("SPIRAL_RENDERER_PATH") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("spiral-browser"));
+    let dir = exe
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = if cfg!(windows) {
+        "spiral-renderer.exe"
+    } else {
+        "spiral-renderer"
+    };
+    for ancestor in dir.ancestors() {
+        let candidate = ancestor.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    dir.join(name)
+}
+
+/// Validate and adopt a renderer's RGBA payload as the presented
+/// frame. The renderer is untrusted: dimensions and payload
+/// length are checked exactly before any allocation is kept.
+fn frame_to_renderer(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::result::Result<SoftwareRenderer, String> {
+    validate_frame_rgba(width, height, rgba)?;
+    let pixels: Vec<Rgba> = rgba.as_chunks::<4>().0.to_vec();
+    SoftwareRenderer::from_pixels(width, height, pixels).map_err(|err| err.to_string())
+}
+
+pub struct ShellApp {
     config: WindowConfig,
     fixture: &'static FixturePage,
     frame: SoftwareRenderer,
     background: u32,
     ui: BrowserUi,
     surface_state: Option<WindowSurface>,
-    /// Stored-DOM page session for the loaded page. The shell
-    /// session is the user's own browsing (unconfined client);
-    /// agent/MCP sessions keep their confined clients.
+    /// Stored-DOM page session for trusted in-process surfaces
+    /// (fixtures, `about:`) only. Network pages never enter it
+    /// (M3-19 slice 3 removes its client from this module).
     session: PageSession,
+    /// Per-site renderer host for network navigations. Taken
+    /// while a navigation worker owns it.
+    host: Option<RendererHost>,
+    /// Which pipeline produced the presented page.
+    kind: PageKind,
+    /// Renderer-reported final URL/title of the presented page.
+    remote_url: Option<String>,
+    remote_title: Option<String>,
+    /// URL of the in-flight remote navigation, if any.
+    pending_url: Option<String>,
+    /// Result channel of the in-flight navigation worker.
+    nav_worker: Option<std::sync::mpsc::Receiver<NavOutcome>>,
+    /// Failure of the most recent remote navigation, if any.
+    navigation_error: Option<String>,
+    /// Network navigations handled in-process (counting seam
+    /// for the isolation proof; fixture/`about:` opens of
+    /// trusted surfaces are not counted).
+    in_process_navigations: usize,
     /// Profile-partitioned history (M3-02).
     history: HistoryStore,
     /// Durable history snapshot path, when configured.
@@ -319,12 +417,20 @@ fn char_for_code(code: KeyCode, shift: bool) -> Option<char> {
 }
 
 impl ShellApp {
-    fn new(config: WindowConfig, fixture: &'static FixturePage) -> WindowResult<Self> {
+    /// Build the shell around `fixture` (headless-safe: the
+    /// window surface is only created in `resumed`).
+    pub fn new(config: WindowConfig, fixture: &'static FixturePage) -> WindowResult<Self> {
         let mut resolver = DnsResolver::new();
         resolver
             .init()
             .map_err(|err| WindowError::Session(err.to_string()))?;
         let session = PageSession::with_client(Client::new(resolver));
+        let host = RendererHost::new(
+            renderer_program_path(),
+            std::env::temp_dir().join(format!("spiral-shell-{}", std::process::id())),
+            Vec::new(),
+        )
+        .map_err(|err| WindowError::Session(err.to_string()))?;
         let downloads =
             DownloadManager::new().map_err(|err| WindowError::Session(err.to_string()))?;
         let profile = if config.ephemeral {
@@ -370,6 +476,14 @@ impl ShellApp {
             ui,
             surface_state: None,
             session,
+            host: Some(host),
+            kind: PageKind::Fixture,
+            remote_url: None,
+            remote_title: None,
+            pending_url: None,
+            nav_worker: None,
+            navigation_error: None,
+            in_process_navigations: 0,
             history,
             history_path,
             downloads,
@@ -385,8 +499,57 @@ impl ShellApp {
 
     /// The URL the chrome considers current (loaded page, or
     /// the opening fixture before any navigation).
-    fn current_url(&self) -> &str {
-        self.session.current_url().unwrap_or(self.fixture.url)
+    pub fn current_url(&self) -> &str {
+        match self.kind {
+            PageKind::Remote => self
+                .remote_url
+                .as_deref()
+                .or(self.pending_url.as_deref())
+                .unwrap_or(self.fixture.url),
+            PageKind::Fixture => self.session.current_url().unwrap_or(self.fixture.url),
+        }
+    }
+
+    /// Title of the presented page, as reported by whichever
+    /// pipeline produced it.
+    pub fn document_title(&self) -> Option<String> {
+        match self.kind {
+            PageKind::Fixture => self.session.document_title(),
+            PageKind::Remote => self.remote_title.clone(),
+        }
+    }
+
+    /// The frame the window would present right now.
+    pub fn frame(&self) -> &SoftwareRenderer {
+        &self.frame
+    }
+
+    /// Durable history store behind the chrome.
+    pub fn history(&self) -> &HistoryStore {
+        &self.history
+    }
+
+    /// Live per-site renderer processes (0 while a navigation
+    /// worker owns the host).
+    pub fn renderer_count(&self) -> usize {
+        self.host.as_ref().map_or(0, RendererHost::renderer_count)
+    }
+
+    /// Network navigations handled in-process so far (the
+    /// isolation counting seam: remote navigations must keep
+    /// this at its previous value).
+    pub fn in_process_navigations(&self) -> usize {
+        self.in_process_navigations
+    }
+
+    /// Whether a remote navigation worker is in flight.
+    pub fn navigation_in_flight(&self) -> bool {
+        self.nav_worker.is_some()
+    }
+
+    /// Failure of the most recent remote navigation, if any.
+    pub fn navigation_error(&self) -> Option<&str> {
+        self.navigation_error.as_deref()
     }
 
     /// Load a corpus fixture as the current page (no fetch),
@@ -396,6 +559,10 @@ impl ShellApp {
             .load_document(fixture.url, fixture.html)
             .map_err(|err| WindowError::Session(err.to_string()))?;
         self.fixture = fixture;
+        self.kind = PageKind::Fixture;
+        self.remote_url = None;
+        self.remote_title = None;
+        self.pending_url = None;
         self.refresh_frame()?;
         self.record_history();
         let current = self.current_url().to_string();
@@ -405,20 +572,213 @@ impl ShellApp {
         Ok(())
     }
 
-    /// Navigate the stored-DOM session to `url` (blocking the
-    /// event loop for the fetch — slice-scale pages only),
-    /// record history, and present the new frame.
-    fn navigate_to(&mut self, url: &str) -> WindowResult<()> {
-        self.runtime
-            .block_on(self.session.navigate(url))
-            .map_err(|err| WindowError::Navigate(err.to_string()))?;
-        self.refresh_frame()?;
-        self.record_history();
-        let current = self.current_url().to_string();
-        self.ui.set_url_bar(&current);
+    /// Navigate to `url`.
+    ///
+    /// Trusted surfaces (fixture corpus, `about:`) stay
+    /// in-process. Every other URL is classified per-site: the
+    /// navigation is handed to a worker thread that owns the
+    /// `RendererHost`, awaits the renderer's frame off the
+    /// event loop, and posts it back; this call returns
+    /// immediately and the previous frame stays presented
+    /// until [`ShellApp::poll_renderer`] collects the result.
+    pub fn navigate_to(&mut self, url: &str) -> WindowResult<()> {
+        self.navigation_error = None;
+        if let Some(name) = url
+            .strip_prefix("spiral-fixture://")
+            .map(|rest| rest.trim_end_matches('/'))
+        {
+            return match fixture_by_name(name) {
+                Some(fixture) => self.open_fixture(fixture),
+                None => Err(WindowError::Navigate(format!("unknown fixture {url:?}"))),
+            };
+        }
+        if classify_url(url, &[]) == IsolationClass::SharedTrusted {
+            // `about:` pages: trusted in-process surfaces.
+            self.in_process_navigations += 1;
+            self.kind = PageKind::Fixture;
+            self.remote_url = None;
+            self.remote_title = None;
+            self.pending_url = None;
+            self.session
+                .load_document(
+                    url,
+                    "<html><head><title></title></head><body></body></html>",
+                )
+                .map_err(|err| WindowError::Session(err.to_string()))?;
+            self.refresh_frame()?;
+            self.record_history();
+            let current = self.current_url().to_string();
+            self.ui.set_url_bar(&current);
+            self.mode = ChromeMode::Normal;
+            self.chrome_text.clear();
+            return Ok(());
+        }
+        // Remote navigation: collect any finished worker first,
+        // then hand the host to a new one. The event loop never
+        // waits on the fetch or the render.
+        let _ = self.poll_inflight();
+        if self.nav_worker.is_some() {
+            return Err(WindowError::Navigate(
+                "a navigation is already in progress".to_string(),
+            ));
+        }
+        let Some(host) = self.host.take() else {
+            return Err(WindowError::Session(
+                "renderer host unavailable".to_string(),
+            ));
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let viewport = (self.config.width as f32, self.config.height as f32);
+        let url_owned = url.to_string();
+        std::thread::spawn(move || {
+            let outcome = Self::remote_navigation_worker(host, url_owned, viewport);
+            let _ = tx.send(outcome);
+        });
+        self.nav_worker = Some(rx);
+        self.pending_url = Some(url.to_string());
+        self.kind = PageKind::Remote;
+        self.ui.set_url_bar(url);
         self.mode = ChromeMode::Normal;
         self.chrome_text.clear();
         Ok(())
+    }
+
+    /// Worker body: drive one navigation on its own runtime
+    /// (spawning/reusing the site's renderer and awaiting its
+    /// frame), then hand the host back for reuse. Runs entirely
+    /// off the event-loop thread.
+    fn remote_navigation_worker(
+        mut host: RendererHost,
+        url: String,
+        viewport: (f32, f32),
+    ) -> NavOutcome {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                return NavOutcome {
+                    host,
+                    frame: Err(format!("navigation runtime: {err}")),
+                };
+            }
+        };
+        let result = runtime.block_on(async {
+            let outcome = host
+                .ensure_renderer(SHELL_TAB_ID, &url, viewport)
+                .await
+                .map_err(|err| err.to_string())?;
+            let site = match outcome {
+                EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => site,
+                EnsureOutcome::SharedTrusted { .. } => {
+                    return Err("navigation classified shared-trusted in worker".to_string());
+                }
+            };
+            let wait = async {
+                loop {
+                    let msg = host
+                        .next_message(&site)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    match msg {
+                        IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                            url,
+                            title,
+                            width,
+                            height,
+                            rgba,
+                            ..
+                        }) => {
+                            return Ok(PresentedFrame {
+                                url,
+                                title,
+                                width,
+                                height,
+                                rgba,
+                            });
+                        }
+                        IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+                            ..
+                        }) => {
+                            // A completion with no preceding frame
+                            // is the renderer's bare failure answer.
+                            return Err(format!("renderer completed {url} without a frame"));
+                        }
+                        _ => continue,
+                    }
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(30), wait).await {
+                Ok(result) => result,
+                Err(_) => Err("renderer navigation timed out".to_string()),
+            }
+        });
+        NavOutcome {
+            host,
+            frame: result,
+        }
+    }
+
+    /// Collect a finished navigation worker, if any: restores
+    /// host ownership and, on success, presents the validated
+    /// frame and records history from what the renderer
+    /// reported. Returns whether a frame was presented.
+    fn poll_inflight(&mut self) -> bool {
+        let Some(rx) = &self.nav_worker else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.nav_worker = None;
+                self.host = Some(outcome.host);
+                match outcome.frame {
+                    Ok(frame) => match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
+                        Ok(renderer) => {
+                            self.frame = renderer;
+                            self.remote_url = Some(frame.url.clone());
+                            self.remote_title = Some(frame.title.clone());
+                            self.pending_url = None;
+                            self.record_history_for(&frame.url, &frame.title);
+                            self.ui.set_url_bar(&frame.url);
+                            true
+                        }
+                        Err(err) => {
+                            log::error!("refusing renderer frame: {err}");
+                            self.navigation_error = Some(err);
+                            self.pending_url = None;
+                            false
+                        }
+                    },
+                    Err(err) => {
+                        log::error!("navigation failed: {err}");
+                        self.navigation_error = Some(err);
+                        self.pending_url = None;
+                        false
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.nav_worker = None;
+                log::error!("navigation worker vanished without a result");
+                false
+            }
+        }
+    }
+
+    /// Poll for a completed remote navigation (called from
+    /// `about_to_wait`, redraws, and headless tests). Returns
+    /// whether a new frame was presented.
+    pub fn poll_renderer(&mut self) -> bool {
+        self.poll_inflight()
+    }
+
+    fn record_history_for(&mut self, url: &str, title: &str) {
+        let title = if title.is_empty() { url } else { title };
+        self.history
+            .record(url.to_string(), title.to_string(), unix_now());
+        self.persist_history();
     }
 
     fn refresh_frame(&mut self) -> WindowResult<()> {
@@ -695,6 +1055,12 @@ impl ApplicationHandler for ShellApp {
         );
     }
 
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.poll_inflight() {
+            self.request_redraw();
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -710,6 +1076,7 @@ impl ApplicationHandler for ShellApp {
                 self.on_key_press(event_loop, &key.physical_key);
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
+                let _ = self.poll_inflight();
                 self.draw();
             }
             _ => {}
@@ -758,6 +1125,21 @@ mod tests {
     fn pack_pixel_layout() {
         assert_eq!(pack_pixel([0x11, 0x22, 0x33, 0xFF]), 0xFF11_2233);
         assert_eq!(pack_pixel([0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn frame_to_renderer_validates_untrusted_payloads() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 255];
+        let frame = frame_to_renderer(2, 1, &rgba).expect("exact payload");
+        assert_eq!(frame.pixels(), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+        // Truncated, padded, zero-dimension and oversized
+        // payloads from an untrusted renderer are all refused.
+        assert!(frame_to_renderer(2, 1, &rgba[..7]).is_err());
+        let mut padded = rgba.to_vec();
+        padded.push(0);
+        assert!(frame_to_renderer(2, 1, &padded).is_err());
+        assert!(frame_to_renderer(0, 1, &[]).is_err());
+        assert!(frame_to_renderer(5000, 1, &[0u8; 4]).is_err());
     }
 
     #[test]
@@ -957,14 +1339,33 @@ mod tests {
         let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
         let url = format!("http://127.0.0.1:{port}/");
         app.navigate_to(&url).expect("navigate loopback");
-        assert_eq!(
-            app.session.document_title().as_deref(),
-            Some("Loopback Page")
-        );
+        // The fetch/render happened in the renderer process:
+        // this process never navigated its own session.
+        assert_eq!(app.in_process_navigations(), 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !app.poll_renderer() {
+            assert!(
+                app.navigation_error().is_none(),
+                "navigation failed: {:?}",
+                app.navigation_error()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the renderer frame"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.document_title().as_deref(), Some("Loopback Page"));
+        assert_eq!(app.current_url(), url);
         assert_eq!(app.history.recent(1)[0].url, url);
         assert_eq!(app.history.recent(1)[0].title, "Loopback Page");
-        // Find runs over the navigated DOM.
-        assert_eq!(app.session.find_text("findable").expect("find"), (1, 1));
+        assert_eq!(app.renderer_count(), 1);
+        let has_text = app
+            .frame()
+            .pixels()
+            .iter()
+            .any(|px| *px != [255, 255, 255, 255]);
+        assert!(has_text, "presented frame should carry the page text");
     }
 
     #[test]
