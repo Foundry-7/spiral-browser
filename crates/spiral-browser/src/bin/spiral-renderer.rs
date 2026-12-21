@@ -4,7 +4,7 @@
 //! site, ADR 0008 hybrid isolation) with:
 //!
 //! ```text
-//! spiral-renderer --socket <endpoint> --tab <id> --width <w> --height <h>
+//! spiral-renderer --socket <endpoint> --tab <id> --width <w> --height <h> [--profile-dir <dir>]
 //! ```
 //!
 //! (`<endpoint>` is a Unix socket path on Unix, a
@@ -13,27 +13,31 @@
 //! It connects to the browser's IPC endpoint, sends the `Hello`
 //! handshake, announces readiness, and then serves messages.
 //! `Navigate` runs the real fetch → filter → parse → layout →
-//! paint → rasterise pipeline in this process (M3-19 slices 1+3):
-//! a [`PageSession`] over a filtered client fetches and parses
-//! the page, the slice's retained display-list pipeline renders
-//! it, and the finished RGBA pixels go back as
-//! `RendererToBrowser::Frame` followed by `NavigateComplete`
-//! carrying the final URL and document title. `Reload`
-//! re-runs the tab's current URL. A failed fetch or render is
-//! answered with a bare `NavigateComplete` (no frame), so the
-//! shell keeps its previous frame instead of presenting
-//! garbage. Channel closure (browser exited or closed the tab)
-//! ends the process with success.
+//! paint → rasterise pipeline in this process (M3-19): the
+//! fetch runs under the M2-11 security-policy suite (M3-22) —
+//! a navigation `SecurityContext` installed before the fetch
+//! (HSTS upgrades from the per-profile persisted store apply
+//! per hop), then a document context built from the response
+//! security headers plus `<meta>`-delivered policies installed
+//! for subsequent fetches through this client. The finished
+//! RGBA pixels go back as `RendererToBrowser::Frame` followed
+//! by `NavigateComplete` carrying the final URL and document
+//! title. `Reload` re-runs the tab's current URL. Find runs
+//! over IPC against the parsed DOM held here. A failed fetch
+//! or render is answered with a bare `NavigateComplete` (no
+//! frame), so the shell keeps its previous frame instead of
+//! presenting garbage. Channel closure (browser exited or
+//! closed the tab) ends the process with success.
 
 #[cfg(any(unix, windows))]
 use std::collections::HashMap;
 use std::process::ExitCode;
 
 #[cfg(any(unix, windows))]
-use spiral_browser::PageSession;
+use spiral_browser::FindSession;
 #[cfg(any(unix, windows))]
 use spiral_core::{
-    validate_frame_rgba, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId,
+    validate_frame_rgba, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId, Url,
 };
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeTransport;
@@ -44,7 +48,14 @@ use spiral_ipc::IpcTransport;
 #[cfg(any(unix, windows))]
 use spiral_net::DnsResolver;
 #[cfg(any(unix, windows))]
-use spiral_network::Client;
+use spiral_network::merge_hsts_snapshots;
+use spiral_network::policy::{
+    decode_hsts_snapshot, encode_hsts_snapshot, HstsSnapshotEntry, HstsStore,
+};
+#[cfg(any(unix, windows))]
+use spiral_network::{
+    document_security_context, navigation_security_context, Client, ResponseSecurityHeaders,
+};
 
 #[cfg(not(any(unix, windows)))]
 fn main() -> ExitCode {
@@ -58,6 +69,7 @@ struct RendererArgs {
     tab_id: TabId,
     width: f32,
     height: f32,
+    profile_dir: Option<std::path::PathBuf>,
 }
 
 #[cfg(any(unix, windows))]
@@ -66,6 +78,7 @@ fn parse_args() -> Result<RendererArgs, String> {
     let mut tab_id: Option<u64> = None;
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
+    let mut profile_dir: Option<std::path::PathBuf> = None;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -96,6 +109,7 @@ fn parse_args() -> Result<RendererArgs, String> {
                         .map_err(|_| format!("--height value {value:?} is not a number"))?,
                 )
             }
+            "--profile-dir" => profile_dir = Some(std::path::PathBuf::from(value)),
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 2;
@@ -105,6 +119,7 @@ fn parse_args() -> Result<RendererArgs, String> {
         tab_id: TabId(tab_id.ok_or("--tab is required")?),
         width: width.ok_or("--width is required")?,
         height: height.ok_or("--height is required")?,
+        profile_dir,
     })
 }
 
@@ -127,19 +142,240 @@ async fn main() -> ExitCode {
     }
 }
 
-/// A page session over a filtered client: the same default
-/// filter policy the headless slice installs, so tracker hosts
-/// are refused before any dial from this process. (Per-hop
-/// `SecurityContext` enforcement on this fetch path is M3-22.)
+/// Wall-clock seconds for HSTS snapshot expiry stamps.
 #[cfg(any(unix, windows))]
-fn make_session() -> Result<PageSession, String> {
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The persisted HSTS snapshot path inside the profile dir
+/// (beside the shell's `history.postcard`).
+#[cfg(any(unix, windows))]
+fn hsts_file(profile_dir: &std::path::Path) -> std::path::PathBuf {
+    profile_dir.join("hsts.txt")
+}
+
+/// Read the persisted HSTS entries for `profile_dir`. A missing
+/// file is a first run (no entries); a corrupt file is refused
+/// wholesale (no entries, logged) — never partially trusted.
+#[cfg(any(unix, windows))]
+fn read_hsts_entries(profile_dir: &std::path::Path) -> Vec<HstsSnapshotEntry> {
+    let path = hsts_file(profile_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match decode_hsts_snapshot(&text) {
+            Some(entries) => entries,
+            None => {
+                eprintln!("spiral-renderer: discarding corrupt HSTS snapshot {path:?}");
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Load the persisted HSTS store for `profile_dir`.
+#[cfg(any(unix, windows))]
+fn load_hsts_store(profile_dir: &std::path::Path) -> HstsStore {
+    HstsStore::restore(
+        &read_hsts_entries(profile_dir),
+        std::time::Duration::ZERO,
+        unix_now_secs(),
+    )
+}
+
+/// Persist the HSTS snapshot atomically via a per-process
+/// temp file and rename (the same shape as the shell's history
+/// snapshot); the temp name carries the pid so concurrent
+/// renderer processes never write the same temp path.
+#[cfg(any(unix, windows))]
+fn save_hsts_store(
+    profile_dir: &std::path::Path,
+    entries: &[HstsSnapshotEntry],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(profile_dir)?;
+    let path = hsts_file(profile_dir);
+    let tmp = std::path::PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    std::fs::write(&tmp, encode_hsts_snapshot(entries))?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// Collect visible text under `id` (trimmed, non-empty runs),
+/// mirroring the browser session's title extraction.
+#[cfg(any(unix, windows))]
+fn collect_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut Vec<String>) {
+    if dom.node_kind(id) == Some(spiral_dom::NodeKind::Text) {
+        if let Some(text) = dom.get_text(id) {
+            let trimmed = text.content.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    for child in dom.child_node_list(id).resolve(dom) {
+        collect_text(dom, child, out);
+    }
+}
+
+/// One tab's page state in this process: the filtered client
+/// (with its security-suite state), the parsed DOM, and find
+/// state over that DOM.
+#[cfg(any(unix, windows))]
+struct RendererSession {
+    client: Client<DnsResolver>,
+    dom: Option<spiral_dom::Dom>,
+    url: Option<String>,
+    final_url: Option<String>,
+    find: FindSession,
+}
+
+#[cfg(any(unix, windows))]
+impl RendererSession {
+    /// Fetch and parse `url` under the security-policy suite
+    /// (M3-22): a navigation context first (HSTS/filter per
+    /// hop), then — after a successful parse — the document
+    /// context from response headers + `<meta>` policies for
+    /// subsequent fetches through this client. Non-2xx and
+    /// parse/navigation failures leave the previous page in
+    /// place and report `Err`.
+    async fn navigate(&mut self, url: &str) -> Result<(), String> {
+        let parsed = Url::parse(url).map_err(|err| err.to_string())?;
+        self.client
+            .set_security_context(Some(navigation_security_context(&parsed)));
+        let mut response = self
+            .client
+            .get_streaming(url)
+            .await
+            .map_err(|err| err.to_string())?;
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            return Err(format!("bad status {status} for {url}"));
+        }
+        let final_url = response.final_url().to_string();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.next_chunk().await.map_err(|err| err.to_string())? {
+            body.extend_from_slice(&chunk);
+        }
+        let html = String::from_utf8_lossy(&body).into_owned();
+        let dom = spiral_fmt::parse_html(&html).map_err(|err| format!("parse failed: {err}"))?;
+        let final_parsed = Url::parse(&final_url).unwrap_or(parsed);
+        let bundle = ResponseSecurityHeaders::collect(&headers);
+        let meta = spiral_fmt::extract_meta_policies(&dom);
+        self.client
+            .set_security_context(Some(document_security_context(
+                &final_parsed,
+                &bundle,
+                &meta.csp_policies,
+                meta.referrer_policy.as_deref(),
+            )));
+        self.dom = Some(dom);
+        self.url = Some(url.to_string());
+        self.final_url = Some(final_url);
+        self.find.clear();
+        Ok(())
+    }
+
+    fn document_title(&self) -> String {
+        let Some(dom) = &self.dom else {
+            return String::new();
+        };
+        let Some(title_id) = dom.descendants_by_tag(dom.root, "title").into_iter().next() else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        collect_text(dom, title_id, &mut parts);
+        parts.join(" ").trim().to_string()
+    }
+
+    fn find_text(&mut self, query: &str) -> (usize, usize) {
+        match &self.dom {
+            Some(dom) => {
+                self.find.set_query(dom, query.to_string());
+                self.find.status()
+            }
+            None => (0, 0),
+        }
+    }
+
+    fn find_advance(&mut self, step: i32) -> (usize, usize) {
+        if step >= 0 {
+            let _ = self.find.next_match();
+        } else {
+            let _ = self.find.previous_match();
+        }
+        self.find.status()
+    }
+
+    /// Refresh the in-memory HSTS store from the on-disk
+    /// snapshot (M3-22 review): other renderer processes may
+    /// have recorded entries since this process loaded its
+    /// store, and the store is profile-global. Union by host
+    /// (later expiry wins) and reinstall — this process never
+    /// drops another process's entries. Shell navigations are
+    /// single-flight (the host worker serves one navigation at
+    /// a time), so the read-merge-write in `persist_hsts`
+    /// cannot interleave with another renderer's write via the
+    /// shell path.
+    fn refresh_hsts(&self, profile_dir: &Option<std::path::PathBuf>) {
+        let Some(dir) = profile_dir else { return };
+        let on_disk = read_hsts_entries(dir);
+        if on_disk.is_empty() {
+            return;
+        }
+        let merged = merge_hsts_snapshots(&self.client.hsts_snapshot(unix_now_secs()), &on_disk);
+        self.client.install_hsts_store(HstsStore::restore(
+            &merged,
+            std::time::Duration::ZERO,
+            unix_now_secs(),
+        ));
+    }
+
+    /// Persist the client's HSTS store beside the profile
+    /// history (no-op without a profile directory), merged
+    /// with whatever is currently on disk so entries recorded
+    /// by other renderer processes survive. Failures are
+    /// logged, never fatal to the navigation.
+    fn persist_hsts(&self, profile_dir: &Option<std::path::PathBuf>) {
+        let Some(dir) = profile_dir else { return };
+        let local = self.client.hsts_snapshot(unix_now_secs());
+        let merged = merge_hsts_snapshots(&local, &read_hsts_entries(dir));
+        if let Err(err) = save_hsts_store(dir, &merged) {
+            eprintln!("spiral-renderer: persisting HSTS store failed: {err}");
+        }
+    }
+}
+
+/// A session over a filtered client: the same default filter
+/// policy the headless slice installs, so tracker hosts are
+/// refused before any dial from this process. With a profile
+/// directory, the per-profile HSTS store is preloaded so
+/// upgrades apply from the first hop of the first navigation
+/// after a restart (M3-22).
+#[cfg(any(unix, windows))]
+fn make_session(profile_dir: &Option<std::path::PathBuf>) -> Result<RendererSession, String> {
     let mut resolver = DnsResolver::new();
     resolver
         .init()
         .map_err(|err| format!("dns resolver init failed: {err}"))?;
     let mut client = Client::new(resolver);
     client.set_filter(Some(Box::new(spiral_filter::Filter::with_default_policy())));
-    Ok(PageSession::with_client(client))
+    if let Some(dir) = profile_dir {
+        client.install_hsts_store(load_hsts_store(dir));
+    }
+    Ok(RendererSession {
+        client,
+        dom: None,
+        url: None,
+        final_url: None,
+        find: FindSession::new(),
+    })
 }
 
 /// Send a bare completion with no frame (the failure answer:
@@ -168,14 +404,15 @@ async fn send_bare_complete(
 #[cfg(any(unix, windows))]
 async fn serve_navigation(
     transport: &mut Box<dyn IpcTransport>,
-    sessions: &mut HashMap<TabId, PageSession>,
+    sessions: &mut HashMap<TabId, RendererSession>,
     tab_id: TabId,
     url: &str,
+    profile_dir: &Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::hash_map::Entry;
     let session = match sessions.entry(tab_id) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => match make_session() {
+        Entry::Vacant(entry) => match make_session(profile_dir) {
             Ok(session) => entry.insert(session),
             Err(err) => {
                 eprintln!("spiral-renderer: {err}");
@@ -183,13 +420,19 @@ async fn serve_navigation(
             }
         },
     };
+    session.refresh_hsts(profile_dir);
     if let Err(err) = session.navigate(url).await {
         eprintln!("spiral-renderer: navigate {url} failed: {err}");
+        // An https error response can still carry a valid HSTS
+        // header (recorded in-memory during the fetch); persist
+        // it merged just like a success.
+        session.persist_hsts(profile_dir);
         return send_bare_complete(transport, tab_id, url.to_string()).await;
     }
-    let final_url = session.current_final_url().unwrap_or(url).to_string();
-    let title = session.document_title().unwrap_or_default();
-    let Some(dom) = session.dom() else {
+    session.persist_hsts(profile_dir);
+    let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
+    let title = session.document_title();
+    let Some(dom) = session.dom.as_ref() else {
         return send_bare_complete(transport, tab_id, url.to_string()).await;
     };
     let frame = match spiral_browser::render_dom_frame(dom) {
@@ -273,7 +516,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // One page session per tab served by this process (a site
     // process may serve several tabs of the same site).
-    let mut sessions: HashMap<TabId, PageSession> = HashMap::new();
+    let mut sessions: HashMap<TabId, RendererSession> = HashMap::new();
     loop {
         let msg = match transport.recv().await {
             Ok(msg) => msg,
@@ -281,15 +524,29 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
         };
         match msg {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { tab_id, url }) => {
-                serve_navigation(&mut transport, &mut sessions, tab_id, &url).await?;
+                serve_navigation(
+                    &mut transport,
+                    &mut sessions,
+                    tab_id,
+                    &url,
+                    &args.profile_dir,
+                )
+                .await?;
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id }) => {
                 let url = sessions
                     .get(&tab_id)
-                    .and_then(|session| session.current_url().map(str::to_string));
+                    .and_then(|session| session.url.clone());
                 match url {
                     Some(url) => {
-                        serve_navigation(&mut transport, &mut sessions, tab_id, &url).await?;
+                        serve_navigation(
+                            &mut transport,
+                            &mut sessions,
+                            tab_id,
+                            &url,
+                            &args.profile_dir,
+                        )
+                        .await?;
                     }
                     None => {
                         send_bare_complete(&mut transport, tab_id, String::new()).await?;
@@ -302,7 +559,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 query,
             }) => {
                 let (current, total) = match sessions.get_mut(&tab_id) {
-                    Some(session) => session.find_text(&query).unwrap_or((0, 0)),
+                    Some(session) => session.find_text(&query),
                     None => (0, 0),
                 };
                 transport
@@ -322,14 +579,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 step,
             }) => {
                 let (current, total) = match sessions.get_mut(&tab_id) {
-                    Some(session) => {
-                        if step >= 0 {
-                            let _ = session.find_next();
-                        } else {
-                            let _ = session.find_previous();
-                        }
-                        session.find_status()
-                    }
+                    Some(session) => session.find_advance(step),
                     None => (0, 0),
                 };
                 transport
@@ -345,7 +595,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindClear { tab_id }) => {
                 if let Some(session) = sessions.get_mut(&tab_id) {
-                    session.clear_find();
+                    session.find.clear();
                 }
             }
             IPCMessage::BrowserToRenderer(_) => {

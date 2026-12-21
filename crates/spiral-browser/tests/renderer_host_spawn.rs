@@ -144,8 +144,13 @@ async fn per_site_spawn_reuse_and_teardown() {
     let server_a = FixtureServer::start();
     let server_b = FixtureServer::start();
     let program = env!("CARGO_BIN_EXE_spiral-renderer");
-    let mut host =
-        RendererHost::new(program, &runtime.dir, vec!["trusted.example".to_string()]).unwrap();
+    let mut host = RendererHost::new(
+        program,
+        &runtime.dir,
+        vec!["trusted.example".to_string()],
+        None,
+    )
+    .unwrap();
 
     let tab_a = TabId(1);
     let tab_b = TabId(2);

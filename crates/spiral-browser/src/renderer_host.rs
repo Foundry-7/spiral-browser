@@ -228,6 +228,12 @@ pub struct RendererHost {
     // spawn platforms.
     #[cfg(any(unix, windows))]
     program: PathBuf,
+    /// Per-profile directory handed to spawned renderers as
+    /// `--profile-dir` (M3-22: the persistent HSTS store lives
+    /// beside the profile history). `None` keeps renderer
+    /// security state in-memory only.
+    #[cfg(any(unix, windows))]
+    profile_dir: Option<PathBuf>,
     #[cfg(unix)]
     runtime_dir: PathBuf,
     trusted_hosts: Vec<String>,
@@ -247,10 +253,11 @@ impl RendererHost {
         program: impl AsRef<Path>,
         runtime_dir: impl AsRef<Path>,
         trusted_hosts: Vec<String>,
+        profile_dir: Option<PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(runtime_dir.as_ref())?;
         #[cfg(not(any(unix, windows)))]
-        let _ = program.as_ref();
+        let _ = (program.as_ref(), &profile_dir);
         #[cfg(any(unix, windows))]
         let state = HostState {
             renderers: HashMap::new(),
@@ -260,6 +267,8 @@ impl RendererHost {
         Ok(Self {
             #[cfg(any(unix, windows))]
             program: program.as_ref().to_path_buf(),
+            #[cfg(any(unix, windows))]
+            profile_dir,
             #[cfg(unix)]
             runtime_dir: runtime_dir.as_ref().to_path_buf(),
             trusted_hosts,
@@ -391,7 +400,8 @@ impl RendererHost {
             let listener = PipeListener::bind(&pipe_name)?;
             (pipe_name, PlatformListener::Pipe(listener))
         };
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .arg("--socket")
             .arg(&endpoint)
             .arg("--tab")
@@ -399,7 +409,11 @@ impl RendererHost {
             .arg("--width")
             .arg(viewport.0.to_string())
             .arg("--height")
-            .arg(viewport.1.to_string())
+            .arg(viewport.1.to_string());
+        if let Some(dir) = &self.profile_dir {
+            command.arg("--profile-dir").arg(dir);
+        }
+        let mut child = command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .spawn()
