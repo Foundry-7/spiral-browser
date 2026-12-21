@@ -111,7 +111,11 @@ navigation errored before dialling) and the resolver reads
 - Windows IPC: an AppContainer renderer is refused by the
   default named-pipe DACL (measured on `test-windows`: the
   handshake connect timed out). The pipe instance is now
-  created eagerly at bind (`spiral-ipc`), and winlaunch —
-  before resuming the child — grants the derived
-  AppContainer SID read+write on the pipe object named by
-  the profile's `ipc_socket`. No `unsafe` outside winlaunch.
+  created eagerly at bind (`spiral-ipc`); the browser passes
+  the server handle *value* through the profile
+  (`ipc_pipe_handle`), and winlaunch — before resuming the
+  child — duplicates it and grants the derived AppContainer
+  SID read+write on the handle. By-name security APIs reject
+  pipes (`SE_FILE_OBJECT` → `ERROR_INVALID_PARAMETER`,
+  `SE_KERNEL_OBJECT` → `ERROR_BAD_PATHNAME`, both measured),
+  hence the handle route. No `unsafe` outside winlaunch.

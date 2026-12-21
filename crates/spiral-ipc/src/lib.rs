@@ -403,6 +403,21 @@ pub mod pipe {
         pub fn pipe_name(&self) -> &str {
             &self.pipe_name
         }
+
+        /// The raw handle value of the pipe server instance in
+        /// this process, as a plain integer. Callers that must
+        /// adjust the pipe object's security descriptor before
+        /// accepting (the confined-renderer spawn grants the
+        /// child AppContainer SID via the winlaunch helper,
+        /// which duplicates the handle) pass this value across;
+        /// no `unsafe` is exposed here.
+        pub async fn instance_handle(&self) -> Option<u64> {
+            use std::os::windows::io::AsRawHandle;
+            let guard = self.server.lock().await;
+            guard
+                .as_ref()
+                .map(|server| server.as_raw_handle() as usize as u64)
+        }
     }
 
     /// Bidirectional IPC transport over a Windows named pipe.

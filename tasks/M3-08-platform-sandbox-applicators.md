@@ -191,10 +191,14 @@ now creates its instance eagerly at `bind`, `RendererHost`
 names the pipe through the profile's `ipc_socket` on
 Windows too, and winlaunch grants the derived AppContainer
 SID read+write on the pipe object before resuming the
-child (ADR 0037 consequences updated; the grant uses
-`SE_KERNEL_OBJECT` — pipes reject `SE_FILE_OBJECT` by-name
-security APIs with `ERROR_INVALID_PARAMETER`, measured on
-`test-windows`).
+child (ADR 0037 consequences updated). The first grant
+attempt by pipe *name* failed on `test-windows` both ways
+(`SE_FILE_OBJECT` → `ERROR_INVALID_PARAMETER`,
+`SE_KERNEL_OBJECT` → `ERROR_BAD_PATHNAME`): by-name security
+APIs reject pipes. Final form: the browser passes the pipe
+server handle value as a plain integer through the profile
+(`ipc_pipe_handle`, no `unsafe` in `spiral-ipc`/`spiral-browser`);
+winlaunch duplicates it and grants on the handle.
 
 **Left over**
 

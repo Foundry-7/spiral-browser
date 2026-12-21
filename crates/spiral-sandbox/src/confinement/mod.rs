@@ -131,10 +131,20 @@ pub struct ConfinementProfile {
     /// unix socket path on Unix (macOS Seatbelt renders a
     /// unix-socket exception for exactly this path; Landlock
     /// grants socket connect rights on it) and the named-pipe
-    /// path on Windows (the winlaunch helper grants the derived
-    /// AppContainer SID on it before resuming the child —
-    /// rendered profiles must never widen TCP/IP).
+    /// path on Windows (rendered profiles must never widen
+    /// TCP/IP).
     pub ipc_socket: Option<PathBuf>,
+    /// Windows only: the raw handle value, *in the spawning
+    /// (browser) process*, of the named-pipe server instance
+    /// named by `ipc_socket`. The winlaunch helper duplicates
+    /// it into its own process and grants the derived
+    /// AppContainer SID on the handle before resuming the
+    /// child — by-name security APIs do not work on pipes
+    /// (`ERROR_INVALID_PARAMETER` as file, `ERROR_BAD_PATHNAME`
+    /// as kernel object; measured on `test-windows`, M3-08).
+    /// A plain integer crosses the API so no `unsafe` enters
+    /// `spiral-ipc` or `spiral-browser`.
+    pub ipc_pipe_handle: Option<u64>,
     /// The base policy the Seatbelt rendering starts from
     /// (see [`BasePolicy`]). Defaults to
     /// [`BasePolicy::AllowDefault`]; the renderer preset enables
@@ -153,6 +163,7 @@ impl ConfinementProfile {
             allow_child_processes: false,
             program: None,
             ipc_socket: None,
+            ipc_pipe_handle: None,
             base_policy: BasePolicy::AllowDefault,
         }
     }
@@ -175,6 +186,7 @@ impl ConfinementProfile {
             allow_child_processes: false,
             program: Some(program.as_ref().to_path_buf()),
             ipc_socket: None,
+            ipc_pipe_handle: None,
             base_policy: BasePolicy::DenyDefault,
         }
     }
@@ -220,6 +232,14 @@ impl ConfinementProfile {
     #[must_use]
     pub fn with_ipc_socket(mut self, socket: impl AsRef<Path>) -> Self {
         self.ipc_socket = Some(socket.as_ref().to_path_buf());
+        self
+    }
+
+    /// Name the raw handle value of the Windows named-pipe
+    /// server instance (see [`Self::ipc_pipe_handle`]).
+    #[must_use]
+    pub fn with_ipc_pipe_handle(mut self, handle: u64) -> Self {
+        self.ipc_pipe_handle = Some(handle);
         self
     }
 
