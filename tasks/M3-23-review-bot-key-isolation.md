@@ -49,7 +49,10 @@ OpenRouter. Boundary: untrusted PR content ↔ repository secret.
 
 ## Reachability
 
-Workflow-only. Proof on a live run: the job log shows the opencode
+Workflow-only. **When claiming:** replace the `grep` accept with a
+check that proves the key left the model's environment (review
+finding on PR #114), e.g. a step that fails if the opencode step's
+environment names `OPENROUTER_API_KEY`. Proof on a live run: the job log shows the opencode
 step's environment without `OPENROUTER_API_KEY` (print the variable
 names, never values) and a completed review.
 
