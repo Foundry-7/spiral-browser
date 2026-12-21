@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
 
 const REMOTE_HTML: &str = "<html><head><title>Remote Fixture</title></head>\
-    <body style=\"background-color: #3366cc\"><h1>Hi</h1></body></html>";
+    <body style=\"background-color: #3366cc\"><h1>Hi</h1>\
+    <p>findable content and findable again</p></body></html>";
 
 /// One-page loopback HTTP server on an ephemeral port.
 struct FixtureServer {
@@ -54,8 +55,8 @@ impl FixtureServer {
         Self { port }
     }
 
-    fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/page", self.port)
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
     }
 }
 
@@ -93,7 +94,7 @@ fn drive_until_presented(app: &mut ShellApp) {
 #[test]
 fn remote_page_renders_in_renderer_process_not_the_shell() {
     let server = FixtureServer::start();
-    let url = server.url();
+    let url = server.url("/page");
     let mut app = shell();
     assert_eq!(app.renderer_count(), 0, "fixture opening spawns nothing");
 
@@ -117,6 +118,29 @@ fn remote_page_renders_in_renderer_process_not_the_shell() {
     let recent = app.history().recent(1);
     assert_eq!(recent[0].url, url);
     assert_eq!(recent[0].title, "Remote Fixture");
+
+    // Find-in-page runs against the renderer's DOM and reports
+    // back over IPC; the shell session holds no page to search.
+    assert_eq!(app.find_text("findable"), (1, 2));
+    assert_eq!(app.find_next(), (2, 2));
+    assert_eq!(app.find_status(), (2, 2));
+    app.clear_find();
+    assert_eq!(app.find_status(), (0, 0));
+
+    // A second navigation reuses the same site renderer (the
+    // first navigation's completion was drained, not mistaken
+    // for this one's result).
+    let url2 = server.url("/second");
+    app.navigate_to(&url2).expect("navigate second page");
+    drive_until_presented(&mut app);
+    assert_eq!(app.in_process_navigations(), 0);
+    assert_eq!(app.renderer_count(), 1);
+    assert_eq!(app.current_url(), url2);
+    assert!(
+        app.frame().pixels().contains(&[0x33, 0x66, 0xcc, 255]),
+        "second navigation should present the new frame"
+    );
+    assert_eq!(app.find_text("findable"), (1, 2));
 }
 
 #[test]
