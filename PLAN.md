@@ -165,6 +165,16 @@ _This list summarizes audit §8, which is normative._
   >2% already fails the speed budget).
 - **Media/DRM** (M3): MSE/ClearKey before any Widevine conversation;
   Widevine requires a legal/trust ADR — default is no.
+- **Provider support breadth** (ADR 0037): supported models are
+  those reachable through the three shipped adapter shapes
+  (Anthropic Messages, OpenAI-compatible, Ollama) plus on-device
+  voices; a models.dev listing never implies support. New shapes
+  need a spike, harness measurement, and an ADR first.
+- **Adviser claim language** (ADR 0038): prevent/block/stop verbs
+  belong to deterministic gates at their measured bounds; the
+  adviser warns and cites. Pattern-family detection claims
+  (e.g. MFA fatigue) need a corpus gate per family before they
+  may be stated as capabilities.
 
 ## Measurement rules
 
