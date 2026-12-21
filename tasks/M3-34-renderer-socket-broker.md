@@ -265,9 +265,19 @@ Commands run (macOS, Darwin 27):
   the new `connector_client` (HTTP and WebSocket over brokered
   sockets, pooled reuse without re-dial, refusal surfacing,
   error classification).
-- Windows/Linux: lib targets cross-checked with clippy
-  `-D warnings` for `x86_64-pc-windows-msvc`; tests need CI
-  (`ring` does not cross-build here).
+- `just check` — all green (macOS).
+- CI on PR #132: `check`, `deny`, `test-linux` green.
+  `test-windows` fails only on the known #131 loopback test
+  (`window::tests::navigate_to_loopback_records_title_and_history`;
+  slice 2 is its fix). Because `cargo test --workspace` stops at
+  that crate before reaching the new ones, a temporary
+  `windows-latest` workflow (run 50830483518, removed afterwards)
+  ran `cargo test --no-fail-fast -p spiral-socket-handoff
+  -p spiral-network -p spiral-sandbox`. All passed, including
+  `confined_handoff` under winlaunch's AppContainer (no
+  capabilities): the child's own loopback connect failed
+  (`DIRECT:ERR`) and the handed-over socket round-tripped
+  (`HANDOFF:OK:echo:ping`).
 
 Reachability (slice 1): the seam and handoff crate are exercised
 by tests only; the binary path is wired by slice 2 of this task
