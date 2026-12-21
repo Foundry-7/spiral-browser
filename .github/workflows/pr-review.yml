@@ -16,9 +16,16 @@
 #   read-only (read/grep/glob), never sees a token, and its output
 #   is marker-verified by the workflow before posting as the bot.
 # * Verdicts map to review:* labels; the required
-#   `review/cross-vendor` status is posted only when the routed
-#   reviewer maker differs from the author maker (vendor: label,
-#   else maintainer => meta, else contributor).
+#   `review/cross-vendor` status is posted only for maintainer-
+#   authored PRs (admin/maintain role) whose routed reviewer maker
+#   differs from the author maker (vendor: label, else meta). On a
+#   contributor PR the model reads author-controlled text, so a
+#   prompt-injected "pass" must never satisfy a required check:
+#   the verdict stays an advisory label and a maintainer posts the
+#   status (design audit 2026-12-21, D1).
+# * The review comment is scanned for secret-shaped strings (and
+#   the OpenRouter key itself) before it is posted; a hit refuses
+#   the post and marks automation failed.
 # * Model routing by vendor: label over one OpenRouter key:
 #   vendor:deepseek -> Ember 1.1, otherwise DeepSeek V4.1 Flash.
 name: pr-review
@@ -496,7 +503,13 @@ jobs:
             review_model="openrouter/deepseek/deepseek-v4.1-flash"
             review_maker="deepseek"
           fi
-          if [ "$review_maker" != "$author_maker" ]; then
+          # Only maintainer-authored PRs may receive the required
+          # status from the bot (audit D1): a contributor PR is
+          # author-controlled input to the model, and "contributor"
+          # is not a maker, so it can never prove cross-vendor.
+          if [ "$author_maker" != "contributor" ] \
+            && { [ "$role" = "admin" ] || [ "$role" = "maintain" ]; } \
+            && [ "$review_maker" != "$author_maker" ]; then
             status_eligible=true
           else
             status_eligible=false
@@ -585,7 +598,21 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
+          # Secret scan before anything is posted (audit D1): the
+          # model runs with the OpenRouter key in its environment,
+          # so a prompt-injected review must not publish it or any
+          # other credential-shaped string.
+          review_file="$RUNNER_TEMP/review-message.md"
+          if [ -n "$OPENROUTER_API_KEY" ] && grep -qF -- "$OPENROUTER_API_KEY" "$review_file"; then
+            echo "::error::Review output contains the OpenRouter key; refusing to post."
+            exit 1
+          fi
+          if grep -qE -- 'sk-or-v1-[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}' "$review_file"; then
+            echo "::error::Review output contains a credential-shaped string; refusing to post."
+            exit 1
+          fi
           message="$(jq -Rrs '
             (sub("\\s+$"; "") | split("\n")) as $lines
             | ([$lines[-1] | capture("^\\s*<!-- spiral-review-meta (?<json>\\{[^{}\\n]*\\})")? | .json | fromjson? | objects | {head, verdict}] | first) as $meta
@@ -698,7 +725,7 @@ jobs:
           if [ "$STATUS_ELIGIBLE" = "true" ]; then
             post_cross_vendor "$cross_state" "$verdict"
           else
-            echo "Maker match (reviewer $REVIEW_MAKER): cross-vendor status withheld; labels advisory."
+            echo "Status withheld (contributor PR or maker match, reviewer $REVIEW_MAKER): labels advisory; a maintainer posts review/cross-vendor."
           fi
           if [ -n "$EYES_REACTION_ID" ]; then
             gh api \

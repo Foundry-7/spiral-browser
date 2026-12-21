@@ -8,6 +8,10 @@
 // - a task/<id> PR's task file on the head must say `status: done`;
 // - a draft PR is not merged: draft means the runner's verification has not passed on this head;
 // - a PR that conflicts with main is not merged;
+// - the owner's `owner:approved` label must be on the PR (design audit 2026-12-21, P1): review and CI
+//   prove the change, the owner owns the merge. owner-approval-reset.yml removes the label on every push,
+//   so it always approves the current head. Agents never apply this label (AGENTS.md section 4);
+//   OWNER_LABEL is exported so tooling and tests can check that;
 // - when the branch is behind main it is updated from main, and then it needs a fresh review on the new head
 //   (ship never posts review statuses itself; run review again, then ship again).
 import { spawnSync } from 'node:child_process';
@@ -32,8 +36,12 @@ function run(cmd, args, { check = true } = {}) {
 const gh = (args, opts) => run('gh', args, opts).out;
 const git = (args, opts) => run('git', args, opts);
 
+/** The label only the owner applies; it approves the current head (see the header). */
+export const OWNER_LABEL = 'owner:approved';
+
 /** Reasons this PR may not merge yet (empty = may merge). Pure, so it is unit-tested. */
 export function shipBlockers({
+  labels,
   files,
   fileRows,
   changedFiles,
@@ -52,6 +60,10 @@ export function shipBlockers({
   if (mergeStateStatus === 'DIRTY')
     blockers.push(
       'it conflicts with main: merge main into the branch by hand and resolve the conflicts, then review again',
+    );
+  if (!Array.isArray(labels) || !labels.includes(OWNER_LABEL))
+    blockers.push(
+      `the owner has not approved this head: waiting for the ${OWNER_LABEL} label (owner only; it is removed on every push)`,
     );
   if (reviewState !== 'success')
     blockers.push(
@@ -76,7 +88,7 @@ function view(pr) {
       'view',
       String(pr),
       '--json',
-      'number,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,changedFiles',
+      'number,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,changedFiles,labels',
     ]),
   );
 }
@@ -148,6 +160,7 @@ function gate(pr) {
   if (info.state !== 'OPEN') throw new Error(`#${pr} is ${info.state}`);
   const rows = changedRows(pr);
   const blockers = shipBlockers({
+    labels: (info.labels ?? []).map((label) => label.name),
     files: touchedPaths(rows),
     fileRows: rows?.length,
     changedFiles: info.changedFiles,

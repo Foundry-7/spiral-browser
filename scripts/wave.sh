@@ -7,7 +7,8 @@
 #   scripts/wave.sh pass <pr> <brief.md>     owner-granted extra fix pass: post the brief as REQUEST CHANGES, fix, review, ship
 #   scripts/wave.sh review <pr>              cross-vendor review only (routing table below); prints the verdict
 #
-# GitHub auto-merge may be armed per PR (gh pr merge --auto); ship merges directly once gates pass.
+# Ship merges only after the owner applies owner:approved to the reviewed head (design audit 2026-12-21, P1);
+# without it the chain ends at OWNER. Never arm GitHub auto-merge: it would bypass that gate.
 # SPIRAL_IGNORE_BUDGET=1 passes --ignore-budget to Claude and Antigravity runs (owner approval per use). OpenCode is overridden too only when SPIRAL_OPENCODE_OVERRIDE=1 is also set (owner 2026-12-15, per use).
 #
 # Provenance (ADR-0009): adapted from Last Light scripts/wave.sh (owner's repos) for Spiral.
@@ -23,6 +24,7 @@ ts() { date +%m%d-%H%M%S; }
 head_of() { gq pr view "$1" --json headRefOid -q .headRefOid; }
 state_of() { gq pr view "$1" --json state -q .state; }
 draft_of() { gq pr view "$1" --json isDraft -q .isDraft; }
+owner_ok() { gq pr view "$1" --json labels -q '.labels[].name' | grep -qx 'owner:approved'; }  # owner-only label; ship requires it
 vendor_of() { gq pr view "$1" --json labels -q '.labels[].name' | sed -n 's/^vendor://p' | head -1; }
 verdict_of() { # review/cross-vendor status on the current head: success|failure|pending|""
   gq api "repos/$GH_REPO/commits/$(head_of "$1")/statuses" -q '[.[]|select(.context=="review/cross-vendor")][0].state'
@@ -87,7 +89,8 @@ converge() {
     fi
     ci_done "$pr"
     case "$(review "$pr")" in
-      success) if ship "$pr"; then echo "$id: MERGED #$pr (fix rounds $fixes)"
+      success) if ! owner_ok "$pr"; then echo "$id: OWNER #$pr review passed; awaiting the owner's owner:approved label, then: scripts/agent.sh ship $pr --wait"; return; fi
+               if ship "$pr"; then echo "$id: MERGED #$pr (fix rounds $fixes)"
                else echo "$id: OWNER #$pr approved but ship stopped; see $LOGD/ship-$pr-*.log"; fi; return ;;
       failure) [ "$fixes" -ge 2 ] && { echo "$id: CAPPED #$pr 2 fix rounds used; owner decides another pass"; return; }
                local was; was=$(head_of "$pr")
@@ -101,7 +104,8 @@ converge() {
 case "${1:-}" in
   pr)
     pr=$2; ci_done "$pr"; v=$(review "$pr" docs)
-    if [ "$v" = success ] && ship "$pr"; then echo "#$pr: MERGED"; else echo "#$pr: ERROR review=$v or ship stopped; see $LOGD"; fi ;;
+    if [ "$v" = success ] && ! owner_ok "$pr"; then echo "#$pr: OWNER review passed; awaiting owner:approved"
+    elif [ "$v" = success ] && ship "$pr"; then echo "#$pr: MERGED"; else echo "#$pr: ERROR review=$v or ship stopped; see $LOGD"; fi ;;
   review)
     echo "#$2: review $(review "$2")" ;;
   pass)

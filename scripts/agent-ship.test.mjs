@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { nextStep, shipBlockers, taskIdFromBranch, touchedPaths } from './agent/ship.mjs';
+import { OWNER_LABEL, nextStep, shipBlockers, taskIdFromBranch, touchedPaths } from './agent/ship.mjs';
 
 const ok = {
+  labels: ['vendor:anthropic', 'owner:approved'],
   files: ['scripts/x.mjs'],
   headRefName: 'task/MT-002',
   taskStatus: 'done',
@@ -31,6 +32,22 @@ describe('ship merge rules', () => {
     assert.equal(taskIdFromBranch('task/M3-14-contributor-gate'), 'M3-14');
     assert.equal(taskIdFromBranch('task/MT-002'), 'MT-002');
     assert.equal(taskIdFromBranch('task/M2-13'), 'M2-13');
+  });
+});
+
+describe('owner approval', () => {
+  it('blocks until the owner applies owner:approved', () => {
+    assert.equal(OWNER_LABEL, 'owner:approved');
+    assert.match(shipBlockers({ ...ok, labels: ['vendor:anthropic'] })[0], /owner has not approved/);
+    assert.match(shipBlockers({ ...ok, labels: undefined })[0], /owner:approved/);
+    assert.deepEqual(shipBlockers(ok), []);
+  });
+  it('agent tooling never applies the owner label', () => {
+    for (const file of ['./agent/agent.mjs', './agent/ship.mjs', './wave.sh']) {
+      const src = readFileSync(new URL(file, import.meta.url), 'utf8');
+      assert.doesNotMatch(src, /--add-label[ "'=]+owner:approved/, file);
+      assert.doesNotMatch(src, /labels[^\n]*\[[^\]]*'owner:approved'/, file);
+    }
   });
 });
 

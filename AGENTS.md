@@ -102,13 +102,19 @@ scanning and push protection are enabled (free public-repo tier).
    wave, confirms done flips, and records the merge/CI evidence.
 6. **Open a PR** to `main`. The `spiral-bot` GitHub App
    (ADR 0029) reviews it read-only and posts the `review/cross-vendor`
-   status when its routed reviewer maker differs from the author's
-   (`vendor:` label, else maintainer ⇒ meta, else contributor);
+   status only on maintainer-authored PRs whose routed reviewer
+   maker differs from the author's (`vendor:` label, else meta).
+   On contributor PRs its verdict is an advisory label: the model
+   reads author-controlled text, so a maintainer posts the status;
    `bash scripts/agent.sh review <pr> --agent auto` is the fallback
    for `review:automation-failed` and `review:human-required`
    heads (it reviews fresh and posts the status the bot withheld). Changes
    requested go back to a same-maker agent, then need a fresh
-   review on the new head. The owner merges; agents never merge
+   review on the new head. The owner merges: `ship` refuses a PR
+   without the owner-only `owner:approved` label, which
+   `owner-approval-reset.yml` removes on every push, so it always
+   approves the head the owner read. Agents never apply that label
+   and never arm GitHub auto-merge; agents never merge
    red required checks.
 7. **Never claim** a check passed that you didn't run. If blocked, set
    `status: blocked`, write the reason and the next action, commit, stop.

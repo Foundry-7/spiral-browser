@@ -1,0 +1,36 @@
+# Owner approval reset (design audit 2026-12-21, P1).
+#
+# `scripts/agent/ship.mjs` merges only a PR carrying the
+# `owner:approved` label. The label approves one head: any new push
+# (or a reopen) removes it here, so an approval can never carry over
+# to commits the owner has not seen.
+#
+# Safety: pull_request_target with no checkout and no head code;
+# the job only calls the labels API with the workflow token.
+name: owner-approval-reset
+
+on:
+  pull_request_target:
+    types: [synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  reset:
+    if: ${{ github.repository == 'Foundry-7/spiral-browser' && contains(github.event.pull_request.labels.*.name, 'owner:approved') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Remove owner:approved from the new head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api -X DELETE \
+            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/owner:approved" > /dev/null || true
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "New commits since the owner's approval: \`owner:approved\` removed. Re-apply it after reading the new head."
