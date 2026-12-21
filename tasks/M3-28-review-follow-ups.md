@@ -34,7 +34,8 @@ the 800-line target.
 1. Test that a transfer failing mid-body (fixture server closes the
    socket after a partial body) leaves neither the `.part` file nor
    the destination: `interrupted_download_leaves_no_files`.
-2. Test that an agent download landing on a numbered name
+2. Test that an agent-driven download (latent API, see
+   Reachability) landing on a numbered name
    (` (1)`) ledgers the path actually written:
    `agent_download_to_numbered_name_ledgers_written_path`.
 3. In `place_without_clobber`, when `hard_link` succeeds but removing
@@ -64,9 +65,14 @@ M3-23, not work for this task.
 
 ## Reachability
 
-Downloads: `main.rs --window` → `ShellApp` Cmd/Ctrl+D →
-`DownloadManager::download` → `fetch_to` → `place_without_clobber`;
-agent path: MCP `download` tool → `download_agent_driven` → same.
+Downloads (user path): `main.rs --window` → `ShellApp` Cmd/Ctrl+D →
+`DownloadManager::download` → `fetch_to` → `place_without_clobber`.
+Agent path: **not reachable**. No MCP tool triggers downloads
+(`execute_tool` in `mcp.rs` has none) and `download_agent_driven`
+has no production caller, as M3-02 and M3-21 record; item 2 tests
+the latent ledger guarantee directly. No task wires an agent
+download tool yet; adding one is a new task when an agent workflow
+needs it, and must go through the trust × mode gate (M3-20).
 Classifier: `just check` → `scripts/audit-doc-drift.sh` →
 `check_accept` / `check_accept_rules` (also in CI).
 
