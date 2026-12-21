@@ -372,8 +372,15 @@ pub mod pipe {
         /// Create a named pipe listener on `pipe_name` (e.g. `\\.\pipe\spiral-ipc`),
         /// creating the first pipe instance immediately.
         pub fn bind(pipe_name: &str) -> Result<Self> {
+            // `write_dac(true)`: the creator handle must carry
+            // WRITE_DAC so the security descriptor can be
+            // adjusted on a duplicated handle later (the
+            // winlaunch pipe grant for confined renderers,
+            // M3-08 — without it SetSecurityInfo on the
+            // duplicate fails ACCESS_DENIED).
             let server = ServerOptions::new()
                 .first_pipe_instance(false)
+                .write_dac(true)
                 .create(pipe_name)
                 .map_err(|e| Error::Ipc(format!("Pipe create failed: {e}")))?;
             debug!("Named pipe IPC listener registered for {pipe_name}");
