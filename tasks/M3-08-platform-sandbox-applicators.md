@@ -1,9 +1,9 @@
 ---
 id: M3-08
 title: Platform sandbox applicators (Linux/Windows) + spawn edge
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-08
+agent: opencode/muse-ember-1.1
 depends_on:
   - M2-13
   - M3-19
