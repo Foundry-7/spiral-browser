@@ -10,7 +10,8 @@
 #                           classify conservatively as full)
 #   rust=true|false         crates/, tests/, benches/, manifests,
 #                           rust-toolchain.toml changed
-#   manifests=true|false    Cargo.toml/Cargo.lock/deny.toml changed
+#   manifests=true|false    any Cargo.toml (root or member),
+#                           Cargo.lock or deny.toml changed
 #   windows_full=true|false platform-relevant paths for the
 #                           test-windows job (sandbox/IPC/browser
 #                           shell, or ci.yml itself)
@@ -36,6 +37,11 @@ classify_files() {
     while IFS= read -r f; do
         [ -z "$f" ] && continue
         count=$((count + 1))
+        # Member manifests can change licences, features and bans
+        # without moving Cargo.lock, so any Cargo.toml runs deny.
+        case "$f" in
+            Cargo.toml | */Cargo.toml) manifests=true ;;
+        esac
         case "$f" in
             Cargo.toml | Cargo.lock | deny.toml)
                 rust=true; manifests=true; docs=false ;;
@@ -48,7 +54,9 @@ classify_files() {
             crates/* | tests/* | benches/*)
                 rust=true; docs=false ;;
             .github/workflows/ci.yml)
-                windows=true; linux=true; scripts=true; docs=false ;;
+                # A CI change must prove the cargo steps it edits,
+                # so it runs the full Rust suite everywhere.
+                rust=true; windows=true; linux=true; scripts=true; docs=false ;;
             scripts/* | bin/* | .github/* | agents/* | justfile)
                 scripts=true; docs=false ;;
             *.md | docs/* | tasks/*)
@@ -122,8 +130,14 @@ self_test() {
         $'tier=full\nrust=true\nmanifests=true\nwindows_full=false\nlinux_full=false' \
         'Cargo.lock'
     check ci-yml \
-        $'tier=script\nrust=false\nmanifests=false\nwindows_full=true\nlinux_full=true' \
+        $'tier=full\nrust=true\nmanifests=false\nwindows_full=true\nlinux_full=true' \
         '.github/workflows/ci.yml'
+    check member-manifest \
+        $'tier=full\nrust=true\nmanifests=true\nwindows_full=false\nlinux_full=false' \
+        'crates/spiral-fmt/Cargo.toml'
+    check sandbox-manifest \
+        $'tier=full\nrust=true\nmanifests=true\nwindows_full=true\nlinux_full=true' \
+        'crates/spiral-sandbox/Cargo.toml'
     check mixed-docs-rust \
         $'tier=full\nrust=true\nmanifests=false\nwindows_full=false\nlinux_full=false' \
         $'docs/architecture.md\ncrates/spiral-core/src/lib.rs'

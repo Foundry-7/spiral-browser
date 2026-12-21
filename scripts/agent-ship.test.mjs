@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { nextStep, shipBlockers, taskIdFromBranch, touchedPaths } from './agent/ship.mjs';
+import { OWNER_LABEL, nextStep, shipBlockers, taskIdFromBranch, touchedPaths } from './agent/ship.mjs';
 
 const ok = {
+  labels: ['vendor:anthropic', 'owner:approved'],
   files: ['scripts/x.mjs'],
   headRefName: 'task/MT-002',
   taskStatus: 'done',
@@ -31,6 +32,31 @@ describe('ship merge rules', () => {
     assert.equal(taskIdFromBranch('task/M3-14-contributor-gate'), 'M3-14');
     assert.equal(taskIdFromBranch('task/MT-002'), 'MT-002');
     assert.equal(taskIdFromBranch('task/M2-13'), 'M2-13');
+  });
+});
+
+describe('owner approval', () => {
+  it('blocks until the owner applies owner:approved', () => {
+    assert.equal(OWNER_LABEL, 'owner:approved');
+    assert.match(shipBlockers({ ...ok, labels: ['vendor:anthropic'] })[0], /owner has not approved/);
+    assert.match(shipBlockers({ ...ok, labels: undefined })[0], /owner:approved/);
+    assert.deepEqual(shipBlockers(ok), []);
+  });
+  it('agent tooling never applies the owner label', () => {
+    // The dispatcher never names the label at all; ship and wave.sh
+    // only read it. Any label-writing call in a line that mentions
+    // it (gh pr edit/issue edit --add-label, the labels REST endpoint,
+    // an addLabels call) fails here.
+    const dispatcher = readFileSync(new URL('./agent/agent.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(dispatcher, /owner:approved|OWNER_LABEL/);
+    const writes = /--add-label|addLabels|\/labels\b|-X\s*POST|--method\s+POST|-f\s+labels|-F\s+labels/;
+    for (const file of ['./agent/ship.mjs', './wave.sh']) {
+      const src = readFileSync(new URL(file, import.meta.url), 'utf8');
+      assert.doesNotMatch(src, writes, file);
+      for (const line of src.split('\n')) {
+        if (/owner:approved|OWNER_LABEL/.test(line)) assert.doesNotMatch(line, writes, `${file}: ${line}`);
+      }
+    }
   });
 });
 

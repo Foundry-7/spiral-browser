@@ -139,6 +139,22 @@ OpenChamber's); this ADR adopts the review half.
   required cross-vendor status for them (rule 3 routing
   keeps Ember for the DeepSeek-authored direction instead).
 
+## Amendment (2026-12-21, design audit D1)
+
+Rule 3 is narrowed. The bot posts `review/cross-vendor` only on
+maintainer-authored PRs (admin/maintain role) whose routed
+reviewer maker differs from the author maker. On a contributor PR
+the model reads author-controlled text, so a prompt-injected
+`pass` would have satisfied a required check; "contributor" is
+also not a maker, so it never proved cross-vendor review. The
+verdict stays an advisory label there and a maintainer posts the
+status (or runs `scripts/agent.sh review`). The workflow also
+scans the review for the OpenRouter key and credential-shaped
+strings before posting, and refuses on a hit. Residual risk,
+recorded: the key is still in the model process's environment,
+confined only by opencode's read permissions; moving it behind a
+local proxy is follow-up work (task M3-23).
+
 ## Provenance
 
 Workflow structure, gate/safety/throttle patterns, and the

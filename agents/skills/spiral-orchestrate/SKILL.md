@@ -38,7 +38,7 @@ table. Don't open logs unless the table says to.
 | `MERGED` | Next task in the wave; `git pull`. |
 | `BLOCKED` | Read the task's Result. Carry owner actions to the owner as yes/no questions. |
 | `CAPPED` | Two fix rounds are used up. Ask the owner: one more pass (`wave.sh pass <pr> <brief>`, a brief made from the last review's blocking items only) or accept as is and move the rest to a follow-up task. |
-| `OWNER` | Approved, but ship stopped (conflict, red CI). Read the newest ship log's last `[agent]` line. |
+| `OWNER` | Review passed. Either it is waiting for the owner's `owner:approved` label (report the PR to the owner and stop; never apply the label yourself), or ship stopped (conflict, red CI): read the newest ship log's last `[agent]` line. |
 | `REFUSED` | Budget/limit stopped the run before any PR; queued in `$LOGD/retry.txt`; retry when quota moves. |
 | `ERROR` | Read the named log's last `[agent]` lines. A usage or budget limit means rerun after the reset time it prints. A leftover worktree means `git -C ../spiral-wt/<id> stash push -u`, then rerun. Anything else goes to the owner. |
 
@@ -55,7 +55,7 @@ owner says go before the next wave).
 | Dispatch | `bash scripts/agent.sh run <task> --agent auto` | Or name `claude`/`antigravity`/`opencode`. Auto never sends heavy runs to OpenCode. Tasks whose `owns:` overlap go in different waves. |
 | Review | `bash scripts/agent.sh review <pr> --agent <maker ≠ PR vendor label>` | Routing in `scripts/wave.sh`: Anthropic PRs get Ember 1.1 via OpenRouter first, then DeepSeek Flash, GLM 5.3 Flash, then Gemini via agy (Claude never reviews Anthropic PRs); DeepSeek PRs get Ember 1.1, then Codex (if available), agy, then Claude; Gemini PRs get Ember 1.1, then DeepSeek Flash, then Claude. No LongCat; GLM 5.3 Flash fallback only. No heavy-tier reviews (opencode has no separate heavy model; Ember is its normal tier model). |
 | Fix | `bash scripts/agent.sh fix <pr> --agent auto` | Goes to the PR's own maker. Input is the latest REQUEST CHANGES on the head, failed CI, or `../spiral-wt/_verify/<sha>.md`. |
-| Merge | `bash scripts/agent.sh ship <pr> [--wait]` | Refuses a draft, a conflicted PR, or one without an approving review on the head or a task at `status: done`. Merges directly once required checks are green; `--wait` waits. GitHub auto-merge may be armed instead — same gates apply. A behind/conflicted PR is updated from main and needs a fresh review on the new head before shipping again. Full reviews are for changes to the PR's own content. |
+| Merge | `bash scripts/agent.sh ship <pr> [--wait]` | Refuses a draft, a conflicted PR, one without an approving review on the head or a task at `status: done`, or one without the owner's `owner:approved` label (removed automatically on every push). Merges directly once required checks are green; `--wait` waits. Never arm GitHub auto-merge: it bypasses the owner gate. A behind/conflicted PR is updated from main and needs a fresh review on the new head before shipping again. Full reviews are for changes to the PR's own content. |
 
 Run long steps in the background and wait on the **process id**
 (never `ps | grep` your own command line). Only your end-of-wave
