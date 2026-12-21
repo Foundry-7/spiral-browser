@@ -670,16 +670,21 @@ mod win {
         let source_process = OpenProcess(PROCESS_DUP_HANDLE, false, owner_pid)
             .map_err(|e| format!("OpenProcess({owner_pid}) for pipe grant: {e}"))?;
         let mut dup = HANDLE::default();
-        // GENERIC_ALL (0x10000000) so the duplicate carries
-        // READ_CONTROL + WRITE_DAC for the security-info calls.
+        // DUPLICATE_SAME_ACCESS: requesting GENERIC_ALL here
+        // fails ACCESS_DENIED (measured on `test-windows`) —
+        // the pipe handle's granted rights lack bits
+        // GENERIC_ALL maps to (EA rights). Same-access gives
+        // the duplicate exactly the source handle's rights,
+        // which include READ_CONTROL + WRITE_DAC for the
+        // security-info calls below.
         let dup_result = DuplicateHandle(
             source_process,
             HANDLE(handle_value as *mut std::ffi::c_void),
             GetCurrentProcess(),
             &mut dup,
-            0x1000_0000,
+            0,
             false,
-            Default::default(),
+            windows::Win32::Foundation::DUPLICATE_HANDLE_OPTIONS(0x0000_0002),
         );
         let _ = CloseHandle(source_process);
         dup_result.map_err(|e| format!("DuplicateHandle(pipe): {e}"))?;
