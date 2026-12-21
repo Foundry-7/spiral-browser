@@ -4,11 +4,19 @@
 //! site, ADR 0008 hybrid isolation) with:
 //!
 //! ```text
-//! spiral-renderer --socket <endpoint> --tab <id> --width <w> --height <h> [--profile-dir <dir>]
+//! spiral-renderer --socket <endpoint> --tab <id> --width <w> --height <h>
+//!                 --broker <endpoint> --broker-token <hex> [--profile-dir <dir>]
 //! ```
 //!
 //! (`<endpoint>` is a Unix socket path on Unix, a
 //! `\\.\pipe\…` name on Windows.)
+//!
+//! This process never resolves or dials (M3-34, ADR 0039): after
+//! the handshake it connects the socket broker channel, presents
+//! its token, and every client dial goes through
+//! `spiral_browser::broker::BrokeredConnector` — the browser
+//! resolves, applies policy, connects, and hands the connected
+//! socket over; TLS and HTTP run here as before.
 //!
 //! It connects to the browser's IPC endpoint, sends the `Hello`
 //! handshake, announces readiness, and then serves messages.
@@ -34,6 +42,8 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 
 #[cfg(any(unix, windows))]
+use spiral_browser::broker::{BrokerClient, BrokerOnlyResolver, BrokeredConnector};
+#[cfg(any(unix, windows))]
 use spiral_browser::FindSession;
 #[cfg(any(unix, windows))]
 use spiral_core::{
@@ -46,8 +56,6 @@ use spiral_ipc::unix::UnixTransport;
 #[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
 #[cfg(any(unix, windows))]
-use spiral_net::DnsResolver;
-#[cfg(any(unix, windows))]
 use spiral_network::merge_hsts_snapshots;
 use spiral_network::policy::{
     decode_hsts_snapshot, encode_hsts_snapshot, HstsSnapshotEntry, HstsStore,
@@ -56,6 +64,8 @@ use spiral_network::policy::{
 use spiral_network::{
     document_security_context, navigation_security_context, Client, ResponseSecurityHeaders,
 };
+#[cfg(any(unix, windows))]
+use spiral_socket_handoff::HandoffChannel;
 
 #[cfg(not(any(unix, windows)))]
 fn main() -> ExitCode {
@@ -70,6 +80,8 @@ struct RendererArgs {
     width: f32,
     height: f32,
     profile_dir: Option<std::path::PathBuf>,
+    broker: String,
+    broker_token: String,
 }
 
 #[cfg(any(unix, windows))]
@@ -79,6 +91,8 @@ fn parse_args() -> Result<RendererArgs, String> {
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
     let mut profile_dir: Option<std::path::PathBuf> = None;
+    let mut broker: Option<String> = None;
+    let mut broker_token: Option<String> = None;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -110,6 +124,8 @@ fn parse_args() -> Result<RendererArgs, String> {
                 )
             }
             "--profile-dir" => profile_dir = Some(std::path::PathBuf::from(value)),
+            "--broker" => broker = Some(value.clone()),
+            "--broker-token" => broker_token = Some(value.clone()),
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 2;
@@ -120,7 +136,39 @@ fn parse_args() -> Result<RendererArgs, String> {
         width: width.ok_or("--width is required")?,
         height: height.ok_or("--height is required")?,
         profile_dir,
+        broker: broker.ok_or("--broker is required")?,
+        broker_token: broker_token.ok_or("--broker-token is required")?,
     })
+}
+
+/// Connect the socket broker channel and present the token.
+#[cfg(any(unix, windows))]
+async fn connect_broker(
+    endpoint: &str,
+    token: &str,
+) -> Result<std::sync::Arc<BrokerClient>, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    let channel = HandoffChannel::new(tokio::net::UnixStream::connect(endpoint).await?);
+    #[cfg(windows)]
+    let channel = {
+        // The browser created the pipe's only instance before
+        // spawning us; retry briefly if it is momentarily busy.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+        let client = loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
+                Ok(client) => break client,
+                Err(err) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Box::new(err));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        // The renderer only receives sockets: no target pid.
+        HandoffChannel::new(client, None)
+    };
+    Ok(BrokerClient::hello(channel, token).await?)
 }
 
 #[cfg(any(unix, windows))]
@@ -224,7 +272,7 @@ fn collect_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut Vec<Str
 /// state over that DOM.
 #[cfg(any(unix, windows))]
 struct RendererSession {
-    client: Client<DnsResolver>,
+    client: Client<BrokerOnlyResolver>,
     dom: Option<spiral_dom::Dom>,
     url: Option<String>,
     final_url: Option<String>,
@@ -352,19 +400,24 @@ impl RendererSession {
     }
 }
 
-/// A session over a filtered client: the same default filter
-/// policy the headless slice installs, so tracker hosts are
-/// refused before any dial from this process. With a profile
+/// A session over a filtered client whose every dial goes through
+/// the broker (as `tab_id`): the same default filter policy the
+/// headless slice installs, so tracker hosts are refused before
+/// any broker request leaves this process. With a profile
 /// directory, the per-profile HSTS store is preloaded so
 /// upgrades apply from the first hop of the first navigation
 /// after a restart (M3-22).
 #[cfg(any(unix, windows))]
-fn make_session(profile_dir: &Option<std::path::PathBuf>) -> Result<RendererSession, String> {
-    let mut resolver = DnsResolver::new();
-    resolver
-        .init()
-        .map_err(|err| format!("dns resolver init failed: {err}"))?;
-    let mut client = Client::new(resolver);
+fn make_session(
+    profile_dir: &Option<std::path::PathBuf>,
+    broker: &std::sync::Arc<BrokerClient>,
+    tab_id: TabId,
+) -> Result<RendererSession, String> {
+    let mut client = Client::new(BrokerOnlyResolver);
+    client.set_connector(Some(std::sync::Arc::new(BrokeredConnector::new(
+        broker.clone(),
+        tab_id,
+    ))));
     client.set_filter(Some(Box::new(spiral_filter::Filter::with_default_policy())));
     if let Some(dir) = profile_dir {
         client.install_hsts_store(load_hsts_store(dir));
@@ -408,11 +461,12 @@ async fn serve_navigation(
     tab_id: TabId,
     url: &str,
     profile_dir: &Option<std::path::PathBuf>,
+    broker: &std::sync::Arc<BrokerClient>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::hash_map::Entry;
     let session = match sessions.entry(tab_id) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => match make_session(profile_dir) {
+        Entry::Vacant(entry) => match make_session(profile_dir, broker, tab_id) {
             Ok(session) => entry.insert(session),
             Err(err) => {
                 eprintln!("spiral-renderer: {err}");
@@ -513,6 +567,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
             },
         ))
         .await?;
+    let broker = connect_broker(&args.broker, &args.broker_token).await?;
 
     // One page session per tab served by this process (a site
     // process may serve several tabs of the same site).
@@ -530,6 +585,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     tab_id,
                     &url,
                     &args.profile_dir,
+                    &broker,
                 )
                 .await?;
             }
@@ -545,6 +601,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             tab_id,
                             &url,
                             &args.profile_dir,
+                            &broker,
                         )
                         .await?;
                     }

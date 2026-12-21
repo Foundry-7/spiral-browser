@@ -146,8 +146,8 @@ pub fn render_landlock(profile: &ConfinementProfile) -> Result<LandlockRuleset, 
             },
         );
     }
-    if let Some(socket) = &profile.ipc_socket {
-        // The one named IPC socket: connect needs write-side
+    for socket in &profile.ipc_sockets {
+        // Each named IPC socket: connect needs write-side
         // rights on the socket path (`WriteFile`, plus
         // `ResolveUnix` where the kernel has it — ABI v9+).
         // The applicator drops rights its kernel ABI does not

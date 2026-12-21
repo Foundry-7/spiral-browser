@@ -140,7 +140,7 @@ mod win {
         disabled_privileges: Vec<String>,
         writable_dirs: Vec<PathBuf>,
         readable_dirs: Vec<PathBuf>,
-        grant_pipe_handle: Option<u64>,
+        grant_pipe_handles: Vec<u64>,
         grant_pipe_owner_pid: Option<u32>,
         cwd: Option<PathBuf>,
         program: OsString,
@@ -160,7 +160,7 @@ mod win {
         let mut disabled_privileges: Vec<String> = Vec::new();
         let mut writable_dirs: Vec<PathBuf> = Vec::new();
         let mut readable_dirs: Vec<PathBuf> = Vec::new();
-        let mut grant_pipe_handle: Option<u64> = None;
+        let mut grant_pipe_handles: Vec<u64> = Vec::new();
         let mut grant_pipe_owner_pid: Option<u32> = None;
         let mut cwd: Option<PathBuf> = None;
         let mut i = 0;
@@ -254,7 +254,7 @@ mod win {
                 "--grant-pipe-handle" => {
                     let v = value(&argv, &mut i, "--grant-pipe-handle")?;
                     let s = v.to_string_lossy();
-                    grant_pipe_handle = Some(
+                    grant_pipe_handles.push(
                         s.parse::<u64>()
                             .map_err(|_| format!("bad --grant-pipe-handle {s:?}"))?,
                     );
@@ -286,7 +286,7 @@ mod win {
                         disabled_privileges,
                         writable_dirs,
                         readable_dirs,
-                        grant_pipe_handle,
+                        grant_pipe_handles,
                         grant_pipe_owner_pid,
                         cwd,
                         program,
@@ -827,7 +827,9 @@ mod win {
         // connect within 5s"). Grant read+write on the pipe
         // object now, before the child is resumed — fatal when
         // refused, since the spawn's IPC handshake depends on it.
-        if let Some(handle_value) = cfg.grant_pipe_handle {
+        // Repeatable: the main channel and the socket broker
+        // channel (M3-34) are separate pipes.
+        for &handle_value in &cfg.grant_pipe_handles {
             // By-name security APIs reject pipes outright
             // (SE_FILE_OBJECT: ERROR_INVALID_PARAMETER;
             // SE_KERNEL_OBJECT: ERROR_BAD_PATHNAME — both
