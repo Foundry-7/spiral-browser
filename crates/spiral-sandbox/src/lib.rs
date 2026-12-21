@@ -14,9 +14,10 @@
 //!   `shell_confinement/` port, ADR-0009): one platform-neutral
 //!   [`confinement::ConfinementProfile`] rendered to Seatbelt
 //!   (macOS, enforced at spawn through `sandbox-exec`),
-//!   Landlock + seccomp-bpf (Linux, rendered as data — applicator
-//!   recorded as leftover in `confinement::linux`), and Job
-//!   Objects + AppContainer tokens (Windows, applied through the
+//!   Landlock + seccomp-bpf (Linux, applied by the in-package
+//!   `spiral-sandbox-linuxlaunch` supervisor binary, ADR 0037;
+//!   specs in `confinement::linux`), and Job Objects +
+//!   AppContainer tokens (Windows, applied through the
 //!   `spiral-sandbox-winlaunch` supervisor crate; specs in
 //!   `confinement::windows`). [`confinement::spawn::spawn_confined`]
 //!   applies the profile where an applicator exists and refuses

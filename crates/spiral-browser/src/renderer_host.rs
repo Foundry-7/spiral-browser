@@ -35,12 +35,17 @@
 //! (`RendererToBrowser::Frame`, protocol version 3); this module
 //! owns the process lifecycle and isolation behaviour M2-13
 //! requires, plus spawn/handshake validation.
-//! Confining the spawned program with an OS sandbox profile
-//! (`spiral-sandbox::confinement::spawn::spawn_confined`) needs a
-//! `spiral-browser` → `spiral-sandbox` dependency edge; wiring
-//! the two together (renderer confinement in the host) remains
-//! recorded as a leftover beyond the Windows transport work
-//! (ADR 0028) — this host spawns via `Command` on both platforms.
+//! Every renderer is spawned confined through
+//! `spiral_sandbox::confinement::spawn::spawn_confined` (M3-08,
+//! ADR 0037): macOS Seatbelt (deny-default renderer preset,
+//! M3-25), the Linux Landlock/seccomp supervisor, or the
+//! Windows AppContainer supervisor (ADR 0028), with a
+//! per-renderer scratch directory under the runtime directory
+//! as the writable root and the profile directory (when the
+//! host has one) as the only other writable root. A spawn the
+//! platform applicator refuses is an error here and starts
+//! nothing — the host never falls back to an unconfined
+//! `Command` spawn.
 
 #[cfg(any(unix, windows))]
 use std::collections::{HashMap, VecDeque};
@@ -57,13 +62,15 @@ use spiral_core::{BrowserToRenderer, HelloMessage};
 use spiral_core::{Error, IPCMessage, Result, TabId, Url};
 #[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
+#[cfg(any(unix, windows))]
+use spiral_sandbox::confinement::spawn::spawn_confined;
+#[cfg(any(unix, windows))]
+use spiral_sandbox::{ConfinementProfile, NetworkAccess};
 
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeListener;
 #[cfg(unix)]
 use spiral_ipc::unix::UnixListener;
-#[cfg(any(unix, windows))]
-use tokio::process::{Child, Command};
 
 /// Process-wide pipe sequence: Windows pipe names must be unique
 /// per spawn across every `RendererHost` instance in the process
@@ -180,13 +187,22 @@ struct RendererHandle {
     /// where the endpoint is a named pipe with no filesystem file.
     #[cfg(unix)]
     socket_path: PathBuf,
+    /// Per-renderer scratch directory (the profile's writable
+    /// root), removed on teardown best-effort.
+    scratch_dir: PathBuf,
     /// The endpoint argument handed to the renderer: a socket
     /// path on Unix, a `\\.\pipe\…` name on Windows. Retained
     /// for diagnostics; only the Windows teardown path reads it
     /// (named pipes have no file to clean up), hence the
     /// underscore on Unix builds.
     _endpoint: String,
-    child: Child,
+    /// The confined child from `spawn_confined` (`std`, not
+    /// tokio: the applicator returns a std handle — on Windows
+    /// the supervisor process, on Linux the confined program
+    /// itself after the supervisor's exec, on macOS the
+    /// `sandbox-exec` child). Kill/wait are synchronous; the
+    /// child is killed and reaped only on teardown paths.
+    child: std::process::Child,
     transport: Box<dyn IpcTransport>,
     queued: VecDeque<IPCMessage>,
 }
@@ -400,29 +416,70 @@ impl RendererHost {
             let listener = PipeListener::bind(&pipe_name)?;
             (pipe_name, PlatformListener::Pipe(listener))
         };
-        let mut command = Command::new(&self.program);
-        command
-            .arg("--socket")
-            .arg(&endpoint)
-            .arg("--tab")
-            .arg(tab_id.0.to_string())
-            .arg("--width")
-            .arg(viewport.0.to_string())
-            .arg("--height")
-            .arg(viewport.1.to_string());
+        // Confined spawn (M3-08, ADR 0037): the renderer runs
+        // under the platform applicator's profile with a
+        // per-renderer scratch root. `spawn_confined` is
+        // synchronous (and on Windows waits for the helper's
+        // ready signal), so it runs on a blocking thread; the
+        // stdio is inherited, as it is for every
+        // `spawn_confined` caller (the renderer is silent on
+        // stdout in normal operation).
+        #[cfg(unix)]
+        let scratch_dir = self.runtime_dir.join(format!("renderer-scratch-{counter}"));
+        #[cfg(windows)]
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "spiral-renderer-scratch-{}-{counter}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&scratch_dir).map_err(|e| {
+            Error::Ipc(format!(
+                "failed to create renderer scratch directory {}: {e}",
+                scratch_dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        let ipc_socket = Some(socket_path.clone());
+        #[cfg(not(unix))]
+        let ipc_socket: Option<PathBuf> = None;
+        let profile = renderer_confinement_profile(
+            &scratch_dir,
+            &self.program,
+            ipc_socket.as_deref(),
+            self.profile_dir.as_deref(),
+        )?;
+        let program_string = profile
+            .program
+            .clone()
+            .expect("renderer profile names its program")
+            .to_string_lossy()
+            .into_owned();
+        let mut args: Vec<String> = vec![
+            "--socket".to_string(),
+            endpoint.clone(),
+            "--tab".to_string(),
+            tab_id.0.to_string(),
+            "--width".to_string(),
+            viewport.0.to_string(),
+            "--height".to_string(),
+            viewport.1.to_string(),
+        ];
         if let Some(dir) = &self.profile_dir {
-            command.arg("--profile-dir").arg(dir);
+            args.push("--profile-dir".to_string());
+            args.push(dir.to_string_lossy().into_owned());
         }
-        let mut child = command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                Error::Ipc(format!(
-                    "failed to spawn renderer {}: {e}",
-                    self.program.display()
-                ))
-            })?;
+        let mut child = tokio::task::spawn_blocking(move || {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            spawn_confined(&profile, &program_string, &arg_refs)
+        })
+        .await
+        .map_err(|e| Error::Ipc(format!("renderer spawn task failed: {e}")))?
+        .map_err(|e| match e {
+            Error::Sandbox(message) => Error::Ipc(format!(
+                "confined spawn of renderer {} refused: {message}",
+                self.program.display()
+            )),
+            other => other,
+        })?;
 
         let transport = match self.finish_spawn(&listener, &mut child, tab_id, url).await {
             Ok(transport) => transport,
@@ -434,6 +491,7 @@ impl RendererHost {
             RendererHandle {
                 #[cfg(unix)]
                 socket_path,
+                scratch_dir,
                 _endpoint: endpoint,
                 child,
                 transport,
@@ -450,7 +508,7 @@ impl RendererHost {
     async fn finish_spawn(
         &self,
         listener: &PlatformListener,
-        child: &mut Child,
+        child: &mut std::process::Child,
         tab_id: TabId,
         url: &str,
     ) -> Result<Box<dyn IpcTransport>> {
@@ -464,7 +522,7 @@ impl RendererHost {
             }))
             .await
         {
-            kill_child(child).await;
+            kill_child(child);
             return Err(err);
         }
         if let Err(err) = transport
@@ -476,7 +534,7 @@ impl RendererHost {
             ))
             .await
         {
-            kill_child(child).await;
+            kill_child(child);
             return Err(err);
         }
         Ok(transport)
@@ -489,17 +547,17 @@ impl RendererHost {
     async fn accept_and_hello(
         &self,
         listener: &PlatformListener,
-        child: &mut Child,
+        child: &mut std::process::Child,
         tab_id: TabId,
     ) -> Result<(Box<dyn IpcTransport>, (f32, f32))> {
         let mut transport = match tokio::time::timeout(HANDSHAKE_TIMEOUT, listener.accept()).await {
             Ok(Ok(transport)) => transport,
             Ok(Err(err)) => {
-                kill_child(child).await;
+                kill_child(child);
                 return Err(err);
             }
             Err(_) => {
-                kill_child(child).await;
+                kill_child(child);
                 return Err(Error::Ipc(format!(
                     "renderer for tab {tab_id} did not connect within {HANDSHAKE_TIMEOUT:?}"
                 )));
@@ -508,11 +566,11 @@ impl RendererHost {
         let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, transport.recv()).await {
             Ok(Ok(msg)) => msg,
             Ok(Err(err)) => {
-                kill_child(child).await;
+                kill_child(child);
                 return Err(err);
             }
             Err(_) => {
-                kill_child(child).await;
+                kill_child(child);
                 return Err(Error::Ipc(format!(
                     "renderer for tab {tab_id} sent no Hello within {HANDSHAKE_TIMEOUT:?}"
                 )));
@@ -526,7 +584,7 @@ impl RendererHost {
                 Ok((transport, (hello.viewport_width, hello.viewport_height)))
             }
             IPCMessage::Hello(hello) => {
-                kill_child(child).await;
+                kill_child(child);
                 Err(Error::Ipc(format!(
                     "renderer handshake mismatch for tab {tab_id}: \
                      expected Hello(tab={tab_id}, protocol={}), got \
@@ -538,7 +596,7 @@ impl RendererHost {
             }
             other => {
                 let description = format!("{other:?}");
-                kill_child(child).await;
+                kill_child(child);
                 Err(Error::Ipc(format!(
                     "renderer for tab {tab_id} sent {description} before Hello"
                 )))
@@ -648,10 +706,70 @@ impl RendererHost {
 
 /// Kill a spawned child, logging (never hiding) a kill failure.
 #[cfg(any(unix, windows))]
-async fn kill_child(child: &mut Child) {
-    if let Err(err) = child.kill().await {
+fn kill_child(child: &mut std::process::Child) {
+    if let Err(err) = child.kill() {
         warn!("failed to kill renderer child {child:?}: {err}");
     }
+}
+
+/// Build the confinement profile for one spawned renderer
+/// (M3-08, ADR 0037): the deny-default renderer preset rooted
+/// at the per-renderer scratch directory, with the IPC socket
+/// exception on Unix, the profile directory read/write when
+/// the host carries one (the renderer's HSTS store lives
+/// there, M3-22), and network access allowed.
+///
+/// Network is allowed deliberately: since M3-19 the renderer
+/// process owns fetching (the browser process never sees
+/// network bytes), so a connect-capable renderer is the
+/// production shape; the *preset's* network-deny form remains
+/// what `confined_renderer` proves for probe profiles. What
+/// this profile always denies is escape: writes and reads
+/// outside the scratch/profile roots, and exec of any other
+/// program. On macOS the resolver's two public config files
+/// are readable (the deny-default base would otherwise deny
+/// the hickory resolver's startup reads).
+#[cfg(any(unix, windows))]
+fn renderer_confinement_profile(
+    scratch_dir: &Path,
+    program: &Path,
+    ipc_socket: Option<&Path>,
+    profile_dir: Option<&Path>,
+) -> Result<ConfinementProfile> {
+    let program = if program.is_absolute() {
+        program.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                Error::Ipc(format!(
+                    "cannot absolutize relative renderer program {}: {e}",
+                    program.display()
+                ))
+            })?
+            .join(program)
+    };
+    let mut profile =
+        ConfinementProfile::renderer(scratch_dir, &program).with_network(NetworkAccess::Allow);
+    if let Some(socket) = ipc_socket {
+        profile = profile.with_ipc_socket(socket);
+    }
+    if let Some(dir) = profile_dir {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            Error::Ipc(format!(
+                "failed to create renderer profile directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        profile = profile.with_readable_dir(dir).with_writable_dir(dir);
+    }
+    #[cfg(target_os = "macos")]
+    for file in ["/etc/resolv.conf", "/etc/hosts"] {
+        let path = Path::new(file);
+        if path.is_file() {
+            profile = profile.with_readable_dir(path);
+        }
+    }
+    Ok(profile)
 }
 
 /// Close the transport (which ends the renderer's recv loop),
@@ -664,9 +782,15 @@ async fn shutdown_handle(handle: &mut RendererHandle) {
     if let Err(err) = handle.transport.close().await {
         warn!("renderer transport close failed: {err}");
     }
-    kill_child(&mut handle.child).await;
-    if let Err(err) = handle.child.wait().await {
+    kill_child(&mut handle.child);
+    if let Err(err) = handle.child.wait() {
         warn!("renderer child reap failed: {err}");
+    }
+    if let Err(err) = std::fs::remove_dir_all(&handle.scratch_dir) {
+        warn!(
+            "renderer scratch cleanup failed for {}: {err}",
+            handle.scratch_dir.display()
+        );
     }
     #[cfg(unix)]
     if let Err(err) = std::fs::remove_file(&handle.socket_path) {

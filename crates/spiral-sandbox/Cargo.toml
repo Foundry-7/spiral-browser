@@ -13,4 +13,9 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps.workspace = true
+landlock = "0.4"
 rustix = { workspace = true, features = ["thread", "time"] }
+seccompiler = "0.5"
+# Syscall numbers / flag constants for the seccomp filter the
+# linuxlaunch supervisor installs (SYS_*, CLONE_THREAD, AF_INET*).
+libc = "0.2"

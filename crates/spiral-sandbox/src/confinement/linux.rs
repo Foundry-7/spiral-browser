@@ -5,20 +5,24 @@
 //! (owner grant — `docs/decisions/0009-miton-salvage.md`), recast
 //! for Spiral's renderer processes.
 //!
-//! Honesty note, recorded rather than papered over: these types
-//! are the exact rules a kernel applicator must install —
-//! Landlock handled-access rights with a path-beneath rule per
-//! profile root, and the seccomp syscall deny list — expressed as
-//! data this crate can build and test. Applying them needs the
-//! `landlock`/`seccompiler` crates, which are not in this tree,
-//! and `spiral-sandbox`'s existing Linux dependencies (`caps`,
-//! `rustix`) expose neither Landlock nor seccomp-bpf. Adding
-//! those crates changes the workspace lockfile, which is outside
-//! M2-13's `owns:`; until a task owns the lockfile update,
-//! [`super::spawn::spawn_confined`] fails closed on Linux (error,
-//! no child spawned) instead of pretending the rules are live.
-//! The macOS Seatbelt applicator in [`super::spawn`] is the
-//! mechanism that enforces today.
+//! These types are the exact rules the kernel applicator
+//! installs — Landlock handled-access rights with a path-beneath
+//! rule per profile root, and the seccomp syscall deny list —
+//! expressed as data this crate can build and test on any
+//! platform. Since M3-08 (ADR 0037) the applicator is real: the
+//! `spiral-sandbox-linuxlaunch` supervisor binary (`src/bin/`,
+//! Linux-only) renders this spec through the `landlock` and
+//! `seccompiler` crates, restricts itself, installs the seccomp
+//! filter, and execs the confined program — the supervisor-exec
+//! shape that keeps our code free of `unsafe` (the
+//! `pre_exec` fork hook is an `unsafe` std API, and this
+//! workspace keeps zero `unsafe` in engine crates). Two spec
+//! entries are applicator-shaped rather than blanket denials and
+//! are documented on [`seccomp_spec`]: `execve` (gated by
+//! Landlock `Execute` grants, not seccomp, because the
+//! supervisor's own exec is the transition into the confined
+//! program) and `clone` (flag-filtered so thread creation
+//! survives while process creation does not).
 
 use std::path::PathBuf;
 
@@ -58,6 +62,11 @@ pub enum AccessRight {
     Refer,
     /// Truncate a file (`LANDLOCK_ACCESS_FS_TRUNCATE`).
     Truncate,
+    /// Connect to a pathname UNIX-domain socket
+    /// (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, Landlock ABI v9+;
+    /// absent on older kernels, where pathname-socket connect
+    /// is governed by `WriteFile` on the socket path).
+    ResolveUnix,
 }
 
 /// A Landlock path-beneath rule: `access` rights on `path` and
@@ -137,6 +146,25 @@ pub fn render_landlock(profile: &ConfinementProfile) -> Result<LandlockRuleset, 
             },
         );
     }
+    if let Some(socket) = &profile.ipc_socket {
+        // The one named IPC socket: connect needs write-side
+        // rights on the socket path (`WriteFile`, plus
+        // `ResolveUnix` where the kernel has it — ABI v9+).
+        // The applicator drops rights its kernel ABI does not
+        // have, so naming the full set here is exact on every
+        // kernel that can enforce each part of it.
+        push_rule(
+            &mut rules,
+            LandlockPathRule {
+                path: socket.clone(),
+                access: vec![
+                    AccessRight::ReadFile,
+                    AccessRight::WriteFile,
+                    AccessRight::ResolveUnix,
+                ],
+            },
+        );
+    }
     let mut handled: Vec<AccessRight> = Vec::new();
     for rule in &rules {
         for right in &rule.access {
@@ -182,10 +210,28 @@ pub struct SeccompSpec {
 /// or persistence primitive): module loading, mount/pivot
 /// operations, `ptrace` and cross-process memory access, kernel
 /// reboot/swap controls, `open_by_handle_at` (handle-based path
-/// escape), kexec, and namespace joins. Process creation
-/// (`execve`, `execveat`, `clone`, `clone3`, `fork`, `vfork`,
-/// `unshare`) is denied exactly when the profile forbids child
-/// processes — the same condition as the Seatbelt exec deny.
+/// escape), kexec, and namespace joins. Process creation is
+/// denied exactly when the profile forbids child processes —
+/// the same condition as the Seatbelt exec deny — with two
+/// applicator-shaped exceptions, both recorded in ADR 0037:
+///
+/// - `execve` is **not** seccomp-denied. The linuxlaunch
+///   supervisor must exec the confined program after installing
+///   restrictions, and seccomp cannot distinguish that one
+///   transition from a later re-exec. Enforcement therefore
+///   comes from Landlock: `Execute` is handled and granted only
+///   on the program's own path (plus the loader's system
+///   runtime directories), so a confined process asking to exec
+///   anything else fails `EACCES`. `execveat` *is* denied here:
+///   nothing in the spawn path needs it.
+/// - `clone` is **not** blanket-denied (thread creation is
+///   `clone` with `CLONE_THREAD`; a blanket deny would break
+///   every multithreaded renderer). The applicator denies
+///   `clone` unless the `CLONE_THREAD` flag bit is set, and
+///   denies `clone3` outright in this mode (neither the Rust
+///   standard library's thread spawn nor glibc's needs it).
+///   `fork`/`vfork` are denied outright: both are process
+///   creation without the thread flag.
 #[must_use]
 pub fn seccomp_spec(profile: &ConfinementProfile) -> SeccompSpec {
     let mut denied: Vec<&'static str> = vec![
@@ -212,9 +258,11 @@ pub fn seccomp_spec(profile: &ConfinementProfile) -> SeccompSpec {
         "userfaultfd",
     ];
     if !profile.allow_child_processes {
-        denied.extend([
-            "execve", "execveat", "clone", "clone3", "fork", "vfork", "unshare",
-        ]);
+        // `execve` and `clone` are deliberately absent: see the
+        // doc comment above (Landlock-gated exec, flag-filtered
+        // clone). Everything listed here is a blanket syscall
+        // denial in the installed filter.
+        denied.extend(["execveat", "clone3", "fork", "vfork", "unshare"]);
     }
     SeccompSpec {
         denied_syscalls: denied,
@@ -259,16 +307,43 @@ mod tests {
             std::env::current_exe().unwrap(),
         );
         let spec = seccomp_spec(&confined);
-        for name in ["execve", "clone3", "unshare", "mount", "ptrace", "bpf"] {
+        for name in [
+            "execveat", "clone3", "fork", "vfork", "unshare", "mount", "ptrace", "bpf",
+        ] {
             assert!(spec.denied_syscalls.contains(&name), "missing {name}");
         }
-        let permissive = ConfinementProfile::new().with_child_processes_allowed(true);
-        let spec = seccomp_spec(&permissive);
+        // ADR 0037: exec is Landlock-gated and clone is
+        // flag-filtered by the applicator, so neither is a
+        // blanket denial in the spec.
         assert!(!spec.denied_syscalls.contains(&"execve"));
         assert!(!spec.denied_syscalls.contains(&"clone"));
+        let permissive = ConfinementProfile::new().with_child_processes_allowed(true);
+        let spec = seccomp_spec(&permissive);
+        assert!(!spec.denied_syscalls.contains(&"execveat"));
+        assert!(!spec.denied_syscalls.contains(&"clone3"));
+        assert!(!spec.denied_syscalls.contains(&"fork"));
         // The escape primitives stay denied either way.
         assert!(spec.denied_syscalls.contains(&"mount"));
         assert!(spec.denied_syscalls.contains(&"open_by_handle_at"));
+    }
+
+    #[test]
+    fn ipc_socket_gets_connect_rule() {
+        let temp = std::env::temp_dir();
+        let scratch = temp.join("spiral-landlock-ipc-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let socket = temp.join("spiral-landlock-ipc.sock");
+        let profile = ConfinementProfile::renderer(&scratch, std::env::current_exe().unwrap())
+            .with_ipc_socket(&socket);
+        let ruleset = render_landlock(&profile).expect("render");
+        let socket_rule = ruleset
+            .rules
+            .iter()
+            .find(|r| r.path == socket)
+            .expect("ipc socket rule");
+        assert!(socket_rule.access.contains(&AccessRight::WriteFile));
+        assert!(socket_rule.access.contains(&AccessRight::ResolveUnix));
+        let _ = std::fs::remove_dir(&scratch);
     }
 
     #[test]

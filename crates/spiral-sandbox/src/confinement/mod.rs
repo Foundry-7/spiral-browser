@@ -11,8 +11,9 @@
 //! - [`seatbelt`] — macOS Seatbelt (SBPL) text, applied for real at
 //!   spawn time by [`spawn::spawn_confined`] through
 //!   `/usr/bin/sandbox-exec`;
-//! - [`linux`] — Landlock ruleset and seccomp-bpf syscall spec as
-//!   data, ready for a kernel applicator (not yet applied);
+//! - [`linux`] — Landlock ruleset and seccomp-bpf syscall spec,
+//!   applied for real on Linux by the `spiral-sandbox-linuxlaunch`
+//!   supervisor binary (ADR 0037);
 //! - [`windows`] — Job Object limits, restricted-token spec, and
 //!   AppContainer spec as data, applied on Windows by the
 //!   `spiral-sandbox-winlaunch` helper crate (ADR 0028);
@@ -256,10 +257,14 @@ impl Default for ConfinementProfile {
     }
 }
 
-/// Validate one path in any role: directories that name profile
-/// roots must exist; the program and IPC socket are files, so
-/// they only need to be absolute here (existence is the spawn
-/// call's business, and a socket path's file comes and goes).
+/// Validate one path in any role: writable roots must be
+/// existing directories; readable roots must exist but may be
+/// files (a renderer legitimately reads single system files
+/// such as `/etc/resolv.conf`, and renderers that name files
+/// must not be refused for not naming directories); the
+/// program and IPC socket are files, so they only need to be
+/// absolute here (existence is the spawn call's business, and
+/// a socket path's file comes and goes).
 fn validate_absolute_dir(
     path: &Path,
     readable: &[PathBuf],
@@ -270,7 +275,8 @@ fn validate_absolute_dir(
             path: path.to_path_buf(),
         });
     }
-    if readable.contains(&path.to_path_buf()) || writable.contains(&path.to_path_buf()) {
+    let path_buf = path.to_path_buf();
+    if writable.contains(&path_buf) {
         let metadata =
             std::fs::metadata(path).map_err(|e| ConfinementError::UnusableDirectory {
                 path: path.to_path_buf(),
@@ -282,6 +288,11 @@ fn validate_absolute_dir(
                 reason: "exists but is not a directory".to_string(),
             });
         }
+    } else if readable.contains(&path_buf) {
+        std::fs::metadata(path).map_err(|e| ConfinementError::UnusableDirectory {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
     }
     Ok(())
 }
