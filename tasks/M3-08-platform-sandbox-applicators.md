@@ -171,6 +171,19 @@ the `CreateWellKnownSid` sizing probe treated the expected
 `spiral-sandbox-winlaunch` to accept it as the sizing
 success path.
 
+**CI round (test-windows).** First confined Windows head:
+`test-windows` failed in `window::tests::
+navigate_to_loopback_records_title_and_history` — first the
+winlaunch SID-sizing bug (fixed above), then a 15s test
+poll expiring inside winlaunch's ready handshake (CI
+first-spawn ACL grants take tens of seconds; ADR 0028 known
+cost, spawn deadline 120s). Recorded deviation outside
+`owns:`: that one test's deadline in
+`crates/spiral-browser/src/window.rs` raised 15s → 90s
+(assertions unchanged; calibrated for confined spawning).
+`test-linux` is green on the round-2 head, proving the
+Linux applicator end to end in CI.
+
 **Left over**
 
 - The `sandbox_init` migration off `sandbox-exec` is already
