@@ -34,7 +34,7 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use spiral_core::{validate_frame_rgba, BrowserToRenderer, IPCMessage, RendererToBrowser, TabId};
 use spiral_render::{encode_png, Rgba, SoftwareRenderer};
@@ -44,7 +44,7 @@ use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -252,7 +252,11 @@ struct PresentedFrame {
 enum HostCommand {
     /// Fetch/render `url` in the site's renderer process; the
     /// result is posted on the frame channel.
-    Navigate { url: String, viewport: (f32, f32) },
+    Navigate {
+        generation: u64,
+        url: String,
+        viewport: (f32, f32),
+    },
     /// One find round-trip; the reply channel yields the
     /// renderer-reported `(current, total)` status.
     Find {
@@ -314,6 +318,15 @@ fn frame_to_renderer(
     SoftwareRenderer::from_pixels(width, height, pixels).map_err(|err| err.to_string())
 }
 
+/// Per-shell renderer socket directory. Unique per `ShellApp`
+/// (not just per process) so concurrent shells/tests never
+/// collide on the same `sr-<pid>-<counter>.sock` names.
+fn renderer_runtime_dir() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("spiral-shell-{}-{seq}", std::process::id()))
+}
+
 /// Host worker thread body: owns the `RendererHost` and a
 /// current-thread runtime, serving shell commands sequentially
 /// until the command channel closes (shell dropped), then
@@ -323,16 +336,13 @@ fn frame_to_renderer(
 /// runtimes, and the renderer only speaks when spoken to.
 fn host_worker(
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
-    frame_tx: std::sync::mpsc::Sender<Result<PresentedFrame, String>>,
+    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, String>)>,
 ) {
-    let host = match RendererHost::new(
-        renderer_program_path(),
-        std::env::temp_dir().join(format!("spiral-shell-{}", std::process::id())),
-        Vec::new(),
-    ) {
+    let host = match RendererHost::new(renderer_program_path(), renderer_runtime_dir(), Vec::new())
+    {
         Ok(host) => host,
         Err(err) => {
-            let _ = frame_tx.send(Err(format!("renderer host unavailable: {err}")));
+            let _ = frame_tx.send((0, Err(format!("renderer host unavailable: {err}"))));
             return;
         }
     };
@@ -342,7 +352,7 @@ fn host_worker(
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            let _ = frame_tx.send(Err(format!("renderer runtime: {err}")));
+            let _ = frame_tx.send((0, Err(format!("renderer runtime: {err}"))));
             return;
         }
     };
@@ -352,14 +362,18 @@ fn host_worker(
 async fn host_command_loop(
     mut host: RendererHost,
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
-    frame_tx: std::sync::mpsc::Sender<Result<PresentedFrame, String>>,
+    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, String>)>,
 ) {
     let mut last_site: Option<String> = None;
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
-            HostCommand::Navigate { url, viewport } => {
+            HostCommand::Navigate {
+                generation,
+                url,
+                viewport,
+            } => {
                 let result = drive_navigation(&mut host, &url, viewport, &mut last_site).await;
-                let _ = frame_tx.send(result);
+                let _ = frame_tx.send((generation, result));
             }
             HostCommand::Find {
                 msg,
@@ -496,10 +510,17 @@ pub struct ShellApp {
     /// a per-navigation runtime would invalidate them on
     /// reuse). Dropped with the shell to end the worker.
     host_cmd: Option<std::sync::mpsc::Sender<HostCommand>>,
-    /// Navigation results posted by the host worker.
-    frame_rx: std::sync::mpsc::Receiver<Result<PresentedFrame, String>>,
+    /// Navigation results posted by the host worker, tagged
+    /// with the generation that requested them.
+    frame_rx: std::sync::mpsc::Receiver<(u64, Result<PresentedFrame, String>)>,
     /// Whether a remote navigation is awaiting its frame.
     navigation_in_flight: bool,
+    /// Monotonic navigation counter; every new navigation
+    /// (any kind) invalidates the previous generation's
+    /// in-flight result.
+    nav_generation: u64,
+    /// Generation of the pending remote navigation, if any.
+    pending_generation: Option<u64>,
     /// Which pipeline produced the presented page.
     kind: PageKind,
     /// Renderer-reported final URL/title of the presented page.
@@ -516,10 +537,11 @@ pub struct ShellApp {
     remote_find_query: String,
     /// Monotonic find request correlation counter.
     find_request_seq: u64,
-    /// Network navigations handled in-process (counting seam
-    /// for the isolation proof; fixture/`about:` opens of
-    /// trusted surfaces are not counted).
-    in_process_navigations: usize,
+    /// Trusted-surface page loads through the shell's own
+    /// session (counting seam for the isolation proof: a
+    /// remote navigation must never increase this, because
+    /// network bytes never enter the shell session).
+    session_page_loads: usize,
     /// Profile-partitioned history (M3-02).
     history: HistoryStore,
     /// Durable history snapshot path, when configured.
@@ -676,7 +698,9 @@ impl ShellApp {
             remote_find_status: (0, 0),
             remote_find_query: String::new(),
             find_request_seq: 0,
-            in_process_navigations: 0,
+            session_page_loads: 0,
+            nav_generation: 0,
+            pending_generation: None,
             history,
             history_path,
             downloads,
@@ -735,11 +759,13 @@ impl ShellApp {
         reply_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0)
     }
 
-    /// Network navigations handled in-process so far (the
-    /// isolation counting seam: remote navigations must keep
-    /// this at its previous value).
-    pub fn in_process_navigations(&self) -> usize {
-        self.in_process_navigations
+    /// Trusted-surface page loads through the shell's own
+    /// session so far (the isolation counting seam: every
+    /// fixture/`about:` load increments it, so a remote
+    /// navigation that leaves it unchanged proves network
+    /// bytes never entered the shell session).
+    pub fn session_page_loads(&self) -> usize {
+        self.session_page_loads
     }
 
     /// Whether a remote navigation worker is in flight.
@@ -758,6 +784,11 @@ impl ShellApp {
         self.session
             .load_document(fixture.url, fixture.html)
             .map_err(|err| WindowError::Session(err.to_string()))?;
+        self.session_page_loads += 1;
+        // Opening a trusted page invalidates any in-flight
+        // remote navigation: its frame must not overwrite this.
+        self.nav_generation += 1;
+        self.pending_generation = None;
         self.fixture = fixture;
         self.kind = PageKind::Fixture;
         self.remote_url = None;
@@ -794,7 +825,9 @@ impl ShellApp {
         }
         if classify_url(url, &[]) == IsolationClass::SharedTrusted {
             // `about:` pages: trusted in-process surfaces.
-            self.in_process_navigations += 1;
+            self.session_page_loads += 1;
+            self.nav_generation += 1;
+            self.pending_generation = None;
             self.kind = PageKind::Fixture;
             self.remote_url = None;
             self.remote_title = None;
@@ -828,11 +861,15 @@ impl ShellApp {
             ));
         };
         let viewport = (self.config.width as f32, self.config.height as f32);
+        self.nav_generation += 1;
+        let generation = self.nav_generation;
         cmd.send(HostCommand::Navigate {
+            generation,
             url: url.to_string(),
             viewport,
         })
         .map_err(|_| WindowError::Session("renderer host unavailable".to_string()))?;
+        self.pending_generation = Some(generation);
         self.navigation_in_flight = true;
         self.pending_url = Some(url.to_string());
         self.kind = PageKind::Remote;
@@ -852,44 +889,54 @@ impl ShellApp {
             return false;
         }
         match self.frame_rx.try_recv() {
-            Ok(Ok(frame)) => {
+            Ok((generation, result)) => {
                 self.navigation_in_flight = false;
-                match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
-                    Ok(renderer) => {
-                        self.frame = renderer;
-                        self.remote_url = Some(frame.url.clone());
-                        self.remote_title = Some(frame.title.clone());
-                        self.pending_url = None;
-                        self.remote_find_status = (0, 0);
-                        self.record_history_for(&frame.url, &frame.title);
-                        self.ui.set_url_bar(&frame.url);
-                        // A find typed while this navigation
-                        // was in flight re-runs against the
-                        // new page now that it has landed.
-                        if self.mode == ChromeMode::Find && !self.chrome_text.is_empty() {
-                            let query = self.chrome_text.clone();
-                            let _ = self.find_text(&query);
+                if self.pending_generation != Some(generation) {
+                    // A newer navigation (fixture/`about:`/remote)
+                    // superseded this one while it was in flight:
+                    // drop the stale result, keep the current page.
+                    log::info!("dropping stale navigation result (generation {generation})");
+                    return false;
+                }
+                self.pending_generation = None;
+                match result {
+                    Ok(frame) => match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
+                        Ok(renderer) => {
+                            self.frame = renderer;
+                            self.remote_url = Some(frame.url.clone());
+                            self.remote_title = Some(frame.title.clone());
+                            self.pending_url = None;
+                            self.remote_find_status = (0, 0);
+                            self.record_history_for(&frame.url, &frame.title);
+                            self.ui.set_url_bar(&frame.url);
+                            // A find typed while this navigation
+                            // was in flight re-runs against the
+                            // new page now that it has landed.
+                            if self.mode == ChromeMode::Find && !self.chrome_text.is_empty() {
+                                let query = self.chrome_text.clone();
+                                let _ = self.find_text(&query);
+                            }
+                            true
                         }
-                        true
-                    }
+                        Err(err) => {
+                            log::error!("refusing renderer frame: {err}");
+                            self.navigation_error = Some(err);
+                            self.pending_url = None;
+                            false
+                        }
+                    },
                     Err(err) => {
-                        log::error!("refusing renderer frame: {err}");
+                        log::error!("navigation failed: {err}");
                         self.navigation_error = Some(err);
                         self.pending_url = None;
                         false
                     }
                 }
             }
-            Ok(Err(err)) => {
-                self.navigation_in_flight = false;
-                log::error!("navigation failed: {err}");
-                self.navigation_error = Some(err);
-                self.pending_url = None;
-                false
-            }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.navigation_in_flight = false;
+                self.pending_generation = None;
                 self.navigation_error =
                     Some("renderer host worker vanished without a result".to_string());
                 log::error!("navigation worker vanished without a result");
@@ -1310,9 +1357,20 @@ impl ApplicationHandler for ShellApp {
         );
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.poll_inflight() {
             self.request_redraw();
+        }
+        // Nothing wakes the loop when the host worker posts a
+        // frame, so poll on a short wait-until deadline while a
+        // navigation is in flight and block indefinitely
+        // otherwise (no busy-wait at idle).
+        if self.navigation_in_flight {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(50),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
@@ -1593,10 +1651,12 @@ mod tests {
         let alpha = fixture_by_name("alpha").expect("alpha");
         let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
         let url = format!("http://127.0.0.1:{port}/");
+        let loads_before = app.session_page_loads();
+        assert!(loads_before > 0, "fixture opens count as session loads");
         app.navigate_to(&url).expect("navigate loopback");
         // The fetch/render happened in the renderer process:
-        // this process never navigated its own session.
-        assert_eq!(app.in_process_navigations(), 0);
+        // this process never loaded a page into its own session.
+        assert_eq!(app.session_page_loads(), loads_before);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !app.poll_renderer() {
             assert!(
@@ -1610,6 +1670,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(app.session_page_loads(), loads_before);
         assert_eq!(app.document_title().as_deref(), Some("Loopback Page"));
         assert_eq!(app.current_url(), url);
         assert_eq!(app.history.recent(1)[0].url, url);
