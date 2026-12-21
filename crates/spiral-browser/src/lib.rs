@@ -21,8 +21,8 @@ pub mod window;
 pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError, DEFAULT_ASK_BUDGET};
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use downloads::{
-    suggested_filename, DownloadError, DownloadManager, DownloadRecord, DownloadResult,
-    DownloadState,
+    default_downloads_dir, suggested_filename, DownloadError, DownloadManager, DownloadRecord,
+    DownloadResult, DownloadState,
 };
 pub use event_loop::{process_message, run_event_loop, ProcessOutcome};
 pub use find::{find_in_dom, FindMatch, FindSession};
