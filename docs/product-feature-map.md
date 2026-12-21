@@ -146,6 +146,14 @@ The policy engine exists (M2-11); the user surface does not.
   HSTS state), interstitials for TLS failure, mixed content and
   CSP refusals with a per-site override path that is explicit and
   recorded — never a silent downgrade.
+- **Certificate Transparency enforcement** (candidate, sequenced
+  after the viewer above): CT log inclusion checks in the policy
+  layer (M2-11 family), measured before any claim; the viewer
+  shows compliance state honestly until then.
+- **Safe-browsing-style reputation filters** (fork, default no):
+  a network reputation service sits uneasily with §11 (no
+  telemetry pipeline) and the egress ledger — requires its own
+  ADR weighing a local-list design first. No contract, no claim.
 - **Data controls.** Clear history/cookies/storage globally and
   per site; third-party cookie toggles over the partitioned jar
   (M2-10); storage usage view per origin (soft-budget data from
@@ -190,7 +198,18 @@ The policy engine exists (M2-11); the user surface does not.
 the human-facing half is partly data-only today.
 
 - **Settings widgets** over the M3-01 settings data: provider/model
-  picker, Bonsai component install UX, ask-budget defaults.
+  picker (bounded by ADR 0037's supported shapes; catalogue
+  entries beyond them are labelled untested), Bonsai component
+  install UX (pinned revision + SHA-256 verified before load per
+  M2-25, storage accounted, one-press remove), ask-budget defaults.
+- **Copilot+ PC voice evaluation** (candidate, hardware-gated):
+  whether Phi Silica-class on-device models can serve as a
+  Windows voice under the ADR 0013 gates. No device, no task, no
+  claim — sequenced after Tier 2 productisation (task M3-33).
+- **Provider breadth beyond the shipped shapes** (candidate):
+  each new adapter shape is a spike + M2-22 harness measurement
+  + ADR amendment (ADR 0037), sequenced by demand measured from
+  the M3-06 corpus — never by catalogue size.
 - **Grants manager:** view/revoke per-task capability grants;
   **ledger viewer/export:** read the append-only egress ledger in
   the shell (hash-chained, tamper-evident on open, M2-18).

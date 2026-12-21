@@ -84,7 +84,13 @@ OS keychain plus encrypted vault; implementation ADRs still
 required per fork),
 0036 agent trust from origin + MCP HTTP bearer token
 (per-call page-derived trust, fail-closed; 256-bit per-launch
-token, 401 before MCP handling; M3-20).
+token, 401 before MCP handling; M3-20),
+0037 provider support definition (supported = three adapter
+shapes; models.dev catalogue is metadata, never a support
+promise; claim language),
+0038 adviser warns, prevention language belongs to the
+deterministic gates (verb split by layer; pattern-family
+detection claims need corpus gates per family).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
