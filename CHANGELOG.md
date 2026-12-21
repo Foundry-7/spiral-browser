@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Download safety (M3-21).** Downloads never overwrite an existing file (a taken name gets a ` (1)` suffix, placed atomically), no longer default to the working directory (`--downloads-dir`, else `~/Downloads`, else refused), clean up their partial file on any failure, and prefix Windows device names. User downloads now follow the same network policy as user navigation; agent-driven downloads stay egress-confined and ledgered.
 - **Winlaunch CI timeout (M3-15).** The `winlaunch_spawn` integration tests deterministically timed out on GitHub `windows-latest` (helper never signalled readiness within 120s; native Windows passed in ~3s). Trace evidence pinpointed the best-effort traverse grant on the drive root (`grant_acl(C:\)` stalls ~90s+ on CI runners); `ancestors_of` now stops before the root, which is Everyone-traversable by default. The parent now surfaces helper stderr on spawn timeout, the tests enable helper tracing and serialise spawns. `test-windows` passes in CI with this fix (all 4 winlaunch tests ok).
 
 ### Added

@@ -1,14 +1,20 @@
 //! Downloads (M3-02).
 //!
 //! A download fetches through the streaming client into a
-//! `<dest>.part` file and renames it into place only on a
+//! private `.part` file and moves it into place only on a
 //! complete 2xx body, so a failed transfer never leaves a
-//! plausible-looking partial file at the destination. The
-//! default client is egress-confined (the M2-10 policy:
-//! loopback/private/link-local destinations refused per hop,
-//! redirects included) — user downloads inherit the same
-//! confinement as agent fetches; a loopback URL in tests
-//! injects an explicitly loopback-allowing client instead.
+//! plausible-looking partial file at the destination. The move
+//! never replaces an existing file (M3-21): a taken name gets a
+//! ` (1)`, ` (2)`, … suffix, and the returned record names the
+//! path actually written.
+//!
+//! Two clients, matching who started the transfer (M3-21):
+//! user downloads use the same unconfined policy as the user's
+//! own navigation (the page the user is downloading was already
+//! fetched that way), while agent-driven downloads keep the
+//! M2-10 egress confinement (loopback/private/link-local
+//! destinations refused per hop, redirects included). Tests
+//! inject an explicitly loopback-allowing client instead.
 //!
 //! Agent-driven downloads are ledgered (ADR 0030/M3-02):
 //! [`DownloadManager::download_agent_driven`] appends one
@@ -108,40 +114,139 @@ pub fn suggested_filename(url: &str) -> String {
     let sanitised = sanitised.trim_matches(|ch| ch == '.' || ch == ' ');
     if sanitised.is_empty() || sanitised.chars().all(|c| c == '.') {
         "download".to_string()
+    } else if is_windows_reserved(sanitised) {
+        // `CON`, `nul.txt`, `COM1.log`… name devices on Windows,
+        // whatever the extension; prefix so the file is a file.
+        format!("_{sanitised}")
     } else {
         sanitised.to_string()
     }
 }
 
-/// Download state for the shell: records plus the confined
-/// fetch client.
+/// Whether `name`'s stem (before the first `.`) is a Windows
+/// reserved device name, case-insensitively.
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+}
+
+/// The default downloads directory: `<home>/Downloads`, from
+/// `HOME` (or `USERPROFILE` on Windows). `None` when neither is
+/// set; callers then refuse to download rather than fall back
+/// to the working directory (M3-21: a `.` default let a page URL
+/// name and overwrite files wherever the binary was launched).
+#[must_use]
+pub fn default_downloads_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
+    Some(PathBuf::from(home).join("Downloads"))
+}
+
+/// The `n`th alternative name for `dest`: `name (n).ext`
+/// (`name (n)` without an extension). `n == 0` is `dest`.
+fn numbered(dest: &Path, n: u32) -> PathBuf {
+    if n == 0 {
+        return dest.to_path_buf();
+    }
+    let stem = dest
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let name = match dest.extension() {
+        Some(ext) => format!("{stem} ({n}).{}", ext.to_string_lossy()),
+        None => format!("{stem} ({n})"),
+    };
+    dest.with_file_name(name)
+}
+
+/// Largest suffix tried before a download is refused.
+const MAX_NAME_ATTEMPTS: u32 = 1000;
+
+/// Move the finished `part` file to `dest` or its first free
+/// numbered alternative, never replacing an existing file.
+/// `hard_link` fails atomically when the target exists, so a
+/// file created between check and move is not clobbered; on a
+/// filesystem without hard links the fallback checks then
+/// renames (a narrow race, documented).
+fn place_without_clobber(part: &Path, dest: &Path) -> std::io::Result<PathBuf> {
+    for n in 0..MAX_NAME_ATTEMPTS {
+        let candidate = numbered(dest, n);
+        match std::fs::hard_link(part, &candidate) {
+            Ok(()) => {
+                std::fs::remove_file(part)?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if candidate.exists() {
+                    continue;
+                }
+                std::fs::rename(part, &candidate)?;
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "no free name for {} after {MAX_NAME_ATTEMPTS} attempts",
+            dest.display()
+        ),
+    ))
+}
+
+/// Per-process counter so concurrent downloads to one name never
+/// share a `.part` file.
+static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Download state for the shell: records plus one client per
+/// initiator (user: unconfined like navigation; agent: confined).
 pub struct DownloadManager {
-    client: Client<DnsResolver>,
+    user_client: Client<DnsResolver>,
+    agent_client: Client<DnsResolver>,
     records: Vec<DownloadRecord>,
 }
 
+fn new_client() -> Result<Client<DnsResolver>, DownloadError> {
+    let mut resolver = DnsResolver::new();
+    resolver
+        .init()
+        .map_err(|err| DownloadError::Network(err.to_string()))?;
+    Ok(Client::new(resolver))
+}
+
 impl DownloadManager {
-    /// A manager whose client is egress-confined (loopback
-    /// and private destinations refused).
+    /// A manager whose user client matches the shell's own
+    /// navigation policy (unconfined) and whose agent client is
+    /// egress-confined (loopback and private destinations
+    /// refused).
     pub fn new() -> Result<Self, DownloadError> {
-        let mut resolver = DnsResolver::new();
-        resolver
-            .init()
-            .map_err(|err| DownloadError::Network(err.to_string()))?;
-        let mut client = Client::new(resolver);
-        client.confine_egress();
+        let user_client = new_client()?;
+        let mut agent_client = new_client()?;
+        agent_client.confine_egress();
         Ok(Self {
-            client,
+            user_client,
+            agent_client,
             records: Vec::new(),
         })
     }
 
-    /// A manager over an explicit client (tests inject a
-    /// loopback-allowed policy).
+    /// A manager over explicit clients (tests inject
+    /// loopback-allowed policies).
     #[must_use]
-    pub fn with_client(client: Client<DnsResolver>) -> Self {
+    pub fn with_clients(
+        user_client: Client<DnsResolver>,
+        agent_client: Client<DnsResolver>,
+    ) -> Self {
         Self {
-            client,
+            user_client,
+            agent_client,
             records: Vec::new(),
         }
     }
@@ -152,19 +257,31 @@ impl DownloadManager {
         &self.records
     }
 
-    /// Download `url` to `dest` (user-initiated; confined per
-    /// the client's policy). Parent directories are created.
+    /// Download `url` to `dest`, or its first free numbered
+    /// alternative (user-initiated: the user client's policy).
+    /// Parent directories are created; the record's `dest` is
+    /// the path actually written.
     pub async fn download(
         &mut self,
         url: &str,
         dest: impl AsRef<Path>,
     ) -> DownloadResult<DownloadRecord> {
-        let dest = dest.as_ref().to_path_buf();
-        match self.fetch_to(url, &dest).await {
-            Ok(bytes) => {
+        self.download_with(Initiator::User, url, dest.as_ref())
+            .await
+    }
+
+    async fn download_with(
+        &mut self,
+        initiator: Initiator,
+        url: &str,
+        dest: &Path,
+    ) -> DownloadResult<DownloadRecord> {
+        let dest = dest.to_path_buf();
+        match self.fetch_to(initiator, url, &dest).await {
+            Ok((written, bytes)) => {
                 let record = DownloadRecord {
                     url: url.to_string(),
-                    dest,
+                    dest: written,
                     bytes,
                     state: DownloadState::Complete,
                 };
@@ -197,14 +314,14 @@ impl DownloadManager {
         now: u64,
     ) -> DownloadResult<DownloadRecord> {
         let dest = dest.as_ref().to_path_buf();
-        let outcome = self.download(url, &dest).await;
+        let outcome = self.download_with(Initiator::Agent, url, &dest).await;
         let ledger: &EgressLedger = runtime.ledger();
         // `complete` mirrors the gate's outcome vocabulary;
         // failures carry the error text so the audit shows
         // the attempt and why it did not land.
         let (payload, outcome_text): (Vec<u8>, String) = match &outcome {
-            Ok(_) => (
-                dest.to_string_lossy().into_owned().into_bytes(),
+            Ok(record) => (
+                record.dest.to_string_lossy().into_owned().into_bytes(),
                 "complete".to_string(),
             ),
             Err(err) => (Vec::new(), format!("failed: {err}")),
@@ -215,9 +332,17 @@ impl DownloadManager {
         outcome
     }
 
-    async fn fetch_to(&self, url: &str, dest: &Path) -> DownloadResult<u64> {
-        let mut response = self
-            .client
+    async fn fetch_to(
+        &self,
+        initiator: Initiator,
+        url: &str,
+        dest: &Path,
+    ) -> DownloadResult<(PathBuf, u64)> {
+        let client = match initiator {
+            Initiator::User => &self.user_client,
+            Initiator::Agent => &self.agent_client,
+        };
+        let mut response = client
             .get_streaming(url)
             .await
             .map_err(|err| DownloadError::Network(err.to_string()))?;
@@ -229,22 +354,52 @@ impl DownloadManager {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let part = PathBuf::from(format!("{}.part", dest.display()));
-        let mut file = std::fs::File::create(&part)?;
+        let seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = PathBuf::from(format!(
+            "{}.{}-{seq}.part",
+            dest.display(),
+            std::process::id()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)?;
         let mut bytes: u64 = 0;
-        while let Some(chunk) = response
-            .next_chunk()
-            .await
-            .map_err(|err| DownloadError::Network(err.to_string()))?
-        {
-            file.write_all(&chunk)?;
-            bytes += chunk.len() as u64;
+        // A failed transfer removes its own `.part` file.
+        let streamed: DownloadResult<()> = async {
+            while let Some(chunk) = response
+                .next_chunk()
+                .await
+                .map_err(|err| DownloadError::Network(err.to_string()))?
+            {
+                file.write_all(&chunk)?;
+                bytes += chunk.len() as u64;
+            }
+            file.flush()?;
+            Ok(())
         }
-        file.flush()?;
+        .await;
         drop(file);
-        std::fs::rename(&part, dest)?;
-        Ok(bytes)
+        if let Err(err) = streamed {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+        let written = match place_without_clobber(&part, dest) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(err.into());
+            }
+        };
+        Ok((written, bytes))
     }
+}
+
+/// Who started a transfer, which picks the client policy.
+#[derive(Clone, Copy, Debug)]
+enum Initiator {
+    User,
+    Agent,
 }
 
 #[cfg(test)]
@@ -276,7 +431,7 @@ mod tests {
         (format!("http://127.0.0.1:{port}/file.bin"), port)
     }
 
-    fn loopback_manager(port: u16) -> DownloadManager {
+    fn loopback_client(port: u16) -> Client<DnsResolver> {
         let mut resolver = DnsResolver::new();
         let _ = resolver.init();
         let mut client = Client::new(resolver);
@@ -286,7 +441,19 @@ mod tests {
                 .with_allowed_ports([port])
                 .with_loopback_allowed(true),
         ));
-        DownloadManager::with_client(client)
+        client
+    }
+
+    fn loopback_manager(port: u16) -> DownloadManager {
+        DownloadManager::with_clients(loopback_client(port), loopback_client(port))
+    }
+
+    fn part_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .collect()
     }
 
     fn temp_dest(name: &str) -> PathBuf {
@@ -346,9 +513,50 @@ mod tests {
         let record = manager.download(&url, &dest).await.expect("download");
         assert_eq!(record.state, DownloadState::Complete);
         assert_eq!(record.bytes, 15);
+        assert_eq!(record.dest, dest);
         assert_eq!(std::fs::read(&dest).expect("file"), b"hello downloads");
-        assert!(!Path::new(&format!("{}.part", dest.display())).exists());
+        assert!(part_files(dest.parent().expect("dir")).is_empty());
         assert_eq!(manager.records().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn download_never_overwrites_an_existing_file() {
+        let dest = temp_dest("noclobber");
+        std::fs::write(&dest, b"precious").expect("seed");
+        let (url, port) = serve_bytes(200, b"first");
+        let mut manager = loopback_manager(port);
+        let first = manager.download(&url, &dest).await.expect("first");
+        let (url, port) = serve_bytes(200, b"second");
+        manager.user_client = loopback_client(port);
+        let second = manager.download(&url, &dest).await.expect("second");
+        assert_eq!(std::fs::read(&dest).expect("original"), b"precious");
+        assert_eq!(first.dest, dest.with_file_name("file (1).bin"));
+        assert_eq!(second.dest, dest.with_file_name("file (2).bin"));
+        assert_eq!(std::fs::read(&first.dest).expect("first"), b"first");
+        assert_eq!(std::fs::read(&second.dest).expect("second"), b"second");
+        assert!(part_files(dest.parent().expect("dir")).is_empty());
+    }
+
+    #[test]
+    fn numbered_names_keep_the_extension() {
+        let dest = Path::new("/d/report.tar.gz");
+        assert_eq!(numbered(dest, 0), dest);
+        assert_eq!(numbered(dest, 3), Path::new("/d/report.tar (3).gz"));
+        assert_eq!(
+            numbered(Path::new("/d/README"), 1),
+            Path::new("/d/README (1)")
+        );
+    }
+
+    #[test]
+    fn suggested_filename_prefixes_windows_device_names() {
+        assert_eq!(suggested_filename("http://h/CON"), "_CON");
+        assert_eq!(suggested_filename("http://h/nul.txt"), "_nul.txt");
+        assert_eq!(suggested_filename("http://h/com1.log"), "_com1.log");
+        assert_eq!(suggested_filename("http://h/lpt9"), "_lpt9");
+        assert_eq!(suggested_filename("http://h/com0.txt"), "com0.txt");
+        assert_eq!(suggested_filename("http://h/console.txt"), "console.txt");
+        assert_eq!(suggested_filename("http://h/computer.txt"), "computer.txt");
     }
 
     #[tokio::test]
@@ -367,12 +575,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confined_default_refuses_loopback() {
+    async fn default_agent_client_refuses_loopback() {
         let (url, _port) = serve_bytes(200, b"secret");
         let mut manager = DownloadManager::new().expect("manager");
+        let dir =
+            std::env::temp_dir().join(format!("spiral-download-confined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let runtime = AgentRuntime::open(dir.join("ledger.jsonl")).expect("runtime");
         let dest = temp_dest("confined");
-        assert!(manager.download(&url, &dest).await.is_err());
+        assert!(manager
+            .download_agent_driven(&url, &dest, &runtime, 7)
+            .await
+            .is_err());
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_user_client_matches_navigation_policy() {
+        // The user's own download of a page they loaded is not
+        // egress-confined (navigation is not): loopback works.
+        let (url, _port) = serve_bytes(200, b"intranet page");
+        let mut manager = DownloadManager::new().expect("manager");
+        let dest = temp_dest("user");
+        let record = manager.download(&url, &dest).await.expect("user download");
+        assert_eq!(std::fs::read(&record.dest).expect("file"), b"intranet page");
     }
 
     #[tokio::test]

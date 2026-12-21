@@ -45,7 +45,9 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::downloads::{suggested_filename, DownloadManager, DownloadRecord};
+use crate::downloads::{
+    default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
+};
 use crate::mcp::PageSession;
 use crate::slice::{render_dom_frame, render_html_frame, SliceError};
 
@@ -232,9 +234,9 @@ struct ShellApp {
     history: HistoryStore,
     /// Durable history snapshot path, when configured.
     history_path: Option<PathBuf>,
-    /// Confined download manager (M3-02).
+    /// Download manager (M3-02; user/agent clients split in M3-21).
     downloads: DownloadManager,
-    downloads_dir: PathBuf,
+    downloads_dir: Option<PathBuf>,
     /// Runs the blocking fetch work for the event loop's
     /// synchronous handlers (slice-scale pages; a loading
     /// indicator is shell polish, not plumbing).
@@ -349,10 +351,9 @@ impl ShellApp {
             .enable_all()
             .build()
             .map_err(|err| WindowError::Session(err.to_string()))?;
-        let downloads_dir = config
-            .downloads_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."));
+        // Never the working directory (M3-21): no configured or
+        // home Downloads directory means downloads are refused.
+        let downloads_dir = config.downloads_dir.clone().or_else(default_downloads_dir);
         let mut ui = BrowserUi::new();
         ui.add_tab(fixture.url);
         ui.set_url_bar(fixture.url);
@@ -542,9 +543,9 @@ impl ShellApp {
         self.chrome_text.clear();
     }
 
-    /// Download the current page URL (Cmd/Ctrl+D) through the
-    /// confined manager into the downloads directory under
-    /// the URL's suggested filename.
+    /// Download the current page URL (Cmd/Ctrl+D) into the
+    /// downloads directory under the URL's suggested filename
+    /// (a taken name gets a numbered suffix; never overwrites).
     fn download_current(&mut self) -> WindowResult<DownloadRecord> {
         let url = self
             .session
@@ -556,7 +557,12 @@ impl ShellApp {
                 "fixture page {url} cannot be downloaded"
             )));
         }
-        let dest = self.downloads_dir.join(suggested_filename(&url));
+        let dir = self.downloads_dir.as_ref().ok_or_else(|| {
+            WindowError::Download(
+                "no downloads directory: pass --downloads-dir or set HOME".to_string(),
+            )
+        })?;
+        let dest = dir.join(suggested_filename(&url));
         self.runtime
             .block_on(self.downloads.download(&url, &dest))
             .map_err(|err| WindowError::Download(err.to_string()))
