@@ -28,8 +28,9 @@ use crate::value::object::{
 };
 use crate::value::JsValue;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// One binding in an environment record.
 #[derive(Debug, Clone)]
@@ -300,6 +301,18 @@ pub(crate) struct AsyncState {
     pub started: bool,
 }
 
+/// One scheduled timer (M3-03): `setTimeout`/`setInterval`
+/// state owned by the interpreter and fired by `pump_events`.
+#[derive(Debug)]
+pub(crate) struct ScheduledTimer {
+    pub id: u64,
+    pub deadline: Instant,
+    pub callback: JsValue,
+    pub args: Vec<JsValue>,
+    /// `Some(period_ms)` for intervals; `None` for one-shots.
+    pub interval_ms: Option<u64>,
+}
+
 /// One queued microtask.
 #[derive(Debug)]
 pub(crate) enum Job {
@@ -349,6 +362,25 @@ pub struct Interpreter {
     function_prototype: JsValue,
     native_fns: Vec<NativeFn>,
     microtasks: VecDeque<Job>,
+    /// Scheduled timers (M3-03), fired by `pump_events`.
+    timers: Vec<ScheduledTimer>,
+    next_timer_id: u64,
+    /// Interval ids cleared while firing (a callback clearing
+    /// its own interval must not resurrect on reinsert).
+    cancelled_timer_ids: HashSet<u64>,
+    /// Worker-host listeners (`addEventListener` registrations
+    /// from worker/service-worker scripts, M3-03).
+    pub(crate) host_listeners: Vec<(String, JsValue)>,
+    /// Set by the worker `close()` global; the host thread
+    /// observes it after each pump and exits.
+    pub(crate) worker_closed: bool,
+    /// Resolver backing worker `importScripts`/`fetch`.
+    pub(crate) script_resolver: Option<crate::worker::ScriptResolver>,
+    /// Host hook behind `navigator.serviceWorker.register`.
+    pub(crate) service_worker_hook: Option<crate::worker::ServiceWorkerHook>,
+    /// Promise passed to the current fetch event's
+    /// `respondWith`, while a service-worker dispatch runs.
+    pub(crate) sw_pending_response: Option<JsValue>,
     frames: Vec<EvalFrame>,
     await_ctx: Option<Rc<RefCell<AwaitCtx>>>,
     call_depth: usize,
@@ -384,6 +416,14 @@ impl Interpreter {
             function_prototype: JsValue::Undefined,
             native_fns: Vec::new(),
             microtasks: VecDeque::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
+            cancelled_timer_ids: HashSet::new(),
+            host_listeners: Vec::new(),
+            worker_closed: false,
+            script_resolver: None,
+            service_worker_hook: None,
+            sw_pending_response: None,
             frames: Vec::new(),
             await_ctx: None,
             call_depth: 0,
@@ -415,6 +455,7 @@ impl Interpreter {
         builtins::proxy::install(self);
         builtins::reflect::install(self);
         builtins::structured_clone::install(self);
+        builtins::service_worker::install(self);
         builtins::json::install(self);
 
         // The `Function` constructor builds a function by parsing
@@ -468,6 +509,159 @@ impl Interpreter {
                 Ok(JsValue::Undefined)
             });
         self.define_global("queueMicrotask", queue_microtask);
+        self.install_timers();
+    }
+
+    /// Register `setTimeout`/`setInterval`/`clearTimeout`/
+    /// `clearInterval` (M3-03; prerequisites for workers —
+    /// previously the whole timer surface was absent and the
+    /// `event_loop` module's queues were unwired stubs).
+    ///
+    /// Subset, documented: callbacks must be functions
+    /// (string callbacks are a TypeError, not an eval);
+    /// timer ids are numbers; negative/NaN delays clamp to 0
+    /// and intervals clamp to a 1ms minimum period.
+    fn install_timers(&mut self) {
+        let set_timeout = self.make_native("setTimeout", 2, |interp, _this, args, _is_new| {
+            interp.schedule_timer(&args, None)
+        });
+        self.define_global("setTimeout", set_timeout);
+        let set_interval = self.make_native("setInterval", 2, |interp, _this, args, _is_new| {
+            interp.schedule_timer(&args, Some(()))
+        });
+        self.define_global("setInterval", set_interval);
+        let clear_timeout = self.make_native("clearTimeout", 1, |interp, _this, args, _is_new| {
+            interp.clear_timer(&args);
+            Ok(JsValue::Undefined)
+        });
+        self.define_global("clearTimeout", clear_timeout);
+        let clear_interval =
+            self.make_native("clearInterval", 1, |interp, _this, args, _is_new| {
+                interp.clear_timer(&args);
+                Ok(JsValue::Undefined)
+            });
+        self.define_global("clearInterval", clear_interval);
+    }
+
+    fn schedule_timer(&mut self, args: &[JsValue], interval: Option<()>) -> FlowResult<JsValue> {
+        let callback = first_arg(args);
+        if !self.is_callable(&callback) {
+            return Err(type_error(
+                "timer callback is not a function (string callbacks are not supported)",
+            ));
+        }
+        let delay_number = match args.get(1) {
+            Some(value) => self.to_number_value(value)?,
+            None => 0.0,
+        };
+        let delay_ms = if delay_number.is_nan() || delay_number < 0.0 {
+            0
+        } else {
+            delay_number as u64
+        };
+        let delay_ms = match interval {
+            Some(()) => delay_ms.max(1),
+            None => delay_ms,
+        };
+        let id = self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+        self.timers.push(ScheduledTimer {
+            id,
+            deadline: Instant::now() + Duration::from_millis(delay_ms),
+            callback,
+            args: args.iter().skip(2).cloned().collect(),
+            interval_ms: interval.map(|()| delay_ms),
+        });
+        Ok(JsValue::Number(id as f64))
+    }
+
+    fn clear_timer(&mut self, args: &[JsValue]) {
+        let id = self.to_number_value(&first_arg(args)).unwrap_or(f64::NAN) as u64;
+        self.timers.retain(|timer| timer.id != id);
+        // Record even when nothing was removed: an interval
+        // cleared from inside its own callback is reinserted
+        // by the pump afterwards and must stay cancelled.
+        self.cancelled_timer_ids.insert(id);
+    }
+
+    /// Register a worker-host listener (`addEventListener`).
+    pub(crate) fn add_host_listener(&mut self, ty: String, callback: JsValue) {
+        self.host_listeners.push((ty, callback));
+    }
+
+    /// Listeners registered for `kind`, in registration order.
+    pub(crate) fn host_listeners_for(&self, kind: &str) -> Vec<JsValue> {
+        self.host_listeners
+            .iter()
+            .filter(|(ty, _)| ty == kind)
+            .map(|(_, callback)| callback.clone())
+            .collect()
+    }
+
+    /// Whether microtasks or timers are pending.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.microtasks.is_empty() || !self.timers.is_empty()
+    }
+
+    /// Time until the earliest timer deadline, if any.
+    pub(crate) fn next_timer_in(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.timers
+            .iter()
+            .map(|timer| timer.deadline)
+            .min()
+            .map(|earliest| earliest.saturating_duration_since(now))
+    }
+
+    /// Fire every due timer (each followed by a microtask
+    /// drain, per macrotask semantics), looping until no
+    /// timer is due. Returns how many timer callbacks ran.
+    /// Distant timers stay scheduled; a per-pump firing cap
+    /// bounds pathological 0ms-chains and intervals.
+    pub fn pump_events(&mut self) -> VortexResult<usize> {
+        const MAX_TIMER_FIRINGS_PER_PUMP: usize = 10_000;
+        let mut fired = 0usize;
+        loop {
+            self.drain_microtasks()?;
+            let now = Instant::now();
+            let due_index = self
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, timer)| timer.deadline <= now)
+                .min_by_key(|(_, timer)| timer.deadline)
+                .map(|(index, _)| index);
+            let Some(index) = due_index else {
+                break;
+            };
+            let timer = self.timers.remove(index);
+            self.enqueue_job(Job::Call {
+                func: timer.callback.clone(),
+                this: JsValue::Undefined,
+                args: timer.args.clone(),
+            });
+            fired += 1;
+            // Microtasks drain at the top of the next loop
+            // iteration, i.e. after this timer task — the
+            // macrotask boundary.
+            if let Some(period_ms) = timer.interval_ms {
+                if !self.cancelled_timer_ids.contains(&timer.id) {
+                    // Advance from the fired deadline, not from
+                    // now: periods that elapsed while the host
+                    // was busy are due immediately (catch-up,
+                    // still bounded by the per-pump firing cap).
+                    let next_deadline = timer.deadline + Duration::from_millis(period_ms);
+                    self.timers.push(ScheduledTimer {
+                        deadline: next_deadline,
+                        ..timer
+                    });
+                }
+            }
+            if fired >= MAX_TIMER_FIRINGS_PER_PUMP {
+                break;
+            }
+        }
+        Ok(fired)
     }
 
     fn install_function_prototype_props(&mut self) {
@@ -5069,10 +5263,14 @@ impl Interpreter {
         }
     }
 
-    /// Execute a full program and drain microtasks afterwards.
+    /// Execute a full program, then drain microtasks and
+    /// fire due timers (M3-03) before returning.
     pub fn run(&mut self, program: &Program) -> VortexResult<JsValue> {
         let result = self.run_inner(program);
         let drain = self.drain_microtasks();
+        if result.is_ok() && drain.is_ok() {
+            self.pump_events()?;
+        }
         match (result, drain) {
             (Ok(value), Ok(())) => Ok(value),
             (Ok(_), Err(error)) => Err(error),

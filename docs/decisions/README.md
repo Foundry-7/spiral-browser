@@ -67,6 +67,10 @@ M3-01),
 spiral-storage, confined+ledgered downloads, find-in-page
 over the stored DOM, shell URL-bar/find/downloads wiring;
 M3-02),
+0032 workers and service workers (Vortex timers/pump wiring,
+thread-per-worker hosting with portable messages, browser
+service-worker registry + navigate-seam interception;
+M3-03),
 so 0029 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and

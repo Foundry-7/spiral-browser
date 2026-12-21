@@ -11,6 +11,7 @@ pub mod event_loop;
 pub mod find;
 pub mod mcp;
 pub mod renderer_host;
+pub mod service_worker;
 pub mod settings;
 pub mod shell;
 pub mod slice;
@@ -30,6 +31,9 @@ pub use mcp::{HttpListenConfig, McpBridge, McpHandler, McpSessionError, PageSess
 pub use renderer_host::{
     classify_url, site_key, EnsureOutcome, IsolationClass, RendererHost, HANDSHAKE_TIMEOUT,
     OUTBOUND_CAPACITY,
+};
+pub use service_worker::{
+    bind_service_worker_hook, RegistrationInfo, ServiceWorkerRegistry, SwState,
 };
 pub use settings::{
     bonsai_component_status, provider_picker, AgentSettingsView, BonsaiComponentStatus,

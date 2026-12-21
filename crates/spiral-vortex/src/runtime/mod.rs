@@ -61,6 +61,22 @@ impl Vortex {
         Ok(std::mem::take(&mut self.interpreter.console_out))
     }
 
+    /// Fire due timers and drain microtasks (M3-03 event-loop
+    /// pump for hosts that drive the runtime incrementally,
+    /// e.g. workers). Returns how many timer callbacks ran.
+    pub fn pump(&mut self) -> VortexResult<usize> {
+        self.interpreter.pump_events()
+    }
+
+    /// Install (or clear, with `None`) the host hook behind
+    /// `navigator.serviceWorker.register` (M3-03). The hook
+    /// runs synchronously on the caller's thread and returns
+    /// the registered scope; the browser process owns the
+    /// fetching/registration it performs.
+    pub fn set_service_worker_hook(&mut self, hook: Option<crate::worker::ServiceWorkerHook>) {
+        self.interpreter.service_worker_hook = hook;
+    }
+
     /// Get the total number of live GC-managed objects across all origins.
     pub fn gc_live_count(&self) -> usize {
         self.heap.total_live_count()
@@ -102,6 +118,66 @@ mod tests {
             .execute_with_console(r#"console.log("hello")"#)
             .unwrap();
         assert_eq!(output, vec!["hello"]);
+    }
+
+    #[test]
+    fn test_timers_fire_on_pump_and_clear_cancels() {
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex
+            .execute(
+                "globalThis.__log = []; \
+                 setTimeout((x) => { globalThis.__log.push('t' + x); }, 0, 'a'); \
+                 const id = setTimeout(() => { globalThis.__log.push('never'); }, 0); \
+                 clearTimeout(id); \
+                 queueMicrotask(() => { globalThis.__log.push('micro'); });",
+            )
+            .unwrap();
+        // run() already drained microtasks and due timers:
+        // setTimeout(0) is due immediately.
+        let cleared = vortex.execute("globalThis.__log.join(',')").unwrap();
+        assert_eq!(cleared, JsValue::String("micro,ta".to_string()));
+        // Delayed timer fires only via pump after its deadline.
+        vortex
+            .execute("setTimeout(() => { globalThis.__log.push('late'); }, 20);")
+            .unwrap();
+        assert_eq!(vortex.pump().unwrap(), 0, "not due yet");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(vortex.pump().unwrap(), 1);
+        let done = vortex.execute("globalThis.__log.join(',')").unwrap();
+        assert_eq!(done, JsValue::String("micro,ta,late".to_string()));
+    }
+
+    #[test]
+    fn test_interval_repeats_until_cleared() {
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex
+            .execute(
+                "globalThis.__n = 0; \
+                 globalThis.__id = setInterval(() => { globalThis.__n += 1; }, 2);",
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        vortex.pump().unwrap();
+        let after = vortex.execute("globalThis.__n").unwrap();
+        let count = match after {
+            JsValue::Number(n) => n,
+            other => panic!("expected count, got {other:?}"),
+        };
+        assert!(count >= 2.0, "interval should repeat, got {count}");
+        vortex.execute("clearInterval(globalThis.__id);").unwrap();
+        let before = match vortex.execute("globalThis.__n").unwrap() {
+            JsValue::Number(n) => n,
+            other => panic!("expected count, got {other:?}"),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        vortex.pump().unwrap();
+        let after_clear = match vortex.execute("globalThis.__n").unwrap() {
+            JsValue::Number(n) => n,
+            other => panic!("expected count, got {other:?}"),
+        };
+        assert_eq!(before, after_clear, "cleared interval must not fire again");
     }
 
     #[test]

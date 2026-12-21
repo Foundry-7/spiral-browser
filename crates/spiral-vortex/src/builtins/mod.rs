@@ -26,5 +26,7 @@ pub mod object;
 pub(crate) mod promise;
 pub(crate) mod proxy;
 pub(crate) mod reflect;
+/// `navigator.serviceWorker` container (M3-03).
+pub mod service_worker;
 pub(crate) mod structured_clone;
 pub(crate) mod wrappers;
