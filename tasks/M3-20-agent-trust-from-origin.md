@@ -1,9 +1,9 @@
 ---
 id: M3-20
 title: Agent trust derived from the page, and an MCP client token
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-20
+agent: opencode/muse-ember-1.1
 depends_on:
   - M2-21
   - M2-29
