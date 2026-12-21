@@ -255,15 +255,17 @@ with integration sketch required before any task is claimed.
   the harness allows. No installer may bundle a telemetry check-in.
 - **Default-browser and handler registration:** OS default-browser
   flow, `https`/file associations, and protocol handlers
-  (`web+…`, `mailto:`)behind user confirmation.
+  (`web+…`, `mailto:`) behind user confirmation.
 
 ## 10. Phasing (behavioural exits, no dates)
 
-- **M3 finish (ticketed work only):** integration waves I-2…I-5,
-  then M3-28/M3-07/M3-09/M3-10/M3-13/M3-11/M3-12/M3-03/M3-26/M3-23,
-  M3-04, M3-05, plus M3-31 auto-update. _Exit: Gate M3 passes —
-  windowed alpha, named real-site corpus with published pass rate,
-  sandboxed, auto-updated._
+- **M3 finish (ticketed work only):** the remaining integration
+  waves and sequenced tasks exactly as listed in `STATE.md` (§Next)
+  and `PLAN.md` (M3) — those files own live sequencing, so this map
+  deliberately does not enumerate task IDs here — plus M3-31
+  auto-update. _Exit: Gate M3 passes — windowed alpha, named
+  real-site corpus with published pass rate, sandboxed,
+  auto-updated._
 - **M4 — daily-driver desktop:** §3 spine, §4 vault (passkeys per
   its spike), §5 site controls, §6 accessibility/IME and minimal
   DevTools, §7 agent surfaces, §9 installers/default-browser.
