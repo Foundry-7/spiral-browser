@@ -18,8 +18,18 @@
 //! click/type_text/submit_form act on the stored DOM
 //! (documented selector subset: `tag`, `#id`, `.class`);
 //! send_message posts to the current origin's `/api/messages`
-//! endpoint through the confined client. Loopback HTTP is the
-//! deferred follow-on transport (M2-21 slicing amendment).
+//! endpoint through the confined client.
+//!
+//! Trust is derived from the page per tool call (M3-20,
+//! ADR 0036): the bridge holds only the operator's enrolled
+//! origin list and classifies the session origin (governed by
+//! the redirect-final URL when one was resolved) through
+//! [`spiral_agent::trust::classify`] on every call, so
+//! navigating away from an enrolled origin immediately drops
+//! the call to untrusted handling. The loopback Streamable
+//! HTTP transport (M2-29, ADR 0023) additionally requires the
+//! per-launch bearer token minted at startup (M3-20); stdio
+//! is unchanged — the spawning process is its trust boundary.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -655,10 +665,19 @@ impl Default for HttpListenConfig {
 /// process: owns the gate authorisations and pending approval
 /// references; an operator grant (browser process only) is
 /// what releases a pending token for execution.
+///
+/// The bridge holds no fixed trust level (M3-20, ADR 0036):
+/// it keeps only the operator's list of enrolled origins, and
+/// every tool call re-derives its trust from the page it acts
+/// on via [`spiral_agent::trust::classify`]. A bridge enrolled
+/// for origin A therefore stops being trusted the moment the
+/// session navigates to origin B.
 pub struct McpBridge {
     runtime: Arc<AgentRuntime>,
     session: Arc<tokio::sync::Mutex<PageSession>>,
-    trust: OriginTrust,
+    /// Operator-enrolled origins (as supplied; classification
+    /// normalises each entry through the URL parser).
+    trusted_origins: Vec<String>,
     mode: AgentMode,
     pending: Mutex<HashMap<String, ApprovalToken>>,
     released: Mutex<HashSet<String>>,
@@ -666,18 +685,24 @@ pub struct McpBridge {
 
 impl McpBridge {
     /// A bridge over `runtime`'s gate and the given session,
-    /// judging calls at `trust` in `mode`.
+    /// judging calls in `mode` at the trust derived per call
+    /// from the session page against `trusted_origins`, the
+    /// operator's enrolled-origin list. An empty list enrols
+    /// nothing: every origin then derives
+    /// [`OriginTrust::Untrusted`] and effectful tools deny in
+    /// every mode (reads and plain navigation still allow, per
+    /// the unchanged policy matrix).
     #[must_use]
     pub fn new(
         runtime: Arc<AgentRuntime>,
         session: PageSession,
-        trust: OriginTrust,
+        trusted_origins: Vec<String>,
         mode: AgentMode,
     ) -> Arc<Self> {
         Arc::new(Self {
             runtime,
             session: Arc::new(tokio::sync::Mutex::new(session)),
-            trust,
+            trusted_origins,
             mode,
             pending: Mutex::new(HashMap::new()),
             released: Mutex::new(HashSet::new()),
@@ -718,8 +743,17 @@ impl McpBridge {
         self.pending.lock().expect("pending lock").len()
     }
 
-    async fn execute_tool(&self, tool: &str, params: &Value) -> Result<String, McpSessionError> {
-        let mut session = self.session.lock().await;
+    /// Execute `tool` against `session`. The caller holds the
+    /// session guard for the whole classify→execute sequence
+    /// (M3-20 review): trust is derived from the page under the
+    /// same guard that acts on it, so a concurrent navigation
+    /// cannot land between the trust read and the effect.
+    async fn execute_tool(
+        &self,
+        session: &mut PageSession,
+        tool: &str,
+        params: &Value,
+    ) -> Result<String, McpSessionError> {
         match tool {
             "navigate" => {
                 let url = params["url"].as_str().ok_or_else(|| {
@@ -779,18 +813,35 @@ impl McpBridge {
                 "unknown tool {name:?}"
             ))]);
         }
-        let (current_origin, redirect_final_url) = {
-            let session = self.session.lock().await;
+        // One guard for the whole call: origin read, trust
+        // classification, authorisation, and execution all act
+        // on the same page state. A concurrent navigate cannot
+        // land between the trust read and the effect (review
+        // finding on the first M3-20 head).
+        let mut session = self.session.lock().await;
+        let (current_origin, redirect_final_url) = (
             // Shell supply (M3-01, ADR 0018 open wiring): the
             // resolved final URL of the loaded page rides
             // along so same-origin forwarding chains classify
             // against where redirects actually landed.
-            (
-                session.current_origin(),
-                session.current_final_url().map(str::to_string),
-            )
-        };
+            session.current_origin(),
+            session.current_final_url().map(str::to_string),
+        );
         let now = unix_now();
+        // Per-call trust derivation (M3-20, ADR 0036): the
+        // page this call acts on, governed by the
+        // redirect-final URL when redirects settled, against
+        // the operator's enrolled origins — never a trust the
+        // bridge was built with, so navigating to an
+        // unenrolled origin drops this call to untrusted
+        // handling immediately. The derived trust is both the
+        // gate's input and the tier recorded in the ledger
+        // entry for any execution this call performs.
+        let trust = spiral_agent::trust::classify(
+            current_origin.as_deref(),
+            redirect_final_url.as_deref(),
+            &self.trusted_origins,
+        );
         // Released-approval retry: an operator-granted
         // reference consumes its stored token directly. This
         // precedes re-authorisation on purpose — re-asking
@@ -803,6 +854,20 @@ impl McpBridge {
                 .expect("released lock")
                 .contains(reference);
             if released {
+                // Held approvals spend only on enrolled pages
+                // (M3-20): an approval minted and granted while
+                // the session sat on an enrolled origin must not
+                // execute after the page navigated to an
+                // unenrolled one — the same selector could name
+                // a different element there. The token and its
+                // release stay intact, so navigating back to an
+                // enrolled origin and retrying still executes.
+                if trust == OriginTrust::Untrusted {
+                    return CallToolResult::error(vec![ContentBlock::text(
+                        "denied by policy: a held approval cannot execute on an \
+                         untrusted origin; navigate to an enrolled origin and retry",
+                    )]);
+                }
                 // The approval names one tool (PR #85 review
                 // blocker 1: presenting a click approval for
                 // submit_form must not execute the other tool).
@@ -850,10 +915,25 @@ impl McpBridge {
                         // the ledger must not claim "complete"
                         // for a failed execution).
                         return match gate.consume_approved(&token, &params, now) {
-                            Ok(()) => match self.execute_tool(name, &params).await {
+                            Ok(()) => match self.execute_tool(&mut session, name, &params).await {
                                 Ok(message) => {
-                                    let _ = gate.record_approved_execution(name, &params, now);
-                                    CallToolResult::success(vec![ContentBlock::text(message)])
+                                    match gate.record_approved_execution_with_trust(
+                                        name,
+                                        &params,
+                                        trust,
+                                        now,
+                                    ) {
+                                        Ok(()) => {
+                                            CallToolResult::success(vec![ContentBlock::text(
+                                                message,
+                                            )])
+                                        }
+                                        Err(err) => CallToolResult::error(vec![
+                                            ContentBlock::text(format!(
+                                                "executed ({message}) but ledger append failed: {err}"
+                                            )),
+                                        ]),
+                                    }
                                 }
                                 Err(err) => {
                                     CallToolResult::error(vec![ContentBlock::text(err.to_string())])
@@ -871,7 +951,7 @@ impl McpBridge {
         let decision = gate.authorize(AuthorizeCall {
             tool: name,
             params: &params,
-            trust: self.trust,
+            trust,
             mode: self.mode,
             grant_id: MCP_GRANT_ID,
             now,
@@ -880,11 +960,13 @@ impl McpBridge {
             redirect_final_url: redirect_final_url.as_deref(),
         });
         match decision {
-            GateDecision::Allow => match self.execute_tool(name, &params).await {
-                Ok(message) => {
-                    let _ = gate.record_allowed(name, &params, now);
-                    CallToolResult::success(vec![ContentBlock::text(message)])
-                }
+            GateDecision::Allow => match self.execute_tool(&mut session, name, &params).await {
+                Ok(message) => match gate.record_allowed_with_trust(name, &params, trust, now) {
+                    Ok(()) => CallToolResult::success(vec![ContentBlock::text(message)]),
+                    Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
+                        "executed ({message}) but ledger append failed: {err}"
+                    ))]),
+                },
                 Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
             },
             GateDecision::Deny { reason } => CallToolResult::error(vec![ContentBlock::text(
@@ -931,15 +1013,35 @@ impl McpBridge {
     /// loopback; Host values are allowlisted to the bound
     /// loopback names and Origin headers (when present) to
     /// the matching loopback origins, enforced by rmcp's
-    /// config validation before any MCP handling. Returns the
-    /// actual bound address (port 0 resolves) and the serve
-    /// task handle; aborting the handle stops the server.
+    /// config validation before any MCP handling.
+    ///
+    /// Client authentication (M3-20, ADR 0036): every request
+    /// must carry `Authorization: Bearer <token>` with the
+    /// per-launch 256-bit token minted here from `spiral-crypto`
+    /// (via [`spiral_agent::trust::generate_bearer_token`]).
+    /// The check runs — constant-time compared — before any
+    /// MCP handling: a missing or wrong token is refused with
+    /// 401 ahead of Host/Origin validation and session
+    /// handling alike, so unauthenticated local processes
+    /// (other users included) cannot open a session. The token
+    /// is printed exactly once, to stderr for the operator, at
+    /// startup; it is never sent through the `log` crate, never
+    /// ledgered, and never echoed in errors. Returns the actual
+    /// bound address (port 0 resolves), the minted token for
+    /// the embedding operator process (handle it as a secret;
+    /// do not log or re-print it — startup already printed it),
+    /// and the serve task handle; aborting the handle stops
+    /// the server. Generation failure refuses startup entirely
+    /// (fail closed — there is no unauthenticated fallback).
+    /// The stdio transport ([`Self::serve_stdio`]) is
+    /// unchanged and takes no token.
     pub async fn serve_http_loopback(
         self: &Arc<Self>,
         config: HttpListenConfig,
     ) -> Result<
         (
             std::net::SocketAddr,
+            String,
             tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
         ),
         McpSessionError,
@@ -950,6 +1052,9 @@ impl McpBridge {
                 config.bind
             )));
         }
+        let token = spiral_agent::trust::generate_bearer_token().map_err(|err| {
+            McpSessionError::InvalidConfig(format!("generate MCP HTTP bearer token: {err}"))
+        })?;
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
             .map_err(|e| McpSessionError::InvalidConfig(format!("bind {}: {e}", config.bind)))?;
@@ -957,6 +1062,14 @@ impl McpBridge {
             .local_addr()
             .map_err(|e| McpSessionError::InvalidConfig(format!("local addr: {e}")))?;
         let port = addr.port();
+        // The one operator-facing printing of the per-launch
+        // token (stderr, never the log crate): a caller that
+        // starts this transport must already know the operator
+        // sees it here exactly once.
+        eprintln!(
+            "spiral MCP HTTP listening on {addr} (loopback only); \
+             per-launch bearer token: {token}"
+        );
         let bridge = self.clone();
         let service =
             rmcp::transport::streamable_http_server::tower::StreamableHttpService::new(
@@ -978,13 +1091,15 @@ impl McpBridge {
                     .enforce_origin_validation()
                     .with_max_request_body_bytes(1024 * 1024),
             );
-        let router = axum::Router::new().nest_service("/mcp", service);
+        let router = axum::Router::new().nest_service("/mcp", service).layer(
+            axum::middleware::from_fn_with_state(Arc::new(token.clone()), require_mcp_bearer_token),
+        );
         let handle = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         });
-        Ok((addr, handle))
+        Ok((addr, token, handle))
     }
 
     /// Serve stdio until the client disconnects.
@@ -995,6 +1110,50 @@ impl McpBridge {
         let running = rmcp::serve_server(McpHandler(self), (stdin, stdout)).await?;
         running.waiting().await?;
         Ok(())
+    }
+}
+
+/// Extract the token from an `Authorization: Bearer <token>`
+/// header value. The scheme is matched case-insensitively
+/// (RFC 9110 §11.2); surrounding whitespace is not part of the
+/// token. Anything else — a missing scheme, a different scheme,
+/// an empty token — is no credential at all.
+fn parse_bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Bearer-token gate for the loopback Streamable HTTP
+/// transport (M3-20, ADR 0036). Runs before any MCP handling
+/// (including rmcp's Host/Origin validation): a request whose
+/// `Authorization: Bearer` value does not exactly match the
+/// per-launch token — missing, malformed or wrong — is refused
+/// with a bare 401 that echoes neither the presented nor the
+/// expected token. The comparison itself is
+/// [`spiral_agent::trust::bearer_token_matches`]
+/// (constant-time over content; see that helper).
+async fn require_mcp_bearer_token(
+    axum::extract::State(expected): axum::extract::State<Arc<String>>,
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let presented = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_bearer_token);
+    let authorised = presented.is_some_and(|token| {
+        spiral_agent::trust::bearer_token_matches(token.as_bytes(), expected.as_bytes())
+    });
+    if authorised {
+        next.run(request).await
+    } else {
+        (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
     }
 }
 
@@ -1162,6 +1321,20 @@ mod tests {
             !rendered.contains("canary-value-must-not-appear"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn bearer_header_parsing_accepts_only_bearer_scheme_with_token() {
+        assert_eq!(parse_bearer_token("Bearer abc123"), Some("abc123"));
+        // Scheme case-insensitivity per RFC 9110 §11.2.
+        assert_eq!(parse_bearer_token("bearer abc123"), Some("abc123"));
+        assert_eq!(parse_bearer_token("BEARER abc123"), Some("abc123"));
+        assert_eq!(parse_bearer_token("Bearer   abc123 "), Some("abc123"));
+        assert_eq!(parse_bearer_token("Basic abc123"), None);
+        assert_eq!(parse_bearer_token("Bearer"), None);
+        assert_eq!(parse_bearer_token("Bearer "), None);
+        assert_eq!(parse_bearer_token("abc123"), None);
+        assert_eq!(parse_bearer_token(""), None);
     }
 
     #[test]

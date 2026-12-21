@@ -308,30 +308,74 @@ impl EnforcementGate {
         params: &Value,
         now: u64,
     ) -> Result<(), GateError> {
-        if let Some(ledger) = &self.ledger {
-            let digest = crate::approval::canonical_json(params);
-            ledger.append_at(
-                "tool_execution_approved",
-                tool,
-                digest.as_bytes(),
-                "complete",
-                now,
-            )?;
-        }
-        Ok(())
+        self.record_execution("tool_execution_approved", tool, params, "complete", now)
+    }
+
+    /// Ledger one approved execution that has completed,
+    /// recording the [`OriginTrust`] the call was actually
+    /// judged at (M3-20, ADR 0036). The ledger entry shape is
+    /// unchanged — the trust rides in the outcome string
+    /// (`complete:trust=Trusted`), which the entry hash covers,
+    /// so the recorded tier is tamper-evident alongside the
+    /// parameter digest. Callers that derive trust per call
+    /// (the MCP bridge) use this form; [`Self::execute_approved`]
+    /// keeps the legacy outcome for its existing callers.
+    pub fn record_approved_execution_with_trust(
+        &self,
+        tool: &str,
+        params: &Value,
+        trust: OriginTrust,
+        now: u64,
+    ) -> Result<(), GateError> {
+        self.record_execution(
+            "tool_execution_approved",
+            tool,
+            params,
+            &format!("complete:trust={trust:?}"),
+            now,
+        )
     }
 
     /// Ledger an auto-allowed execution (reads/navigation).
     pub fn record_allowed(&self, tool: &str, params: &Value, now: u64) -> Result<(), GateError> {
+        self.record_execution("tool_execution_allowed", tool, params, "complete", now)
+    }
+
+    /// Ledger an auto-allowed execution, recording the
+    /// [`OriginTrust`] the call was actually judged at
+    /// (M3-20, ADR 0036); see
+    /// [`Self::record_approved_execution_with_trust`] for the
+    /// outcome encoding.
+    pub fn record_allowed_with_trust(
+        &self,
+        tool: &str,
+        params: &Value,
+        trust: OriginTrust,
+        now: u64,
+    ) -> Result<(), GateError> {
+        self.record_execution(
+            "tool_execution_allowed",
+            tool,
+            params,
+            &format!("complete:trust={trust:?}"),
+            now,
+        )
+    }
+
+    /// Shared ledger append for completed executions: the
+    /// parameter digest only, under `kind`, against `tool` as
+    /// subject and the caller-shaped `outcome`.
+    fn record_execution(
+        &self,
+        kind: &str,
+        tool: &str,
+        params: &Value,
+        outcome: &str,
+        now: u64,
+    ) -> Result<(), GateError> {
         if let Some(ledger) = &self.ledger {
             let digest = crate::approval::canonical_json(params);
-            ledger.append_at(
-                "tool_execution_allowed",
-                tool,
-                digest.as_bytes(),
-                "complete",
-                now,
-            )?;
+            ledger.append_at(kind, tool, digest.as_bytes(), outcome, now)?;
         }
         Ok(())
     }
@@ -694,6 +738,63 @@ mod tests {
         )
         .expect("execute");
         assert_eq!(ledger.verify().expect("verify"), 1);
+        let raw = std::fs::read_to_string(dir.join("ledger.jsonl")).expect("read ledger");
+        assert!(!raw.contains("#public-button-with-long-name"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_recording_variants_ledger_the_used_trust_in_the_outcome() {
+        let dir =
+            std::env::temp_dir().join(format!("spiral-gate-trust-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ledger = Arc::new(EgressLedger::open(dir.join("ledger.jsonl")).expect("open ledger"));
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(ToolSpec {
+                name: "click".to_string(),
+                description: "Click".to_string(),
+                input_schema: json!({"type": "object"}),
+                kind: ActionKind::Mutating,
+            })
+            .expect("register");
+        let gate = EnforcementGate::new(registry, Arc::new(ApprovalBroker::new()))
+            .with_ledger(ledger.clone());
+        let params = json!({"selector": "#public-button-with-long-name"});
+        gate.record_allowed_with_trust("click", &params, OriginTrust::Untrusted, 100)
+            .expect("record allowed");
+        let ask = authorize(
+            &gate,
+            "click",
+            &params,
+            OriginTrust::Trusted,
+            AgentMode::Act,
+            "g",
+            100,
+            60,
+        );
+        let GateDecision::Ask { token, .. } = ask else {
+            panic!("ask expected");
+        };
+        gate.consume_approved(&token, &params, 110)
+            .expect("consume");
+        gate.record_approved_execution_with_trust("click", &params, OriginTrust::Trusted, 110)
+            .expect("record approved");
+        // Legacy recordings keep the plain outcome.
+        gate.record_allowed("click", &params, 120)
+            .expect("record legacy allowed");
+        assert_eq!(ledger.verify().expect("verify"), 3);
+        let entries = ledger.entries().expect("entries");
+        assert_eq!(entries[0].outcome, "complete:trust=Untrusted");
+        assert_eq!(entries[1].outcome, "complete:trust=Trusted");
+        assert_eq!(entries[2].outcome, "complete");
+        assert_eq!(entries[0].kind, "tool_execution_allowed");
+        assert_eq!(entries[1].kind, "tool_execution_approved");
+        assert!(
+            entries.iter().all(|entry| entry.subject == "click"),
+            "subject stays the tool name: {entries:?}"
+        );
         let raw = std::fs::read_to_string(dir.join("ledger.jsonl")).expect("read ledger");
         assert!(!raw.contains("#public-button-with-long-name"));
         let _ = std::fs::remove_dir_all(&dir);
