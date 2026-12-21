@@ -85,6 +85,27 @@ pub enum ConfinementError {
     },
 }
 
+/// Which base policy a Seatbelt rendering starts from.
+///
+/// Only the macOS Seatbelt rendering ([`seatbelt::render_seatbelt`])
+/// consults this field today: Landlock is an allow-list by
+/// construction and the Windows applicator ignores it. The field
+/// exists so the renderer preset can opt into the measured
+/// deny-default Seatbelt base (M3-25, ADR 0034) without changing
+/// the behaviour of helper profiles built with
+/// [`ConfinementProfile::new`], whose allow-default rendering and
+/// tests predate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BasePolicy {
+    /// `(allow default)` with explicit denies layered on top: the
+    /// original M2-13 rendering for helper processes.
+    #[default]
+    AllowDefault,
+    /// `(deny default)` with an explicit, measured allow set: the
+    /// renderer preset's base (M3-25, ADR 0034).
+    DenyDefault,
+}
+
 /// What a confined process may do: the platform-neutral profile
 /// every renderer (`linux::render_landlock`,
 /// `seatbelt::render_seatbelt`, `windows::windows_job_spec`) is
@@ -109,6 +130,11 @@ pub struct ConfinementProfile {
     /// Seatbelt renders a unix-socket exception for exactly this
     /// path; rendered profiles must never widen TCP/IP).
     pub ipc_socket: Option<PathBuf>,
+    /// The base policy the Seatbelt rendering starts from
+    /// (see [`BasePolicy`]). Defaults to
+    /// [`BasePolicy::AllowDefault`]; the renderer preset enables
+    /// [`BasePolicy::DenyDefault`].
+    pub base_policy: BasePolicy,
 }
 
 impl ConfinementProfile {
@@ -122,6 +148,7 @@ impl ConfinementProfile {
             allow_child_processes: false,
             program: None,
             ipc_socket: None,
+            base_policy: BasePolicy::AllowDefault,
         }
     }
 
@@ -129,7 +156,10 @@ impl ConfinementProfile {
     /// network, no child processes, confined to `program`.
     ///
     /// This is the profile ADR 0008's hybrid isolation applies to
-    /// every per-site renderer process for untrusted content.
+    /// every per-site renderer process for untrusted content. On
+    /// macOS its Seatbelt rendering starts from `(deny default)`
+    /// with the measured allow set of ADR 0034 (M3-25); the Linux
+    /// and Windows renderings are unaffected by the base policy.
     #[must_use]
     pub fn renderer(scratch_dir: impl AsRef<Path>, program: impl AsRef<Path>) -> Self {
         let scratch = scratch_dir.as_ref().to_path_buf();
@@ -140,6 +170,7 @@ impl ConfinementProfile {
             allow_child_processes: false,
             program: Some(program.as_ref().to_path_buf()),
             ipc_socket: None,
+            base_policy: BasePolicy::DenyDefault,
         }
     }
 
@@ -184,6 +215,14 @@ impl ConfinementProfile {
     #[must_use]
     pub fn with_ipc_socket(mut self, socket: impl AsRef<Path>) -> Self {
         self.ipc_socket = Some(socket.as_ref().to_path_buf());
+        self
+    }
+
+    /// Set the base policy the Seatbelt rendering starts from
+    /// (see [`BasePolicy`]).
+    #[must_use]
+    pub fn with_base_policy(mut self, policy: BasePolicy) -> Self {
+        self.base_policy = policy;
         self
     }
 
@@ -264,6 +303,7 @@ mod tests {
         assert_eq!(profile.network, NetworkAccess::Deny);
         assert!(!profile.allow_child_processes);
         assert_eq!(profile.program, Some(program));
+        assert_eq!(profile.base_policy, BasePolicy::DenyDefault);
     }
 
     #[test]
