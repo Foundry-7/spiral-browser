@@ -149,6 +149,28 @@ Linux from the edge would leave either half unverifiable
 (the edge's exit test needs the applicators), so it stays
 one PR under the 1,500-line split threshold.
 
+**Cross-vendor review round 2 (DeepSeek, REQUEST CHANGES —
+fixed same-maker).** Findings: (1) the Linux supervisor
+granted `/etc/hosts` (and resolver files) to *every* profile,
+so the network-deny preset gained a read its macOS form
+denies and `confined_renderer`'s Linux `READ_HOSTS:ERR`
+expectation failed on CI `test-linux` — resolver files are
+now granted only under network-allow profiles, loader files
+stay unconditional; (2) the `accept:` proof is only drivable
+from a workspace build on Linux (a clean single-package
+browser test run does not build the `spiral-sandbox` bins, so
+the helper is absent and spawns fail closed — same property
+as winlaunch; noted in `spawn.rs` and here); (3) round-1
+nits closed: empty ready-file reads now keep polling, and
+`from_read` demonstrably includes `Execute` (verified in the
+pinned `landlock` source, so the loader-dir comment stands).
+CI also exposed, on the first confined Windows head, a
+pre-existing winlaunch bug this spawn edge now exercises:
+the `CreateWellKnownSid` sizing probe treated the expected
+`ERROR_INSUFFICIENT_BUFFER` as fatal — fixed in
+`spiral-sandbox-winlaunch` to accept it as the sizing
+success path.
+
 **Left over**
 
 - The `sandbox_init` migration off `sandbox-exec` is already

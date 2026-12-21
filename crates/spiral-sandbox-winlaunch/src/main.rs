@@ -632,9 +632,20 @@ mod win {
         let mut cap_buf: Vec<u8> = Vec::new();
         let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if cfg.network_internet {
+            // Sizing probe: with no buffer the call fails with
+            // ERROR_INSUFFICIENT_BUFFER (0x8007007A) and `size`
+            // set to the required length — that outcome is the
+            // success path here, not an error (found via the
+            // `test-windows` failure in M3-08, where the
+            // network-allow renderer spawn hit exactly it).
             let mut size: u32 = 0;
-            CreateWellKnownSid(WinCapabilityInternetClientSid, None, None, &mut size)
-                .map_err(|e| format!("CreateWellKnownSid sizing: {e}"))?;
+            match CreateWellKnownSid(WinCapabilityInternetClientSid, None, None, &mut size) {
+                Ok(()) => {}
+                Err(e) if e.code().0 as u32 == 0x8007_007Au32 => {}
+                Err(e) => {
+                    return Err(format!("CreateWellKnownSid sizing: {e}"));
+                }
+            }
             cap_buf = vec![0u8; size as usize];
             let psid = PSID(cap_buf.as_mut_ptr() as *mut std::ffi::c_void);
             CreateWellKnownSid(WinCapabilityInternetClientSid, None, Some(psid), &mut size)

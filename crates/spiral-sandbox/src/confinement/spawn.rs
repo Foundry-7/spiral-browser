@@ -377,6 +377,12 @@ const LINUXLAUNCH_ENV: &str = "SPIRAL_SANDBOX_LINUXLAUNCH";
 /// (or in an ancestor of) the current executable — the layout
 /// of a Cargo target directory and of a shipped browser
 /// directory alike. `None` means no applicator: fail closed.
+/// Note (round-2 review): a clean single-package run such as
+/// `cargo test -p spiral-browser --test renderer_host_confined`
+/// does not build this package's bins, so the helper is absent
+/// and the spawn fails closed; the workspace build (CI
+/// `test-linux`) builds it. Same property as the Windows
+/// winlaunch helper.
 #[cfg(target_os = "linux")]
 fn locate_linuxlaunch_helper() -> Option<std::path::PathBuf> {
     if let Ok(value) = std::env::var(LINUXLAUNCH_ENV) {
@@ -485,7 +491,14 @@ fn spawn_linux(profile: &ConfinementProfile, program: &str, args: &[&str]) -> Re
     // a non-zero exit, nothing execed) on any refusal.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        if let Ok(content) = std::fs::read_to_string(&ready_file) {
+        // An empty read can observe the file between the
+        // helper's create and write; treat it as "not ready
+        // yet" and keep polling (round-1 review nit). Only a
+        // non-empty verdict is acted on.
+        let verdict = std::fs::read_to_string(&ready_file)
+            .ok()
+            .filter(|content| !content.is_empty());
+        if let Some(content) = verdict {
             let _ = std::fs::remove_file(&ready_file);
             if content.starts_with("OK") {
                 return Ok(child);

@@ -56,9 +56,9 @@ mod linux {
 
     /// Supervisor system-runtime paths: the dynamic loader and
     /// libc/libSystem equivalents a Rust program needs before
-    /// its own code runs, plus the resolver's `resolv.conf` /
-    /// `hosts` / `nsswitch.conf` reads and the standard device
-    /// fds. Distro-dependent candidates are filtered by
+    /// its own code runs, plus the standard device fds.
+    /// (Resolver config files are separate, below, gated on
+    /// network-allow.) Distro-dependent candidates are filtered by
     /// existence; profile paths (below) are not optional.
     /// Directories get read+execute rights (the loader maps
     /// `ld.so` and shared libraries from them); executables in
@@ -74,13 +74,15 @@ mod linux {
         "/usr/lib/aarch64-linux-gnu",
         "/proc/self",
     ];
-    const SYSTEM_READ_FILES: &[&str] = &[
-        "/etc/ld.so.cache",
-        "/etc/resolv.conf",
-        "/etc/hosts",
-        "/etc/nsswitch.conf",
-        "/dev/urandom",
-    ];
+    const SYSTEM_READ_FILES: &[&str] = &["/etc/ld.so.cache", "/dev/urandom"];
+    /// Resolver configuration files. Granted only under a
+    /// network-allow profile (the renderer host profile,
+    /// whose fetch path resolves names): the network-deny
+    /// renderer preset must not gain reads its macOS form
+    /// denies (`confined_renderer` asserts `/etc/hosts` read
+    /// failure under the preset — review round 2, M3-08).
+    const SYSTEM_RESOLVER_FILES: &[&str] =
+        &["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 
     struct Args {
         ready_file: Option<PathBuf>,
@@ -421,7 +423,12 @@ mod linux {
             }
         }
         let read_file = supported & AccessFs::ReadFile;
-        for file in SYSTEM_READ_FILES {
+        let resolver_files: &[&str] = if profile.network == NetworkAccess::Allow {
+            SYSTEM_RESOLVER_FILES
+        } else {
+            &[]
+        };
+        for file in SYSTEM_READ_FILES.iter().chain(resolver_files.iter()) {
             let path = Path::new(file);
             if !path.is_file() {
                 continue;
