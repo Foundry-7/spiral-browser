@@ -11,7 +11,11 @@
 //! the kernel enforces the profile for the child's whole life,
 //! which the tests below prove by running a real shell that fails
 //! to write outside its scratch root and fails to reach the
-//! network while succeeding at both inside the profile.
+//! network while succeeding at both inside the profile. The
+//! renderer preset's deny-default base (M3-25, ADR 0034) flows
+//! through the same applicator unchanged; its proof is
+//! `tests/confined_renderer.rs`, since the shell-helper tests
+//! below exercise the allow-default form.
 //!
 //! On Windows the applicator is the `spiral-sandbox-winlaunch`
 //! helper crate (ADR 0028): the single designated holder of Win32

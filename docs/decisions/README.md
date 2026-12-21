@@ -72,6 +72,10 @@ M3-02),
 acceptance and reachability, leftovers as tasks, alternating
 feature/integration waves, owner-gated merge; M2 exit waived to
 M3-24/M3-06; design audit 2026-12-21),
+0034 macOS deny-default Seatbelt profile for renderers (measured
+allow set via sandbox-exec tracing, BasePolicy opt-in on the
+renderer preset, sandbox-exec retained over sandbox_init FFI;
+M3-25),
 so 0029 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
