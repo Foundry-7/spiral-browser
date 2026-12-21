@@ -25,12 +25,25 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - name: Remove owner:approved from the new head
+      - name: Remove owner:approved from the new head (fail closed, verified)
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          gh api -X DELETE \
-            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/owner:approved" > /dev/null || true
+          set -euo pipefail
+          has_label() {
+            gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels \
+              --jq '[.labels[].name] | index("owner:approved") != null'
+          }
+          # Only the already-removed race is tolerated: any other
+          # failure leaves the label on and must fail this job
+          # visibly rather than let an approval carry over.
+          if [ "$(has_label)" = "true" ]; then
+            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "owner:approved"
+          fi
+          if [ "$(has_label)" != "false" ]; then
+            echo "::error::owner:approved is still on PR #${PR_NUMBER} after removal; ship must not trust it. Remove it by hand."
+            exit 1
+          fi
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --body "New commits since the owner's approval: \`owner:approved\` removed. Re-apply it after reading the new head."
+            --body "New commits since the owner's approval: \`owner:approved\` removed (verified). Re-apply it after reading the new head."

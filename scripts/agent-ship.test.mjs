@@ -43,10 +43,19 @@ describe('owner approval', () => {
     assert.deepEqual(shipBlockers(ok), []);
   });
   it('agent tooling never applies the owner label', () => {
-    for (const file of ['./agent/agent.mjs', './agent/ship.mjs', './wave.sh']) {
+    // The dispatcher never names the label at all; ship and wave.sh
+    // only read it. Any label-writing call in a line that mentions
+    // it (gh pr edit/issue edit --add-label, the labels REST endpoint,
+    // an addLabels call) fails here.
+    const dispatcher = readFileSync(new URL('./agent/agent.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(dispatcher, /owner:approved|OWNER_LABEL/);
+    const writes = /--add-label|addLabels|\/labels\b|-X\s*POST|--method\s+POST|-f\s+labels|-F\s+labels/;
+    for (const file of ['./agent/ship.mjs', './wave.sh']) {
       const src = readFileSync(new URL(file, import.meta.url), 'utf8');
-      assert.doesNotMatch(src, /--add-label[ "'=]+owner:approved/, file);
-      assert.doesNotMatch(src, /labels[^\n]*\[[^\]]*'owner:approved'/, file);
+      assert.doesNotMatch(src, writes, file);
+      for (const line of src.split('\n')) {
+        if (/owner:approved|OWNER_LABEL/.test(line)) assert.doesNotMatch(line, writes, `${file}: ${line}`);
+      }
     }
   });
 });
