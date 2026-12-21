@@ -1,9 +1,9 @@
 ---
 id: M3-22
 title: Security-policy suite on the navigation path
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-22
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-19
 owns:
