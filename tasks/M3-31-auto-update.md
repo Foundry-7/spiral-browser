@@ -52,6 +52,13 @@ the routed shell (M3-19), download placement (M3-21) and the
 navigation security-policy client (M3-22). `owns:` is limited to
 a new `update` module so it never blocks the integration waves.
 
+**Planning-slice deviation (recorded):** PR #125 (2026-12-21)
+authored `docs/product-feature-map.md`, ADR 0035, and the
+`PLAN.md`/`gates/M3.md` pointers before this task was re-filed as
+`todo` with the narrowed `owns:` above; those three paths are
+deliberately outside `owns:` so this task never blocks the
+integration waves.
+
 ## Integration sketch
 
 - **Call path:** shell startup/settings → update checker in the
