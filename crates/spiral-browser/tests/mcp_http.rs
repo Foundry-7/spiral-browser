@@ -1,14 +1,18 @@
 //! Provenance (ADR-0009): end-to-end MCP Streamable HTTP tests
-//! (M2-29). Raw JSON-RPC over loopback HTTP against the real
-//! rmcp transport; hermetic (fixture page server + MCP server
-//! both on loopback ephemeral ports).
+//! (M2-29; bearer token M3-20, ADR 0036). Raw JSON-RPC over
+//! loopback HTTP against the real rmcp transport; hermetic
+//! (fixture page server + MCP server both on loopback
+//! ephemeral ports). Authenticated requests carry the
+//! per-launch token returned by `serve_http_loopback` as
+//! `Authorization: Bearer <token>`, exactly as an operator's
+//! MCP client would.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use spiral_agent::{AgentMode, OriginTrust};
+use spiral_agent::AgentMode;
 use spiral_browser::{AgentRuntime, HttpListenConfig, McpBridge, PageSession};
 use spiral_net::{DnsResolver, EgressPolicy};
 use spiral_network::Client;
@@ -78,6 +82,10 @@ struct RpcClient {
     http: reqwest::Client,
     url: String,
     session_id: Option<String>,
+    /// Per-launch bearer token from `serve_http_loopback`;
+    /// presented on every request when set, exactly as an
+    /// operator-configured MCP client would present it.
+    token: Option<String>,
 }
 
 impl RpcClient {
@@ -88,6 +96,9 @@ impl RpcClient {
             .header("accept", "application/json, text/event-stream")
             .header("content-type", "application/json")
             .json(&body);
+        if let Some(token) = &self.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
         if let Some(session) = &self.session_id {
             request = request.header("mcp-session-id", session);
         }
@@ -107,6 +118,9 @@ impl RpcClient {
             .header("accept", "application/json, text/event-stream")
             .header("content-type", "application/json")
             .json(&body);
+        if let Some(token) = &self.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -142,10 +156,13 @@ async fn mcp_http_end_to_end_gate_flow() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
     let runtime = Arc::new(AgentRuntime::open(dir.join("ledger.jsonl")).expect("runtime"));
+    // The fixture origin is operator-enrolled: page-derived
+    // trust on it is Trusted, so the click Ask flow below runs
+    // at the enrolled tier (M3-20).
     let bridge = McpBridge::new(
         runtime.clone(),
         loopback_session(fixture_port),
-        OriginTrust::Unverified,
+        vec![format!("http://127.0.0.1:{fixture_port}")],
         AgentMode::Act,
     );
 
@@ -163,7 +180,7 @@ async fn mcp_http_end_to_end_gate_flow() {
         "non-loopback bind refused: {refused:?}"
     );
 
-    let (addr, server_handle) = bridge
+    let (addr, token, server_handle) = bridge
         .serve_http_loopback(HttpListenConfig::loopback(0))
         .await
         .expect("bind http loopback");
@@ -172,6 +189,7 @@ async fn mcp_http_end_to_end_gate_flow() {
         http: reqwest::Client::new(),
         url: format!("{base}/mcp"),
         session_id: None,
+        token: Some(token.clone()),
     };
 
     // Wrong Origin and wrong Host are refused before MCP.
@@ -204,6 +222,7 @@ async fn mcp_http_end_to_end_gate_flow() {
         .post(&rpc.url)
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
         .json(&init_body)
         .send()
         .await
@@ -322,6 +341,124 @@ async fn mcp_http_end_to_end_gate_flow() {
     assert!(
         unknown.get("error").is_some(),
         "unknown tool is a JSON-RPC error: {unknown}"
+    );
+
+    server_handle.abort();
+    fixture.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The loopback HTTP transport is client-authenticated
+/// (M3-20, ADR 0036): no token and a wrong token are refused
+/// with 401 before any MCP handling (no session is opened),
+/// the right token opens a session, and no refusal body ever
+/// carries the minted token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_requires_bearer_token() {
+    let (fixture_port, fixture) = spawn_fixture_server().await;
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("spiral-mcp-http-token-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let runtime = Arc::new(AgentRuntime::open(dir.join("ledger.jsonl")).expect("runtime"));
+    let bridge = McpBridge::new(
+        runtime,
+        loopback_session(fixture_port),
+        vec![format!("http://127.0.0.1:{fixture_port}")],
+        AgentMode::Act,
+    );
+    let (addr, token, server_handle) = bridge
+        .serve_http_loopback(HttpListenConfig::loopback(0))
+        .await
+        .expect("bind http loopback");
+    // Per-launch shape: 256 bits as 64 lowercase hex chars.
+    assert_eq!(token.len(), 64, "bearer token hex length");
+    assert!(
+        token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "bearer token is lowercase hex"
+    );
+
+    let url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::new();
+    let init_body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "spiral-test", "version": "0"}
+        }
+    });
+    let send_init = |authorization: Option<String>| {
+        let client = client.clone();
+        let url = url.clone();
+        let init_body = init_body.clone();
+        async move {
+            let mut request = client
+                .post(&url)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json");
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            tokio::time::timeout(Duration::from_secs(15), request.json(&init_body).send())
+                .await
+                .expect("initialize within timeout")
+                .expect("initialize send")
+        }
+    };
+
+    // No token: 401 before any MCP handling — no session id is
+    // issued — and the refusal never carries the real token.
+    let refused = send_init(None).await;
+    assert_eq!(refused.status().as_u16(), 401, "missing token refused");
+    assert!(
+        refused.headers().get("mcp-session-id").is_none(),
+        "no session opened without a token"
+    );
+    let refused_text = refused.text().await.unwrap_or_default();
+    assert!(
+        !refused_text.contains(&token),
+        "refusal must not echo the token: {refused_text}"
+    );
+
+    // Wrong token (last hex digit flipped, so it differs from
+    // the minted token in exactly one character): still 401.
+    let last = token.chars().last().expect("token non-empty");
+    let replacement = if last == '0' { '1' } else { '0' };
+    let wrong_token = format!("{}{replacement}", &token[..token.len() - 1]);
+    assert_ne!(wrong_token, token);
+    let refused = send_init(Some(format!("Bearer {wrong_token}"))).await;
+    assert_eq!(refused.status().as_u16(), 401, "wrong token refused");
+    assert!(refused.headers().get("mcp-session-id").is_none());
+    let refused_text = refused.text().await.unwrap_or_default();
+    assert!(!refused_text.contains(&token), "{refused_text}");
+    assert!(!refused_text.contains(&wrong_token), "{refused_text}");
+
+    // A different scheme presenting the right token is not a
+    // bearer credential: still 401 before MCP handling.
+    let refused = send_init(Some(format!("Basic {token}"))).await;
+    assert_eq!(refused.status().as_u16(), 401, "non-bearer scheme refused");
+    assert!(refused.headers().get("mcp-session-id").is_none());
+    let _ = refused.text().await;
+
+    // Right token: the session opens and initialize answers.
+    let accepted = send_init(Some(format!("Bearer {token}"))).await;
+    assert_eq!(accepted.status().as_u16(), 200, "right token accepted");
+    assert!(
+        accepted.headers().get("mcp-session-id").is_some(),
+        "session opens with the right token"
+    );
+    let accepted_text = accepted.text().await.unwrap_or_default();
+    let accepted_json = parse_rpc_body(&accepted_text);
+    assert!(
+        accepted_json["result"].is_object(),
+        "initialize result: {accepted_json}"
+    );
+    assert!(
+        !accepted_text.contains(&token),
+        "success responses must not echo the token"
     );
 
     server_handle.abort();

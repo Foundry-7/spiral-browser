@@ -6,7 +6,9 @@ dispositions; 0010 = crate consolidation; 0011 = Bet-1/Bet-4
 measurement programme results; 0012 = single-owner URL/IDNA;
 0013 = advisory-copilot architecture; 0014 = baseline JIT spike
 outcome; 0015 = Wasm engine spike outcome; 0016 = advisory copilot Slice 1 outcome; 0017 = navigation-egress classification; 0018 = approval-fatigue approver sensitivity; 0019 = models.dev
-catalogue client (ETag cache, stale-on-error, bundled snapshot); 0021 = MCP server Slice 1 (rmcp stdio behind the gate; loopback HTTP deferred); 0022 = cache/spend heuristics (metadata-gated breakpoints, labelled token estimates, ledger-sourced rolling spend windows; M2-23); 0023 = MCP loopback HTTP transport (off by default).) One decision per file: `NNNN-short-title.md`,
+catalogue client (ETag cache, stale-on-error, bundled snapshot); 0021 = MCP server Slice 1 (rmcp stdio behind the gate; loopback HTTP deferred); 0022 = cache/spend heuristics (metadata-gated breakpoints, labelled token estimates, ledger-sourced rolling spend windows; M2-23); 0023 = MCP loopback HTTP transport (off by default);
+0036 = agent trust derived from the page + MCP HTTP bearer
+token (M3-20).) One decision per file: `NNNN-short-title.md`,
 structured as Context / Decision / Consequences plus a
 "Wiring" note naming the task that implements it (template:
 `archive/2026-06-pre-consolidation/docs/decisions/0000-template.md`).
@@ -79,7 +81,10 @@ M3-25),
 0035 product forks direction (extensions subset spike,
 account-free sync in three steps, Android spike M5 / iOS ADR-only,
 OS keychain plus encrypted vault; implementation ADRs still
-required per fork).
+required per fork),
+0036 agent trust from origin + MCP HTTP bearer token
+(per-call page-derived trust, fail-closed; 256-bit per-launch
+token, 401 before MCP handling; M3-20).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

@@ -51,6 +51,10 @@
 //!   Linux without a Secret Service.
 //! - [`gate`] — [`gate::EnforcementGate`], the browser-process
 //!   composition every tool call is authorised through.
+//! - [`trust`] — per-call origin-trust derivation
+//!   ([`trust::classify`]: operator-enrolled origins only,
+//!   fail-closed otherwise; M3-20, ADR 0036) and the
+//!   per-launch MCP HTTP bearer token helpers.
 //!
 //! Advisory copilot spike (ADR 0013, M2-19 Slice 1) — advisory
 //! only, no authority: deterministic enforcement above keeps
@@ -129,6 +133,7 @@ pub mod schema;
 pub mod spend_window;
 pub mod standing_grants;
 pub mod token_estimates;
+pub mod trust;
 pub mod vault;
 
 pub use advisory::{
