@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock};
 use serde_json::{json, Map, Value};
-use spiral_agent::{AgentMode, OriginTrust};
+use spiral_agent::AgentMode;
 use spiral_browser::{AgentRuntime, McpBridge, PageSession};
 use spiral_net::{DnsResolver, EgressPolicy};
 use spiral_network::Client;
@@ -100,7 +100,7 @@ async fn mcp_stdio_end_to_end_gate_flow() {
     let bridge = McpBridge::new(
         runtime.clone(),
         loopback_session(port),
-        OriginTrust::Unverified,
+        vec![format!("http://127.0.0.1:{port}")],
         AgentMode::Act,
     );
 
