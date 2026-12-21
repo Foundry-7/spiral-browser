@@ -142,9 +142,19 @@ fn is_windows_reserved(name: &str) -> bool {
 /// name and overwrite files wherever the binary was launched).
 #[must_use]
 pub fn default_downloads_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
+    downloads_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+/// [`default_downloads_dir`] over explicit inputs, so the
+/// refusal case is testable without touching the process
+/// environment. Empty values count as unset.
+fn downloads_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let home = home
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
+        .or_else(|| userprofile.filter(|value| !value.is_empty()))?;
     Some(PathBuf::from(home).join("Downloads"))
 }
 
@@ -535,6 +545,24 @@ mod tests {
         assert_eq!(std::fs::read(&first.dest).expect("first"), b"first");
         assert_eq!(std::fs::read(&second.dest).expect("second"), b"second");
         assert!(part_files(dest.parent().expect("dir")).is_empty());
+    }
+
+    #[test]
+    fn downloads_dir_refuses_rather_than_falling_back() {
+        use std::ffi::OsString;
+        assert_eq!(downloads_dir_from(None, None), None);
+        assert_eq!(
+            downloads_dir_from(Some(OsString::new()), Some(OsString::new())),
+            None
+        );
+        assert_eq!(
+            downloads_dir_from(Some(OsString::from("/home/a")), None),
+            Some(PathBuf::from("/home/a/Downloads"))
+        );
+        assert_eq!(
+            downloads_dir_from(Some(OsString::new()), Some(OsString::from("C:/Users/a"))),
+            Some(PathBuf::from("C:/Users/a").join("Downloads"))
+        );
     }
 
     #[test]

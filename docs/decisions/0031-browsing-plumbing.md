@@ -74,3 +74,17 @@ async tokio.
   Cmd/Ctrl+D for the current page and no
   Content-Disposition handling; both are shell polish for
   later tasks, not plumbing gaps.
+
+## Amendment (2026-12-21, M3-21)
+
+Decision 2 is superseded in two parts by M3-21 (design audit
+finding D7). User-initiated downloads now use the same unconfined
+policy as the shell's own navigation (this decision's item 4),
+since confining them refused downloads of pages the user had just
+loaded; agent-driven downloads keep the confined, ledgered client
+unchanged. Finished transfers are no longer renamed over the
+destination: they are placed with an atomic no-clobber move into
+the first free `name (n).ext`, from a per-transfer `.part` file
+removed on any failure. The shell's downloads directory is never
+the working directory (`--downloads-dir`, else `<home>/Downloads`,
+else refused).

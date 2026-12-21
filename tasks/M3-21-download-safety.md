@@ -10,6 +10,7 @@ owns:
   - crates/spiral-browser/src/downloads.rs
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/src/lib.rs
+  - docs/decisions/0031-browsing-plumbing.md
   - tasks/M3-21-download-safety.md
   - CHANGELOG.md
 accept:
@@ -17,6 +18,7 @@ accept:
   - "cargo test -p spiral-browser --lib downloads::tests::default_agent_client_refuses_loopback"
   - "cargo test -p spiral-browser --lib downloads::tests::default_user_client_matches_navigation_policy"
   - "cargo test -p spiral-browser --lib downloads::tests::suggested_filename_prefixes_windows_device_names"
+  - "cargo test -p spiral-browser --lib downloads::tests::downloads_dir_refuses_rather_than_falling_back"
   - "just check"
 ---
 
@@ -68,10 +70,19 @@ ledgered); no production caller yet, as before this task.
 Commands run, with outcomes:
 
 - `cargo clippy --locked -p spiral-browser --all-targets -- -D warnings`: clean.
-- `cargo test --locked -p spiral-browser --lib downloads`: 10 passed,
-  0 failed (4 new tests: no-overwrite, numbered names, device names,
-  user-client policy; the confined test now exercises the agent path).
+- `cargo test --locked -p spiral-browser --lib downloads`: 11 passed,
+  0 failed (5 new tests: no-overwrite, numbered names, device names,
+  user-client policy, downloads-dir refusal; the confined test now
+  exercises the agent path).
 - `just check`: see the PR description for the run on the final head.
+
+Review round 1 (spiral-bot, PASS with non-blockers), all addressed
+in this PR: stale `window.rs` doc comments corrected; ADR 0031
+amended (decision 2 superseded in part; `owns:` widened to that ADR
+for it); the refusal path extracted as `downloads_dir_from` and
+tested without touching the environment
+(`downloads_dir_refuses_rather_than_falling_back`); CHANGELOG now
+names the non-hard-link fallback race.
 
 Not done here, recorded: a download list or prompt in the shell UI
 (still log-only), `Content-Disposition` filenames, and size limits.

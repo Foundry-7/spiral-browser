@@ -20,7 +20,8 @@
 //! M3-02 adds the browsing plumbing on this shell: a stored-
 //! DOM `PageSession` the window navigates (URL bar entry,
 //! fetch on navigate), find-in-page over that DOM (Cmd/Ctrl+F),
-//! confined downloads of the current page (Cmd/Ctrl+D), and
+//! downloads of the current page (Cmd/Ctrl+D; never
+//! overwriting, policy matched to navigation, M3-21), and
 //! profile-partitioned history (`HistoryStore`). Fetches run
 //! synchronously on the event-loop thread (slice-scale pages);
 //! everything stateful is a plain method on `ShellApp` so it
@@ -129,8 +130,9 @@ pub struct WindowConfig {
     /// Ephemeral profile: history lives for the window only
     /// and is never written to disk.
     pub ephemeral: bool,
-    /// Directory downloads land in; defaults to the process
-    /// working directory.
+    /// Directory downloads land in: this value, else
+    /// `<home>/Downloads` (`default_downloads_dir`), else
+    /// downloads are refused. Never the working directory.
     pub downloads_dir: Option<PathBuf>,
 }
 
