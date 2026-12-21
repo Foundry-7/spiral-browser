@@ -235,6 +235,7 @@ enum Command {
     PostMessage(PortableValue),
     Lifecycle {
         kind: String,
+        timeout: Duration,
         reply: Sender<Result<(), String>>,
     },
     DispatchFetch {
@@ -301,6 +302,7 @@ impl WorkerHost {
         self.to_worker
             .send(Command::Lifecycle {
                 kind: kind.to_string(),
+                timeout,
                 reply: reply_tx,
             })
             .map_err(|_| "worker thread is gone".to_string())?;
@@ -352,9 +354,15 @@ impl WorkerHost {
 
 impl Drop for WorkerHost {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
+        // Detach, do not join: a worker stuck in an infinite
+        // script cannot be interrupted safely, and Drop must
+        // never hang the dropping process with it. The
+        // thread observes Shutdown at its next poll (<=50ms
+        // when idle) and exits; a stuck thread leaks until
+        // process exit. Explicit `shutdown()` joins for
+        // callers that need the guarantee.
+        if self.handle.take().is_some() {
             let _ = self.to_worker.send(Command::Shutdown);
-            let _ = handle.join();
         }
     }
 }
@@ -394,8 +402,12 @@ fn run_worker_thread(
                 }
                 pump_and_report(&mut interp, &out);
             }
-            Ok(Command::Lifecycle { kind, reply }) => {
-                let result = dispatch_lifecycle(&mut interp, &kind);
+            Ok(Command::Lifecycle {
+                kind,
+                timeout,
+                reply,
+            }) => {
+                let result = dispatch_lifecycle(&mut interp, &kind, timeout);
                 let _ = reply.send(result);
             }
             Ok(Command::DispatchFetch {
@@ -478,15 +490,29 @@ fn dispatch_message(interp: &mut Interpreter, value: &PortableValue) -> Result<(
     interp.drain_microtasks().map_err(|err| err.to_string())
 }
 
-fn dispatch_lifecycle(interp: &mut Interpreter, kind: &str) -> Result<(), String> {
+fn dispatch_lifecycle(
+    interp: &mut Interpreter,
+    kind: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let event = make_event(interp, kind);
     enqueue_listeners(interp, kind, &event);
-    // Pump until idle: microtasks and due timers run to
-    // quiescence (distant timers stay scheduled).
+    // Pump until idle — microtasks drained and no timer due
+    // — or the deadline passes. A merely scheduled future
+    // timer (e.g. an interval installed by the handler) is
+    // NOT pending work: waiting for it would hang forever.
+    // The deadline bounds the thread-side loop itself, so a
+    // stuck lifecycle can neither hang the host's reply wait
+    // nor block the command channel past `timeout`.
+    let deadline = Instant::now() + timeout;
     loop {
         interp.pump_events().map_err(|err| err.to_string())?;
-        if !interp.has_pending_work() {
+        let due_timer = interp.next_timer_in().is_some_and(|wait| wait.is_zero());
+        if !interp.has_pending_microtasks() && !due_timer {
             return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("lifecycle event {kind:?} timed out"));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -502,7 +528,11 @@ fn handle_fetch(
         return FetchOutcome::PassThrough;
     }
     interp.sw_pending_response = None;
-    let event = make_event(interp, "FetchEvent");
+    let event = interp.create_object("FetchEvent", None);
+    if let Some(obj) = event.as_object() {
+        obj.set("type", JsValue::String("fetch".to_string()));
+        obj.set("isReload", JsValue::Bool(false));
+    }
     let request = interp.create_object("Request", None);
     if let Some(obj) = request.as_object() {
         obj.set("url", JsValue::String(url.to_string()));
@@ -844,6 +874,39 @@ mod tests {
             }
         }
         assert!(seen_terminated, "worker should terminate after close()");
+        host.shutdown();
+    }
+
+    #[test]
+    fn dropping_host_with_pending_interval_does_not_hang() {
+        // Drop detaches rather than joining (round-1 review):
+        // a worker with a repeating timer must not block the
+        // dropping thread.
+        let host = WorkerHost::spawn(
+            "setInterval(() => {}, 5);".to_string(),
+            no_resolver(),
+            WorkerScopeKind::Dedicated,
+        )
+        .expect("spawn");
+        let started = Instant::now();
+        drop(host);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drop hung: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn lifecycle_dispatch_with_interval_completes() {
+        let host = WorkerHost::spawn(
+            "self.addEventListener('install', () => { setInterval(() => {}, 5); });".to_string(),
+            no_resolver(),
+            WorkerScopeKind::Service,
+        )
+        .expect("spawn");
+        host.dispatch_lifecycle("install", Duration::from_secs(5))
+            .expect("lifecycle completes despite pending interval");
         host.shutdown();
     }
 

@@ -603,6 +603,14 @@ impl Interpreter {
         !self.microtasks.is_empty() || !self.timers.is_empty()
     }
 
+    /// Whether any microtask is queued. Lifecycle dispatch
+    /// uses this (with due-timer checks) as its idle test:
+    /// a merely *scheduled* future timer is not pending work
+    /// that blocks completion.
+    pub(crate) fn has_pending_microtasks(&self) -> bool {
+        !self.microtasks.is_empty()
+    }
+
     /// Time until the earliest timer deadline, if any.
     pub(crate) fn next_timer_in(&self) -> Option<Duration> {
         let now = Instant::now();
@@ -620,6 +628,11 @@ impl Interpreter {
     /// bounds pathological 0ms-chains and intervals.
     pub fn pump_events(&mut self) -> VortexResult<usize> {
         const MAX_TIMER_FIRINGS_PER_PUMP: usize = 10_000;
+        if self.timers.is_empty() {
+            // Nothing can resurrect intervals into an empty
+            // set, so recorded cancellations are dead weight.
+            self.cancelled_timer_ids.clear();
+        }
         let mut fired = 0usize;
         loop {
             self.drain_microtasks()?;

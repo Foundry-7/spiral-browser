@@ -92,3 +92,27 @@ Left open (recorded, ADR 0032 consequences): page
 `new Worker()`/script-execution binding, Cache Storage,
 non-blocking fetch dispatch, exact redirect hop counts in
 SW-preserved navigations, `event_loop` stub retirement.
+
+Review round 1 (DeepSeek via OpenRouter, REQUEST CHANGES on
+2e82322) fixed, both reproduced by the reviewer first:
+
+- **Lifecycle hang**: `dispatch_lifecycle` waited on all
+  pending work (a repeating timer installed during
+  `install` hung registration and the host Drop join
+  forever). Now idle means "microtasks drained and no
+  timer due", bounded thread-side by the dispatch timeout;
+  `Drop` detaches instead of joining (explicit
+  `shutdown()` still joins). Regression tests: interval
+  install activates; dropping a host with a pending
+  interval returns promptly.
+- **Scope bypass**: script directory derivation by raw
+  `rfind('/')` accepted cross-origin scopes for pathless
+  script URLs. Scope validation now parses URLs with
+  `spiral_core::Url`, requires same serialised origin, and
+  requires the scope path under the script directory path.
+  Regression tests cover pathless, wrong-port, and
+  parent-scope refusals.
+- Suggestions also taken: `FetchEvent` object type is now
+  `fetch`; cancelled-timer bookkeeping prunes when no
+  timers remain; the `navigate` doc comment moved back
+  above `navigate` (it had drifted onto the setter).

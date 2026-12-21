@@ -135,16 +135,34 @@ impl ServiceWorkerRegistry {
         script_url: &str,
         scope: Option<&str>,
     ) -> Result<RegistrationInfo, String> {
-        let script_dir = match script_url.rfind('/') {
-            Some(index) => &script_url[..=index],
-            None => script_url,
+        // Parse properly (review round 1): string surgery on
+        // the raw URL mis-derives the directory for pathless
+        // URLs (`https://host` -> `https://`) and lets any
+        // same-scheme scope through the prefix check.
+        let parsed_script = spiral_core::Url::parse(script_url)
+            .map_err(|err| format!("invalid service worker script URL {script_url}: {err}"))?;
+        let script_path = parsed_script.path();
+        let script_dir_path = match script_path.rfind('/') {
+            Some(index) => &script_path[..=index],
+            None => "/",
         };
-        let scope = scope.unwrap_or(script_dir);
-        if !scope.starts_with(script_dir) {
-            return Err(format!(
-                "scope {scope} is outside the script directory {script_dir}"
-            ));
-        }
+        let script_origin = parsed_script.serialised_origin();
+        let scope = match scope {
+            Some(explicit) => {
+                let parsed_scope = spiral_core::Url::parse(explicit)
+                    .map_err(|err| format!("invalid service worker scope {explicit}: {err}"))?;
+                if parsed_scope.serialised_origin() != script_origin
+                    || !parsed_scope.path().starts_with(script_dir_path)
+                {
+                    return Err(format!(
+                        "scope {explicit} is outside the script directory {script_origin}{script_dir_path}"
+                    ));
+                }
+                explicit.to_string()
+            }
+            None => format!("{script_origin}{script_dir_path}"),
+        };
+        let scope = scope.as_str();
         if let Some(existing) = self.registration_info(scope) {
             if existing.state == SwState::Activated {
                 return Ok(existing);
@@ -348,6 +366,11 @@ mod tests {
     fn loopback_setup() -> (u16, Arc<ServiceWorkerRegistry>) {
         let port = serve_routes(&[
             ("/sw.js", 200, SW_SCRIPT),
+            (
+                "/sw-interval.js",
+                200,
+                "self.addEventListener('install', () => { setInterval(() => {}, 5); });",
+            ),
             ("/static/sw.js", 200, SW_SCRIPT),
             ("/svc/page", 200, "<html><body>network-page</body></html>"),
             (
@@ -376,6 +399,51 @@ mod tests {
             .expect("re-register");
         assert_eq!(again.scope, info.scope);
         assert_eq!(registry.registrations().len(), 1);
+    }
+
+    #[test]
+    fn scope_validation_rejects_pathless_and_cross_origin_bypasses() {
+        let (port, registry) = loopback_setup();
+        // Pathless script URL: naive rfind('/') would derive
+        // scope "http://" and accept anything (round-1 probe).
+        let err = registry
+            .register_script("http://127.0.0.1:1", Some("http://evil.example/"))
+            .expect_err("cross-origin scope must be refused");
+        assert!(err.contains("outside the script directory"), "{err}");
+        // Same host, wrong port = different origin.
+        let script_url = format!("http://127.0.0.1:{port}/sw.js");
+        let wrong_port_scope = format!("http://127.0.0.1:{}/", port + 1);
+        let err = registry
+            .register_script(&script_url, Some(&wrong_port_scope))
+            .expect_err("wrong-origin scope must be refused");
+        assert!(err.contains("outside the script directory"), "{err}");
+        // A scope wider than the script directory (parent of
+        // /static/) is refused; narrower scopes under it are
+        // legal and not exercised here.
+        let nested_script = format!("http://127.0.0.1:{port}/static/sw.js");
+        let err = registry
+            .register_script(&nested_script, Some(&format!("http://127.0.0.1:{port}/")))
+            .expect_err("parent scope must be refused");
+        assert!(err.contains("outside the script directory"), "{err}");
+    }
+
+    #[test]
+    fn lifecycle_with_pending_interval_still_activates() {
+        // An install handler that schedules a repeating timer
+        // must not hang registration (round-1 blocker: the
+        // lifecycle idle test waited on all pending work).
+        let (port, registry) = loopback_setup();
+        let script_url = format!("http://127.0.0.1:{port}/sw-interval.js");
+        let started = std::time::Instant::now();
+        let info = registry
+            .register_script(&script_url, None)
+            .expect("register despite interval");
+        assert_eq!(info.state, SwState::Activated);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "registration took too long: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

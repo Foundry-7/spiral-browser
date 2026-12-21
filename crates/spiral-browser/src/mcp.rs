@@ -169,6 +169,12 @@ impl PageSession {
         Ok(dom.get_attribute(id, name).map(str::to_string))
     }
 
+    /// Attach (or detach, with `None`) the service worker
+    /// registry consulted before network fetches (M3-03).
+    pub fn set_service_workers(&mut self, registry: Option<Arc<ServiceWorkerRegistry>>) {
+        self.service_workers = registry;
+    }
+
     /// Fetch and parse `url`, replacing the current page.
     /// Non-2xx responses are errors and leave the previous
     /// page in place.
@@ -177,12 +183,6 @@ impl PageSession {
     /// after redirects is observable and stored for the gate's
     /// `AuthorizeCall` supply; the buffered `get` discards it.
     /// Body bytes are reassembled exactly as before.
-    /// Attach (or detach, with `None`) the service worker
-    /// registry consulted before network fetches (M3-03).
-    pub fn set_service_workers(&mut self, registry: Option<Arc<ServiceWorkerRegistry>>) {
-        self.service_workers = registry;
-    }
-
     pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
         // Service worker interception (M3-03): an activated
         // registration may answer instead of the network.
