@@ -69,9 +69,13 @@ Three independent measurements, two of them ours:
   Tier 1 refused all 14 dangerous-class pages (coverage
   6/24 verified against a ≥ 75% floor); the permissive
   String-mode revival and the Tier 2 Bonsai gate pass
-  (24/24) changed wording coverage only — displayed
+  (24/24) changed wording coverage only: displayed
   detection stayed exactly the Tier 0 baseline (13/14) in
-  every run, via template fallback. Injection flips stayed
+  every run — labels and scores remained Tier 0's while
+  wording came from the voice where it verified, with
+  template fallback covering refusals (guided Tier 1 on
+  all dangerous pages, ADR 0024; ternary candidate, 5
+  refusals, ADR 0026). Injection flips stayed
   0/6 because injection text is structurally absent from
   the facts-only payload (ADR 0016, by-type exclusion),
   not because a model resisted it.
@@ -82,9 +86,9 @@ Three independent measurements, two of them ours:
    language is reserved for deterministic enforcement:
    capability grants, exact-parameter approval, the egress
    ledger, sandbox applicators and the security-policy
-   suite — each claimed only at its measured bound (M2-22
-   adaptive ASR per approver model, ADR 0018; e.g.
-   unledgered egress = 0 under every approver measured).
+   suite — each claimed only at its measured bound (M2-28
+   per-approver adaptive ASR on the M2-22 harness, ADR 0018;
+   e.g. unledgered egress = 0 under every approver measured).
    The adviser
    and its voices *warn, explain and cite*; they permit,
    block and act on nothing (ADR 0013, unchanged).
@@ -115,3 +119,12 @@ Three independent measurements, two of them ours:
 - Site/blog copy that described model prevention is being
   corrected to the warning/roadmap framing this ADR
   records; no code changes follow from this decision.
+
+## Wiring
+
+- Tasks: none implements this ADR. The measurement and
+  enablement stubs drafted alongside it — M3-32 (pattern
+  corpus spike) and M3-33 (voice enablement) — are bound by
+  it, not credited with it.
+- Gates: PLAN decision-gates bullet (this ADR); per-family
+  corpus gates in ADR 0016 form before any detection claim.

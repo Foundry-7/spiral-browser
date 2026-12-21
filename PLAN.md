@@ -167,9 +167,10 @@ _This list summarizes audit §8, which is normative._
   Widevine requires a legal/trust ADR — default is no.
 - **Provider support breadth** (ADR 0037): supported models are
   those reachable through the three shipped adapter shapes
-  (Anthropic Messages, OpenAI-compatible, Ollama) plus on-device
-  voices; a models.dev listing never implies support. New shapes
-  need a spike, harness measurement, and an ADR first.
+  (Anthropic Messages; OpenAI-compatible endpoints, including
+  Ollama; on-device voices); a models.dev listing never implies
+  support. New shapes need a spike, harness measurement, and an
+  ADR first.
 - **Adviser claim language** (ADR 0038): prevent/block/stop verbs
   belong to deterministic gates at their measured bounds; the
   adviser warns and cites. Pattern-family detection claims

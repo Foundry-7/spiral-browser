@@ -67,3 +67,13 @@ harness gates (adaptive ASR, utility, approval counts).
 - If a future shape is spiked and fails its gates, the
   fallback kept is the three-shape set above — recorded
   here so the failure is a no-go, not silent scope growth.
+
+## Wiring
+
+- Tasks: none implements this ADR. Shipped shapes are
+  M2-18 (adapters) and M2-20 (catalogue client); breadth
+  beyond them stays an unticketed §7 candidate until
+  Gate M3 passes or is waived (ADR 0033).
+- Gates: PLAN decision-gates bullet (this ADR); new shapes
+  need spike + M2-22 harness measurement + ADR amendment
+  before any support claim.

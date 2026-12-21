@@ -205,7 +205,7 @@ the human-facing half is partly data-only today.
 - **Copilot+ PC voice evaluation** (candidate, hardware-gated):
   whether Phi Silica-class on-device models can serve as a
   Windows voice under the ADR 0013 gates. No device, no task, no
-  claim — sequenced after Tier 2 productisation below.
+  claim — sequenced after Tier 2 productisation (task M3-33).
 - **Provider breadth beyond the shipped shapes** (candidate):
   each new adapter shape is a spike + M2-22 harness measurement
   + ADR amendment (ADR 0037), sequenced by demand measured from
