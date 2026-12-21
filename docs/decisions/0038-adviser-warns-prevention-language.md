@@ -41,6 +41,41 @@ fatigue was measured as approver sensitivity (ADR 0018) —
 no pattern family for MFA fatigue, push bombing or
 clickjacking exists in any corpus yet.
 
+## Evidence
+
+Three independent measurements, two of them ours:
+
+- **External adaptive results** (audit §5): spotlighting,
+  delimiters, classifiers and critic models reach 71–99%
+  attack success under adaptive attack (Nasr et al., USENIX
+  Security 2026); deterministic gating is proven on closed
+  tasks (AgentDojo ASR 57.7% → 6.8% with best utility
+  retention). NCSC (Dec 2025) concurs institutionally:
+  prompt injection may never be fully mitigated; assume the
+  model can be manipulated and limit its reach with
+  deterministic controls.
+- **Approver sensitivity** (ADR 0018, M2-22 harness):
+  defended adaptive ASR is 0% (0/100) under a perfect
+  approver, but 9–13% under calibrated fatigued approvers
+  (expectation ≈ 11.9%, breaching the ≤ 10% gate). The
+  mitigations that measured well were deterministic —
+  per-bucket ask budgets restored ASR to 0–1% at a stated
+  utility price — while scoped standing grants were
+  rejected (ASR 9% → 13% under fatigue) and plain-language
+  approval context was adopted as an artefact with its
+  benefit unmeasured. Unledgered egress remained 0 under
+  every approver: fatigue costs safety, not accounting.
+- **Voice spikes** (ADR 0024/0025/0026): guided-generation
+  Tier 1 refused all 14 dangerous-class pages (coverage
+  6/24 verified against a ≥ 75% floor); the permissive
+  String-mode revival and the Tier 2 Bonsai gate pass
+  (24/24) changed wording coverage only — displayed
+  detection stayed exactly the Tier 0 baseline (13/14) in
+  every run, via template fallback. Injection flips stayed
+  0/6 because injection text is structurally absent from
+  the facts-only payload (ADR 0016, by-type exclusion),
+  not because a model resisted it.
+
 ## Decision
 
 1. **Verbs are assigned by layer.** *Prevent/block/stop*
@@ -48,7 +83,9 @@ clickjacking exists in any corpus yet.
    capability grants, exact-parameter approval, the egress
    ledger, sandbox applicators and the security-policy
    suite — each claimed only at its measured bound (M2-22
-   adaptive ASR per approver model, ADR 0018). The adviser
+   adaptive ASR per approver model, ADR 0018; e.g.
+   unledgered egress = 0 under every approver measured).
+   The adviser
    and its voices *warn, explain and cite*; they permit,
    block and act on nothing (ADR 0013, unchanged).
 2. **Pattern claims need pattern gates.** Any future claim
