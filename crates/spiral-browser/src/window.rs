@@ -337,9 +337,14 @@ fn renderer_runtime_dir() -> PathBuf {
 fn host_worker(
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, String>)>,
+    profile_dir: Option<PathBuf>,
 ) {
-    let host = match RendererHost::new(renderer_program_path(), renderer_runtime_dir(), Vec::new())
-    {
+    let host = match RendererHost::new(
+        renderer_program_path(),
+        renderer_runtime_dir(),
+        Vec::new(),
+        profile_dir,
+    ) {
         Ok(host) => host,
         Err(err) => {
             let _ = frame_tx.send((0, Err(format!("renderer host unavailable: {err}"))));
@@ -641,7 +646,16 @@ impl ShellApp {
         // the shell talks to it over channels only.
         let (host_cmd, host_cmd_rx) = std::sync::mpsc::channel();
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || host_worker(host_cmd_rx, frame_tx));
+        // M3-22: the persistent profile directory (beside the
+        // history snapshot) reaches spawned renderers so their
+        // HSTS store survives restarts. Ephemeral profiles get
+        // no directory: renderer security state stays in memory.
+        let profile_dir = if config.ephemeral {
+            None
+        } else {
+            config.history_dir.clone()
+        };
+        std::thread::spawn(move || host_worker(host_cmd_rx, frame_tx, profile_dir));
         let downloads =
             DownloadManager::new().map_err(|err| WindowError::Session(err.to_string()))?;
         let profile = if config.ephemeral {

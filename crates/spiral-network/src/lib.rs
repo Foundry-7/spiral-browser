@@ -69,8 +69,8 @@ pub mod websocket;
 pub use cookies::{CookieJar, SendContext};
 pub use policy::{
     CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation, CspDirective, CspFetchKind,
-    CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy, HstsStore, MixedContentDecision,
-    PermissionsPolicy, ReferrerPolicy, ResponseSecurityHeaders,
+    CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy, HstsSnapshotEntry, HstsStore,
+    MixedContentDecision, PermissionsPolicy, ReferrerPolicy, ResponseSecurityHeaders,
 };
 pub use pool::{ConnectionPool, PoolKey, RequestBody};
 pub use spiral_core::HttpResponse;
@@ -506,6 +506,50 @@ pub struct SecurityContext {
     pub fetch_kind: policy::CspFetchKind,
 }
 
+/// The context installed *before* fetching a top-level
+/// navigation (M3-22): no document policies are known yet, so
+/// the fetch itself is never CSP- or mixed-content-blocked,
+/// while HSTS upgrades and the filter still apply per hop.
+#[must_use]
+pub fn navigation_security_context(url: &Url) -> SecurityContext {
+    SecurityContext {
+        document_url: url.clone(),
+        document_headers: ResponseSecurityHeaders::default(),
+        is_navigation: true,
+        fetch_kind: policy::CspFetchKind::ScriptElem,
+    }
+}
+
+/// The context installed *after* a document arrives (M3-22):
+/// response-header policies merged with `<meta>`-delivered
+/// policies from the parsed document. Meta CSP policies are
+/// appended (every policy must pass — intersection semantics
+/// in [`ResponseSecurityHeaders::csp_allows`]); the header
+/// `Referrer-Policy` wins over the meta value when both are
+/// present. Subresource fetches through the same client are
+/// then governed by this context.
+#[must_use]
+pub fn document_security_context(
+    document_url: &Url,
+    headers: &ResponseSecurityHeaders,
+    meta_csp: &[String],
+    meta_referrer_policy: Option<&str>,
+) -> SecurityContext {
+    let mut merged = headers.clone();
+    merged
+        .content_security_policies
+        .extend(meta_csp.iter().cloned());
+    if merged.referrer_policy.is_none() {
+        merged.referrer_policy = meta_referrer_policy.map(str::to_string);
+    }
+    SecurityContext {
+        document_url: document_url.clone(),
+        document_headers: merged,
+        is_navigation: false,
+        fetch_kind: policy::CspFetchKind::ScriptElem,
+    }
+}
+
 /// Mutable security-suite state: the installed document
 /// context and the HSTS host store (shared across fetches on
 /// this client).
@@ -700,6 +744,33 @@ impl<R: Resolver> Client<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.context = context;
+    }
+
+    /// Install a restored HSTS host store (M3-22), replacing
+    /// the client's current one. The navigation layer preloads
+    /// the per-profile persisted store at client construction
+    /// so HSTS upgrades apply from the first hop (including
+    /// across renderer restarts); recording from `https`
+    /// responses continues into the installed store.
+    pub fn install_hsts_store(&self, store: HstsStore) {
+        let mut state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.hsts = store;
+    }
+
+    /// Snapshot the client's HSTS store for persistence
+    /// (M3-22), with entries expiring at `now_unix_secs` plus
+    /// their remaining lifetime. Pair with
+    /// [`HstsStore::restore`] on a later client.
+    #[must_use]
+    pub fn hsts_snapshot(&self, now_unix_secs: u64) -> Vec<HstsSnapshotEntry> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.hsts.snapshot(state.now(), now_unix_secs)
     }
 
     /// The installed security context, if any (cloned snapshot
@@ -1535,6 +1606,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_security_context_merges_meta_policies() {
+        // M3-22: header CSP + meta CSP intersect (both kept);
+        // header Referrer-Policy wins, meta fills its absence.
+        let url = Url::parse("https://example.com/page").unwrap();
+        let headers = ResponseSecurityHeaders::collect(&[
+            (
+                "Content-Security-Policy".to_string(),
+                "default-src 'self'".to_string(),
+            ),
+            ("Referrer-Policy".to_string(), "no-referrer".to_string()),
+        ]);
+        let ctx = document_security_context(
+            &url,
+            &headers,
+            &["img-src data:".to_string()],
+            Some("strict-origin"),
+        );
+        assert!(!ctx.is_navigation);
+        assert_eq!(ctx.document_headers.content_security_policies.len(), 2);
+        assert_eq!(
+            ctx.document_headers.referrer_policy.as_deref(),
+            Some("no-referrer")
+        );
+        let bare = document_security_context(
+            &url,
+            &ResponseSecurityHeaders::default(),
+            &[],
+            Some("origin"),
+        );
+        assert_eq!(
+            bare.document_headers.referrer_policy.as_deref(),
+            Some("origin")
+        );
+        let nav = navigation_security_context(&url);
+        assert!(nav.is_navigation);
+        assert!(nav.document_headers.content_security_policies.is_empty());
+    }
 
     #[test]
     fn parse_url_strips_scheme_and_path() {

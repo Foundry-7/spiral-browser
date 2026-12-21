@@ -407,6 +407,148 @@ impl HstsStore {
         self.entries
             .retain(|_, (policy, established)| now.saturating_sub(*established) < policy.max_age);
     }
+
+    /// Snapshot the live entries for persistence (M3-22): each
+    /// entry carries its policy plus an absolute wall-clock
+    /// expiry (`now_unix_secs + remaining`), so a restored
+    /// store decays across restarts instead of resurrecting
+    /// expired policies. Expired entries are dropped. Sorted
+    /// by host for a deterministic file format.
+    #[must_use]
+    pub fn snapshot(&self, now: Duration, now_unix_secs: u64) -> Vec<HstsSnapshotEntry> {
+        let mut out: Vec<HstsSnapshotEntry> = self
+            .entries
+            .iter()
+            .filter_map(|(host, (policy, established))| {
+                let elapsed = now.saturating_sub(*established);
+                let remaining = policy.max_age.checked_sub(elapsed)?;
+                Some(HstsSnapshotEntry {
+                    host: host.clone(),
+                    max_age_secs: policy.max_age.as_secs(),
+                    include_subdomains: policy.include_subdomains,
+                    preload: policy.preload,
+                    expires_unix_secs: now_unix_secs.saturating_add(remaining.as_secs()),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.host.cmp(&b.host));
+        out
+    }
+
+    /// Restore a store from snapshot entries (M3-22): entries
+    /// whose wall-clock expiry has passed are dropped; the
+    /// monotonic establishment time is reconstructed from the
+    /// remaining lifetime (saturating at zero on a fresh
+    /// process clock, which can only *extend* a policy toward
+    /// its full max-age — the safe direction for HSTS).
+    #[must_use]
+    pub fn restore(entries: &[HstsSnapshotEntry], now: Duration, now_unix_secs: u64) -> Self {
+        let mut store = Self::new();
+        for entry in entries {
+            let Some(remaining_secs) = entry.expires_unix_secs.checked_sub(now_unix_secs) else {
+                continue;
+            };
+            if remaining_secs == 0 || entry.max_age_secs == 0 {
+                continue;
+            }
+            let elapsed_secs = entry
+                .max_age_secs
+                .saturating_sub(remaining_secs.min(entry.max_age_secs));
+            store.store(
+                &entry.host,
+                HstsPolicy {
+                    max_age: Duration::from_secs(entry.max_age_secs),
+                    include_subdomains: entry.include_subdomains,
+                    preload: entry.preload,
+                },
+                now.saturating_sub(Duration::from_secs(elapsed_secs)),
+            );
+        }
+        store
+    }
+}
+
+/// One persisted HSTS entry (M3-22): the wire-independent
+/// snapshot shape [`HstsStore::snapshot`] produces and
+/// [`HstsStore::restore`] consumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HstsSnapshotEntry {
+    /// Normalised host the policy covers.
+    pub host: String,
+    /// Policy `max-age` in seconds.
+    pub max_age_secs: u64,
+    /// `includeSubDomains` flag.
+    pub include_subdomains: bool,
+    /// `preload` flag (parsed/reported only, as in `HstsPolicy`).
+    pub preload: bool,
+    /// Absolute wall-clock expiry (unix seconds).
+    pub expires_unix_secs: u64,
+}
+
+/// Encode snapshot entries to the on-disk text format (M3-22):
+/// one `host<TAB>max_age_secs<TAB>expires_unix_secs<TAB>flags`
+/// line per entry (flags bits: 1 = includeSubDomains,
+/// 2 = preload). Deliberately dependency-free and strict —
+/// [`decode_hsts_snapshot`] refuses the whole file on any
+/// malformed line rather than guessing.
+#[must_use]
+pub fn encode_hsts_snapshot(entries: &[HstsSnapshotEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let mut flags = 0u64;
+        if entry.include_subdomains {
+            flags |= 1;
+        }
+        if entry.preload {
+            flags |= 2;
+        }
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            entry.host, entry.max_age_secs, entry.expires_unix_secs, flags
+        ));
+    }
+    out
+}
+
+/// Decode [`encode_hsts_snapshot`] output. `None` on any
+/// malformed line (wrong field count, unparseable numbers,
+/// flags outside the defined bits, or a host with characters
+/// outside the host grammar) — callers start from an empty
+/// store and log, never partially trust a corrupt file.
+#[must_use]
+pub fn decode_hsts_snapshot(text: &str) -> Option<Vec<HstsSnapshotEntry>> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let host = fields.next()?;
+        let max_age_secs: u64 = fields.next()?.parse().ok()?;
+        let expires_unix_secs: u64 = fields.next()?.parse().ok()?;
+        let flags: u64 = fields.next()?.parse().ok()?;
+        if fields.next().is_some() || flags > 3 || !valid_snapshot_host(host) {
+            return None;
+        }
+        out.push(HstsSnapshotEntry {
+            host: host.to_string(),
+            max_age_secs,
+            include_subdomains: flags & 1 == 1,
+            preload: flags & 2 == 2,
+            expires_unix_secs,
+        });
+    }
+    Some(out)
+}
+
+/// Host grammar for the snapshot format: the normalised hosts
+/// `HstsStore` keys use (lowercase ASCII letters/digits plus
+/// `.`, `-`, `_`, `:`, `[`, `]` for ports/literals).
+fn valid_snapshot_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
 }
 
 /// Rewrite an `http://` URL to `https://` under HSTS. Returns
@@ -2327,6 +2469,55 @@ mod tests {
             hsts_rewrite(&other, &store, Duration::from_secs(1)).to_string(),
             "http://other.org/x"
         );
+    }
+
+    #[test]
+    fn hsts_snapshot_roundtrip_preserves_live_and_drops_expired() {
+        // M3-22 persistence: snapshot at mono=10s/wall=1000 with
+        // 90s remaining on a 100s policy established at mono 0.
+        let mut store = HstsStore::new();
+        store.store(
+            "example.com",
+            parse_hsts("max-age=100; includeSubDomains; preload").unwrap(),
+            Duration::ZERO,
+        );
+        store.store(
+            "gone.example",
+            parse_hsts("max-age=5").unwrap(),
+            Duration::ZERO,
+        );
+        let entries = store.snapshot(Duration::from_secs(10), 1000);
+        assert_eq!(entries.len(), 1, "expired entry must be dropped");
+        assert_eq!(entries[0].host, "example.com");
+        assert_eq!(entries[0].max_age_secs, 100);
+        assert_eq!(entries[0].expires_unix_secs, 1090);
+        assert!(entries[0].include_subdomains && entries[0].preload);
+
+        // Text roundtrip, then restore at wall=1050 (40s left):
+        // live at restore time +40s, expired by +50s (saturating
+        // reconstruction may extend toward max-age; assert the
+        // conservative bound: live at +40, dead at +200).
+        let text = encode_hsts_snapshot(&entries);
+        let decoded = decode_hsts_snapshot(&text).expect("well-formed snapshot");
+        assert_eq!(decoded, entries);
+        let restored = HstsStore::restore(&decoded, Duration::ZERO, 1050);
+        assert!(restored.should_upgrade("sub.example.com", Duration::from_secs(30)));
+        assert!(!restored.should_upgrade("example.com", Duration::from_secs(200)));
+        // Fully expired by wall clock: dropped at restore.
+        let dead = HstsStore::restore(&decoded, Duration::ZERO, 2000);
+        assert_eq!(dead.len(), 0);
+    }
+
+    #[test]
+    fn hsts_snapshot_decode_refuses_malformed_files() {
+        // Whole-file refusal: any malformed line poisons the lot.
+        assert!(decode_hsts_snapshot("example.com\t100\t2000\n").is_none());
+        assert!(decode_hsts_snapshot("example.com\t100\t2000\t0\textra\n").is_none());
+        assert!(decode_hsts_snapshot("example.com\tNaN\t2000\t0\n").is_none());
+        assert!(decode_hsts_snapshot("example.com\t100\t2000\t9\n").is_none());
+        assert!(decode_hsts_snapshot("bad host\t100\t2000\t0\n").is_none());
+        assert!(decode_hsts_snapshot("").is_some());
+        assert_eq!(decode_hsts_snapshot("\n\n").unwrap().len(), 0);
     }
 
     // -- Referrer-Policy ----------------------------------------------
