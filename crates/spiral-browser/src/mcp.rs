@@ -743,8 +743,17 @@ impl McpBridge {
         self.pending.lock().expect("pending lock").len()
     }
 
-    async fn execute_tool(&self, tool: &str, params: &Value) -> Result<String, McpSessionError> {
-        let mut session = self.session.lock().await;
+    /// Execute `tool` against `session`. The caller holds the
+    /// session guard for the whole classify→execute sequence
+    /// (M3-20 review): trust is derived from the page under the
+    /// same guard that acts on it, so a concurrent navigation
+    /// cannot land between the trust read and the effect.
+    async fn execute_tool(
+        &self,
+        session: &mut PageSession,
+        tool: &str,
+        params: &Value,
+    ) -> Result<String, McpSessionError> {
         match tool {
             "navigate" => {
                 let url = params["url"].as_str().ok_or_else(|| {
@@ -804,17 +813,20 @@ impl McpBridge {
                 "unknown tool {name:?}"
             ))]);
         }
-        let (current_origin, redirect_final_url) = {
-            let session = self.session.lock().await;
+        // One guard for the whole call: origin read, trust
+        // classification, authorisation, and execution all act
+        // on the same page state. A concurrent navigate cannot
+        // land between the trust read and the effect (review
+        // finding on the first M3-20 head).
+        let mut session = self.session.lock().await;
+        let (current_origin, redirect_final_url) = (
             // Shell supply (M3-01, ADR 0018 open wiring): the
             // resolved final URL of the loaded page rides
             // along so same-origin forwarding chains classify
             // against where redirects actually landed.
-            (
-                session.current_origin(),
-                session.current_final_url().map(str::to_string),
-            )
-        };
+            session.current_origin(),
+            session.current_final_url().map(str::to_string),
+        );
         let now = unix_now();
         // Per-call trust derivation (M3-20, ADR 0036): the
         // page this call acts on, governed by the
@@ -903,7 +915,7 @@ impl McpBridge {
                         // the ledger must not claim "complete"
                         // for a failed execution).
                         return match gate.consume_approved(&token, &params, now) {
-                            Ok(()) => match self.execute_tool(name, &params).await {
+                            Ok(()) => match self.execute_tool(&mut session, name, &params).await {
                                 Ok(message) => {
                                     match gate.record_approved_execution_with_trust(
                                         name,
@@ -948,7 +960,7 @@ impl McpBridge {
             redirect_final_url: redirect_final_url.as_deref(),
         });
         match decision {
-            GateDecision::Allow => match self.execute_tool(name, &params).await {
+            GateDecision::Allow => match self.execute_tool(&mut session, name, &params).await {
                 Ok(message) => match gate.record_allowed_with_trust(name, &params, trust, now) {
                     Ok(()) => CallToolResult::success(vec![ContentBlock::text(message)]),
                     Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(

@@ -92,12 +92,21 @@ orchestrator — see deviation note).
   `--test mcp_http http_requires_bearer_token` — 1 passed;
   `--test mcp_http` — 2 passed; `--test mcp_stdio` — 1 passed
   (after hand-in fix below); `just check` — ALL GREEN.
+- Review fix round 1: `SECURITY.md` no longer claims M3-22 is
+  enforced (it merges separately; the clause returns at wave
+  close), and trust derivation now holds the session guard
+  across classify→authorise→execute (`execute_tool` takes the
+  guard), closing the concurrent-navigate TOCTOU window. No
+  deterministic interleave test added: the pre-fix window sits
+  between two lock acquisitions with no await point, so it is
+  not reliably hittable from a test; the sequential suites cover
+  the trust behaviour itself.
 - Deviations outside `owns:` (orchestrator hand-in, recorded per
   AGENTS §4): `tests/mcp_stdio.rs` one-line call-site update for
   the new bridge constructor (compile-required; keeping a
   sticky-trust shim would re-ship the removed vulnerability);
   `SECURITY.md` "Not enforced yet" paragraph corrected for
-  M3-19/M3-22/M3-20 (doc-drift accuracy).
+  M3-19/M3-20 (doc-drift accuracy).
 - Left over: none new. `serve_stdio`/`serve_http_loopback` remain
   off by default in the binary (M2-29 posture, unchanged); when a
   shell command wires them, the startup token print is the
