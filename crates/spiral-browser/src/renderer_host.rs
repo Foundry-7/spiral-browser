@@ -28,11 +28,13 @@
 //! own awaited sends.
 //!
 //! The renderer program is `spiral-renderer`
-//! (`src/bin/spiral-renderer.rs`): a headless protocol process
-//! that connects, handshakes, and answers navigations over IPC.
-//! Rendering engine work inside that process (fetch/parse/layout
-//! driven by the windowed shell) is M3; this module owns the
-//! process lifecycle and isolation behaviour M2-13 requires.
+//! (`src/bin/spiral-renderer.rs`): it connects, handshakes, and
+//! answers navigations over IPC. Since M3-19 slice 1 it runs the
+//! real fetch → parse → layout → paint pipeline inside the
+//! renderer process and returns finished RGBA frames
+//! (`RendererToBrowser::Frame`, protocol version 3); this module
+//! owns the process lifecycle and isolation behaviour M2-13
+//! requires, plus spawn/handshake validation.
 //! Confining the spawned program with an OS sandbox profile
 //! (`spiral-sandbox::confinement::spawn::spawn_confined`) needs a
 //! `spiral-browser` → `spiral-sandbox` dependency edge; wiring

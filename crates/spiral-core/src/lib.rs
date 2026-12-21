@@ -176,7 +176,69 @@ impl HelloMessage {
     /// checksum and an enforced length cap, so a version-1 peer's
     /// frames no longer decode — the handshake refuses it loudly
     /// instead of deserialising garbage.
-    pub const PROTOCOL_VERSION: u32 = 2;
+    ///
+    /// Version 3 (M3-19): `RendererToBrowser::Frame` joins the
+    /// protocol — a renderer returns finished RGBA pixels for a
+    /// navigation instead of only announcing completion. A
+    /// version-2 peer has no `Frame` variant, so the handshake
+    /// refuses it before any other message is exchanged.
+    pub const PROTOCOL_VERSION: u32 = 3;
+}
+
+/// Largest framebuffer dimension (pixels, either axis) a
+/// `RendererToBrowser::Frame` may declare. Viewports in Spiral are
+/// far below this; the bound exists so an untrusted renderer cannot
+/// make the browser allocate against a hostile header.
+pub const MAX_FRAME_DIMENSION: u32 = 4096;
+
+/// Largest RGBA payload (bytes) a single `Frame` message may carry:
+/// 16 MiB, a quarter of the transport's `MAX_FRAME_LEN`. A
+/// 1024x768 frame is 3 MiB, so real viewports sit well under this.
+pub const MAX_FRAME_RGBA_LEN: usize = 16 * 1024 * 1024;
+
+/// Validate a `Frame` pixel payload against its declared dimensions.
+///
+/// The browser process trusts nothing a renderer sends: dimensions
+/// must be non-zero and within [`MAX_FRAME_DIMENSION`], and the
+/// payload must be exactly `width * height * 4` bytes and at most
+/// [`MAX_FRAME_RGBA_LEN`] bytes. Checked arithmetic throughout —
+/// an overflowing product is a refusal, never a wrap.
+///
+/// # Errors
+///
+/// Returns a human-readable refusal reason for any violation.
+pub fn validate_frame_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::result::Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "frame dimensions must be non-zero, got {width}x{height}"
+        ));
+    }
+    if width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION {
+        return Err(format!(
+            "frame dimensions {width}x{height} exceed the {MAX_FRAME_DIMENSION}px limit"
+        ));
+    }
+    if rgba.len() > MAX_FRAME_RGBA_LEN {
+        return Err(format!(
+            "frame payload is {} bytes, over the {MAX_FRAME_RGBA_LEN}-byte limit",
+            rgba.len()
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| format!("frame dimensions {width}x{height} overflow"))?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "frame payload is {} bytes, expected exactly {expected} for {width}x{height}",
+            rgba.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Messages from browser process to renderer process.
@@ -270,6 +332,26 @@ pub enum RendererToBrowser {
         url: String,
         /// Document title.
         title: String,
+    },
+    /// A finished frame for a navigation: the renderer's
+    /// rasterised pixels, row-major top-down RGBA8. Sent before
+    /// the matching `NavigateComplete`. The browser validates the
+    /// payload with [`validate_frame_rgba`] before any use; the
+    /// per-message cap there keeps this far under the transport
+    /// frame limit.
+    Frame {
+        /// Tab the frame belongs to.
+        tab_id: TabId,
+        /// Final URL after redirects.
+        url: String,
+        /// Document title once parsed.
+        title: String,
+        /// Framebuffer width in pixels.
+        width: u32,
+        /// Framebuffer height in pixels.
+        height: u32,
+        /// RGBA8 pixels, exactly `width * height * 4` bytes.
+        rgba: Vec<u8>,
     },
     /// Request navigation (link click, form submission).
     RequestNavigate {
@@ -805,6 +887,14 @@ mod tests {
                 url: "https://example.com".to_string(),
                 title: "Example Domain".to_string(),
             }),
+            IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                tab_id: TabId(1),
+                url: "https://example.com".to_string(),
+                title: "Example Domain".to_string(),
+                width: 2,
+                height: 1,
+                rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            }),
             IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
                 tab_id: TabId(1),
                 url: "https://rust-lang.org".to_string(),
@@ -825,6 +915,27 @@ mod tests {
                 "bytes diverged for {original:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_frame_rgba_accepts_exact_payloads() {
+        assert!(validate_frame_rgba(2, 1, &[0u8; 8]).is_ok());
+        assert!(validate_frame_rgba(1024, 768, &vec![0u8; 1024 * 768 * 4]).is_ok());
+    }
+
+    #[test]
+    fn validate_frame_rgba_refuses_hostile_headers() {
+        // Zero and oversized dimensions.
+        assert!(validate_frame_rgba(0, 1, &[]).is_err());
+        assert!(validate_frame_rgba(1, 0, &[]).is_err());
+        assert!(validate_frame_rgba(MAX_FRAME_DIMENSION + 1, 1, &[0u8; 4]).is_err());
+        assert!(validate_frame_rgba(1, MAX_FRAME_DIMENSION + 1, &[0u8; 4]).is_err());
+        // Payload length must match the declared dimensions exactly.
+        assert!(validate_frame_rgba(2, 2, &[0u8; 15]).is_err());
+        assert!(validate_frame_rgba(2, 2, &[0u8; 17]).is_err());
+        // A payload over the byte cap is refused even when its
+        // length matches dimensions the header claims.
+        assert!(validate_frame_rgba(2048, 2048, &vec![0u8; MAX_FRAME_RGBA_LEN + 4]).is_err());
     }
 
     #[test]

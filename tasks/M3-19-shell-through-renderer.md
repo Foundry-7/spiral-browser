@@ -90,4 +90,16 @@ through a counting test seam, not a code comment).
 
 ## Result
 
-_Not started._
+In progress (wave I2, claimed 2026-12-21; owner decisions: RGBA pixel
+frames, renderer fetches).
+
+Deviation recorded per AGENTS §4 (outside `owns:`): slice 1 adds one
+match arm to `crates/spiral-browser/src/event_loop.rs` — the new
+`Frame` protocol variant breaks its exhaustive match, so the arm
+(treat a frame like `DOMLoaded` for tab chrome state) is
+compile-required wiring, behaviour-equivalent for existing paths.
+
+- Slice 1 (`task/M3-19-renderer-renders`, PR #118): protocol v3
+  `Frame` + caps/validation in `spiral-core`; `spiral-renderer`
+  runs fetch/filter/parse/layout/paint and returns RGBA frames;
+  `renderer_host_spawn` now drives real loopback fetches.
