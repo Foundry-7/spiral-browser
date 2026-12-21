@@ -11,9 +11,9 @@ tokio.workspace = true
 
 # Unix: SCM_RIGHTS through rustix's safe sendmsg/recvmsg (owner
 # approved the direct dependency 2026-12-22, M3-34; already in
-# Cargo.lock transitively at 1.1.6).
+# the workspace via spiral-sandbox; the shared declaration is used).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "net"] }
+rustix = { workspace = true, features = ["net"] }
 
 # Windows: WSADuplicateSocketW / WSASocketW. This crate is the
 # second designated FFI holder after spiral-sandbox-winlaunch
@@ -24,11 +24,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [dev-dependencies]
 tokio = { workspace = true }
-
-[target.'cfg(unix)'.dev-dependencies]
-# The churn regression test passes descriptors directly.
-rustix = { version = "1.1", default-features = false, features = ["std", "net"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
 spiral-sandbox.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# The churn regression test passes descriptors directly.
+rustix = { workspace = true, features = ["net"] }
