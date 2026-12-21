@@ -80,6 +80,12 @@ No dates are promised. Targets are set from baselines (M1), never
 invented in planning docs — the June 2026 documents contained
 invented targets with no harness capable of measuring them.
 
+Exit criteria are enforced, not advisory (ADR 0033): each phase's
+criteria live as a checklist in `gates/M<n>.md`, and no M<n+1> task
+may be claimed until that gate is `passed` or `waived` by an ADR that
+names the task inheriting each unmet criterion. M2 is waived
+(`gates/M2.md`): JS-driven pages → M3-24, Speedometer → M3-06.
+
 - **M0 — Foundation (complete; live dispatcher proof on M1-01).** Org
   move, CI green on `main` (then self-hosted; GitHub-hosted since
   2026-12-18), process consolidated, M0-05
@@ -108,8 +114,13 @@ invented targets with no harness capable of measuring them.
   against Ladybird/Chrome references on the same machine._
 - **M3 — Windowed browser.** `winit` shell (macOS first, screenshot
   gate on the GitHub-hosted macOS runner), real browsing plumbing (history,
-  downloads, find-in-page), workers/service workers, media stack
-  evaluation, WebDriver support.
+  downloads, find-in-page); then integration waves before more
+  platform surface (ADR 0033): the shell renders through sandboxed
+  per-site renderers (M3-19, M3-25, M3-08), navigation applies the
+  security-policy suite (M3-22), agent trust comes from the page
+  (M3-20, M3-27), page JavaScript runs (M3-24) and measurement closes
+  (M3-06); then workers/service workers, media stack evaluation,
+  WebDriver support.
   _Exit: a windowed alpha rendering a named corpus of real sites
   with a published pass rate; sandboxed, auto-updated._
 

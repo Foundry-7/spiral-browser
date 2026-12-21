@@ -109,7 +109,8 @@ it).
 git worktree add ../spiral-wt/<id> -b task/<id> origin/main
 cd ../spiral-wt/<id>        # dependencies fetch on first cargo build
 ```
-- Touch only paths in `owns:`. Needing more? Write why in the task file before doing it.
+- Touch only paths in `owns:` (plus `Cargo.lock` and `CHANGELOG.md`, always allowed). Needing more? Write why in the task file before doing it; never ship a security behaviour as data or a stub to stay in scope: set `status: blocked` and ask.
+- Aim for about 800 counted lines per PR; above 1,500, split into follow-up branches `task/<id>-<slug>`, each ending in reachable behaviour.
 - Serialised contracts: `crates/spiral-core` public types and the
   `IPCMessage` enum are one-task-at-a-time (postcard framing breaks
   silently otherwise).
@@ -128,6 +129,10 @@ Visual changes: attach screenshots to the PR.
 - Task file: `status: done`, and a **Result** section with what
   changed, the exact commands run and their outcomes, decisions,
   and leftovers. Never claim a check you did not run.
+- Keep `## Reachability` true (the call path from the binary or the
+  MCP handler to what you built, or "not reachable" plus the task
+  that wires it). Every leftover names the `tasks/<id>` that owns
+  it; create the task file in the same PR if none exists (ADR 0033).
 - Decisions with cross-cutting effect: a new ADR under
   `docs/decisions/` (numbering in its README), linked from the task.
 
@@ -151,10 +156,12 @@ first, then DeepSeek Flash, GLM 5.3 Flash, then Gemini via agy
 (Claude never reviews Anthropic PRs); DeepSeek PRs get Ember 1.1,
 then Claude, then agy; Gemini PRs get Ember 1.1, then DeepSeek
 Flash, then Claude. No LongCat; GLM 5.3 Flash is fallback only. Green CI plus an approving cross-vendor review on the current
-head means the orchestrator merges with
-`bash scripts/agent.sh ship <pr>` (or GitHub auto-merge, same
-gates); every new head, including an update from main, needs a fresh
-(cheap) review first.
+head makes the PR ready for the owner; the owner applies
+`owner:approved` and the orchestrator then merges with
+`bash scripts/agent.sh ship <pr>`. Never apply that label yourself
+and never arm GitHub auto-merge. Every new head, including an
+update from main, needs a fresh (cheap) review first and a fresh
+owner approval (the label is removed on every push).
 
 ## Done means
 The `accept:` commands pass, CI `check` is green, Result is filled

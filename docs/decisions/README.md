@@ -67,6 +67,11 @@ M3-01),
 spiral-storage, confined+ledgered downloads, find-in-page
 over the stored DOM, shell URL-bar/find/downloads wiring;
 M3-02),
+0032 reserved by PR #110 (M3-03 workers, parked),
+0033 integration-first process (enforced phase gates, behavioural
+acceptance and reachability, leftovers as tasks, alternating
+feature/integration waves, owner-gated merge; M2 exit waived to
+M3-24/M3-06; design audit 2026-12-21),
 so 0029 onward is free (the archived bot
 draft does not reserve a number there). Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and

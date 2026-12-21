@@ -99,7 +99,24 @@ the diff item by item.
 7. **Records (must)**: the task Result has exact commands and
    outcomes. Task PRs don't edit `STATE.md` (the orchestrator does,
    per wave): don't block on a missing STATE update.
-8. **AU English (should)**: spelling in docs/comments/commits.
+8. **Reachability and boundaries (must)** (ADR 0033): the task's
+   `## Reachability` section matches the code: follow the stated
+   call path from the `spiral-browser` binary (or the MCP handler)
+   and confirm it reaches the new capability. Then ask the system
+   questions a diff-local read misses: does this path bypass an
+   existing boundary (renderer isolation, `spawn_confined`,
+   `SecurityContext`, egress confinement, the trust × mode gate)?
+   Does untrusted input (page bytes, page script, model output, PR
+   text) reach the browser process or a secret? Is a leftover
+   recorded without a `tasks/<id>` that owns it? Any yes blocks.
+9. **Acceptance (must)**: at least one `accept:` entry proves the
+   task's stated exit through the user- or agent-driven path; tests
+   that only exercise a crate in isolation do not satisfy an exit
+   phrased in terms of the shell, the renderer or the agent.
+10. **Size (should)**: about 800 counted lines; above 1,500, ask for
+    a split into follow-up branches unless the Result explains why
+    the change cannot be cut.
+11. **AU English (should)**: spelling in docs/comments/commits.
 
 ## Verdict
 Every agent shares the owner's GitHub account, and GitHub ignores an

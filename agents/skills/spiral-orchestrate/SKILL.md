@@ -50,6 +50,18 @@ owner-gated decisions, and anything not in this table.
 Run 2–3 independent tasks per wave, then **stop and report** (the
 owner says go before the next wave).
 
+**Alternate feature and integration waves (ADR 0033).** After a wave
+that adds capability, the next wave wires, hardens and measures it:
+the tasks its Results named as leftovers, the reachability gaps, and
+the harness numbers. Never open a second feature wave while an
+integration wave's tasks are outstanding. STATE.md → Next lists the
+current integration waves in order.
+
+**Before dispatch:** the task passes `bash scripts/audit-doc-drift.sh`
+(behavioural `accept:`, `## Reachability`, phase gate); trust-boundary
+tasks also carry an `## Integration sketch` that names real functions
+in the current code. Fix the spec in a glue PR first if not.
+
 | Step | Command | Notes |
 |---|---|---|
 | Dispatch | `bash scripts/agent.sh run <task> --agent auto` | Or name `claude`/`antigravity`/`opencode`. Auto never sends heavy runs to OpenCode. Tasks whose `owns:` overlap go in different waves. |
@@ -103,9 +115,9 @@ strictest review tier among changed files wins
 
 | Type | Files | Review | Owner sign-off | Ship |
 |---|---|---|---|---|
-| Glue and spec | `tasks/`, `STATE.md`, `PLAN.md`, `docs/decisions/` | docs-tier, cheap maker | no | `wave.sh pr <n>`, automatic |
+| Glue and spec | `tasks/`, `gates/`, `STATE.md`, `PLAN.md`, `docs/decisions/` | docs-tier, cheap maker | `owner:approved` | `wave.sh pr <n>`, after the owner's label |
 | Skill, agent, process | `agents/`, `scripts/agent*`, `scripts/wave.sh`, `AGENTS.md`, `.github/` | cross-vendor, critical tier | yes (tooling freeze) | after the owner's yes |
-| Code | `crates/`, `scripts/` (non-agent), `justfile`, `Cargo.toml`, `deny.toml` | cross-vendor | no | automatic when green |
+| Code | `crates/`, `scripts/` (non-agent), `justfile`, `Cargo.toml`, `deny.toml` | cross-vendor (trust-boundary crates: critical tier plus the reachability checklist) | `owner:approved` | after the owner's label |
 
 ## Keep STATE.md current
 At the end of each wave you update `STATE.md` (Verified, In flight,
@@ -127,7 +139,8 @@ that it is done.
 Short and plain: **merged** (PR, one line each) · **progress**
 (task PRs merged vs process/tooling PRs, review rounds per PR: a
 wave of mostly process PRs, or any PR past two rounds, is a red flag
-to raise) · **spend** (`agent.sh spend` per merged task) ·
+to raise) · **gates** (harness numbers per area, written into the
+`gates/M<n>.md` table; open security leftovers by task id) · **spend** (`agent.sh spend` per merged task) ·
 **in review / blocked** (why, who acts) · **needs the owner** (each
 as a yes/no or a choice) · **headroom** (`usage` output) ·
 **next wave** proposal. Then wait for the owner's go.

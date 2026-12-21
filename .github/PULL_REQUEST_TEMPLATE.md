@@ -12,6 +12,8 @@
 
 <!-- Link the tasks/<id>-*.md file this PR claims/advances and list its owns: paths touched. Maintainer PRs on the internal task loop fill this in as usual. -->
 
+**Reachability:** <!-- The call path from the spiral-browser binary (or the MCP handler) to what this PR adds, e.g. `main.rs --window` → `ShellApp::navigate_to` → …; or "not reachable" plus the tasks/<id> that wires it. Docs and tooling PRs: "n/a". -->
+
 ## Affected surfaces
 
 <!-- One row per surface. For every surface your diff touches, write what

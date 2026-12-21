@@ -10,6 +10,15 @@
 #   vendored  no tracked node_modules or .miton state
 #   toolchain rust-toolchain.toml exists
 #   links     relative Markdown links in live files resolve to real paths
+#   accept    todo/claimed tasks carry at least one task-specific accept
+#             entry (not only generic gates like `just check` or a bare
+#             `cargo test -p <crate>`) and a `## Reachability` section
+#             (design audit 2026-12-21, P2/P3)
+#   gates     a claimed/blocked/done task of phase M<n> (n >= 3) needs
+#             gates/M<n-1>.md at `status: passed`, or `waived` with a
+#             `waiver:` ADR that exists (P4); gate files use known values
+#   claims    front-door docs (README.md, SECURITY.md) carry no retired
+#             claim from the table in check_claims
 #
 # Usage: bash scripts/audit-doc-drift.sh [check]
 # Exit: 0 clean, 1 drift, 2 usage error.
@@ -82,6 +91,91 @@ check_tasks() {
   done
 }
 
+# Frontmatter helpers shared by the task and gate checks.
+fm_field() { # frontmatter scalar: text after first colon, quotes stripped
+  awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {sub(/^[^:]*:[[:space:]]*/,""); n=length($0); f=substr($0,1,1); l=substr($0,n,1); if ((f=="\"" || f==sprintf("%c",39)) && (l=="\"" || l==sprintf("%c",39))) $0=substr($0,2,n-2); print; exit}' "$2"
+}
+fm_list() { # frontmatter list items under key, one per line, quotes stripped
+  awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {saw=1; next} c==1 && saw && /^[[:space:]]*-[[:space:]]/ {sub(/^[[:space:]]*-[[:space:]]*/,""); n=length($0); f=substr($0,1,1); l=substr($0,n,1); if ((f=="\"" || f==sprintf("%c",39)) && (l=="\"" || l==sprintf("%c",39))) $0=substr($0,2,n-2); print; next} c==1 && saw && /^[^[:space:]-]/ {saw=0}' "$2"
+}
+
+# An accept entry is generic when it would pass whether or not the
+# task's own goal is reached: the project gates, or a crate-wide test
+# run with no test filter.
+GENERIC_ACCEPT='^(just check|just deny|cargo deny check|bash scripts/doctor\.sh|bash scripts/audit-doc-drift\.sh|cargo test( --locked)? --workspace|cargo test( --locked)?( -p [A-Za-z0-9_-]+)+( --lib)?)$'
+
+check_accept() {
+  local f status item specific
+  for f in tasks/*.md; do
+    [ -f "$f" ] || continue
+    status=$(fm_field status "$f")
+    case "$status" in todo|claimed) ;; *) continue ;; esac
+    specific=""
+    while IFS= read -r item; do
+      [ -n "$item" ] || continue
+      printf '%s' "$item" | grep -Eq "$GENERIC_ACCEPT" || { specific=yes; break; }
+    done < <(fm_list accept "$f")
+    [ -n "$specific" ] || note "$f" 1 "accept: has only generic gates; add a task-specific check that proves the stated exit (AGENTS.md section 4)"
+    grep -q '^## Reachability' "$f" || note "$f" 1 "missing '## Reachability' section: the planned call path from the binary, or the task that wires it (AGENTS.md section 4)"
+  done
+}
+
+check_gates() {
+  local f id status phase prev gate gstatus waiver
+  for f in gates/*.md; do
+    [ -f "$f" ] || continue
+    gstatus=$(fm_field status "$f")
+    case "$gstatus" in
+      pending|passed|waived) ;;
+      *) note "$f" 1 "unknown gate status '${gstatus}' (want pending|passed|waived)" ;;
+    esac
+    if [ "$gstatus" = "waived" ]; then
+      waiver=$(fm_field waiver "$f")
+      if [ -z "$waiver" ] || [ ! -f "$waiver" ]; then
+        note "$f" 1 "waived gate must name an existing waiver ADR (waiver: docs/decisions/NNNN-*.md)"
+      fi
+    fi
+  done
+  for f in tasks/*.md; do
+    [ -f "$f" ] || continue
+    status=$(fm_field status "$f")
+    case "$status" in claimed|blocked|done) ;; *) continue ;; esac
+    id=$(fm_field id "$f")
+    phase=$(printf '%s' "$id" | sed -n 's/^M\([0-9][0-9]*\)-.*/\1/p')
+    [ -n "$phase" ] && [ "$phase" -ge 3 ] || continue
+    prev=$((phase - 1))
+    gate="gates/M${prev}.md"
+    if [ ! -f "$gate" ]; then
+      note "$f" 1 "phase M${phase} work needs $gate (passed or waived) before it is claimed"
+      continue
+    fi
+    gstatus=$(fm_field status "$gate")
+    case "$gstatus" in
+      passed|waived) ;;
+      *) note "$f" 1 "phase M${phase} work is claimed but $gate is '${gstatus}': pass it or record a waiver ADR first" ;;
+    esac
+  done
+}
+
+# Retired front-door claims: pattern<TAB>why. Add a row when STATE
+# records a capability that a front-door sentence still denies, or a
+# claim the code no longer supports. Case-insensitive ERE.
+RETIRED_CLAIMS='no windowed shell	the M3-01 windowed shell landed (PR #108)
+HTTP/1\.1 today	HTTPS, DNS and TLS landed in M2-10 (PR #56)
+agent-safety grants and advisory copilot described in the README are in design	the enforcement gate and MCP bridge landed (M2-18, M2-21)'
+
+check_claims() {
+  local f pattern why line
+  for f in README.md SECURITY.md; do
+    [ -f "$f" ] || continue
+    while IFS='	' read -r pattern why; do
+      [ -n "$pattern" ] || continue
+      line=$(grep -niE -- "$pattern" "$f" | head -1 | cut -d: -f1)
+      [ -z "$line" ] || note "$f" "$line" "retired claim '${pattern}': ${why}"
+    done < <(printf '%s\n' "$RETIRED_CLAIMS")
+  done
+}
+
 check_owner() {
   local hits rc
   if [ -z "$GIT_BIN" ] || ! "$GIT_BIN" --version >/dev/null 2>&1; then
@@ -150,11 +244,12 @@ $out
 EOF
 }
 
-ALL="ssot tasks owner vendored toolchain links"
+ALL="ssot tasks owner vendored toolchain links accept gates claims"
 run_one() {
   case "$1" in
     ssot) check_ssot ;; tasks) check_tasks ;; owner) check_owner ;;
     vendored) check_vendored ;; toolchain) check_toolchain ;; links) check_links ;;
+    accept) check_accept ;; gates) check_gates ;; claims) check_claims ;;
     *) echo "error: unknown check '$1' (available: $ALL)" >&2; exit 2 ;;
   esac
 }

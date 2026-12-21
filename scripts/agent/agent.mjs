@@ -83,9 +83,11 @@ const REVIEW_ROOT = resolve(WT_PARENT, 'spiral-review');
 const LOGS = join(WT_ROOT, '_logs');
 /** Hand-in folder inside a worktree (gitignored): commit.md, pr.md, fix.md, pr.json, pr.diff, verdict.md. */
 export const HAND = '.agent';
-/** Paths a task may always touch besides its `owns:` and its own task file (empty: Spiral has no
- * ledger file; outOfScope always allows the task file itself). */
-export const ALWAYS_ALLOWED = [];
+/** Paths a task may always touch besides its `owns:` and its own task file (ADR 0033 rule 4):
+ * `Cargo.lock` follows from dependency edges in owned manifests (a security behaviour must never ship as
+ * data because the lockfile was out of scope, as M2-13's Linux sandbox did), and `CHANGELOG.md` takes the
+ * `[Unreleased]` entry the PR template requires. outOfScope always allows the task file itself. */
+export const ALWAYS_ALLOWED = ['Cargo.lock', 'CHANGELOG.md'];
 const VERIFY_DIR = join(WT_ROOT, '_verify'); // runner verification failures, one file per head sha
 const SPEND_FILE = join(LOGS, 'spend.jsonl'); // one start row and one end row per run/fix/review round
 

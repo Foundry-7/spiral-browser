@@ -284,7 +284,7 @@ describe('needsShell', () => {
 });
 
 describe('hand-in', () => {
-  it('outOfScope allows owns prefixes/files and the task file only (no ledger allowance)', () => {
+  it('outOfScope allows owns prefixes/files and the task file (no ledger allowance)', () => {
     const owns = ['sim/tests/', 'tasks/README.md'];
     const f = 'tasks/M0-06b-x.md';
     assert.deepEqual(
@@ -309,6 +309,16 @@ describe('hand-in', () => {
       'tasks/README.md.bak',
     ]);
     assert.deepEqual(outOfScope(['anything'], ['everything'], f), []);
+  });
+  it('outOfScope always allows Cargo.lock and CHANGELOG.md, nothing else at the root (ADR 0033)', () => {
+    const owns = ['crates/spiral-sandbox/'];
+    const f = 'tasks/M3-08-x.md';
+    assert.deepEqual(outOfScope(['Cargo.lock', 'CHANGELOG.md', f], owns, f), []);
+    assert.deepEqual(outOfScope(['Cargo.toml', 'deny.toml', 'crates/Cargo.lock'], owns, f), [
+      'Cargo.toml',
+      'deny.toml',
+      'crates/Cargo.lock',
+    ]);
   });
 
   it('parseVerdict reads the first line only', () => {

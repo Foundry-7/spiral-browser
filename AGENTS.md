@@ -81,7 +81,9 @@ scanning and push protection are enabled (free public-repo tier).
 
 1. **Choose** a `tasks/*.md` file with `status: todo` whose `depends_on`
    are all `done`. If its `owns:` paths overlap a claimed task's, pick
-   another.
+   another. Phase gates are enforced (ADR 0033): an M<n> task may be
+   claimed only while `gates/M<n-1>.md` is `passed`, or `waived` by an
+   ADR (`scripts/audit-doc-drift.sh`, check `gates`).
 2. **Claim** it: first check `git ls-remote origin task/<id>` and
    `gh pr list`; if the branch or a PR exists, someone holds it. Otherwise
    set `status: claimed`, `agent: <harness/model>`, `branch: task/<id>`,
@@ -90,14 +92,29 @@ scanning and push protection are enabled (free public-repo tier).
    `review/cross-vendor`; no direct pushes), so claims travel with the
    task PR, and the first branch pushed wins.
 3. **Work** in a worktree: `git worktree add ../spiral-wt/<id> -b task/<id>`.
-   - Touch only paths listed in the task's `owns:`.
+   - Touch only paths listed in the task's `owns:`, plus `Cargo.lock`
+     and `CHANGELOG.md` (always allowed).
    - If you must change something outside `owns:`, stop and record why in
-     the task file.
+     the task file. Never ship a security behaviour as data, stubs or
+     "leftover" prose to stay inside `owns:`: set `status: blocked` and
+     ask for the scope instead.
+   - Keep each PR to about 800 counted lines (tests, fixtures and
+     lockfiles excluded); above 1,500, split the task into follow-up
+     branches `task/<id>-<slug>`, each ending in reachable behaviour.
 4. **Verify:** every command in `accept:` passes, and `just check` is
-   green. Visual work attaches screenshots to the PR.
+   green. Visual work attaches screenshots to the PR. A task's
+   `accept:` must include at least one task-specific check that proves
+   its stated exit through the path a user or agent drives, not only
+   `just check` or a bare `cargo test -p <crate>` (audit check
+   `accept`).
 5. **Record:** update the task's "Result" section (what changed, exact
    commands run with their outcomes, anything left over), and set
-   `status: done` in the PR when every `accept:` item passes. **Don't
+   `status: done` in the PR when every `accept:` item passes. Keep the
+   task's `## Reachability` section true: the call path from the
+   `spiral-browser` binary (or the MCP handler) to the new capability,
+   or "not reachable" plus the task that wires it. **A leftover is a
+   task:** every leftover, deviation or unwired piece in a Result names
+   a `tasks/<id>` file that owns it (add one if none exists). **Don't
    edit `STATE.md` in a task PR**: the orchestrator updates it once per
    wave, confirms done flips, and records the merge/CI evidence.
 6. **Open a PR** to `main`. The `spiral-bot` GitHub App
@@ -118,6 +135,12 @@ scanning and push protection are enabled (free public-repo tier).
    red required checks.
 7. **Never claim** a check passed that you didn't run. If blocked, set
    `status: blocked`, write the reason and the next action, commit, stop.
+
+**Trust-boundary tasks** (sandbox, IPC, network policy, agent gate,
+MCP, workflows, secrets) carry an `## Integration sketch` in the task
+file before dispatch: the binary-level call path, the boundary it
+crosses and the policy it must go through. The orchestrator checks it
+exists and matches the code before dispatching (ADR 0033).
 
 Bootstrap deviation (M0 only): the infrastructure tasks M0-01…M0-03 land
 in one PR because the runner, CI, and process files are mutually
@@ -196,6 +219,9 @@ Dormant bot-workflow model pins are not live routing.
   cleared by M2-01, the remainder per-crate by their owning tasks.
 - Compliance and performance claims need a harness number (WPT, Test262,
   benches). If no harness produced the number, don't write the claim.
+- Spikes stay out of production crates: spike code lives under
+  `spikes/` (outside the workspace gate) or is deleted once its ADR
+  decides; only the decided outcome lands in a production crate.
 - Dependency direction is down-only toward `spiral-core` (with
   `spiral-dom` beneath the engines); an upward edge needs an ADR in
   `docs/decisions/` first.
