@@ -313,10 +313,22 @@ fn render_deny_default(profile: &ConfinementProfile) -> Result<String, Confineme
     let mut read_roots = std::collections::BTreeSet::new();
     read_roots.extend(canonical_readable.iter().chain(canonical_writable.iter()));
     for root in &read_roots {
-        out.push_str(&format!(
-            "(allow file-read* (subpath {}))\n",
-            sbpl_string(root)?
-        ));
+        // A readable root that is a file (a single system file
+        // such as `/etc/resolv.conf`) renders as a literal
+        // allow for exactly that path, never a subpath that
+        // would also cover siblings under a directory of the
+        // same name.
+        if root.is_file() {
+            out.push_str(&format!(
+                "(allow file-read* (literal {}))\n",
+                sbpl_string(root)?
+            ));
+        } else {
+            out.push_str(&format!(
+                "(allow file-read* (subpath {}))\n",
+                sbpl_string(root)?
+            ));
+        }
     }
     out.push_str("; writable roots (traced: writes outside fail EPERM)\n");
     for root in &canonical_writable {
@@ -334,6 +346,15 @@ fn render_deny_default(profile: &ConfinementProfile) -> Result<String, Confineme
     out.push_str("(deny network*)\n");
     if profile.network == NetworkAccess::Allow {
         out.push_str("(allow network*)\n");
+        // The macOS system-configuration dynamic store, which
+        // the hickory resolver reads at startup to build its
+        // configuration (measured in M3-08: without mach access
+        // resolver init fails with "failed to access System
+        // Configuration dynamic store" and every navigation
+        // errors before dialling). Named service only.
+        out.push_str(
+            "; system-configuration dynamic store for resolver startup (traced M3-08: deny mach-lookup com.apple.SystemConfiguration.configd)\n(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n",
+        );
     } else if let Some(socket) = &canonical_socket {
         out.push_str(&format!(
             "; the one named IPC unix socket (traced connect succeeds; TCP fails)\n(allow network-outbound (remote unix-socket (path {})))\n",

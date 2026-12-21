@@ -34,4 +34,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-spiral-sandbox = { path = "../spiral-sandbox" }
+# Workspace declaration (M3-08): `spiral-browser` now also
+# depends on spiral-sandbox through the shared workspace dep,
+# and cargo-deny's workspace-duplicate rule requires every
+# declaration to use it.
+spiral-sandbox.workspace = true

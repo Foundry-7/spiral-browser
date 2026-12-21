@@ -28,22 +28,31 @@
 //! typed error here and the child is killed, never left running
 //! unconfined.
 //!
-//! On Linux the kernel applicator is not in this tree (see
-//! [`super::linux`]). There, `spawn_confined` returns an error
-//! and spawns nothing — fail-closed, never log-and-continue. The
-//! old `Sandbox::init` placeholder, which set `active = true`
-//! after logging the platform name, is deleted: nothing in this
-//! crate claims a confinement it did not install.
+//! On Linux the applicator is the `spiral-sandbox-linuxlaunch`
+//! supervisor binary in this package (M3-08, ADR 0037), the
+//! same supervise-then-exec shape: `spawn_confined` spawns it
+//! with the profile as CLI flags; it restricts itself with
+//! Landlock (see [`super::linux`]) and a seccomp filter, signals
+//! readiness through a ready file inside the profile's first
+//! writable root, and execs the confined program — so the
+//! returned `Child` is the confined program itself. A missing
+//! helper, a kernel without Landlock, or any applicator failure
+//! is a typed error here and nothing is execed — fail-closed,
+//! never log-and-continue. The old `Sandbox::init` placeholder,
+//! which set `active = true` after logging the platform name,
+//! is deleted: nothing in this crate claims a confinement it
+//! did not install. Platforms with no applicator (neither
+//! macOS, Windows, nor Linux) still refuse to spawn.
 
 use std::process::Child;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use std::process::Command;
 
 /// Process-wide spawn sequence: ready-file names, AppContainer
 /// profile names and (in `spiral-browser`) pipe names must be unique
 /// per spawn within a process, including concurrent spawns on
 /// sibling threads that share a clock tick.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static SPAWN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use spiral_core::{Error, Result};
@@ -76,7 +85,11 @@ pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]
     {
         spawn_windows(profile, program, args)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(all(target_os = "linux", not(any(target_os = "macos", windows))))]
+    {
+        spawn_linux(profile, program, args)
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (program, args);
         log::warn!(
@@ -89,7 +102,7 @@ pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]
             std::env::consts::OS
         );
         Err(Error::Sandbox(format!(
-            "spawn confinement is not available on {} yet (Linux Landlock/seccomp applicator is not in-tree); refusing to spawn {} unconfined",
+            "spawn confinement is not available on {} yet (no in-tree applicator for this platform); refusing to spawn {} unconfined",
             std::env::consts::OS,
             profile
                 .program
@@ -352,6 +365,183 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
     }
 }
 
+/// Environment override for the Linux helper binary path.
+/// When set (even to a nonexistent path) it is authoritative:
+/// a bogus override fails closed rather than falling back to
+/// a search.
+#[cfg(target_os = "linux")]
+const LINUXLAUNCH_ENV: &str = "SPIRAL_SANDBOX_LINUXLAUNCH";
+
+/// Locate the `spiral-sandbox-linuxlaunch` supervisor binary:
+/// `$SPIRAL_SANDBOX_LINUXLAUNCH` if set, else the binary beside
+/// (or in an ancestor of) the current executable — the layout
+/// of a Cargo target directory and of a shipped browser
+/// directory alike. `None` means no applicator: fail closed.
+/// Note (round-2 review): a clean single-package run such as
+/// `cargo test -p spiral-browser --test renderer_host_confined`
+/// does not build this package's bins, so the helper is absent
+/// and the spawn fails closed; the workspace build (CI
+/// `test-linux`) builds it. Same property as the Windows
+/// winlaunch helper.
+#[cfg(target_os = "linux")]
+fn locate_linuxlaunch_helper() -> Option<std::path::PathBuf> {
+    if let Ok(value) = std::env::var(LINUXLAUNCH_ENV) {
+        if !value.is_empty() {
+            let path = std::path::PathBuf::from(value);
+            return if path.is_file() { Some(path) } else { None };
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        let candidate = dir.join("spiral-sandbox-linuxlaunch");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// Linux applicator (ADR 0037): drive the linuxlaunch
+/// supervisor. The returned `Child` is the helper process,
+/// which execs the confined program after restricting itself
+/// — same pid, so killing the child kills the program.
+///
+/// The profile crosses the process boundary as CLI flags (the
+/// winlaunch shape). The ready file lives inside the profile's
+/// first writable root because the helper writes its verdict
+/// *after* restricting itself, when only granted paths are
+/// writable. A profile with no writable root skips the
+/// handshake: the helper still refuses to exec on any
+/// applicator failure (exiting non-zero), which the caller
+/// observes as a dead child rather than a confined spawn.
+#[cfg(target_os = "linux")]
+fn spawn_linux(profile: &ConfinementProfile, program: &str, args: &[&str]) -> Result<Child> {
+    use super::NetworkAccess;
+
+    let helper = locate_linuxlaunch_helper().ok_or_else(|| {
+        Error::Sandbox(format!(
+            "linux confinement helper `spiral-sandbox-linuxlaunch` not found \
+             (set {LINUXLAUNCH_ENV} or place it beside the executable); \
+             refusing to spawn {program} unconfined"
+        ))
+    })?;
+    let program_path = profile
+        .program
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(program));
+
+    let mut command = Command::new(&helper);
+    let ready_file = profile.writable_dirs.first().map(|root| {
+        let seq = SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        root.join(format!(
+            "spiral-linuxlaunch-ready-{}-{seq}-{nanos}.txt",
+            std::process::id()
+        ))
+    });
+    if let Some(ready) = &ready_file {
+        command.arg("--ready-file").arg(ready);
+        let _ = std::fs::remove_file(ready);
+    }
+    for dir in &profile.readable_dirs {
+        command.arg("--readable").arg(dir);
+    }
+    for dir in &profile.writable_dirs {
+        command.arg("--writable").arg(dir);
+    }
+    if let Some(socket) = &profile.ipc_socket {
+        command.arg("--ipc-socket").arg(socket);
+    }
+    command
+        .arg("--network")
+        .arg(if profile.network == NetworkAccess::Allow {
+            "allow"
+        } else {
+            "deny"
+        })
+        .arg("--children")
+        .arg(if profile.allow_child_processes {
+            "allow"
+        } else {
+            "deny"
+        })
+        .arg("--program")
+        .arg(&program_path)
+        .arg("--")
+        .arg(&program_path)
+        .args(args);
+    log::debug!("spawning {program} confined via {}", helper.display());
+    let mut child = command.spawn().map_err(|e| {
+        Error::Sandbox(format!(
+            "failed to spawn linuxlaunch helper {}: {e}",
+            helper.display()
+        ))
+    })?;
+
+    let Some(ready_file) = ready_file else {
+        return Ok(child);
+    };
+    // Ready-file handshake: the helper writes OK after
+    // Landlock + seccomp are installed, before exec; ERR (and
+    // a non-zero exit, nothing execed) on any refusal.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        // An empty read can observe the file between the
+        // helper's create and write; treat it as "not ready
+        // yet" and keep polling (round-1 review nit). Only a
+        // non-empty verdict is acted on.
+        let verdict = std::fs::read_to_string(&ready_file)
+            .ok()
+            .filter(|content| !content.is_empty());
+        if let Some(content) = verdict {
+            let _ = std::fs::remove_file(&ready_file);
+            if content.starts_with("OK") {
+                return Ok(child);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Sandbox(format!(
+                "linux confinement helper refused to spawn {program}: {}",
+                content.trim()
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = std::fs::remove_file(&ready_file);
+                return Err(Error::Sandbox(format!(
+                    "linux confinement helper exited ({status}) without a ready signal \
+                     for {program}; refusing to leave it unconfined"
+                )));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&ready_file);
+                    return Err(Error::Sandbox(format!(
+                        "linux confinement helper timed out after 15s spawning {program}; \
+                         refusing to leave it unconfined"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&ready_file);
+                return Err(Error::Sandbox(format!(
+                    "waiting for linuxlaunch helper for {program}: {e}"
+                )));
+            }
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -504,12 +694,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[cfg(all(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 mod tests {
     use super::*;
 
     #[test]
-    fn spawn_confined_fails_closed_off_macos() {
+    fn spawn_confined_fails_closed_without_applicator() {
         let temp = std::env::temp_dir();
         // `current_exe()` is absolute on every platform, so
         // validation passes and the refusal is the missing
@@ -519,8 +709,49 @@ mod tests {
         let result = spawn_confined(&profile, "/bin/sh", &["-c", "true"]);
         assert!(
             matches!(result, Err(Error::Sandbox(_))),
-            "off-macOS spawn must fail closed, got {result:?}"
+            "spawn without an applicator must fail closed, got {result:?}"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_confined_linux_fails_closed_without_helper() {
+        // Linux left the fail-closed set when the linuxlaunch
+        // applicator landed (ADR 0037), but a missing helper
+        // must still refuse with a typed error and spawn
+        // nothing. The env override is authoritative: a bogus
+        // path must not fall back to sibling search.
+        let temp = std::env::temp_dir();
+        let previous = std::env::var_os(LINUXLAUNCH_ENV);
+        std::env::set_var(
+            LINUXLAUNCH_ENV,
+            temp.join("nonexistent-spiral-sandbox-linuxlaunch"),
+        );
+        let exe = std::env::current_exe().unwrap();
+        let profile = ConfinementProfile::renderer(&temp, &exe);
+        let result = spawn_confined(&profile, &exe.to_string_lossy(), &[]);
+        match previous {
+            Some(value) => std::env::set_var(LINUXLAUNCH_ENV, value),
+            None => std::env::remove_var(LINUXLAUNCH_ENV),
+        }
+        match result {
+            Err(Error::Sandbox(message)) => {
+                assert!(message.contains("helper"), "unexpected refusal: {message}");
+            }
+            other => panic!("expected typed helper-missing refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_profile_spawns_nothing_linux() {
+        let exe = std::env::current_exe().unwrap();
+        let profile = ConfinementProfile::renderer("relative-scratch", &exe);
+        let result = spawn_confined(&profile, &exe.to_string_lossy(), &[]);
+        assert!(matches!(result, Err(Error::Sandbox(_))));
     }
 }
 

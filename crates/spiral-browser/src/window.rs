@@ -1671,7 +1671,13 @@ mod tests {
         // The fetch/render happened in the renderer process:
         // this process never loaded a page into its own session.
         assert_eq!(app.session_page_loads(), loads_before);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        // Generous deadline: since M3-08 the renderer spawns
+        // confined, and the Windows applicator's first-spawn
+        // ACL grants on CI runners legitimately take tens of
+        // seconds (ADR 0028 known cost; the spawn ready
+        // handshake allows 120s). The 15s budget predates
+        // confined spawning.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
         while !app.poll_renderer() {
             assert!(
                 app.navigation_error().is_none(),

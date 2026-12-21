@@ -8,7 +8,8 @@ measurement programme results; 0012 = single-owner URL/IDNA;
 outcome; 0015 = Wasm engine spike outcome; 0016 = advisory copilot Slice 1 outcome; 0017 = navigation-egress classification; 0018 = approval-fatigue approver sensitivity; 0019 = models.dev
 catalogue client (ETag cache, stale-on-error, bundled snapshot); 0021 = MCP server Slice 1 (rmcp stdio behind the gate; loopback HTTP deferred); 0022 = cache/spend heuristics (metadata-gated breakpoints, labelled token estimates, ledger-sourced rolling spend windows; M2-23); 0023 = MCP loopback HTTP transport (off by default);
 0036 = agent trust derived from the page + MCP HTTP bearer
-token (M3-20).) One decision per file: `NNNN-short-title.md`,
+token (M3-20); 0037 = Linux sandbox applicator + confined
+renderer spawn (M3-08).) One decision per file: `NNNN-short-title.md`,
 structured as Context / Decision / Consequences plus a
 "Wiring" note naming the task that implements it (template:
 `archive/2026-06-pre-consolidation/docs/decisions/0000-template.md`).

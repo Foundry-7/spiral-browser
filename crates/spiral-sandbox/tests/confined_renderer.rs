@@ -14,11 +14,17 @@
 //! confined succeeds there, so a confined failure is the
 //! profile, not a broken probe.
 //!
-//! macOS-only: the Seatbelt applicator is the mechanism under
-//! test. On other platforms this file compiles to an empty test
-//! binary.
+//! macOS and Linux: the Seatbelt applicator (macOS) and the
+//! Landlock/seccomp supervisor (Linux, M3-08) are the mechanisms
+//! under test, with the same renderer-preset expectations on
+//! both (deny-default base on macOS; on Linux the preset's
+//! network deny is enforced by seccomp + Landlock TCP
+//! handling, ADR 0037). On Windows this file compiles to an
+//! empty test binary; Windows confinement is proven by
+//! `spiral-sandbox-winlaunch`'s own spawn test and by
+//! `spiral-browser`'s `renderer_host_confined`.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
