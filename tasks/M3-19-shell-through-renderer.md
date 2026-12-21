@@ -2,7 +2,7 @@
 id: M3-19
 title: Shell renders through per-site renderer processes
 status: claimed
-branch: task/M3-19-renderer-renders
+branch: task/M3-19-shell-routes
 agent: opencode/muse-ember-1.1
 depends_on:
   - M3-01

@@ -1,0 +1,139 @@
+//! Integration test: the windowed shell renders untrusted pages
+//! through per-site renderer processes (M3-19, wave I-2).
+//!
+//! Drives the shell's own navigate path (`ShellApp::navigate_to`
+//! and `poll_renderer`, the same calls the winit loop makes)
+//! headless. A loopback page must spawn exactly one renderer
+//! for its site, come back as a presented frame over IPC, and
+//! never enter the browser process's page session (counting
+//! seam). Fixture and `about:` surfaces stay shared-trusted
+//! and spawn nothing.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+
+use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
+
+const REMOTE_HTML: &str = "<html><head><title>Remote Fixture</title></head>\
+    <body style=\"background-color: #3366cc\"><h1>Hi</h1></body></html>";
+
+/// One-page loopback HTTP server on an ephemeral port.
+struct FixtureServer {
+    port: u16,
+}
+
+impl FixtureServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server");
+        let port = listener.local_addr().expect("fixture addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let mut received: Vec<u8> = Vec::new();
+                let mut header_done = false;
+                while !header_done {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            received.extend_from_slice(&buf[..n]);
+                            header_done = received.windows(4).any(|w| w == b"\r\n\r\n");
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    REMOTE_HTML.len(),
+                    REMOTE_HTML
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Self { port }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/page", self.port)
+    }
+}
+
+fn shell() -> ShellApp {
+    let alpha = fixture_by_name("alpha").expect("alpha fixture");
+    ShellApp::new(
+        WindowConfig {
+            ephemeral: true,
+            ..WindowConfig::default()
+        },
+        alpha,
+    )
+    .expect("shell app")
+}
+
+/// Poll until the remote frame is presented (or the deadline
+/// passes, which fails the test with the shell's state).
+fn drive_until_presented(app: &mut ShellApp) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !app.poll_renderer() {
+        assert!(
+            app.navigation_error().is_none(),
+            "navigation failed: {:?}",
+            app.navigation_error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for renderer frame (pending: {:?})",
+            app.current_url()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn remote_page_renders_in_renderer_process_not_the_shell() {
+    let server = FixtureServer::start();
+    let url = server.url();
+    let mut app = shell();
+    assert_eq!(app.renderer_count(), 0, "fixture opening spawns nothing");
+
+    app.navigate_to(&url).expect("navigate remote page");
+    // The navigate call itself must not have parsed anything
+    // in-process or blocked on the fetch.
+    assert_eq!(app.in_process_navigations(), 0);
+
+    drive_until_presented(&mut app);
+
+    assert_eq!(app.in_process_navigations(), 0);
+    assert_eq!(app.renderer_count(), 1, "exactly one renderer for the site");
+    assert_eq!(app.current_url(), url);
+    assert_eq!(app.document_title().as_deref(), Some("Remote Fixture"));
+    let frame = app.frame();
+    assert_eq!((frame.width(), frame.height()), (1024, 768));
+    assert!(
+        frame.pixels().contains(&[0x33, 0x66, 0xcc, 255]),
+        "presented frame should carry the page's styled background"
+    );
+    let recent = app.history().recent(1);
+    assert_eq!(recent[0].url, url);
+    assert_eq!(recent[0].title, "Remote Fixture");
+}
+
+#[test]
+fn fixture_and_about_pages_spawn_no_renderer() {
+    let mut app = shell();
+    assert_eq!(app.renderer_count(), 0);
+
+    app.navigate_to("spiral-fixture://beta/")
+        .expect("navigate fixture");
+    assert_eq!(app.renderer_count(), 0);
+    assert_eq!(app.current_url(), "spiral-fixture://beta/");
+    assert_eq!(app.frame().width(), 1024);
+
+    app.navigate_to("about:blank").expect("navigate about");
+    assert_eq!(app.renderer_count(), 0);
+    assert_eq!(app.current_url(), "about:blank");
+    // Trusted-surface opens are in-process by design (and are
+    // the only in-process navigations the counter ever sees).
+    assert_eq!(app.in_process_navigations(), 1);
+}
