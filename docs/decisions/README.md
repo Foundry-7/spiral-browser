@@ -76,7 +76,10 @@ M3-24/M3-06; design audit 2026-12-21),
 allow set via sandbox-exec tracing, BasePolicy opt-in on the
 renderer preset, sandbox-exec retained over sandbox_init FFI;
 M3-25),
-so 0029 onward is free (the archived bot
-draft does not reserve a number there). Archived ADRs remain the record of why those choices
+0035 product forks direction (extensions subset spike,
+account-free sync in three steps, Android spike M5 / iOS ADR-only,
+OS keychain plus encrypted vault; implementation ADRs still
+required per fork).
+Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

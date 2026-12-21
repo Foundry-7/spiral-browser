@@ -124,6 +124,22 @@ names the task inheriting each unmet criterion. M2 is waived
   _Exit: a windowed alpha rendering a named corpus of real sites
   with a published pass rate; sandboxed, auto-updated._
 
+## Product feature map (M4+)
+
+`docs/product-feature-map.md` is the full user-facing inventory
+beyond the M3 queue above: daily-driver spine (profiles, settings,
+bookmarks, tabs/sessions, reader/print, spellcheck, import),
+credentials and passkeys, permission/site controls, accessibility
+and minimal DevTools, agent settings/grants/ledger surfaces, and
+shipping (installers, default browser). The four shaping forks —
+extensions (subset spike), account-free sync, mobile (Android
+spike first; iOS ADR-only), and the credential store (OS keychain
+plus encrypted vault) — are recorded in ADR 0035, with per-fork
+implementation ADRs still required before any task is claimed.
+M4 candidates stay unticketed until Gate M3 passes or is waived
+(ADR 0033). Auto-update, the one Gate M3 exit criterion the map
+found unticketed, is ticketed as M3-31.
+
 ## Decision gates (explicit, dated by phase not calendar)
 
 _This list summarizes audit §8, which is normative._
