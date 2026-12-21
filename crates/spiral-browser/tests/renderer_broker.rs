@@ -167,9 +167,18 @@ async fn a_navigation_cannot_exceed_its_connect_budget() {
     let err = connector.connect(&request(port, NAV)).await.unwrap_err();
     assert_eq!(err.kind, ConnectErrorKind::Denied);
     assert!(err.to_string().contains("budget"), "{err}");
+    // The server thread counts each accept after the client's
+    // connect returns; give it a moment to catch up.
+    let want = NAVIGATION_CONNECT_BUDGET as usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while accepted.load(Ordering::SeqCst) < want && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        NAVIGATION_CONNECT_BUDGET as usize
+        want,
+        "exactly the budget was dialled"
     );
 }
 
