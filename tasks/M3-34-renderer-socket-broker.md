@@ -330,3 +330,17 @@ confined egress with zero server connections.
 Reachability (slice 2): the `spiral-browser` binary's shell
 navigate → `RendererHost` → confined `spiral-renderer` → broker
 → handed-over socket; every renderer fetch now takes this path.
+
+CI on PR #133 (run 50914340003): on `test-windows`, the #131 target
+`window::tests::navigate_to_loopback_records_title_and_history`
+**passes** under AppContainer through the broker, as do all 6
+`renderer_broker` tests (including the end-to-end case). The
+remaining Windows failure is `renderer_host_confined`: its probe
+dials loopback directly and asserts `TCP_CONNECT:OK`, which
+AppContainer blocks. The connect hangs past the host's 5 s
+handshake kill, so no report is written. The test never ran on
+Windows before: `cargo test` stopped at the lib failure first.
+Asserting a direct renderer connect is exactly what slice 3
+inverts (deny network; the probe's own connect must be `ERR` while
+the page loads via the broker), so the fix lands there. Linux
+failed only on a counting race in the new budget test, now fixed.
