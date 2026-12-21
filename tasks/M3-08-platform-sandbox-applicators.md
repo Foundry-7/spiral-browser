@@ -28,6 +28,30 @@ accept:
 
 Real applicators for the spec-as-data policies M2-13 shipped: Linux Landlock + seccomp-bpf enforcement, Windows restricted-token/Job-object enforcement, each fail-closed until its applicator exists; plus the recorded browser->sandbox spawn edge: `RendererHost` spawns every renderer through `spawn_confined` on all platforms (macOS with the M3-25 deny-default profile; the M2-13 allow-default profile is a blocklist and does not count as real). Exit: per-platform tests prove a blocked operation actually fails on that platform's CI runner (informational jobs already exist).
 
+## Integration sketch
+
+- **Call path (binary level):** `spiral-browser` shell →
+  `ShellApp::navigate_to` / `RendererHost::ensure_renderer`
+  → `renderer_confinement_profile` (scratch root under the
+  runtime dir, profile dir, IPC socket)
+  → `spiral_sandbox::confinement::spawn::spawn_confined`
+  (blocking thread) → per-platform applicator: macOS
+  `sandbox-exec -p <deny-default SBPL>`; Windows
+  `spiral-sandbox-winlaunch` supervisor (AppContainer + Job,
+  ADR 0028); Linux `spiral-sandbox-linuxlaunch` supervisor
+  (Landlock `restrict_self` + seccomp, then exec) → confined
+  `spiral-renderer` speaks IPC back over the host's socket/
+  pipe and handshakes.
+- **Boundary crossed:** browser process (trusted) → OS
+  sandbox boundary → renderer process (untrusted content).
+  A refused applicator step spawns nothing.
+- **Policy it must go through:** the platform-neutral
+  `ConfinementProfile` (`renderer()` preset: scratch-only
+  read/write, one IPC socket, no child processes) rendered
+  by each applicator; network connect stays allowed for the
+  renderer's fetch path under the M3-22 `SecurityContext`
+  egress policy (ADR 0037 deviation record).
+
 ## Reachability
 
 Shell navigate → `RendererHost::ensure_renderer` → `spawn_confined(renderer profile)` → confined `spiral-renderer`. `renderer_host_confined.rs` proves, per platform, that the real renderer navigates (fetch + HSTS persistence) under the host profile and that a probe program spawned by the same profile cannot write outside its roots or exec another program (and cannot read outside them on macOS/Linux; Windows read confinement is not claimed, ADR 0028). **Deviation from the original wording, recorded in ADR 0037:** the host profile allows network *connect* (`NetworkAccess::Allow`) because since M3-19 the renderer owns fetching — a TCP-denying host profile would confine the renderer out of its job. TCP denial remains proven for network-deny profiles by `confined_renderer` (now macOS + Linux). The `spiral-browser` → `spiral-sandbox` edge and `Cargo.lock` are pre-approved deviations (ADR 0033 rule 4).
@@ -108,6 +132,22 @@ and the per-platform CI jobs). ADR 0037 records the design.
   workspace tests, build, wiring + doc-drift audits).
 - `just deny` — advisories/bans/licenses/sources ok
   (after the winlaunch workspace-dep alignment).
+
+**Cross-vendor review round 1 (DeepSeek, REQUEST CHANGES —
+fixed same-maker).** Two Linux defects found by reading the
+pinned `seccompiler` 0.5 API: (1) the seccomp filter's
+mismatch/match actions were inverted, which would have
+allowed the deny list and EPERM'd everything else — swapped
+(`Allow` mismatch, `Errno(EPERM)` match), with the order
+commented at the call site; (2) blanket-denied `clone3` with
+EPERM breaks glibc ≥2.34 `pthread_create` (falls back only
+on ENOSYS) — `clone3` now gets ENOSYS from a second stacked
+filter. Also added the missing `## Integration sketch`
+above. On size: the diff is three platform applicators plus
+the shared spawn edge as one behavioural unit; splitting
+Linux from the edge would leave either half unverifiable
+(the edge's exit test needs the applicators), so it stays
+one PR under the 1,500-line split threshold.
 
 **Left over**
 

@@ -228,8 +228,11 @@ pub struct SeccompSpec {
 ///   `clone` with `CLONE_THREAD`; a blanket deny would break
 ///   every multithreaded renderer). The applicator denies
 ///   `clone` unless the `CLONE_THREAD` flag bit is set, and
-///   denies `clone3` outright in this mode (neither the Rust
-///   standard library's thread spawn nor glibc's needs it).
+///   denies `clone3` in this mode — with `ENOSYS`, not
+///   `EPERM`: glibc ≥2.34 `pthread_create` tries `clone3`
+///   first and falls back to `clone` only on `ENOSYS`
+///   (an `EPERM` there is fatal to thread creation, caught
+///   in review round 1 of M3-08).
 ///   `fork`/`vfork` are denied outright: both are process
 ///   creation without the thread flag.
 #[must_use]

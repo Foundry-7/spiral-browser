@@ -53,9 +53,11 @@ hidden in `confinement::linux`:
   seccomp-denied.
 - `clone` is flag-filtered, not blanket-denied: thread
   creation is `clone` with `CLONE_THREAD`, so the filter
-  denies clone shapes without that bit and denies `clone3`
-  outright when child processes are forbidden. `fork`/`vfork`
-  are denied outright.
+  denies clone shapes without that bit when child processes
+  are forbidden. `clone3` is denied with `ENOSYS` (a stacked
+  second filter), not `EPERM`: glibc ≥2.34 `pthread_create`
+  falls back from `clone3` to `clone` only on `ENOSYS`.
+  `fork`/`vfork` are denied outright.
 
 The handled Landlock set is pinned at ABI v4 (Linux 6.7) with
 `HardRequirement`: newer kernels enforce it fully (checked

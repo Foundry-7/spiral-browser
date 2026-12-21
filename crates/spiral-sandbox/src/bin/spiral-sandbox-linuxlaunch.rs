@@ -259,10 +259,34 @@ mod linux {
         } as i64)
     }
 
+    fn build_and_apply(
+        rules: BTreeMap<i64, Vec<SeccompRule>>,
+        match_action: SeccompAction,
+        arch: seccompiler::TargetArch,
+    ) -> Result<(), String> {
+        // `SeccompFilter::new(rules, mismatch_action,
+        // match_action, arch)`: unmatched syscalls fall
+        // through to Allow; matched syscalls take
+        // `match_action`. (Getting this order backwards
+        // would allow the deny list and EPERM everything
+        // else — caught in cross-vendor review round 1.)
+        let filter = SeccompFilter::new(rules, SeccompAction::Allow, match_action, arch)
+            .map_err(|e| e.to_string())?;
+        let program: BpfProgram = filter
+            .try_into()
+            .map_err(|e| format!("seccomp filter compile failed: {e:?}"))?;
+        seccompiler::apply_filter(&program).map_err(|e| e.to_string())
+    }
+
     fn install_seccomp(profile: &ConfinementProfile) -> Result<(), String> {
         let spec = seccomp_spec(profile);
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         for name in &spec.denied_syscalls {
+            // `clone3` is denied by a second stacked filter
+            // returning ENOSYS (below), not EPERM.
+            if *name == "clone3" {
+                continue;
+            }
             rules.insert(syscall_nr(name)?, Vec::new());
         }
         if !profile.allow_child_processes {
@@ -307,15 +331,28 @@ mod linux {
                 ],
             );
         }
-        let arch = std::env::consts::ARCH
+        let arch: seccompiler::TargetArch = std::env::consts::ARCH
             .try_into()
             .map_err(|_| format!("unsupported architecture {}", std::env::consts::ARCH))?;
-        let filter = SeccompFilter::new(rules, SeccompAction::Errno(1), SeccompAction::Allow, arch)
-            .map_err(|e| e.to_string())?;
-        let program: BpfProgram = filter
-            .try_into()
-            .map_err(|e| format!("seccomp filter compile failed: {e:?}"))?;
-        seccompiler::apply_filter(&program).map_err(|e| e.to_string())
+        build_and_apply(rules, SeccompAction::Errno(libc::EPERM as u32), arch)?;
+        if !profile.allow_child_processes {
+            // glibc ≥2.34 `pthread_create` tries `clone3`
+            // first and falls back to `clone` only on ENOSYS;
+            // EPERM is fatal to thread creation. Deny `clone3`
+            // with ENOSYS via a second stacked filter (kernel
+            // filter stacking takes the most restrictive
+            // action; `clone3` appears in no other filter, so
+            // ENOSYS is unambiguous). Thread creation then
+            // falls back to flag-filtered `clone` above.
+            let mut clone3_rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+            clone3_rules.insert(libc::SYS_clone3 as i64, Vec::new());
+            build_and_apply(
+                clone3_rules,
+                SeccompAction::Errno(libc::ENOSYS as u32),
+                arch,
+            )?;
+        }
+        Ok(())
     }
 
     fn apply_landlock(profile: &ConfinementProfile) -> Result<(), String> {
