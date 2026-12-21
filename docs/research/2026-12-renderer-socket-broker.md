@@ -170,6 +170,51 @@ both `--network-capability none` and `internet`. Phases:
    for the listener port, to see which application identity WFP
    recorded for each decision.
 
-### Results
+### Results — PASS (handoff works, including across reauthorization)
 
-_Pending the first runner result._
+Runs [50820341543](https://github.com/Foundry-7/spiral-browser/actions/runs/50820341543)
+and [50820840852](https://github.com/Foundry-7/spiral-browser/actions/runs/50820840852)
+(GitHub-hosted `windows-latest`, 2026-12-21; the second run
+launches the child from a renamed copy, `winsock-handoff-child.exe`,
+so WFP audit events distinguish it from the parent,
+`winsock-handoff-spike.exe`). Identical outcome for
+`--network-capability none` and `internet`:
+
+| Phase | Outcome |
+|---|---|
+| 1 control: child's own loopback connect | timed out after 5s (isolation, as on PR #131) |
+| 2 handoff: parent-connected socket, tokio round trip | OK |
+| 3 same socket after loopback-scoped allow rules added | OK |
+| 4 fresh handoff after the policy change | OK |
+| 5 after block rules (info) | OK — Windows Firewall rules do not filter loopback |
+
+WFP audit (events 5156 permit / 5157 block; filter ids resolved
+with `netsh wfp show filters`):
+
+- **Control.** `winsock-handoff-child.exe` connect is permitted at
+  `ALE_AUTH_CONNECT` (filter 77813, `AppContainerLoopback`
+  PERMIT), then the accept is **blocked** at `ALE_AUTH_RECV_ACCEPT`
+  by filter 77819 (`AppContainerLoopback` BLOCK), with SYN retries
+  at +1s and +3s — the exact mechanism behind the PR #131 timeout.
+- **Handed-over flows.** Every decision, including the
+  **reauthorizations** WFP ran on the first packet after each
+  firewall change (e.g. 14:21:33.986, 14:21:36.298, 14:21:36.701,
+  each triggered by a send from the AppContainer child), is
+  attributed to `winsock-handoff-spike.exe` — the parent that
+  connected — and permitted by filter 77807
+  (`AppContainerLoopback` PERMIT, `ALE_AUTH_RECV_ACCEPT`).
+
+**Conclusion.** Reauthorization classifies a flow with the identity
+captured when it was created, not the process now holding the
+socket. A browser-connected socket handed to an AppContainer
+renderer keeps loopback access across policy changes, with no
+exemption, no admin and no network capability in the renderer
+(`none` behaves like `internet`). The remaining Windows risk from
+this note is closed.
+
+**Not covered by the spike** (to carry into the implementation's
+tests): TLS and WebSockets over a handed-over socket, IPv6
+loopback, long idle connections, the real `spiral-renderer` (the
+child here is a minimal tokio program), and the same measurement
+under the macOS M3-25 `(deny default)` profile and the Linux
+applicator.
