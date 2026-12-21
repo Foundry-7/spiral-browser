@@ -1,9 +1,9 @@
 ---
 id: M3-03
 title: Workers and service workers
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-03
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-01
 owns:
