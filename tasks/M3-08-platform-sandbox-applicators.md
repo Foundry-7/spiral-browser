@@ -191,7 +191,10 @@ now creates its instance eagerly at `bind`, `RendererHost`
 names the pipe through the profile's `ipc_socket` on
 Windows too, and winlaunch grants the derived AppContainer
 SID read+write on the pipe object before resuming the
-child (ADR 0037 consequences updated).
+child (ADR 0037 consequences updated; the grant uses
+`SE_KERNEL_OBJECT` — pipes reject `SE_FILE_OBJECT` by-name
+security APIs with `ERROR_INVALID_PARAMETER`, measured on
+`test-windows`).
 
 **Left over**
 

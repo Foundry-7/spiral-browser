@@ -57,8 +57,8 @@ mod win {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
         GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-        NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
-        TRUSTEE_W,
+        NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
+        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -500,7 +500,13 @@ mod win {
         false
     }
 
-    unsafe fn grant_acl(dir: &Path, sid: PSID, rights: u32, inheritance: u32) -> WinResult<()> {
+    unsafe fn grant_acl(
+        dir: &Path,
+        sid: PSID,
+        rights: u32,
+        inheritance: u32,
+        object_type: SE_OBJECT_TYPE,
+    ) -> WinResult<()> {
         trace(&format!("grant_acl start {}", dir.display()));
         use windows::Win32::Foundation::ERROR_SUCCESS;
         let wide_name = wide(dir.as_os_str());
@@ -508,7 +514,7 @@ mod win {
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let err = GetNamedSecurityInfoW(
             PCWSTR(wide_name.as_ptr()),
-            SE_FILE_OBJECT,
+            object_type,
             DACL_SECURITY_INFORMATION,
             None,
             None,
@@ -552,7 +558,7 @@ mod win {
         } else {
             let err2 = SetNamedSecurityInfoW(
                 PCWSTR(wide_name.as_ptr()),
-                SE_FILE_OBJECT,
+                object_type,
                 DACL_SECURITY_INFORMATION,
                 None,
                 None,
@@ -583,7 +589,7 @@ mod win {
     /// beyond defaults, and the child-process probes verify the
     /// net effect. The writable-root grant itself stays fatal.
     unsafe fn grant_traverse_best_effort(dir: &Path, sid: PSID) {
-        if let Err(e) = grant_acl(dir, sid, FILE_TRAVERSE.0, 0) {
+        if let Err(e) = grant_acl(dir, sid, FILE_TRAVERSE.0, 0, SE_FILE_OBJECT) {
             eprintln!(
                 "spiral-sandbox-winlaunch: traverse grant skipped for {}: {e}",
                 dir.display()
@@ -697,11 +703,16 @@ mod win {
         // object now, before the child is resumed — fatal when
         // refused, since the spawn's IPC handshake depends on it.
         if let Some(pipe) = &cfg.grant_pipe {
+            // Named pipes are kernel objects: the by-name
+            // security APIs reject SE_FILE_OBJECT for them
+            // (ERROR_INVALID_PARAMETER on `test-windows`,
+            // M3-08) — SE_KERNEL_OBJECT is the pipe form.
             grant_acl(
                 pipe,
                 profile_sid,
                 FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
                 0,
+                SE_KERNEL_OBJECT,
             )?;
         }
         // Filesystem grants: full control (inheriting to new files
@@ -714,7 +725,7 @@ mod win {
             for anc in ancestors_of(dir) {
                 grant_traverse_best_effort(&anc, profile_sid);
             }
-            grant_acl(dir, profile_sid, FILE_ALL_ACCESS.0, 0x3)?;
+            grant_acl(dir, profile_sid, FILE_ALL_ACCESS.0, 0x3, SE_FILE_OBJECT)?;
         }
         // Readable-but-not-writable roots (the caller excludes
         // writable roots from --readable so this cannot downgrade
@@ -728,6 +739,7 @@ mod win {
                 profile_sid,
                 FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
                 0x3,
+                SE_FILE_OBJECT,
             )?;
         }
         let program_path = PathBuf::from(&cfg.program);
@@ -751,6 +763,7 @@ mod win {
             profile_sid,
             FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
             0,
+            SE_FILE_OBJECT,
         ) {
             trace(&format!("program RX grant skipped: {e}"));
         }

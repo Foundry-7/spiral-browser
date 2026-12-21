@@ -387,7 +387,7 @@ pub mod pipe {
         /// listener holds a single pipe instance).
         pub async fn accept(&self) -> Result<PipeTransport> {
             let mut guard = self.server.lock().await;
-            let mut server = guard.take().ok_or_else(|| {
+            let server = guard.take().ok_or_else(|| {
                 Error::Ipc("named pipe listener already accepted its instance".to_string())
             })?;
             server
