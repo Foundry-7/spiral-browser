@@ -286,6 +286,32 @@ pub enum BrowserToRenderer {
         /// Tab to stop.
         tab_id: TabId,
     },
+    /// Run find-in-page for `query` over the tab's parsed DOM
+    /// (M3-19 slice 3). Answered by `FindResult`.
+    FindText {
+        /// Tab to search.
+        tab_id: TabId,
+        /// Correlates the `FindResult` reply.
+        request_id: u64,
+        /// Query text.
+        query: String,
+    },
+    /// Advance the tab's find position by `step` matches
+    /// (wrapping; `+1` next, `-1` previous). Answered by
+    /// `FindResult`.
+    FindAdvance {
+        /// Tab to search.
+        tab_id: TabId,
+        /// Correlates the `FindResult` reply.
+        request_id: u64,
+        /// Matches to advance (sign indicates direction).
+        step: i32,
+    },
+    /// Clear the tab's find state.
+    FindClear {
+        /// Tab to clear.
+        tab_id: TabId,
+    },
     /// Log a message to the renderer's logger.
     Log {
         /// Severity.
@@ -352,6 +378,20 @@ pub enum RendererToBrowser {
         height: u32,
         /// RGBA8 pixels, exactly `width * height * 4` bytes.
         rgba: Vec<u8>,
+    },
+    /// Find-in-page status answering a `FindText`/`FindAdvance`
+    /// request: `current` is 1-based (0 when there are no
+    /// matches), `total` the match count, both as computed by
+    /// the renderer over its own DOM.
+    FindResult {
+        /// Tab the result belongs to.
+        tab_id: TabId,
+        /// Correlates the request.
+        request_id: u64,
+        /// 1-based current match, or 0 when none.
+        current: usize,
+        /// Total matches.
+        total: usize,
     },
     /// Request navigation (link click, form submission).
     RequestNavigate {

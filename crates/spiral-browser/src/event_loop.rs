@@ -142,6 +142,7 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         // tracks tab chrome state only (the windowed shell owns
         // presentation), so a frame updates URL/title like
         // DOMLoaded and is otherwise dropped.
+        RendererToBrowser::FindResult { .. } => ProcessOutcome::Idle,
         RendererToBrowser::Frame {
             tab_id, url, title, ..
         } => {
