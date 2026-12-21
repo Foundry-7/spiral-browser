@@ -130,6 +130,9 @@ pub struct WindowConfig {
     /// Directory downloads land in; defaults to the process
     /// working directory.
     pub downloads_dir: Option<PathBuf>,
+    /// Service worker script to register on open (M3-03);
+    /// its scope then intercepts navigations in this shell.
+    pub service_worker_url: Option<String>,
 }
 
 impl Default for WindowConfig {
@@ -142,6 +145,7 @@ impl Default for WindowConfig {
             history_dir: None,
             ephemeral: false,
             downloads_dir: None,
+            service_worker_url: None,
         }
     }
 }
@@ -224,6 +228,9 @@ struct ShellApp {
     background: u32,
     ui: BrowserUi,
     surface_state: Option<WindowSurface>,
+    /// Service worker registry consulted on every navigation
+    /// (M3-03; also held by the session).
+    service_workers: std::sync::Arc<crate::service_worker::ServiceWorkerRegistry>,
     /// Stored-DOM page session for the loaded page. The shell
     /// session is the user's own browsing (unconfined client);
     /// agent/MCP sessions keep their confined clients.
@@ -320,7 +327,10 @@ impl ShellApp {
         resolver
             .init()
             .map_err(|err| WindowError::Session(err.to_string()))?;
-        let session = PageSession::with_client(Client::new(resolver));
+        let mut session = PageSession::with_client(Client::new(resolver));
+        let service_workers =
+            std::sync::Arc::new(crate::service_worker::ServiceWorkerRegistry::new());
+        session.set_service_workers(Some(service_workers.clone()));
         let downloads =
             DownloadManager::new().map_err(|err| WindowError::Session(err.to_string()))?;
         let profile = if config.ephemeral {
@@ -367,6 +377,7 @@ impl ShellApp {
             ui,
             surface_state: None,
             session,
+            service_workers,
             history,
             history_path,
             downloads,
@@ -377,6 +388,16 @@ impl ShellApp {
             modifiers: ModifiersState::empty(),
         };
         app.open_fixture(fixture)?;
+        if let Some(sw_url) = app.config.service_worker_url.clone() {
+            match app.service_workers.register_script(&sw_url, None) {
+                Ok(info) => log::info!(
+                    "service worker registered: scope {} state {:?}",
+                    info.scope,
+                    info.state
+                ),
+                Err(err) => log::warn!("service worker registration failed: {err}"),
+            }
+        }
         Ok(app)
     }
 

@@ -25,7 +25,9 @@
 //! M3-02 adds browsing plumbing inside the shell: Cmd/Ctrl+L
 //! URL bar, Cmd/Ctrl+F find-in-page, Cmd/Ctrl+D download of the
 //! current page, and profile history under `--history-dir`
-//! (`--ephemeral` keeps it in memory only).
+//! (`--ephemeral` keeps it in memory only). M3-03 adds
+//! `--service-worker <script-url>` registration on open,
+//! intercepting navigations in the shell session.
 //!
 //! `--agent-settings` prints the agent settings surface data
 //! (models.dev provider picker over the bundled snapshot) and
@@ -57,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_dir: Option<PathBuf> = None;
     let mut downloads_dir: Option<PathBuf> = None;
     let mut ephemeral = false;
+    let mut service_worker_url: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -86,6 +89,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 downloads_dir = Some(PathBuf::from(&args[i]));
             }
             "--ephemeral" => ephemeral = true,
+            "--service-worker" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--service-worker requires a script URL".into());
+                }
+                service_worker_url = Some(args[i].clone());
+            }
             "--out" => {
                 i += 1;
                 if i >= args.len() {
@@ -144,6 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             history_dir,
             downloads_dir,
             ephemeral,
+            service_worker_url,
             ..WindowConfig::default()
         };
         run_window(config, fixture)

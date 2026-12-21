@@ -40,6 +40,7 @@ pub mod runtime;
 pub mod value;
 pub mod vm;
 pub mod wasm;
+pub mod worker;
 
 #[cfg(feature = "v8")]
 pub mod v8;

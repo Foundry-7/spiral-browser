@@ -44,6 +44,8 @@ use thiserror::Error;
 
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
+use crate::service_worker::ServiceWorkerRegistry;
+use spiral_vortex::worker::FetchOutcome;
 
 /// Gate/ledger grant id presented for MCP-originated calls.
 const MCP_GRANT_ID: &str = "mcp";
@@ -104,6 +106,9 @@ pub struct PageSession {
     /// Find-in-page state over the stored DOM (M3-02); cleared
     /// whenever a new page is stored.
     find: FindSession,
+    /// Service worker registry consulted before every fetch
+    /// (M3-03); `None` = navigations go straight to network.
+    service_workers: Option<Arc<ServiceWorkerRegistry>>,
 }
 
 impl PageSession {
@@ -122,6 +127,7 @@ impl PageSession {
             redirect_observed: false,
             dom: None,
             find: FindSession::new(),
+            service_workers: None,
         })
     }
 
@@ -136,6 +142,7 @@ impl PageSession {
             redirect_observed: false,
             dom: None,
             find: FindSession::new(),
+            service_workers: None,
         }
     }
 
@@ -162,6 +169,12 @@ impl PageSession {
         Ok(dom.get_attribute(id, name).map(str::to_string))
     }
 
+    /// Attach (or detach, with `None`) the service worker
+    /// registry consulted before network fetches (M3-03).
+    pub fn set_service_workers(&mut self, registry: Option<Arc<ServiceWorkerRegistry>>) {
+        self.service_workers = registry;
+    }
+
     /// Fetch and parse `url`, replacing the current page.
     /// Non-2xx responses are errors and leave the previous
     /// page in place.
@@ -171,6 +184,27 @@ impl PageSession {
     /// `AuthorizeCall` supply; the buffered `get` discards it.
     /// Body bytes are reassembled exactly as before.
     pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
+        // Service worker interception (M3-03): an activated
+        // registration may answer instead of the network.
+        // Dispatch blocks this task until the worker replies
+        // (bounded); see ADR 0032 for the recorded limitation.
+        if let Some(registry) = &self.service_workers {
+            if let Some(outcome) = registry.intercept(url, "GET") {
+                match outcome {
+                    FetchOutcome::Responded { status, body } => {
+                        if !(200..300).contains(&status) {
+                            return Err(McpSessionError::BadStatus(status, url.to_string()));
+                        }
+                        self.store_page(url, Some(url.to_string()), false, &body)?;
+                        return Ok(format!("loaded {url} ({} bytes)", body.len()));
+                    }
+                    FetchOutcome::Failed(message) => {
+                        return Err(McpSessionError::Network(message));
+                    }
+                    FetchOutcome::PassThrough => {}
+                }
+            }
+        }
         let mut response = self
             .client
             .get_streaming(url)
@@ -1105,6 +1139,7 @@ mod tests {
             redirect_observed: false,
             dom: Some(dom),
             find: FindSession::new(),
+            service_workers: None,
         };
         assert!(session.find("form").is_ok());
         assert!(session.find("#login").is_ok());
@@ -1141,6 +1176,7 @@ mod tests {
             redirect_observed: false,
             dom: Some(dom),
             find: FindSession::new(),
+            service_workers: None,
         };
         let signals = session.page_signals().expect("signals");
         assert_eq!(signals.origin_host, "paypa1.example.org");

@@ -39,6 +39,8 @@ rmcp.workspace = true
 axum.workspace = true
 spiral-dom.workspace = true
 spiral-filter.workspace = true
+# M3-03: worker hosting + navigator.serviceWorker hook.
+spiral-vortex.workspace = true
 # M3-02: profile-partitioned history lives in spiral-storage
 # beside the profiles it partitions by.
 spiral-storage.workspace = true
