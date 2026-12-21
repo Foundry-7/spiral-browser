@@ -96,6 +96,13 @@ can compromise.
   every platform, so the broker has its own policy test suite.
 - Linux seccomp must keep `recvmsg`. macOS profiles allow two
   unix sockets instead of one.
+- Handoff is acknowledged: the sender holds a duplicate of each
+  socket until the receiver confirms taking it. On macOS, a socket
+  whose only reference is in flight can be flushed by the kernel's
+  unix-socket garbage collection when other descriptor-carrying
+  unix sockets close concurrently. Measured in M3-34: 188–197 of
+  200 sockets arrived dead under churn without the held reference,
+  0 with it.
 - `HelloMessage::PROTOCOL_VERSION` becomes 4.
 - `rustix` becomes a direct dependency (already in `Cargo.lock`
   transitively). Adding it needs owner approval (AGENTS §6).

@@ -12,6 +12,7 @@ members = [
     "crates/spiral-ipc",
     "crates/spiral-sandbox",
     "crates/spiral-sandbox-winlaunch",
+    "crates/spiral-socket-handoff",
     "crates/spiral-ui",
     "crates/spiral-theme",
     "crates/spiral-net",
@@ -48,6 +49,7 @@ spiral-paint = { path = "crates/spiral-paint" }
 spiral-network = { path = "crates/spiral-network" }
 spiral-ipc = { path = "crates/spiral-ipc" }
 spiral-sandbox = { path = "crates/spiral-sandbox" }
+spiral-socket-handoff = { path = "crates/spiral-socket-handoff" }
 spiral-ui = { path = "crates/spiral-ui" }
 spiral-theme = { path = "crates/spiral-theme" }
 spiral-net = { path = "crates/spiral-net" }

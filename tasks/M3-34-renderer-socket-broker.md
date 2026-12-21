@@ -1,13 +1,14 @@
 ---
 id: M3-34
 title: Renderer networking through a browser socket broker
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-34-handoff
+agent: claude-code/claude-opus-5.5
 depends_on:
   - M3-08
 owns:
   - crates/spiral-socket-handoff/
+  - crates/spiral-network/Cargo.toml
   - crates/spiral-network/src/lib.rs
   - crates/spiral-network/src/connector.rs
   - crates/spiral-network/src/websocket.rs
@@ -178,8 +179,11 @@ sockets; Linux Landlock TCP connect/bind denied, seccomp denies
    when a subresource loader or page script exists (M3-24).
 
 Each slice ends in reachable behaviour and stays under ~800
-counted lines; the M3-08 `owns:` paths overlap, so M3-34 starts
-after PR #131 merges.
+counted lines. The M3-08 `owns:` paths overlap, so the slices are
+**stacked on `task/M3-08`**: the owner chose (2026-12-22) to hold
+PR #131 until the broker turns `test-windows` green rather than
+merge it red, so M3-34 is the fix for #131's failure, not a
+follow-up ticket. Each slice branch is based on the previous one.
 
 ## Integration sketch
 
@@ -208,4 +212,63 @@ subresource loading.
 
 ## Result
 
-_Not started._
+### Slice 1 — `task/M3-34-handoff` (in progress)
+
+Owner approvals recorded: `rustix` direct dependency approved
+2026-12-22 (AGENTS §6); PR #131 held, slices stacked (above).
+
+- New crate `spiral-socket-handoff`: framed `HandoffChannel`
+  (5-byte header, 64 KiB payload cap, socket flag). Unix:
+  `SCM_RIGHTS` via `rustix` (`recvmsg` only, close-on-exec,
+  `MSG_CTRUNC` refused, received descriptor must be a TCP/IP
+  stream socket, unclaimed-descriptor cap). Windows:
+  `WSADuplicateSocketW` into a caller-supplied (verified) pid,
+  `WSASocketW(FROM_PROTOCOL_INFO, OVERLAPPED|NO_HANDLE_INHERIT)`,
+  TCP-only protocol-info check, Winsock started on demand;
+  `unsafe` confined to `src/windows.rs` (ADR 0039).
+- **Race found and fixed (macOS):** with the sender's descriptor
+  closed immediately, an in-flight socket can be flushed by the
+  kernel's unix-socket GC when other descriptor-carrying unix
+  sockets close concurrently (receiver reads EOF at once; ~1 run
+  in 16 under load). The channel now holds a duplicate of every
+  sent socket until the receiver's automatic ack (`FLAG_ACK`
+  frames, `MAX_UNACKED` = 64, `unacknowledged()`), on both
+  platforms. Regression test
+  `handoffs_survive_concurrent_unix_socket_churn`: 188–197 of 200
+  sockets dead with the hold disabled, 0 with it; 36 parallel
+  suite runs (7,200 handoffs) clean. Recorded in the research
+  note and ADR 0039.
+- `spiral-sandbox`: `spawn_confined_child` / `ConfinedChild`
+  report the confined program's pid (winlaunch's `OK <pid>` on
+  Windows, the in-place exec pid on macOS/Linux);
+  `spawn_confined` is unchanged for existing callers.
+- `spiral-network`: `connector` module — `Connector` trait,
+  `ConnectRequest`/`ConnectPurpose`, typed `ConnectError`
+  (`Dns`/`Denied`/`Refused`/`TimedOut`/`Unreachable`/`Other`),
+  `DirectConnector` (resolve → egress-check the whole set →
+  dial first). `Client::set_connector`: with one installed the
+  HTTP hop and WebSocket dial take their stream from it (no local
+  resolution); without one, behaviour is unchanged (existing
+  suites green). The WebSocket test server moved into
+  `tests/common` for reuse.
+- Spike retired: `spikes/winsock-handoff/` and its workflow are
+  deleted; `tests/confined_handoff.rs` is the production
+  successor (spawns through `spawn_confined_child` with the
+  network-denied renderer preset on every platform).
+
+Commands run (macOS, Darwin 27):
+
+- `cargo test -p spiral-socket-handoff` — 4 unit + 10 handoff +
+  2 confined (deny-default Seatbelt: child's own connect refused,
+  handed-over socket round-trips) passed.
+- `cargo test -p spiral-network` — all suites passed, including
+  the new `connector_client` (HTTP and WebSocket over brokered
+  sockets, pooled reuse without re-dial, refusal surfacing,
+  error classification).
+- Windows/Linux: lib targets cross-checked with clippy
+  `-D warnings` for `x86_64-pc-windows-msvc`; tests need CI
+  (`ring` does not cross-build here).
+
+Reachability (slice 1): the seam and handoff crate are exercised
+by tests only; the binary path is wired by slice 2 of this task
+(`task/M3-34-broker`).
