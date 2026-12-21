@@ -97,15 +97,18 @@ fn remote_page_renders_in_renderer_process_not_the_shell() {
     let url = server.url("/page");
     let mut app = shell();
     assert_eq!(app.renderer_count(), 0, "fixture opening spawns nothing");
+    // The opening fixture load counts (proving the seam moves);
+    // a remote navigation must never move it, because network
+    // bytes never enter the shell session.
+    let loads_before = app.session_page_loads();
+    assert!(loads_before > 0, "fixture opens count as session loads");
 
     app.navigate_to(&url).expect("navigate remote page");
-    // The navigate call itself must not have parsed anything
-    // in-process or blocked on the fetch.
-    assert_eq!(app.in_process_navigations(), 0);
+    assert_eq!(app.session_page_loads(), loads_before);
 
     drive_until_presented(&mut app);
 
-    assert_eq!(app.in_process_navigations(), 0);
+    assert_eq!(app.session_page_loads(), loads_before);
     assert_eq!(app.renderer_count(), 1, "exactly one renderer for the site");
     assert_eq!(app.current_url(), url);
     assert_eq!(app.document_title().as_deref(), Some("Remote Fixture"));
@@ -133,7 +136,7 @@ fn remote_page_renders_in_renderer_process_not_the_shell() {
     let url2 = server.url("/second");
     app.navigate_to(&url2).expect("navigate second page");
     drive_until_presented(&mut app);
-    assert_eq!(app.in_process_navigations(), 0);
+    assert_eq!(app.session_page_loads(), loads_before);
     assert_eq!(app.renderer_count(), 1);
     assert_eq!(app.current_url(), url2);
     assert!(
@@ -157,7 +160,47 @@ fn fixture_and_about_pages_spawn_no_renderer() {
     app.navigate_to("about:blank").expect("navigate about");
     assert_eq!(app.renderer_count(), 0);
     assert_eq!(app.current_url(), "about:blank");
-    // Trusted-surface opens are in-process by design (and are
-    // the only in-process navigations the counter ever sees).
-    assert_eq!(app.in_process_navigations(), 1);
+    // Every trusted-surface load counts (opening alpha, beta,
+    // then about:blank) — the seam the remote test snapshots.
+    assert_eq!(app.session_page_loads(), 3);
+}
+
+/// A remote navigation superseded by a fixture open while in
+/// flight must not overwrite the fixture when its frame lands
+/// (generation guard; review finding on the slice-2 head).
+#[test]
+fn stale_remote_frame_does_not_overwrite_fixture_opened_after() {
+    let server = FixtureServer::start();
+    let url = server.url("/page");
+    let mut app = shell();
+
+    app.navigate_to("spiral-fixture://beta/")
+        .expect("navigate beta");
+    let beta_pixels = app.frame().pixels().to_vec();
+
+    app.navigate_to(&url).expect("navigate remote");
+    assert!(app.navigation_in_flight());
+    app.navigate_to("spiral-fixture://beta/")
+        .expect("reopen beta over the in-flight navigation");
+    let loads_after_beta = app.session_page_loads();
+
+    // Drain the superseded navigation's result.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.navigation_in_flight() {
+        app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the stale navigation to land"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.current_url(), "spiral-fixture://beta/");
+    assert_eq!(
+        app.frame().pixels(),
+        beta_pixels.as_slice(),
+        "stale remote frame overwrote the fixture page"
+    );
+    assert_eq!(app.session_page_loads(), loads_after_beta);
 }

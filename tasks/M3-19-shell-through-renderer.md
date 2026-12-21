@@ -121,9 +121,15 @@ compile-required wiring, behaviour-equivalent for existing paths.
   assertion in `shell_isolation`).
 - Commands (slice 3, this branch): `cargo test -p
   spiral-browser --test shell_isolation` — 2 passed (remote page
-  spawns exactly one renderer, frame over IPC, counting seam 0,
+  spawns exactly one renderer, frame over IPC, session-load
+  counting seam unchanged by remote navigations,
   find (1,2)→(2,2), second-navigation reuse; fixture/`about:`
-  spawn nothing). `cargo test -p spiral-browser --test
+  spawn nothing). Post-review follow-ups (findings on the
+  slice-2 head, fixed here): generation guard drops stale
+  navigation results, counting seam counts every shell-session
+  load (fixture opens included, unlike the earlier about-only
+  counter), `about_to_wait` polls on a 50 ms wait-until deadline
+  while a navigation is in flight so frames present on arrival. `cargo test -p spiral-browser --test
   renderer_host_spawn` — passed (slice 1). `just check` — ALL
   GREEN (recorded on the slice PR).
 - Left over: none new. The production spawn profile's network
