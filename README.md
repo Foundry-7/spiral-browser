@@ -45,7 +45,9 @@ This is a pre-alpha engine, not a daily driver:
 - **Layout & cascade:** flex, grid (including subgrid), floats, positioning, layers, and `var()`/`calc()` working. We do not publish a WPT layout score yet because that harness work is still to do.
 - **Storage suite:** Local/Session Storage and IndexedDB/OPFS subsets, partitioned as described above.
 
-Not yet: no windowed shell (the slice is headless today), HTTPS and real DNS wiring (HTTP/1.1 today), JavaScript execution in the binary path, and OS sandbox profiles. That's the roadmap, in roughly that order, see [`PLAN.md`](PLAN.md) for phases and the design reasoning in [`docs/architecture.md`](docs/architecture.md).
+- **Windowed shell (macOS first):** a winit window with a URL bar, find-in-page, history and downloads. It loads pages over HTTPS with real DNS.
+
+Not yet, and in this order (see [`PLAN.md`](PLAN.md) and the [2026-12-21 audit](docs/audits/2026-12-21-design-and-process-audit.md)): the shell still parses and renders pages inside the browser process, not in an isolated renderer; no OS sandbox is applied to any process yet (the macOS profile exists but is a blocklist and is not wired in); the shell does not yet apply the HSTS, mixed-content and CSP policy suite; the agent bridge's trust level is not yet derived from the page; and page JavaScript does not run in the binary. Design reasoning lives in [`docs/architecture.md`](docs/architecture.md).
 
 ## Try it
 

@@ -83,9 +83,11 @@ const REVIEW_ROOT = resolve(WT_PARENT, 'spiral-review');
 const LOGS = join(WT_ROOT, '_logs');
 /** Hand-in folder inside a worktree (gitignored): commit.md, pr.md, fix.md, pr.json, pr.diff, verdict.md. */
 export const HAND = '.agent';
-/** Paths a task may always touch besides its `owns:` and its own task file (empty: Spiral has no
- * ledger file; outOfScope always allows the task file itself). */
-export const ALWAYS_ALLOWED = [];
+/** Paths a task may always touch besides its `owns:` and its own task file (ADR 0033 rule 4):
+ * `Cargo.lock` follows from dependency edges in owned manifests (a security behaviour must never ship as
+ * data because the lockfile was out of scope, as M2-13's Linux sandbox did), and `CHANGELOG.md` takes the
+ * `[Unreleased]` entry the PR template requires. outOfScope always allows the task file itself. */
+export const ALWAYS_ALLOWED = ['Cargo.lock', 'CHANGELOG.md'];
 const VERIFY_DIR = join(WT_ROOT, '_verify'); // runner verification failures, one file per head sha
 const SPEND_FILE = join(LOGS, 'spend.jsonl'); // one start row and one end row per run/fix/review round
 
@@ -1096,11 +1098,21 @@ async function verifyInWorktree(wt, accepts) {
   return results;
 }
 
+/** One Markdown table cell from untrusted text (command lines, tool output): backslashes first, then pipes,
+ * newlines folded, backticks neutralised so a cell can neither split the row nor break out of its code span. */
+export function mdCell(text) {
+  return String(text ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r\n?|\n/g, ' ')
+    .replace(/`/g, "'");
+}
+
 /** Markdown table of the runner-side verification outcomes, appended to the PR body. */
 export function verifySection(results, skipped) {
   if (skipped) return '## Runner verification\n\nSkipped (`--no-verify-run`).';
   const rows = results.map(
-    (r) => `| \`${r.cmd}\` | ${r.code} | ${r.summary.replace(/\|/g, '\\|')} |`,
+    (r) => `| \`${mdCell(r.cmd)}\` | ${r.code} | ${mdCell(r.summary)} |`,
   );
   return `## Runner verification (scripts/agent.sh, outside any sandbox, ${new Date().toISOString().slice(0, 10)})\n\n| command | exit | last line |\n|---|---|---|\n${rows.join('\n')}\n\nFull gate (just check) runs in CI on this head; only the accept commands above were re-run by the runner.`;
 }
@@ -1119,7 +1131,7 @@ export function verifyFailureRecord(
   const failed = (results ?? []).filter((r) => r.code !== 0);
   if (!failed.length) return null;
   const rows = failed.map(
-    (r) => `| \`${r.cmd}\` | ${r.code} | ${r.summary.replace(/\|/g, '\\|')} |`,
+    (r) => `| \`${mdCell(r.cmd)}\` | ${r.code} | ${mdCell(r.summary)} |`,
   );
   return [
     `## Runner verification FAILED on this head (${sha.slice(0, 12)}, PR #${pr}, ${when})`,

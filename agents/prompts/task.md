@@ -5,7 +5,9 @@ open. Follow AGENTS.md and the spiral-task-loop skill. Complete {file}: touch on
 every accept command pass, and run just check yourself before hand-in. Keep to the hard prohibitions: no
 placeholders, no swallowed errors, no drive-by edits, AU English, colocated tests for new public
 functions, and every new file reachable by a consumer. Fill in the task Result section with the exact
-commands you ran and their outcomes, and set status: done. Do not run git commit, git push or any gh
+commands you ran and their outcomes, keep its Reachability section true (the call path from the binary to what you
+built), give every leftover a task file under tasks/ that owns it, and set status: done. Never ship security behaviour as data
+or a stub to stay inside owns: set status: blocked and ask instead. Do not run git commit, git push or any gh
 command: the runner does those. When finished, write two hand-in files: .agent/commit.md with a commit
 header in type(scope): summary form (types feat fix refactor test docs chore, at most 100 characters and
 no full stop), then a blank line and a short body, and .agent/pr.md with the PR description (what

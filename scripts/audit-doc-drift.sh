@@ -10,6 +10,15 @@
 #   vendored  no tracked node_modules or .miton state
 #   toolchain rust-toolchain.toml exists
 #   links     relative Markdown links in live files resolve to real paths
+#   accept    todo/claimed tasks carry at least one task-specific accept
+#             entry (not only generic gates like `just check` or a bare
+#             `cargo test -p <crate>`) and a `## Reachability` section
+#             (design audit 2026-12-21, P2/P3)
+#   gates     a claimed/blocked/done task of phase M<n> (n >= 3) needs
+#             gates/M<n-1>.md at `status: passed`, or `waived` with a
+#             `waiver:` ADR that exists (P4); gate files use known values
+#   claims    front-door docs (README.md, SECURITY.md) carry no retired
+#             claim from the table in check_claims
 #
 # Usage: bash scripts/audit-doc-drift.sh [check]
 # Exit: 0 clean, 1 drift, 2 usage error.
@@ -82,6 +91,173 @@ check_tasks() {
   done
 }
 
+# Frontmatter helpers shared by the task and gate checks.
+fm_field() { # frontmatter scalar: text after first colon, quotes stripped
+  awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {sub(/^[^:]*:[[:space:]]*/,""); n=length($0); f=substr($0,1,1); l=substr($0,n,1); if ((f=="\"" || f==sprintf("%c",39)) && (l=="\"" || l==sprintf("%c",39))) $0=substr($0,2,n-2); print; exit}' "$2"
+}
+fm_list() { # frontmatter list items under key, one per line, quotes stripped
+  awk -v k="$1:" '/^---$/{c++; next} c==1 && index($0,k)==1 {saw=1; next} c==1 && saw && /^[[:space:]]*-[[:space:]]/ {sub(/^[[:space:]]*-[[:space:]]*/,""); n=length($0); f=substr($0,1,1); l=substr($0,n,1); if ((f=="\"" || f==sprintf("%c",39)) && (l=="\"" || l==sprintf("%c",39))) $0=substr($0,2,n-2); print; next} c==1 && saw && /^[^[:space:]-]/ {saw=0}' "$2"
+}
+
+# An accept entry is generic when it would pass whether or not the
+# task's own goal is reached: a project gate, or a test run that names
+# no test. The test-run rule is inverted on purpose (review round 2):
+# a `cargo test` / `cargo nextest run` / `just test-fast` entry is
+# specific only if it names a test target (`--test`, `--bench`,
+# `--example`), a harness manifest (`--manifest-path`), or a test-name
+# filter (a positional argument, before or after `--`). Every scope,
+# build or output flag leaves it generic, however many are added.
+GENERIC_GATES='^(just (check|deny|test|build|wiring|tool-coverage)|cargo (deny check|check|build|clippy)( .*)?|bash scripts/(doctor|audit-doc-drift|audit-orphan-exports)\.sh( .*)?)$'
+
+accept_is_generic() { # $1 = whitespace-normalised accept entry
+  local entry="$1" tok after_sep="" skip_value="" rest
+  printf '%s' "$entry" | grep -Eq "$GENERIC_GATES" && return 0
+  case "$entry" in
+    "just test-fast "*)
+      # recipe args: <crate> [pattern]; a pattern makes it specific
+      rest=${entry#just test-fast }
+      set -- $rest
+      [ "$#" -ge 2 ] && return 1 || return 0 ;;
+    "cargo test"|"cargo test "*) rest=${entry#cargo test} ;;
+    "cargo nextest run"|"cargo nextest run "*) rest=${entry#cargo nextest run} ;;
+    *) return 1 ;;  # any other command is task-specific by construction
+  esac
+  set -f
+  for tok in $rest; do
+    if [ -n "$skip_value" ]; then skip_value=""; continue; fi
+    if [ -z "$after_sep" ]; then
+      case "$tok" in
+        --) after_sep=yes ;;
+        --test|--test=*|--bench|--bench=*|--example|--example=*|--manifest-path|--manifest-path=*) set +f; return 1 ;;
+        -p|--package|-F|--features|--target|--target-dir|-j|--jobs|--config|--profile|--color|--message-format|-Z|--bin|-E|--filter-expr|--partition) skip_value=yes ;;
+        -*) ;;
+        *) set +f; return 1 ;;  # positional: a test-name filter
+      esac
+    else
+      case "$tok" in
+        --skip|--test-threads|--format|--color|-Z|--logfile|--shuffle-seed|--report-time) skip_value=yes ;;
+        -*) ;;
+        *) set +f; return 1 ;;  # filter passed to the test binary
+      esac
+    fi
+  done
+  set +f
+  return 0
+}
+
+check_accept() {
+  local f status item specific
+  for f in tasks/*.md; do
+    [ -f "$f" ] || continue
+    status=$(fm_field status "$f")
+    case "$status" in todo|claimed) ;; *) continue ;; esac
+    specific=""
+    while IFS= read -r item; do
+      [ -n "$item" ] || continue
+      item=$(printf '%s' "$item" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+      accept_is_generic "$item" || { specific=yes; break; }
+    done < <(fm_list accept "$f")
+    [ -n "$specific" ] || note "$f" 1 "accept: has only generic gates; add a task-specific check that proves the stated exit (AGENTS.md section 4)"
+    grep -q '^## Reachability' "$f" || note "$f" 1 "missing '## Reachability' section: the planned call path from the binary, or the task that wires it (AGENTS.md section 4)"
+  done
+}
+
+# The classifier's own regression table (review rounds 1 and 2 each
+# found an unfiltered form it let through): G = generic, S = specific.
+check_accept_rules() {
+  local want entry got
+  while IFS='|' read -r want entry; do
+    [ -n "$want" ] || continue
+    if accept_is_generic "$entry"; then got=G; else got=S; fi
+    [ "$got" = "$want" ] || note scripts/audit-doc-drift.sh 1 "accept classifier: '$entry' classed $got, expected $want"
+  done <<'ROWS'
+G|cargo test
+G|cargo test -p spiral-browser --tests
+G|cargo test --locked -p a -p b --lib
+G|cargo test --workspace --all-targets
+G|cargo test -p spiral-browser --frozen
+G|cargo test -p spiral-browser --offline
+G|cargo test -p spiral-browser --doc
+G|cargo test -p spiral-browser -- --nocapture
+G|cargo test --package=spiral-browser
+G|cargo test -p a,b --features x --target aarch64-apple-darwin -j 4 --no-default-features
+G|cargo test -p a -- --test-threads 1 --nocapture
+G|cargo test -p a -- --skip slow
+G|just test-fast spiral-browser
+G|just check
+G|cargo clippy --locked -p spiral-browser --all-targets -- -D warnings
+G|bash scripts/doctor.sh
+S|cargo test -p spiral-browser --test shell_isolation
+S|cargo test -p spiral-browser --lib downloads::tests::x
+S|cargo test -p a -- --ignored foo
+S|cargo test --manifest-path wpt/Cargo.toml
+S|cargo test -p spiral-browser --test=mcp_http http_requires_bearer_token
+S|just test-fast spiral-browser downloads
+S|cargo nextest run -p a page_script
+S|bash scripts/screenshot-gate.sh
+S|cargo test -p spiral-browser -- shell_isolation --exact
+ROWS
+}
+
+check_gates() {
+  local f id status phase prev gate gstatus waiver
+  for f in gates/*.md; do
+    [ -f "$f" ] || continue
+    gstatus=$(fm_field status "$f")
+    case "$gstatus" in
+      pending|passed|waived) ;;
+      *) note "$f" 1 "unknown gate status '${gstatus}' (want pending|passed|waived)" ;;
+    esac
+    if [ "$gstatus" = "waived" ]; then
+      waiver=$(fm_field waiver "$f")
+      if [ -z "$waiver" ] || [ ! -f "$waiver" ]; then
+        note "$f" 1 "waived gate must name an existing waiver ADR (waiver: docs/decisions/NNNN-*.md)"
+      fi
+    fi
+  done
+  for f in tasks/*.md; do
+    [ -f "$f" ] || continue
+    status=$(fm_field status "$f")
+    case "$status" in claimed|blocked|done) ;; *) continue ;; esac
+    id=$(fm_field id "$f")
+    phase=$(printf '%s' "$id" | sed -n 's/^M\([0-9][0-9]*\)-.*/\1/p')
+    [ -n "$phase" ] && [ "$phase" -ge 3 ] || continue
+    prev=$((phase - 1))
+    gate="gates/M${prev}.md"
+    if [ ! -f "$gate" ]; then
+      note "$f" 1 "phase M${phase} work needs $gate (passed or waived) before it is claimed"
+      continue
+    fi
+    gstatus=$(fm_field status "$gate")
+    case "$gstatus" in
+      passed|waived) ;;
+      *) note "$f" 1 "phase M${phase} work is claimed but $gate is '${gstatus}': pass it or record a waiver ADR first" ;;
+    esac
+  done
+}
+
+# Retired front-door claims: pattern<TAB>why. Add a row when STATE
+# records a capability that a front-door sentence still denies, or a
+# claim the code no longer supports. Case-insensitive ERE.
+RETIRED_CLAIMS='no windowed shell	the M3-01 windowed shell landed (PR #108)
+HTTP/1\.1 today	HTTPS, DNS and TLS landed in M2-10 (PR #56)
+agent-safety grants and advisory copilot described in the README are in design	the enforcement gate and MCP bridge landed (M2-18, M2-21)'
+
+# Tripwire, not a parser: line-based, first hit per pattern, so a
+# retired claim split across lines is not caught. Reviewers still own
+# front-door accuracy; this only stops the known phrases returning.
+check_claims() {
+  local f pattern why line
+  for f in README.md SECURITY.md; do
+    [ -f "$f" ] || continue
+    while IFS='	' read -r pattern why; do
+      [ -n "$pattern" ] || continue
+      line=$(grep -niE -- "$pattern" "$f" | head -1 | cut -d: -f1)
+      [ -z "$line" ] || note "$f" "$line" "retired claim '${pattern}': ${why}"
+    done < <(printf '%s\n' "$RETIRED_CLAIMS")
+  done
+}
+
 check_owner() {
   local hits rc
   if [ -z "$GIT_BIN" ] || ! "$GIT_BIN" --version >/dev/null 2>&1; then
@@ -150,11 +326,12 @@ $out
 EOF
 }
 
-ALL="ssot tasks owner vendored toolchain links"
+ALL="ssot tasks owner vendored toolchain links accept accept-rules gates claims"
 run_one() {
   case "$1" in
     ssot) check_ssot ;; tasks) check_tasks ;; owner) check_owner ;;
     vendored) check_vendored ;; toolchain) check_toolchain ;; links) check_links ;;
+    accept) check_accept ;; accept-rules) check_accept_rules ;; gates) check_gates ;; claims) check_claims ;;
     *) echo "error: unknown check '$1' (available: $ALL)" >&2; exit 2 ;;
   esac
 }

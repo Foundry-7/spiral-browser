@@ -23,6 +23,7 @@ import {
   pickModel,
   promptLine,
   verifySection,
+  mdCell,
 } from './agent/agent.mjs';
 import { gitUsrBin, harnessLaunchEnv, ROOT } from './agent/env.mjs';
 import { parseToml } from './agent/toml.mjs';
@@ -167,5 +168,22 @@ describe('Windows tool PATH', () => {
     } finally {
       rmSync(pf, { recursive: true, force: true });
     }
+  });
+});
+
+describe('markdown cells from untrusted text', () => {
+  it('escapes backslashes before pipes and neutralises newlines and backticks', () => {
+    assert.equal(mdCell('a|b'), 'a\\|b');
+    assert.equal(mdCell('ends with \\|x'), 'ends with \\\\\\|x');
+    assert.equal(mdCell('one\ntwo'), 'one two');
+    assert.equal(mdCell('one\rtwo\r\nthree'), 'one two three');
+    assert.equal(mdCell('run `x`'), "run 'x'");
+    assert.equal(mdCell(undefined), '');
+  });
+  it('keeps a hostile command and summary inside one table row', () => {
+    const out = verifySection([{ cmd: 'echo `x` | y', code: 1, summary: 'bad\\| row\n| injected |' }]);
+    const rows = out.split('\n').filter((l) => l.startsWith('| `'));
+    assert.equal(rows.length, 1);
+    assert.doesNotMatch(rows[0], /(^|[^\\])\|\s*injected/);
   });
 });
