@@ -1,9 +1,9 @@
 ---
 id: M3-25
 title: macOS deny-default Seatbelt profile for renderers
-status: todo
-branch:
-agent:
+status: done
+branch: task/M3-25
+agent: opencode/muse-ember-1.1
 depends_on:
   - M2-13
 owns:
@@ -61,4 +61,35 @@ fail.
 
 ## Result
 
-_Not started._
+Done 2026-12-21 (wave I-2; implemented by a dispatched subagent
+after traced bring-up on the dev Mac, reviewed and landed by the
+orchestrator). ADR 0034 records the measured allow set and the
+`sandbox-exec` decision.
+
+- `ConfinementProfile` gains `BasePolicy::{AllowDefault,
+  DenyDefault}`; `new()` keeps the M2-13 allow-default rendering
+  byte-for-byte, the `renderer()` preset enables deny-default.
+- Deny-default rendering enumerates only traced allows: literal
+  program exec (+ explicit fork deny), loader-critical reads
+  (`(path "/")` root + `/usr/lib/dyld` + program literals), seven
+  pinned sysctl names (`hw.pagesize_compat` is fatal to omit),
+  ancestor metadata, per-root read/write subpaths, network deny
+  with the single IPC unix-socket exception. Each rule carries a
+  provenance comment.
+- Proof: `seatbelt::tests::renderer_profile_is_deny_default`
+  pins the shape; `tests/confined_renderer.rs` (macOS) spawns a
+  same-shape std-only fixture (the test binary; locating a real
+  `spiral-renderer` from this crate's tests would need an edge
+  outside `owns:`) under `spawn_confined` with an unsandboxed
+  control: scratch read/write, threads and IPC ping/pong succeed;
+  outside reads, outside write, TCP and fork+exec fail.
+- Commands: `cargo test -p spiral-sandbox
+  seatbelt::tests::renderer_profile_is_deny_default` — ok;
+  `cargo test -p spiral-sandbox --test confined_renderer` — ok
+  (2 passed, repeated); `cargo test -p spiral-sandbox` — ok;
+  `just check` — ALL GREEN.
+- Leftovers: `sandbox_init` migration → `tasks/M3-29` (trigger in
+  ADR 0034 §4). Spawn edge (`RendererHost` → `spawn_confined`)
+  remains M3-08, which must also decide the production profile's
+  network allowance now that M3-19's renderer fetches pages
+  itself (recorded on M3-19's Result).
