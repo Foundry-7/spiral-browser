@@ -119,3 +119,8 @@ navigation errored before dialling) and the resolver reads
   pipes (`SE_FILE_OBJECT` → `ERROR_INVALID_PARAMETER`,
   `SE_KERNEL_OBJECT` → `ERROR_BAD_PATHNAME`, both measured),
   hence the handle route. No `unsafe` outside winlaunch.
+  The same `test-windows` evidence chain shows loopback
+  fetch needs the private-network-client/server capability
+  alongside internetClient (internetClient alone times out
+  on 127.0.0.1); winlaunch grants both under a
+  network-allow profile.

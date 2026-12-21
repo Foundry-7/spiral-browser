@@ -66,10 +66,10 @@ mod win {
     };
     use windows::Win32::Security::{
         CreateRestrictedToken, CreateWellKnownSid, LookupPrivilegeValueW,
-        WinCapabilityInternetClientSid, ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION,
-        DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
+        WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACE_FLAGS, ACL,
+        DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
 
     // NOTE: `windows` 0.62 has no CreateAppContainerToken wrapper,
@@ -753,32 +753,44 @@ mod win {
     /// the dynamically resolved CreateAppContainerToken.
     unsafe fn setup_appcontainer(cfg: &Config) -> WinResult<AppContainerSetup> {
         trace("setup_appcontainer start");
-        // Capability SID buffer (internet client only when asked).
-        let mut cap_buf: Vec<u8> = Vec::new();
+        // Capability SID buffers (network capabilities only
+        // when asked): internet client for routed destinations
+        // plus private-network client/server for loopback and
+        // LAN — internetClient alone does not reach loopback
+        // (measured on `test-windows`, M3-08: the renderer's
+        // fetch to 127.0.0.1 timed out under internetClient).
+        let mut cap_bufs: Vec<Vec<u8>> = Vec::new();
         let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if cfg.network_internet {
-            // Sizing probe: with no buffer the call fails with
-            // ERROR_INSUFFICIENT_BUFFER (0x8007007A) and `size`
-            // set to the required length — that outcome is the
-            // success path here, not an error (found via the
-            // `test-windows` failure in M3-08, where the
-            // network-allow renderer spawn hit exactly it).
-            let mut size: u32 = 0;
-            match CreateWellKnownSid(WinCapabilityInternetClientSid, None, None, &mut size) {
-                Ok(()) => {}
-                Err(e) if e.code().0 as u32 == 0x8007_007Au32 => {}
-                Err(e) => {
-                    return Err(format!("CreateWellKnownSid sizing: {e}"));
+            for well_known in [
+                WinCapabilityInternetClientSid,
+                WinCapabilityPrivateNetworkClientServerSid,
+            ] {
+                // Sizing probe: with no buffer the call fails
+                // with ERROR_INSUFFICIENT_BUFFER (0x8007007A)
+                // and `size` set to the required length — that
+                // outcome is the success path here, not an
+                // error (found via the `test-windows` failure
+                // in M3-08, where the network-allow renderer
+                // spawn hit exactly it).
+                let mut size: u32 = 0;
+                match CreateWellKnownSid(well_known, None, None, &mut size) {
+                    Ok(()) => {}
+                    Err(e) if e.code().0 as u32 == 0x8007_007Au32 => {}
+                    Err(e) => {
+                        return Err(format!("CreateWellKnownSid sizing: {e}"));
+                    }
                 }
+                let mut buf = vec![0u8; size as usize];
+                let psid = PSID(buf.as_mut_ptr() as *mut std::ffi::c_void);
+                CreateWellKnownSid(well_known, None, Some(psid), &mut size)
+                    .map_err(|e| format!("CreateWellKnownSid: {e}"))?;
+                cap_attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: psid,
+                    Attributes: 0,
+                });
+                cap_bufs.push(buf);
             }
-            cap_buf = vec![0u8; size as usize];
-            let psid = PSID(cap_buf.as_mut_ptr() as *mut std::ffi::c_void);
-            CreateWellKnownSid(WinCapabilityInternetClientSid, None, Some(psid), &mut size)
-                .map_err(|e| format!("CreateWellKnownSid: {e}"))?;
-            cap_attrs.push(SID_AND_ATTRIBUTES {
-                Sid: psid,
-                Attributes: 0,
-            });
         }
         let name_wide = wide(std::ffi::OsStr::new(&cfg.appcontainer_name));
         let display_wide = wide(std::ffi::OsStr::new("Spiral renderer sandbox"));
@@ -885,12 +897,15 @@ mod win {
         }
         let mut cap_token_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if cfg.network_internet {
-            // Rebuild a token-side capability entry pointing at the
-            // same well-known SID buffer (kept alive in cap_buf).
-            cap_token_attrs.push(SID_AND_ATTRIBUTES {
-                Sid: PSID(cap_buf.as_mut_ptr() as *mut std::ffi::c_void),
-                Attributes: 0,
-            });
+            // Rebuild token-side capability entries pointing at
+            // the same well-known SID buffers (kept alive in
+            // cap_bufs).
+            for buf in &mut cap_bufs {
+                cap_token_attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: PSID(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                    Attributes: 0,
+                });
+            }
         }
         trace("setup_appcontainer grants done");
         let caps = SECURITY_CAPABILITIES {
