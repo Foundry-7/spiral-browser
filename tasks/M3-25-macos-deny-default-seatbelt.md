@@ -1,9 +1,9 @@
 ---
 id: M3-25
 title: macOS deny-default Seatbelt profile for renderers
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-25
+agent: opencode/muse-ember-1.1
 depends_on:
   - M2-13
 owns:
