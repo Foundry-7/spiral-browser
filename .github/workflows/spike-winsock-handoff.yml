@@ -77,6 +77,17 @@ jobs:
                 foreach ($k in 'Application Name','Direction','Source Address','Source Port','Destination Address','Destination Port','Layer Name','Filter Run-Time ID') {
                   if ($m -match "$k\:\s+(.+)") { $f[$k] = $Matches[1].Trim() }
                 }
-                '{0:HH:mm:ss.fff} {1} {2} {3} {4}:{5} -> {6}:{7} layer={8} filter={9}' -f $_.TimeCreated, $_.Id, $f['Direction'], $f['Application Name'], $f['Source Address'], $f['Source Port'], $f['Destination Address'], $f['Destination Port'], $f['Layer Name'], $f['Filter Run-Time ID']
-              }
+                '{0:HH:mm:ss.fff} {1} {2} {3} {4}:{5} -> {6}:{7} layer={8} filter={9}' -f $_.TimeCreated, $_.Id, $f['Direction'], (Split-Path -Leaf $f['Application Name']), $f['Source Address'], $f['Source Port'], $f['Destination Address'], $f['Destination Port'], $f['Layer Name'], $f['Filter Run-Time ID']
+              } | Tee-Object -FilePath "$env:RUNNER_TEMP\audit.txt" -Append
+          }
+      - name: Resolve WFP filter ids seen above to names
+        if: always()
+        shell: pwsh
+        run: |
+          netsh wfp show filters file="$env:RUNNER_TEMP\filters.xml" | Out-Null
+          [xml]$x = Get-Content "$env:RUNNER_TEMP\filters.xml"
+          $ids = (Get-Content "$env:RUNNER_TEMP\audit.txt" -ErrorAction SilentlyContinue | Select-String 'filter=(\d+)' -AllMatches | ForEach-Object { $_.Matches.Groups[1].Value }) | Sort-Object -Unique
+          foreach ($id in $ids) {
+            $f = $x.wfpdiag.filters.item | Where-Object { $_.filterId -eq $id }
+            '{0} name="{1}" action={2} layer={3}' -f $id, $f.displayData.name, $f.action.type, $f.layerKey
           }

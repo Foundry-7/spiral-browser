@@ -165,8 +165,13 @@ mod win {
         let dir = PathBuf::from(dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create exchange dir");
-        let exe = std::env::current_exe().expect("current exe");
-        let exe_dir = exe.parent().expect("exe dir").to_path_buf();
+        let parent_exe = std::env::current_exe().expect("current exe");
+        let exe_dir = parent_exe.parent().expect("exe dir").to_path_buf();
+        // Launch the child from a renamed copy so WFP audit events
+        // (Application Name) tell the browser-side and
+        // renderer-side identities apart.
+        let exe = exe_dir.join("winsock-handoff-child.exe");
+        std::fs::copy(&parent_exe, &exe).expect("copy child exe");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
         let port = listener.local_addr().expect("addr").port();
