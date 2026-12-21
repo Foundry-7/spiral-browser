@@ -108,3 +108,10 @@ navigation errored before dialling) and the resolver reads
   closed to per-site processes, which then refuse to spawn).
 - New dependencies, Linux-target only: `landlock` 0.4,
   `seccompiler` 0.5, `libc` 0.2 (deny-clean).
+- Windows IPC: an AppContainer renderer is refused by the
+  default named-pipe DACL (measured on `test-windows`: the
+  handshake connect timed out). The pipe instance is now
+  created eagerly at bind (`spiral-ipc`), and winlaunch —
+  before resuming the child — grants the derived
+  AppContainer SID read+write on the pipe object named by
+  the profile's `ipc_socket`. No `unsafe` outside winlaunch.

@@ -107,7 +107,7 @@ mod win {
     }
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE,
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_TRAVERSE,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -139,6 +139,7 @@ mod win {
         disabled_privileges: Vec<String>,
         writable_dirs: Vec<PathBuf>,
         readable_dirs: Vec<PathBuf>,
+        grant_pipe: Option<PathBuf>,
         cwd: Option<PathBuf>,
         program: OsString,
         program_args: Vec<OsString>,
@@ -157,6 +158,7 @@ mod win {
         let mut disabled_privileges: Vec<String> = Vec::new();
         let mut writable_dirs: Vec<PathBuf> = Vec::new();
         let mut readable_dirs: Vec<PathBuf> = Vec::new();
+        let mut grant_pipe: Option<PathBuf> = None;
         let mut cwd: Option<PathBuf> = None;
         let mut i = 0;
         let value = |argv: &[OsString], i: &mut usize, flag: &str| -> Result<OsString, String> {
@@ -246,6 +248,9 @@ mod win {
                 "--readable" => {
                     readable_dirs.push(PathBuf::from(value(&argv, &mut i, "--readable")?));
                 }
+                "--grant-pipe" => {
+                    grant_pipe = Some(PathBuf::from(value(&argv, &mut i, "--grant-pipe")?));
+                }
                 "--cwd" => cwd = Some(PathBuf::from(value(&argv, &mut i, "--cwd")?)),
                 "--" => {
                     let program = argv
@@ -265,6 +270,7 @@ mod win {
                         disabled_privileges,
                         writable_dirs,
                         readable_dirs,
+                        grant_pipe,
                         cwd,
                         program,
                         program_args,
@@ -682,6 +688,22 @@ mod win {
             }
             Err(e) => return Err(format!("CreateAppContainerProfile: {e}")),
         };
+        // The confined program connects back to the browser over
+        // a named pipe the browser created before spawning us;
+        // the default pipe DACL does not grant this AppContainer
+        // SID, so an AppContainer client connect is refused
+        // (measured on `test-windows`, M3-08: "renderer did not
+        // connect within 5s"). Grant read+write on the pipe
+        // object now, before the child is resumed — fatal when
+        // refused, since the spawn's IPC handshake depends on it.
+        if let Some(pipe) = &cfg.grant_pipe {
+            grant_acl(
+                pipe,
+                profile_sid,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                0,
+            )?;
+        }
         // Filesystem grants: full control (inheriting to new files
         // and subdirectories: OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE
         // = 0x3) on each writable root; traverse-only on every

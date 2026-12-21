@@ -359,23 +359,37 @@ pub mod pipe {
     /// Listens on a Windows named pipe for incoming IPC connections.
     pub struct PipeListener {
         pipe_name: String,
+        /// The pipe instance, created eagerly by [`Self::bind`]
+        /// (not lazily in `accept`) so callers can adjust the
+        /// pipe object's security descriptor before any client
+        /// connects — the confined-renderer spawn grants the
+        /// child's AppContainer SID on it (M3-08; an
+        /// AppContainer client is refused by the default DACL).
+        server: tokio::sync::Mutex<Option<NamedPipeServer>>,
     }
 
     impl PipeListener {
-        /// Create a named pipe listener on `pipe_name` (e.g. `\\.\pipe\spiral-ipc`).
+        /// Create a named pipe listener on `pipe_name` (e.g. `\\.\pipe\spiral-ipc`),
+        /// creating the first pipe instance immediately.
         pub fn bind(pipe_name: &str) -> Result<Self> {
+            let server = ServerOptions::new()
+                .first_pipe_instance(false)
+                .create(pipe_name)
+                .map_err(|e| Error::Ipc(format!("Pipe create failed: {e}")))?;
             debug!("Named pipe IPC listener registered for {pipe_name}");
             Ok(Self {
                 pipe_name: pipe_name.to_string(),
+                server: tokio::sync::Mutex::new(Some(server)),
             })
         }
 
-        /// Accept the next incoming connection.
+        /// Accept the next incoming connection (once: the
+        /// listener holds a single pipe instance).
         pub async fn accept(&self) -> Result<PipeTransport> {
-            let server = ServerOptions::new()
-                .first_pipe_instance(false)
-                .create(&self.pipe_name)
-                .map_err(|e| Error::Ipc(format!("Pipe create failed: {e}")))?;
+            let mut guard = self.server.lock().await;
+            let mut server = guard.take().ok_or_else(|| {
+                Error::Ipc("named pipe listener already accepted its instance".to_string())
+            })?;
             server
                 .connect()
                 .await

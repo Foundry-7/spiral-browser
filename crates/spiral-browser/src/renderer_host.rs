@@ -439,8 +439,8 @@ impl RendererHost {
         })?;
         #[cfg(unix)]
         let ipc_socket = Some(socket_path.clone());
-        #[cfg(not(unix))]
-        let ipc_socket: Option<PathBuf> = None;
+        #[cfg(windows)]
+        let ipc_socket = Some(PathBuf::from(endpoint.clone()));
         let profile = renderer_confinement_profile(
             &scratch_dir,
             &self.program,

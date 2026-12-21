@@ -126,10 +126,14 @@ pub struct ConfinementProfile {
     /// binary (required when `allow_child_processes` is false so
     /// the exec deny can name it literally).
     pub program: Option<PathBuf>,
-    /// The browser IPC unix socket a confined renderer may connect
-    /// to even when `network` is [`NetworkAccess::Deny`] (macOS
-    /// Seatbelt renders a unix-socket exception for exactly this
-    /// path; rendered profiles must never widen TCP/IP).
+    /// The browser IPC endpoint a confined renderer may connect
+    /// to even when `network` is [`NetworkAccess::Deny`]: the
+    /// unix socket path on Unix (macOS Seatbelt renders a
+    /// unix-socket exception for exactly this path; Landlock
+    /// grants socket connect rights on it) and the named-pipe
+    /// path on Windows (the winlaunch helper grants the derived
+    /// AppContainer SID on it before resuming the child —
+    /// rendered profiles must never widen TCP/IP).
     pub ipc_socket: Option<PathBuf>,
     /// The base policy the Seatbelt rendering starts from
     /// (see [`BasePolicy`]). Defaults to

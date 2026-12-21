@@ -235,6 +235,13 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
     for dir in &appcontainer.writable_dirs {
         command.arg("--writable").arg(dir);
     }
+    // The browser's named-pipe endpoint (named via the
+    // profile's `ipc_socket` on Windows): the helper grants
+    // the derived AppContainer SID on it before resuming the
+    // child, whose connect the default pipe DACL refuses.
+    if let Some(socket) = &profile.ipc_socket {
+        command.arg("--grant-pipe").arg(socket);
+    }
     // Readable roots that are also writable keep their (stronger)
     // writable grant; passing them as readable too would let the
     // applicator's read grant replace the write grant.
