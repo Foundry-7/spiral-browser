@@ -1,9 +1,9 @@
 ---
 id: M3-28
 title: Review follow-ups from the 2026-12-21 stop-the-line PRs
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-28
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-21
 owns:
