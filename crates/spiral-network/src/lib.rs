@@ -68,9 +68,10 @@ pub mod websocket;
 
 pub use cookies::{CookieJar, SendContext};
 pub use policy::{
-    CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation, CspDirective, CspFetchKind,
-    CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy, HstsSnapshotEntry, HstsStore,
-    MixedContentDecision, PermissionsPolicy, ReferrerPolicy, ResponseSecurityHeaders,
+    merge_hsts_snapshots, CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation,
+    CspDirective, CspFetchKind, CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy,
+    HstsSnapshotEntry, HstsStore, MixedContentDecision, PermissionsPolicy, ReferrerPolicy,
+    ResponseSecurityHeaders,
 };
 pub use pool::{ConnectionPool, PoolKey, RequestBody};
 pub use spiral_core::HttpResponse;

@@ -48,7 +48,10 @@ use spiral_ipc::IpcTransport;
 #[cfg(any(unix, windows))]
 use spiral_net::DnsResolver;
 #[cfg(any(unix, windows))]
-use spiral_network::policy::{decode_hsts_snapshot, encode_hsts_snapshot, HstsStore};
+use spiral_network::merge_hsts_snapshots;
+use spiral_network::policy::{
+    decode_hsts_snapshot, encode_hsts_snapshot, HstsSnapshotEntry, HstsStore,
+};
 #[cfg(any(unix, windows))]
 use spiral_network::{
     document_security_context, navigation_security_context, Client, ResponseSecurityHeaders,
@@ -155,36 +158,46 @@ fn hsts_file(profile_dir: &std::path::Path) -> std::path::PathBuf {
     profile_dir.join("hsts.txt")
 }
 
-/// Load the persisted HSTS store for `profile_dir`. A missing
-/// file is a first run (empty store); a corrupt file is refused
-/// wholesale (empty store, logged) — never partially trusted.
+/// Read the persisted HSTS entries for `profile_dir`. A missing
+/// file is a first run (no entries); a corrupt file is refused
+/// wholesale (no entries, logged) — never partially trusted.
 #[cfg(any(unix, windows))]
-fn load_hsts_store(profile_dir: &std::path::Path) -> HstsStore {
+fn read_hsts_entries(profile_dir: &std::path::Path) -> Vec<HstsSnapshotEntry> {
     let path = hsts_file(profile_dir);
     match std::fs::read_to_string(&path) {
         Ok(text) => match decode_hsts_snapshot(&text) {
-            Some(entries) => {
-                HstsStore::restore(&entries, std::time::Duration::ZERO, unix_now_secs())
-            }
+            Some(entries) => entries,
             None => {
                 eprintln!("spiral-renderer: discarding corrupt HSTS snapshot {path:?}");
-                HstsStore::new()
+                Vec::new()
             }
         },
-        Err(_) => HstsStore::new(),
+        Err(_) => Vec::new(),
     }
 }
 
-/// Persist the HSTS snapshot atomically (temp file + rename,
-/// the same shape as the shell's history snapshot).
+/// Load the persisted HSTS store for `profile_dir`.
+#[cfg(any(unix, windows))]
+fn load_hsts_store(profile_dir: &std::path::Path) -> HstsStore {
+    HstsStore::restore(
+        &read_hsts_entries(profile_dir),
+        std::time::Duration::ZERO,
+        unix_now_secs(),
+    )
+}
+
+/// Persist the HSTS snapshot atomically via a per-process
+/// temp file and rename (the same shape as the shell's history
+/// snapshot); the temp name carries the pid so concurrent
+/// renderer processes never write the same temp path.
 #[cfg(any(unix, windows))]
 fn save_hsts_store(
     profile_dir: &std::path::Path,
-    entries: &[spiral_network::HstsSnapshotEntry],
+    entries: &[HstsSnapshotEntry],
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(profile_dir)?;
     let path = hsts_file(profile_dir);
-    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+    let tmp = std::path::PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     std::fs::write(&tmp, encode_hsts_snapshot(entries))?;
     std::fs::rename(&tmp, &path)
 }
@@ -300,13 +313,40 @@ impl RendererSession {
         self.find.status()
     }
 
+    /// Refresh the in-memory HSTS store from the on-disk
+    /// snapshot (M3-22 review): other renderer processes may
+    /// have recorded entries since this process loaded its
+    /// store, and the store is profile-global. Union by host
+    /// (later expiry wins) and reinstall — this process never
+    /// drops another process's entries. Shell navigations are
+    /// single-flight (the host worker serves one navigation at
+    /// a time), so the read-merge-write in `persist_hsts`
+    /// cannot interleave with another renderer's write via the
+    /// shell path.
+    fn refresh_hsts(&self, profile_dir: &Option<std::path::PathBuf>) {
+        let Some(dir) = profile_dir else { return };
+        let on_disk = read_hsts_entries(dir);
+        if on_disk.is_empty() {
+            return;
+        }
+        let merged = merge_hsts_snapshots(&self.client.hsts_snapshot(unix_now_secs()), &on_disk);
+        self.client.install_hsts_store(HstsStore::restore(
+            &merged,
+            std::time::Duration::ZERO,
+            unix_now_secs(),
+        ));
+    }
+
     /// Persist the client's HSTS store beside the profile
-    /// history (no-op without a profile directory). Failures
-    /// are logged, never fatal to the navigation.
+    /// history (no-op without a profile directory), merged
+    /// with whatever is currently on disk so entries recorded
+    /// by other renderer processes survive. Failures are
+    /// logged, never fatal to the navigation.
     fn persist_hsts(&self, profile_dir: &Option<std::path::PathBuf>) {
         let Some(dir) = profile_dir else { return };
-        let entries = self.client.hsts_snapshot(unix_now_secs());
-        if let Err(err) = save_hsts_store(dir, &entries) {
+        let local = self.client.hsts_snapshot(unix_now_secs());
+        let merged = merge_hsts_snapshots(&local, &read_hsts_entries(dir));
+        if let Err(err) = save_hsts_store(dir, &merged) {
             eprintln!("spiral-renderer: persisting HSTS store failed: {err}");
         }
     }
@@ -380,8 +420,13 @@ async fn serve_navigation(
             }
         },
     };
+    session.refresh_hsts(profile_dir);
     if let Err(err) = session.navigate(url).await {
         eprintln!("spiral-renderer: navigate {url} failed: {err}");
+        // An https error response can still carry a valid HSTS
+        // header (recorded in-memory during the fetch); persist
+        // it merged just like a success.
+        session.persist_hsts(profile_dir);
         return send_bare_complete(transport, tab_id, url.to_string()).await;
     }
     session.persist_hsts(profile_dir);

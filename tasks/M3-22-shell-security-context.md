@@ -58,10 +58,11 @@ suite, unchanged semantics.
 ## Reachability
 
 As the integration sketch. `shell_security_policy.rs` drives the
-shell navigate path against loopback fixtures: an `http://` URL for
-a host with a recorded HSTS entry is fetched as `https://`; an
-`https` page's `http` subresource is refused; a CSP `default-src
-'self'` page cannot load a cross-origin subresource.
+shell navigate path for the HSTS case (a seeded store upgrades an
+`http://` navigation to `https://` with no plain request sent);
+the mixed-content and CSP refusals are proven at the client the
+renderer installs the document context on (there is no
+subresource loader yet — see Result).
 
 ## Result
 
@@ -92,6 +93,15 @@ orchestrator after I-2, following the repo skills read in-session).
   hsts` — 9 passed. `shell_isolation` (3) and
   `renderer_host_spawn` (1) still pass on the rewritten renderer.
   `just check` — ALL GREEN.
+- Review fix (bot BLOCKED on first head): HSTS persistence was
+  last-writer-wins across renderer processes. Fixed with
+  read-merge-write (`merge_hsts_snapshots`, later expiry wins),
+  a refresh-from-disk before each navigation, per-pid temp
+  files, and persisting also after failed navigations (an https
+  error response can still carry HSTS). Shell navigations are
+  single-flight via the host worker, so writes cannot interleave
+  on the shell path. `--profile-dir` writes will need an explicit
+  allowlist when M3-08 confinement lands (noted for that task).
 - Left over: none new. Mixed-content/CSP enforcement is proven at
   the client the renderer installs the document context on; there
   is no subresource loader yet, so the reachable wiring is the

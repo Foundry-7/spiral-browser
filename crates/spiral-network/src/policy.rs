@@ -541,6 +541,35 @@ pub fn decode_hsts_snapshot(text: &str) -> Option<Vec<HstsSnapshotEntry>> {
     Some(out)
 }
 
+/// Union two HSTS snapshots by host (M3-22 review): for a host
+/// present in both, the entry with the later wall-clock expiry
+/// wins. This is the merge a renderer process applies between
+/// its in-memory store and the on-disk snapshot before writing,
+/// so entries recorded by *other* renderer processes since this
+/// process loaded are never dropped by a wholesale overwrite.
+/// Output is sorted by host, like [`HstsStore::snapshot`].
+#[must_use]
+pub fn merge_hsts_snapshots(
+    a: &[HstsSnapshotEntry],
+    b: &[HstsSnapshotEntry],
+) -> Vec<HstsSnapshotEntry> {
+    let mut by_host: std::collections::HashMap<String, HstsSnapshotEntry> =
+        std::collections::HashMap::new();
+    for entry in a.iter().chain(b.iter()) {
+        by_host
+            .entry(entry.host.clone())
+            .and_modify(|existing| {
+                if entry.expires_unix_secs > existing.expires_unix_secs {
+                    *existing = entry.clone();
+                }
+            })
+            .or_insert_with(|| entry.clone());
+    }
+    let mut out: Vec<HstsSnapshotEntry> = by_host.into_values().collect();
+    out.sort_by(|x, y| x.host.cmp(&y.host));
+    out
+}
+
 /// Host grammar for the snapshot format: the normalised hosts
 /// `HstsStore` keys use (lowercase ASCII letters/digits plus
 /// `.`, `-`, `_`, `:`, `[`, `]` for ports/literals).
@@ -2518,6 +2547,38 @@ mod tests {
         assert!(decode_hsts_snapshot("bad host\t100\t2000\t0\n").is_none());
         assert!(decode_hsts_snapshot("").is_some());
         assert_eq!(decode_hsts_snapshot("\n\n").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn hsts_snapshot_merge_unions_and_keeps_later_expiry() {
+        // M3-22 review: two renderer processes' snapshots must
+        // union without dropping either side's hosts, and a
+        // host in both keeps the later expiry (with its policy).
+        let entry = |host: &str, max_age_secs: u64, expires: u64, sub: bool| HstsSnapshotEntry {
+            host: host.to_string(),
+            max_age_secs,
+            include_subdomains: sub,
+            preload: false,
+            expires_unix_secs: expires,
+        };
+        let a = vec![
+            entry("a.example", 100, 1000, false),
+            entry("x.example", 100, 1000, false),
+        ];
+        let b = vec![
+            entry("b.example", 200, 2000, true),
+            entry("x.example", 200, 3000, true),
+        ];
+        let merged = merge_hsts_snapshots(&a, &b);
+        assert_eq!(merged.len(), 3);
+        // Sorted by host: a, b, x.
+        assert_eq!(merged[0].host, "a.example");
+        assert_eq!(merged[1].host, "b.example");
+        assert_eq!(merged[2].host, "x.example");
+        assert_eq!(merged[2].expires_unix_secs, 3000, "later expiry wins");
+        assert!(merged[2].include_subdomains, "winner's policy is kept");
+        // Symmetric: argument order does not matter.
+        assert_eq!(merge_hsts_snapshots(&b, &a), merged);
     }
 
     // -- Referrer-Policy ----------------------------------------------
