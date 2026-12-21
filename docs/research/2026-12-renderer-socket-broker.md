@@ -120,6 +120,27 @@ renderer can deny TCP connect (Landlock) and `socket`/`connect`
   usable on QOS sockets. Winsock has no access control on the
   operation.
 
+### macOS — found in M3-34: in-flight sockets need a sender reference
+
+Measured on Darwin 27 while building `spiral-socket-handoff`: if
+the sender closes its descriptor right after `sendmsg`, so the
+socket's only reference is the one in flight in the unix socket,
+and any other unix socket carrying descriptors closes at the same
+moment, the kernel's in-flight-descriptor garbage collection can
+flush the TCP socket. The receiver then gets a socket that reads
+EOF at once, and the data the peer already sent is lost. Rate:
+about 1 test run in 16 under parallel load. A targeted test (8
+concurrent tasks, 200 handoffs, a thread churning unix socket pairs
+with descriptors in flight) loses 188–197 of 200 sockets without a
+sender reference, and 0 of 200 with one (also 0 across 36 parallel
+suite runs, 7,200 handoffs).
+
+**Rule:** the sender keeps its own duplicate of every socket until
+the receiver acknowledges taking it. `spiral-socket-handoff` does
+this inside the channel (ack frames, at most 64 unacknowledged), so
+callers may still drop their descriptor immediately. The same
+discipline applies on Windows for uniformity.
+
 ## Design constraints the research adds
 
 1. **Separate fd channel on Unix.** Ancillary data on a stream
@@ -147,6 +168,10 @@ renderer can deny TCP connect (Landlock) and `socket`/`connect`
    included ([Chrome blog](https://developer.chrome.com/blog/local-network-access)).
 
 ## Spike (Windows)
+
+_Retired in M3-34 slice 1: the spike code and workflow are deleted
+(reproducible from commit `c3f2840`); its production successor is
+`crates/spiral-socket-handoff/tests/confined_handoff.rs`._
 
 `spikes/winsock-handoff/` plus
 `.github/workflows/spike-winsock-handoff.yml` on branch

@@ -61,11 +61,16 @@ use spiral_net::TlsConnector;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+pub mod connector;
 pub mod cookies;
 pub mod policy;
 pub mod pool;
 pub mod websocket;
 
+pub use connector::{
+    ConnectError, ConnectErrorKind, ConnectFuture, ConnectPurpose, ConnectRequest, Connector,
+    DirectConnector,
+};
 pub use cookies::{CookieJar, SendContext};
 pub use policy::{
     merge_hsts_snapshots, CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation,
@@ -293,6 +298,14 @@ enum TlsState {
     Failed(String),
 }
 
+/// Where a hop's new connections come from.
+enum Route {
+    /// Resolved (and egress-checked) here; dial each in turn.
+    Direct(Vec<IpAddr>),
+    /// Requested from the installed connector.
+    Connector(Arc<dyn Connector>),
+}
+
 /// One wire exchange's response, before the redirect/streaming
 /// decision: raw headers (duplicates intact) plus the live body.
 struct RawHop {
@@ -464,6 +477,9 @@ pub struct Client<R: Resolver> {
     user_agent: String,
     filter: Option<Box<dyn FilterHook>>,
     egress_policy: Option<EgressPolicy>,
+    /// When set, every new connection comes from this connector
+    /// instead of local resolve + dial (M3-34, ADR 0039).
+    connector: Option<Arc<dyn Connector>>,
     pool: Arc<ConnectionPool>,
     jar: Arc<Mutex<CookieJar>>,
     tls: TlsState,
@@ -588,6 +604,7 @@ impl<R: Resolver> Client<R> {
             user_agent,
             filter: None,
             egress_policy: None,
+            connector: None,
             pool: Arc::new(ConnectionPool::new()),
             jar: Arc::new(Mutex::new(CookieJar::new())),
             tls: match TlsConnector::new() {
@@ -672,6 +689,17 @@ impl<R: Resolver> Client<R> {
     /// installs it on the agent path from the browser process).
     pub fn confine_egress(&mut self) {
         self.egress_policy = Some(EgressPolicy::confined());
+    }
+
+    /// Install (or remove) a [`Connector`]. With one installed the
+    /// client neither resolves nor dials: each new connection is
+    /// requested from the connector (the sandboxed renderer's
+    /// socket broker, ADR 0039), and TLS, HTTP, pooling and
+    /// WebSockets run over the stream it returns. URL-level
+    /// checks (security context, egress URL check, filter) still
+    /// run here; address-level egress is the connector's job.
+    pub fn set_connector(&mut self, connector: Option<Arc<dyn Connector>>) {
+        self.connector = connector;
     }
 
     /// Borrow the installed egress policy, if any.
@@ -1074,6 +1102,15 @@ impl<R: Resolver> Client<R> {
             .await
             .map_err(|_| Error::Network(format!("connect to {addr} timed out")))?
             .map_err(|e| Error::Network(format!("connect to {addr} failed: {e}")))?;
+        self.finish_dial(parsed, stream).await
+    }
+
+    /// Over a connected stream: TLS upgrade when secure, hyper
+    /// handshake, connection driver spawned.
+    async fn finish_dial(&self, parsed: &ParsedUrl, stream: TcpStream) -> Result<pool::Sender> {
+        let addr = stream
+            .peer_addr()
+            .map_err(|e| Error::Network(format!("connected stream has no peer address: {e}")))?;
         if parsed.secure {
             let connector = match &self.tls {
                 TlsState::Ready(connector) => connector,
@@ -1118,7 +1155,10 @@ impl<R: Resolver> Client<R> {
         original: &str,
     ) -> Result<RawHop> {
         let parsed = &prepared.parsed;
-        let addresses = self.resolve_addresses(prepared, original).await?;
+        let route = match &self.connector {
+            Some(connector) => Route::Connector(Arc::clone(connector)),
+            None => Route::Direct(self.resolve_addresses(prepared, original).await?),
+        };
         let key = PoolKey::new(&parsed.scheme, &parsed.host, parsed.port);
 
         let cookie_header = {
@@ -1145,7 +1185,23 @@ impl<R: Resolver> Client<R> {
         for attempt in 0..2 {
             let mut active = match sender.take() {
                 Some(s) => s,
-                None => self.dial_any(prepared, &addresses).await?,
+                None => match &route {
+                    Route::Direct(addresses) => self.dial_any(prepared, addresses).await?,
+                    Route::Connector(connector) => {
+                        let request = ConnectRequest {
+                            host: parsed.host.clone(),
+                            port: parsed.port,
+                            purpose: ConnectPurpose::Fetch {
+                                top_level: prepared.top_level,
+                            },
+                        };
+                        let stream = connector
+                            .connect(&request)
+                            .await
+                            .map_err(|e| Error::Network(e.to_string()))?;
+                        self.finish_dial(parsed, stream).await?
+                    }
+                },
             };
             let request = build_request(
                 parsed,
@@ -1499,8 +1555,25 @@ impl<R: Resolver> Client<R> {
             top_level: true,
             referer: None,
         };
-        let addresses = self.resolve_addresses(&prepared_like, url).await?;
         let host_header = host_header(&parsed.host, parsed.port, parsed.secure);
+        if let Some(connector) = &self.connector {
+            let request = ConnectRequest {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                purpose: ConnectPurpose::WebSocket,
+            };
+            let stream = connector
+                .connect(&request)
+                .await
+                .map_err(|e| Error::Network(e.to_string()))?;
+            return timeout(
+                REQUEST_TIMEOUT,
+                self.websocket_over(&parsed, &host_header, stream),
+            )
+            .await
+            .map_err(|_| Error::Network(format!("WebSocket dial to {url} timed out")))?;
+        }
+        let addresses = self.resolve_addresses(&prepared_like, url).await?;
         let mut last_err: Option<Error> = None;
         for ip in addresses {
             let addr = SocketAddr::new(ip, parsed.port);
@@ -1515,22 +1588,7 @@ impl<R: Resolver> Client<R> {
                     continue;
                 }
             };
-            let attempt = async {
-                if parsed.secure {
-                    let connector = match &self.tls {
-                        TlsState::Ready(connector) => connector,
-                        TlsState::Failed(reason) => {
-                            return Err(Error::Network(format!(
-                                "wss unavailable (TLS connector build failed): {reason}"
-                            )));
-                        }
-                    };
-                    let tls_stream = connector.connect(stream, &parsed.host).await?;
-                    websocket::perform_handshake(tls_stream, &host_header, &parsed.path, None).await
-                } else {
-                    websocket::perform_handshake(stream, &host_header, &parsed.path, None).await
-                }
-            };
+            let attempt = self.websocket_over(&parsed, &host_header, stream);
             match timeout(REQUEST_TIMEOUT, attempt).await {
                 Ok(Ok(socket)) => return Ok(socket),
                 Ok(Err(e)) => last_err = Some(e),
@@ -1542,6 +1600,30 @@ impl<R: Resolver> Client<R> {
         Err(last_err.unwrap_or_else(|| {
             Error::Network(format!("WebSocket dial to {url} failed: no addresses"))
         }))
+    }
+
+    /// WebSocket opening handshake over a connected stream (TLS
+    /// first for `wss`).
+    async fn websocket_over(
+        &self,
+        parsed: &ParsedUrl,
+        host_header: &str,
+        stream: TcpStream,
+    ) -> Result<websocket::WebSocket> {
+        if parsed.secure {
+            let connector = match &self.tls {
+                TlsState::Ready(connector) => connector,
+                TlsState::Failed(reason) => {
+                    return Err(Error::Network(format!(
+                        "wss unavailable (TLS connector build failed): {reason}"
+                    )));
+                }
+            };
+            let tls_stream = connector.connect(stream, &parsed.host).await?;
+            websocket::perform_handshake(tls_stream, host_header, &parsed.path, None).await
+        } else {
+            websocket::perform_handshake(stream, host_header, &parsed.path, None).await
+        }
     }
 }
 
