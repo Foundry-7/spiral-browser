@@ -407,8 +407,11 @@ re-gate (ADR 0024 conditions).
 
 CodeQL: the open `rust/cleartext-logging` alerts are in
 `#[cfg(test)]` code (`approval_context.rs`, `agent.rs` tests) and
-were triaged 2026-12-21; the 2 `js/incomplete-sanitization` alerts
-in `scripts/agent/agent.mjs` remain open for triage.
+were dismissed as test-only 2026-12-21, and the 3
+`rust/hard-coded-cryptographic-value` hits in `advisory_corpus.rs`
+as false positives (boolean form flags in a test corpus); the 2
+`js/incomplete-sanitization` alerts in `scripts/agent/agent.mjs` are
+fixed by `mdCell` in the re-plan PR (they close when it merges).
 
 Owner setup item: standalone `opencode` CLI install is done and
 OpenRouter-scoped keys are wired (2026-12-17); an OpenCode Go

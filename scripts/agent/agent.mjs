@@ -1098,11 +1098,21 @@ async function verifyInWorktree(wt, accepts) {
   return results;
 }
 
+/** One Markdown table cell from untrusted text (command lines, tool output): backslashes first, then pipes,
+ * newlines folded, backticks neutralised so a cell can neither split the row nor break out of its code span. */
+export function mdCell(text) {
+  return String(text ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ')
+    .replace(/`/g, "'");
+}
+
 /** Markdown table of the runner-side verification outcomes, appended to the PR body. */
 export function verifySection(results, skipped) {
   if (skipped) return '## Runner verification\n\nSkipped (`--no-verify-run`).';
   const rows = results.map(
-    (r) => `| \`${r.cmd}\` | ${r.code} | ${r.summary.replace(/\|/g, '\\|')} |`,
+    (r) => `| \`${mdCell(r.cmd)}\` | ${r.code} | ${mdCell(r.summary)} |`,
   );
   return `## Runner verification (scripts/agent.sh, outside any sandbox, ${new Date().toISOString().slice(0, 10)})\n\n| command | exit | last line |\n|---|---|---|\n${rows.join('\n')}\n\nFull gate (just check) runs in CI on this head; only the accept commands above were re-run by the runner.`;
 }
@@ -1121,7 +1131,7 @@ export function verifyFailureRecord(
   const failed = (results ?? []).filter((r) => r.code !== 0);
   if (!failed.length) return null;
   const rows = failed.map(
-    (r) => `| \`${r.cmd}\` | ${r.code} | ${r.summary.replace(/\|/g, '\\|')} |`,
+    (r) => `| \`${mdCell(r.cmd)}\` | ${r.code} | ${mdCell(r.summary)} |`,
   );
   return [
     `## Runner verification FAILED on this head (${sha.slice(0, 12)}, PR #${pr}, ${when})`,
