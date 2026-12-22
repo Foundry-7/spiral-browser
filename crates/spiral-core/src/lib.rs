@@ -182,7 +182,94 @@ impl HelloMessage {
     /// navigation instead of only announcing completion. A
     /// version-2 peer has no `Frame` variant, so the handshake
     /// refuses it before any other message is exchanged.
-    pub const PROTOCOL_VERSION: u32 = 3;
+    ///
+    /// Version 4 (M3-34, ADR 0039): the renderer's spawn contract
+    /// gains the socket broker channel (`--broker`,
+    /// `--broker-token`); a renderer dials only through it
+    /// ([`BrokerRequest`]). A version-3 renderer would dial
+    /// directly, which the sandbox is about to deny, so the
+    /// handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 4;
+}
+
+/// What a brokered connection is for (M3-34, ADR 0039). The
+/// browser decides what each purpose may reach; the renderer's
+/// claim only selects which rule applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerPurpose {
+    /// A hop of the tab's in-flight top-level navigation
+    /// (including its redirects).
+    Navigation,
+    /// A WebSocket opened by the tab's committed document.
+    WebSocket,
+    /// Any other fetch by the tab's committed document. Never
+    /// covered by a navigation grant.
+    Subresource,
+}
+
+/// Renderer → browser message on the socket broker channel
+/// (`spiral-socket-handoff` frames, postcard-encoded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerRequest {
+    /// First frame on the channel: the per-spawn token the browser
+    /// passed on the renderer's argv. Anything else first, or a
+    /// wrong token, closes the channel.
+    Hello {
+        /// The token, as given on the command line.
+        token: String,
+    },
+    /// Dial `host:port` for `tab_id`.
+    Connect {
+        /// Request id, echoed in the reply.
+        id: u64,
+        /// The tab the connection serves.
+        tab_id: TabId,
+        /// Host name or IP literal (never resolved by the renderer).
+        host: String,
+        /// Port.
+        port: u16,
+        /// What the connection is for.
+        purpose: BrokerPurpose,
+    },
+}
+
+/// Why the browser did not hand over a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerFailure {
+    /// The host did not resolve.
+    Dns,
+    /// Browser policy refused it (egress policy, no navigation in
+    /// flight for the tab, budget spent, purpose not permitted).
+    Denied,
+    /// The peer refused the connection.
+    Refused,
+    /// The connect timed out.
+    TimedOut,
+    /// No route to the peer.
+    Unreachable,
+    /// Any other failure.
+    Other,
+}
+
+/// Browser → renderer message on the socket broker channel. A
+/// `Connected` frame carries the connected socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerReply {
+    /// The socket attached to this frame is connected to the
+    /// requested host.
+    Connected {
+        /// The request id.
+        id: u64,
+    },
+    /// No connection; `message` is for logs and error pages.
+    Failed {
+        /// The request id.
+        id: u64,
+        /// Failure class.
+        kind: BrokerFailure,
+        /// Human-readable detail.
+        message: String,
+    },
 }
 
 /// Largest framebuffer dimension (pixels, either axis) a
@@ -681,6 +768,29 @@ mod tests {
         assert_eq!(config.tab_position, TabPosition::Left);
         assert!(config.auto_hide_chrome);
         assert!(config.sandbox_renderer);
+    }
+
+    #[test]
+    fn broker_messages_round_trip() {
+        let request = BrokerRequest::Connect {
+            id: 7,
+            tab_id: TabId(3),
+            host: "example.com".to_string(),
+            port: 443,
+            purpose: BrokerPurpose::Navigation,
+        };
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<BrokerRequest>(&bytes).unwrap(),
+            request
+        );
+        let reply = BrokerReply::Failed {
+            id: 7,
+            kind: BrokerFailure::Denied,
+            message: "no navigation in flight".to_string(),
+        };
+        let bytes = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(postcard::from_bytes::<BrokerReply>(&bytes).unwrap(), reply);
     }
 
     #[test]

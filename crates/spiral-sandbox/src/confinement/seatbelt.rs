@@ -155,7 +155,7 @@ fn render_allow_default(profile: &ConfinementProfile) -> Result<String, Confinem
     }
     if profile.network == NetworkAccess::Deny {
         out.push_str("(deny network*)\n");
-        if let Some(socket) = &profile.ipc_socket {
+        for socket in &profile.ipc_sockets {
             let socket_path = canonical_with_existing_ancestor(socket);
             let socket = sbpl_string(&socket_path)?;
             out.push_str(&format!(
@@ -222,10 +222,11 @@ fn render_deny_default(profile: &ConfinementProfile) -> Result<String, Confineme
         .iter()
         .map(|d| canonical_with_existing_ancestor(d))
         .collect();
-    let canonical_socket = profile
-        .ipc_socket
-        .as_deref()
-        .map(canonical_with_existing_ancestor);
+    let canonical_socket: Vec<PathBuf> = profile
+        .ipc_sockets
+        .iter()
+        .map(|s| canonical_with_existing_ancestor(s))
+        .collect();
 
     if profile.allow_child_processes {
         out.push_str("; this profile allows child processes\n(allow process-fork)\n");
@@ -285,7 +286,7 @@ fn render_deny_default(profile: &ConfinementProfile) -> Result<String, Confineme
     ancestor_sources.extend(profile.readable_dirs.iter().cloned());
     ancestor_sources.extend(profile.writable_dirs.iter().cloned());
     ancestor_sources.extend(profile.program.iter().cloned());
-    ancestor_sources.extend(profile.ipc_socket.iter().cloned());
+    ancestor_sources.extend(profile.ipc_sockets.iter().cloned());
     ancestor_sources.extend(canonical_readable.iter().cloned());
     ancestor_sources.extend(canonical_writable.iter().cloned());
     ancestor_sources.extend(canonical_program.iter().cloned());
@@ -355,11 +356,13 @@ fn render_deny_default(profile: &ConfinementProfile) -> Result<String, Confineme
         out.push_str(
             "; system-configuration dynamic store for resolver startup (traced M3-08: deny mach-lookup com.apple.SystemConfiguration.configd)\n(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n",
         );
-    } else if let Some(socket) = &canonical_socket {
-        out.push_str(&format!(
-            "; the one named IPC unix socket (traced connect succeeds; TCP fails)\n(allow network-outbound (remote unix-socket (path {})))\n",
-            sbpl_string(socket)?
-        ));
+    } else {
+        for socket in &canonical_socket {
+            out.push_str(&format!(
+                "; a named IPC unix socket (traced connect succeeds; TCP fails)\n(allow network-outbound (remote unix-socket (path {})))\n",
+                sbpl_string(socket)?
+            ));
+        }
     }
     Ok(out)
 }

@@ -286,7 +286,7 @@ fn spawn_windows(
     // the child, whose connect the default pipe DACL refuses.
     // (`spawn_windows` runs in the browser process, so our pid
     // is the handle's owner.)
-    if let Some(handle) = profile.ipc_pipe_handle {
+    for &handle in &profile.ipc_pipe_handles {
         command
             .arg("--grant-pipe-handle")
             .arg(handle.to_string())
@@ -520,7 +520,7 @@ fn spawn_linux(profile: &ConfinementProfile, program: &str, args: &[&str]) -> Re
     for dir in &profile.writable_dirs {
         command.arg("--writable").arg(dir);
     }
-    if let Some(socket) = &profile.ipc_socket {
+    for socket in &profile.ipc_sockets {
         command.arg("--ipc-socket").arg(socket);
     }
     command

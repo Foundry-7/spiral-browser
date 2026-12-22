@@ -5,6 +5,7 @@
 //! initialises logging and runs the slice against a fixture URL.
 
 pub mod agent;
+pub mod broker;
 pub mod display_list;
 pub mod downloads;
 pub mod event_loop;

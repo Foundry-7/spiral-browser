@@ -2,7 +2,7 @@
 id: M3-34
 title: Renderer networking through a browser socket broker
 status: claimed
-branch: task/M3-34-handoff
+branch: task/M3-34-broker
 agent: claude-code/claude-opus-5.5
 depends_on:
   - M3-08
@@ -282,3 +282,66 @@ Commands run (macOS, Darwin 27):
 Reachability (slice 1): the seam and handoff crate are exercised
 by tests only; the binary path is wired by slice 2 of this task
 (`task/M3-34-broker`).
+
+### Slice 2 — `task/M3-34-broker` (in progress)
+
+- `spiral-core`: `BrokerRequest` (`Hello { token }`, `Connect { id,
+  tab_id, host, port, purpose }`), `BrokerReply`, `BrokerFailure`,
+  `BrokerPurpose`; `HelloMessage::PROTOCOL_VERSION` 3 → 4.
+  `spiral-ipc::broker`: strict postcard codec for them.
+- `spiral-sandbox`: `ipc_socket`/`ipc_pipe_handle` become
+  `ipc_sockets`/`ipc_pipe_handles` (Seatbelt rule, Landlock rule,
+  linuxlaunch `--ipc-socket` and winlaunch `--grant-pipe-handle`
+  all repeatable), so the broker endpoint is granted like the main
+  one.
+- `spiral-browser::broker`: `serve_broker` (token check, then each
+  `Connect` under policy: `Navigation` only within a
+  `NavigationGrants` window — one grant per `Navigate`/`Reload`
+  sent, each with `NAVIGATION_CONNECT_BUDGET` = 8 connects,
+  completed per `NavigateComplete`, revoked on tab close;
+  `WebSocket` and `Subresource`
+  refused until slice 4; DNS + egress via
+  `DirectConnector` in the browser; one request in flight; every
+  verdict logged), `BrokerClient`/`BrokeredConnector` for the
+  renderer, `BrokerOnlyResolver`.
+- `RendererHost`: per spawn a broker endpoint (unix socket /
+  first-instance named pipe with `WRITE_DAC`), a CSPRNG token on
+  argv, `spawn_confined_child` for the verified pid, a broker task
+  aborted on teardown; `set_broker_egress_policy`.
+- `spiral-renderer`: `--broker`/`--broker-token`; connects the
+  channel after the handshake; every tab session's client dials
+  only through `BrokeredConnector` and never resolves.
+- Deviation from the sketch: grants are keyed by tab (per
+  renderer) rather than by a navigation id, so `Navigate` needs no
+  wire change; the renderer cannot widen a grant either way.
+  Queued navigations each keep their own budget (the need was
+  found by `renderer_host_spawn`'s back-to-back reloads).
+- `connector.rs`: the egress denial no longer repeats its
+  "egress denied:" prefix.
+
+Commands run (macOS): `cargo test -p spiral-browser --test
+renderer_broker` — 6 passed: brokered connect within a
+navigation; other-tab, no-grant and after-completion refusals;
+budget; WebSocket refusal; egress-denied set; wrong token; and,
+end to end, the real renderer's fetch refused by the browser's
+confined egress with zero server connections.
+`renderer_host_spawn`, `renderer_host_confined` and the
+`spiral-browser` lib suite (86) pass over the broker.
+
+Reachability (slice 2): the `spiral-browser` binary's shell
+navigate → `RendererHost` → confined `spiral-renderer` → broker
+→ handed-over socket; every renderer fetch now takes this path.
+
+CI on PR #133 (run 50914340003): on `test-windows`, the #131 target
+`window::tests::navigate_to_loopback_records_title_and_history`
+**passes** under AppContainer through the broker, as do all 6
+`renderer_broker` tests (including the end-to-end case). The
+remaining Windows failure is `renderer_host_confined`: its probe
+dials loopback directly and asserts `TCP_CONNECT:OK`, which
+AppContainer blocks. The connect hangs past the host's 5 s
+handshake kill, so no report is written. The test never ran on
+Windows before: `cargo test` stopped at the lib failure first.
+Asserting a direct renderer connect is exactly what slice 3
+inverts (deny network; the probe's own connect must be `ERR` while
+the page loads via the broker), so the fix lands there. Linux
+failed only on a counting race in the new budget test, now fixed.
