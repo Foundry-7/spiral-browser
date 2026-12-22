@@ -917,20 +917,20 @@ fn kill_child(child: &mut std::process::Child) {
 /// Build the confinement profile for one spawned renderer
 /// (M3-08, ADR 0037): the deny-default renderer preset rooted
 /// at the per-renderer scratch directory, with the IPC and socket
-/// broker endpoint exceptions, the profile directory read/write when
-/// the host carries one (the renderer's HSTS store lives
-/// there, M3-22), and network access allowed.
+/// broker endpoint exceptions, and the profile directory
+/// read/write when the host carries one (the renderer's HSTS
+/// store lives there, M3-22).
 ///
-/// Network is allowed deliberately: since M3-19 the renderer
-/// process owns fetching (the browser process never sees
-/// network bytes), so a connect-capable renderer is the
-/// production shape; the *preset's* network-deny form remains
-/// what `confined_renderer` proves for probe profiles. What
-/// this profile always denies is escape: writes and reads
-/// outside the scratch/profile roots, and exec of any other
-/// program. On macOS the resolver's two public config files
-/// are readable (the deny-default base would otherwise deny
-/// the hickory resolver's startup reads).
+/// Network is **denied** on every platform (M3-34, ADR 0039):
+/// the renderer neither resolves nor dials — every connection is
+/// made by the browser's socket broker and handed over already
+/// connected, which no platform's network deny affects (macOS
+/// Seatbelt `(deny network*)` with the two unix-socket
+/// exceptions; Linux Landlock TCP connect/bind plus seccomp
+/// refusing `socket(AF_INET|AF_INET6)`; Windows AppContainer
+/// with no network capability). So the profile also denies the
+/// renderer any network path of its own, alongside writes and
+/// reads outside its roots and exec of any other program.
 #[cfg(any(unix, windows))]
 fn renderer_confinement_profile(
     scratch_dir: &Path,
@@ -952,7 +952,7 @@ fn renderer_confinement_profile(
             .join(program)
     };
     let mut profile =
-        ConfinementProfile::renderer(scratch_dir, &program).with_network(NetworkAccess::Allow);
+        ConfinementProfile::renderer(scratch_dir, &program).with_network(NetworkAccess::Deny);
     for socket in ipc_sockets {
         profile = profile.with_ipc_socket(socket);
     }
@@ -967,13 +967,6 @@ fn renderer_confinement_profile(
             ))
         })?;
         profile = profile.with_readable_dir(dir).with_writable_dir(dir);
-    }
-    #[cfg(target_os = "macos")]
-    for file in ["/etc/resolv.conf", "/etc/hosts"] {
-        let path = Path::new(file);
-        if path.is_file() {
-            profile = profile.with_readable_dir(path);
-        }
     }
     Ok(profile)
 }

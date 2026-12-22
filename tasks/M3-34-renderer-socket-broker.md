@@ -2,7 +2,7 @@
 id: M3-34
 title: Renderer networking through a browser socket broker
 status: claimed
-branch: task/M3-34-broker
+branch: task/M3-34-deny
 agent: claude-code/claude-opus-5.5
 depends_on:
   - M3-08
@@ -344,3 +344,28 @@ Asserting a direct renderer connect is exactly what slice 3
 inverts (deny network; the probe's own connect must be `ERR` while
 the page loads via the broker), so the fix lands there. Linux
 failed only on a counting race in the new budget test, now fixed.
+
+### Slice 3 — `task/M3-34-deny` (in progress)
+
+- `RendererHost`'s renderer profile is `NetworkAccess::Deny` on
+  every platform: Seatbelt `(deny network*)` with the main and
+  broker unix-socket exceptions; Landlock TCP connect/bind
+  handled plus seccomp refusing `socket(AF_INET|AF_INET6)`;
+  AppContainer with no network capability (the internet/private-
+  network capabilities stay available to profiles that allow
+  network, but the renderer no longer asks for them). The macOS
+  resolver-file reads are gone: the renderer never resolves.
+- `spiral-confined-probe` rewrites its report after every probe
+  and bounds its own TCP connect (1.5 s), so a slow AppContainer
+  refusal can no longer outlast the host's handshake kill and
+  lose the evidence.
+- `renderer_host_confined` now asserts `TCP_CONNECT:ERR` from the
+  probe while phase 1's real renderer loads its page under the
+  same profile through the broker: the broker is the only path.
+  (The handed-over socket under the macOS deny-default profile was
+  measured in slice 1's `confined_handoff`.)
+
+Commands run (macOS): `renderer_host_confined`,
+`renderer_host_spawn`, `renderer_broker` and the `spiral-browser`
+lib suite pass with network denied.
+

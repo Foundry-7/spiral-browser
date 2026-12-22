@@ -6,7 +6,8 @@
 //!
 //! 1. Positive: the real `spiral-renderer` is spawned by the
 //!    host under its confinement profile and completes a
-//!    loopback navigation — fetch included — and persists its
+//!    loopback navigation — fetched through the browser's socket
+//!    broker, since its profile denies network — and persists its
 //!    HSTS store into the host's profile directory (the only
 //!    writable root besides its scratch). This phase passes
 //!    only if the confined spawn actually works end to end on
@@ -19,9 +20,13 @@
 //!    into its scratch directory, and exits. The host's
 //!    handshake with it necessarily times out; the report is
 //!    then asserted line by line: writes inside the scratch
-//!    root succeed, writes outside every granted root and
-//!    exec of another program fail, and a TCP connect (the
-//!    renderer's fetch path) succeeds. Reads outside the
+//!    root succeed, and writes outside every granted root, exec
+//!    of another program, and the probe's own TCP connect fail.
+//!    Since M3-34 (ADR 0039) the renderer has no network path of
+//!    its own: phase 1's page load succeeded through the
+//!    browser's socket broker, and this phase proves a direct
+//!    connect from the same profile is refused — so the broker
+//!    is the only way out. Reads outside the
 //!    granted roots fail on macOS and Linux; on Windows the
 //!    AppContainer grants only writes, and world-readable
 //!    files stay readable (ADR 0028), so no read assertion is
@@ -256,10 +261,9 @@ async fn renderer_host_spawns_confined() {
         line("EXEC:").starts_with("EXEC:ERR"),
         "confined probe executed another program:\n{report}"
     );
-    assert_eq!(
-        line("TCP_CONNECT:"),
-        "TCP_CONNECT:OK",
-        "fetch-path connect must work confined:\n{report}"
+    assert!(
+        line("TCP_CONNECT:").starts_with("TCP_CONNECT:ERR"),
+        "the renderer profile must deny the probe's own connect (the broker is the only path):\n{report}"
     );
     #[cfg(unix)]
     assert!(
