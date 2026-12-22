@@ -12,7 +12,7 @@ Last wave: 2026-12-22 (I-3 Policy wiring merged: #126 M3-22 security policy on n
   no deploy keys. One dead Codacy webhook came along and is retired with
   the bot infrastructure (see M0-03).
 - **Code inventory (2026-12-22, `main` after #140):** about
-  105,800 lines of Rust under `crates/*/src` in 23 crates; 1,528 test
+  105,800 lines of Rust under `crates/*/src` in 23 crates; 1,529 test
   functions. `unsafe` appears only in `spiral-sandbox-winlaunch` and
   the Windows half of `spiral-socket-handoff` (ADRs 0028, 0039).
 - **Honest capability status:** the window loads HTTPS pages and draws
