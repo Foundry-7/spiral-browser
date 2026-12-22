@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 64">
+  <!-- Spiral lockup: mark + wordmark as on spiralbrowser.com
+       (src/components/TopBar.astro; owner sign-off 2026-12-19).
+       Wordmark: Archivo 800, 0.12em tracking. Ink #111111 (DESIGN.md). -->
+  <title>Spiral Browser</title>
+  <g transform="translate(8 8)" fill="none" stroke="#111111" stroke-width="3.2" stroke-linecap="round">
+    <path d="M24 5a19 19 0 1 1-19 19"/>
+    <path d="M24 12a12 12 0 1 1-12 12"/>
+    <path d="M24 19a5 5 0 1 1-5 5"/>
+  </g>
+  <text x="70" y="43" font-family="Archivo, 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="800" letter-spacing="3.6" fill="#111111">Spiral</text>
+</svg>

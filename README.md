@@ -1,6 +1,11 @@
-# Spiral Browser
-
-![Spiral Browser Logo](resources/icons/logo.png)
+<p align="center">
+  <a href="https://spiralbrowser.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="resources/brand/spiral-lockup-dark.png">
+      <img alt="Spiral Browser" src="resources/brand/spiral-lockup-light.png" width="340">
+    </picture>
+  </a>
+</p>
 
 > **A fourth browser engine, written from scratch in safe Rust, and built to be inspected.**
 > Not Chromium. Not WebKit. Not Gecko. No borrowed engine code anywhere in the tree.
