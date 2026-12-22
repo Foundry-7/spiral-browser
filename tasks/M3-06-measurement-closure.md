@@ -1,9 +1,9 @@
 ---
 id: M3-06
 title: Measurement closure — Speedometer + WPT harnesses
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-06
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-01
 owns:
