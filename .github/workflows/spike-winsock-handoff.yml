@@ -31,9 +31,9 @@ jobs:
           grep -n "lens=" crates/spiral-browser/tests/shell_security_policy.rs
       - name: Build
         run: cargo build --locked -p spiral-sandbox-winlaunch -p spiral-browser --bins && cargo test --locked -p spiral-browser --test shell_security_policy --no-run
-      - name: Run 3 times
+      - name: Run 4 times in parallel
         run: |
-          for i in 1 2 3; do
+          for i in 1 2 3 4; do
             echo "=== run $i"
-            cargo test --locked -p spiral-browser --test shell_security_policy -- --nocapture --test-threads=1 seeded || true
+            cargo test --locked -p spiral-browser --test shell_security_policy -- --nocapture || true
           done
