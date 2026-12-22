@@ -302,7 +302,14 @@ mod win {
 
     fn trace(message: &str) {
         if std::env::var_os("SPIRAL_WINLAUNCH_DEBUG").is_some() {
-            eprintln!("spiral-sandbox-winlaunch[trace]: {message}");
+            // Elapsed time is stamped here because the parent
+            // forwards this pipe only once the child is running.
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+            eprintln!(
+                "spiral-sandbox-winlaunch[trace] +{}ms: {message}",
+                elapsed.as_millis()
+            );
         }
     }
 
