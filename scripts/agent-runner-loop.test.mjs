@@ -17,6 +17,7 @@ import {
   headlessArgs,
   heavyReviewRefusal,
   latestOpenRequest,
+  makerFromCommits,
   makerOf,
   markReadyIfOurs,
   needsShell,
@@ -953,5 +954,26 @@ describe('reasoning levels and claude --effort', () => {
     assert.equal(pickModel(x, 'heavy').reasoning, 'high');
     assert.equal(pickModel(x, 'heavy', undefined, 'medium').reasoning, 'medium');
     assert.deepEqual(headlessArgs({ ...x, ...pickModel(x, 'heavy') }), x.headless);
+  });
+});
+
+describe('makerFromCommits', () => {
+  const { model_makers: makers } = parseToml(readFileSync(new URL('../agents/toolchain.toml', import.meta.url), 'utf8'));
+  const by = (...names) => ({ parents: 1, message: `fix: x\n\n${names.map((n) => `Co-Authored-By: ${n} <a@b.c>`).join('\n')}` });
+
+  it('works for any known maker, whichever agent wrote the PR', () => {
+    const want = { 'Claude Opus 5.6': 'anthropic', 'GPT-6 Luna': 'openai', 'Gemini 4 Hydrogen': 'google', 'GLM 5.3 Flash': 'zhipu', 'DeepSeek V4.1 Flash': 'deepseek', 'Muse Ember 1.1': 'meta' };
+    for (const [name, maker] of Object.entries(want)) assert.equal(makerFromCommits([by(name)], makers), maker, name);
+  });
+
+  it('ignores people and merge commits', () => {
+    const merge = { parents: 2, message: 'Merge main' };
+    assert.equal(makerFromCommits([by('Claude Opus 5.6', 'Claude Dupont'), merge], makers), 'anthropic');
+    assert.equal(makerFromCommits([by('Claude Dupont')], makers), undefined);
+  });
+
+  it('gives no answer when commits are uncredited, mixed or by an unknown model', () => {
+    for (const commits of [[], [by()], [by('Claude Opus 5.6'), by()], [by('Claude Opus 5.6'), by('GPT-6 Luna')], [by('Mystery 9')]])
+      assert.equal(makerFromCommits(commits, makers), undefined);
   });
 });

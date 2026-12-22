@@ -31,7 +31,7 @@ function routeReview({ role, vendor: label, tier }) {
     reason = "the reviewer and the author have the same maker";
   } else if (tier !== "review" && tier !== "review_docs") {
     status_mode = "blocking-only";
-    reason = "critical tier: the scheduled review sweep (scripts/wave.sh sweep) gives the pass";
+    reason = "critical tier: the hourly review sweep (scripts/wave.sh sweep) gives the pass";
   }
   return { author_maker, ...reviewer, status_mode, reason };
 }

@@ -69,12 +69,14 @@ in the current code. Fix the spec in a glue PR first if not.
 | Fix | `bash scripts/agent.sh fix <pr> --agent auto` | Goes to the PR's own maker. Input is the latest REQUEST CHANGES on the head, failed CI, or `../spiral-wt/_verify/<sha>.md`. |
 | Merge | `bash scripts/agent.sh ship <pr> [--wait]` | Refuses a draft, a conflicted PR, one without an approving review on the head or a task at `status: done`, or one without the owner's `owner:approved` label (removed automatically on every push). Merges directly once required checks are green; `--wait` waits. Never arm GitHub auto-merge: it bypasses the owner gate. A behind/conflicted PR is updated from main and needs a fresh review on the new head before shipping again. Full reviews are for changes to the PR's own content. |
 
-**The owner uses the GitHub app, not a terminal.** A scheduled agent
-runs `bash scripts/wave.sh sweep`: it reviews ready PRs whose head
-has no verdict and merges the ones labelled `owner:approved`. On a
-`LABEL vendor:<maker>` line, add that label and sweep once more; never
-add `owner:approved`. End a
-report with what the owner can tap, never a command to run.
+**The owner uses the GitHub app, not a terminal.** A system timer
+(`scripts/sweep-timer.sh`, no agent involved) runs
+`bash scripts/wave.sh sweep` hourly: it reviews ready PRs whose head
+has no verdict and merges the ones labelled `owner:approved`. It reads
+a missing `vendor:` label from the commits, so **every agent credits
+its model on every commit it writes by hand**:
+`Co-Authored-By: <model name and version> <email>`. End a report with
+what the owner can tap, never a command to run.
 
 Run long steps in the background and wait on the **process id**
 (never `ps | grep` your own command line). Only your end-of-wave

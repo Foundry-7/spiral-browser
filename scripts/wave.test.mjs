@@ -11,7 +11,7 @@ const CRITICAL = 'crates/spiral-ipc/src/lib.rs';
 const CODE = 'crates/spiral-gyre/src/lib.rs';
 
 /** verdicts: harness or model substring -> success | failure; a reviewer not listed posts nothing. */
-function wave(args, { labels = [], files = [CODE], verdicts = {}, status = '', prs = ['7'], ci = 'ok', authors = ['claude'], tries = 0 }) {
+function wave(args, { labels = [], files = [CODE], verdicts = {}, status = '', prs = ['7'], ci = 'ok', maker = '', tries = 0 }) {
   const dir = mkdtempSync(join(tmpdir(), 'spiral-wave-'));
   try {
     const at = (f) => join(dir, f);
@@ -20,7 +20,7 @@ function wave(args, { labels = [], files = [CODE], verdicts = {}, status = '', p
     writeFileSync(at('status'), status);
     writeFileSync(at('prs'), prs.join('\n'));
     writeFileSync(at('ci'), ci);
-    writeFileSync(at('authors'), authors.join('\n'));
+    writeFileSync(at('maker'), maker);
     mkdirSync(at('logs'));
     writeFileSync(at('logs/sweep-tries.txt'), '7 abc123\n'.repeat(tries));
     writeFileSync(at('verdicts'), Object.entries(verdicts).map((e) => `${e.join(' ')}\n`).join(''));
@@ -32,7 +32,7 @@ case "$*" in
   *"[0].id"*) cut -d' ' -f1 "$FAKE/status" ;;
   *pulls/*/files*) [ -s "$FAKE/files" ] || exit 1; cat "$FAKE/files" ;;
   "pr list"*) cat "$FAKE/prs" ;;
-  *pulls/*/commits*) cat "$FAKE/authors" ;;
+  "pr comment"*) echo x >> "$FAKE/comments" ;;
   *"--json state "*) [ -e "$FAKE/shipped" ] && echo MERGED || echo OPEN ;;
   *'"deny"'*) cat "$FAKE/ci" ;;
   *"--json labels"*) cat "$FAKE/labels" ;;
@@ -52,6 +52,7 @@ case "$1 $2" in
       case "$*" in *"$who"*) echo "$RANDOM$RANDOM $verdict" > "$FAKE/status"; exit 0 ;; esac
     done < "$FAKE/verdicts"
     exit 1 ;;
+  "scripts/agent/agent.mjs label") [ -s "$FAKE/maker" ] && echo "vendor:$(cat "$FAKE/maker")" >> "$FAKE/labels" ;;
   "scripts/agent/agent.mjs ship") echo "$*" >> "$FAKE/calls"; touch "$FAKE/shipped" ;;
   *) exec "$REAL_NODE" "$@" ;;
 esac
@@ -69,7 +70,8 @@ esac
       },
     });
     const calls = existsSync(at('calls')) ? readFileSync(at('calls'), 'utf8').trim().split('\n') : [];
-    return { out: r.stdout.trim(), calls };
+    const comments = existsSync(at('comments')) ? readFileSync(at('comments'), 'utf8').trim().split('\n').length : 0;
+    return { out: r.stdout.trim(), calls, comments };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -166,13 +168,12 @@ describe('wave.sh sweep', { skip }, () => {
     assert.deepEqual(failed.calls, []);
   });
 
-  it('names a missing vendor label only when every commit credits Claude', () => {
-    assert.match(wave(['sweep'], { ...ok, labels: [] }).out, /^#7: LABEL vendor:anthropic/);
-    for (const authors of [['claude', 'other'], ['other'], []]) {
-      const r = wave(['sweep'], { ...ok, labels: [], authors });
-      assert.match(r.out, /NEEDS a vendor/);
-      assert.deepEqual(r.calls, []);
-    }
+  it('lets the dispatcher label a PR, and tells the owner when it cannot', () => {
+    assert.match(wave(['sweep'], { ...ok, labels: [], maker: 'openai' }).out, /READY/);
+    const r = wave(['sweep'], { ...ok, labels: [] });
+    assert.match(r.out, /NEEDS a vendor/);
+    assert.equal(r.comments, 1);
+    assert.deepEqual(r.calls, []);
   });
 
   it('spends nothing while CI is running or failed, or after three tries', () => {
@@ -191,5 +192,20 @@ describe('wave.sh sweep', { skip }, () => {
 
   it('says so when nothing is open', () => {
     assert.equal(wave(['sweep'], { prs: [] }).out, 'sweep: nothing open');
+  });
+});
+
+describe('sweep-timer.sh', { skip }, () => {
+  it('starts the sweep directly, with no agent in the job', () => {
+    const r = spawnSync('bash', [join(ROOT, 'scripts', 'sweep-timer.sh'), 'plist'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /spiral-wt\/_sweep\/scripts\/sweep-timer\.sh<\/string><string>run</);
+    assert.doesNotMatch(r.stdout, /claude|opencode|codex|gemini/i);
+  });
+
+  it('refuses to move any checkout but its own', () => {
+    const r = spawnSync('bash', [join(ROOT, 'scripts', 'sweep-timer.sh'), 'run'], { encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /run only works from/);
   });
 });

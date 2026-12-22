@@ -181,7 +181,8 @@ Dormant bot-workflow model pins are not live routing.
 | `bash scripts/agent.sh run <task> --agent auto` | Dispatch a task headlessly (see `agents/skills/spiral-task-loop/SKILL.md`) |
 | `bash scripts/agent.sh review <pr> --agent auto` | Cross-vendor review; posts the `review/cross-vendor` status |
 | `bash scripts/agent.sh ship <pr> --wait` | Merge a gated PR (checks + review + task done) |
-| `bash scripts/wave.sh sweep` | One pass over the open PRs: reviews heads without a verdict, merges those labelled `owner:approved`; run by a scheduled agent |
+| `bash scripts/wave.sh sweep` | One pass over the open PRs: reviews heads without a verdict, merges those labelled `owner:approved`; needs no agent |
+| `bash scripts/sweep-timer.sh status` | Hourly timer for the sweep on the owner's Mac (`install`/`uninstall`: ask the owner first) |
 | `bash scripts/wave.sh task <id>` | Run one task through review/fix/ship; prints one outcome line |
 | `node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/wave.test.mjs` | Dispatcher and wave test suites |
 
@@ -194,6 +195,9 @@ Dormant bot-workflow model pins are not live routing.
   command to run. An agent runs it, or the step is a tap in the app
   (label, comment, merge, ready for review). A workflow step that
   needs the owner at a terminal is a defect.
+- **Agent-agnostic:** the pipeline must work with any agent. No step
+  may need one vendor's app, scheduler or model; vendor choices live
+  in `agents/toolchain.toml` and `reviewers_for`.
 - **Runner safety:** no workflow may run on a self-hosted runner —
   fork-PR code must never execute on the owner's machine. CI uses
   GitHub-hosted ephemeral runners only (fork PRs are safe there). No

@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- **The owner works from the GitHub app.** `scripts/wave.sh sweep` reviews open PRs that have no verdict and merges those labelled `owner:approved`, so a scheduled agent can run it and the owner needs no terminal. It keeps the usage caps, never fixes code and skips drafts and forks.
+- **The owner works from the GitHub app.** `scripts/wave.sh sweep` reviews open PRs that have no verdict and merges those labelled `owner:approved`, and `scripts/sweep-timer.sh` runs it hourly with no agent involved, so the owner needs no terminal. A missing `vendor:` label is read from the commits' model credit, for any known maker. It keeps the usage caps, never fixes code and skips drafts and forks.
 - **Reviews follow risk (ADR 0029 amendment).** `scripts/wave.sh` sends critical PRs to Gemini or Claude first and says so when only a cheap model reviewed one. The review bot can block a critical PR but no longer pass it, and passes nothing without a `vendor:` label. Claude Code now finds the repository's skills through `.claude/skills`.
 
 ### Fixed

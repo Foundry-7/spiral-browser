@@ -7,7 +7,7 @@
 #   scripts/wave.sh pass <pr> <brief.md>     owner-granted extra fix pass: post the brief as REQUEST CHANGES, fix, review, ship
 #   scripts/wave.sh review <pr>              cross-vendor review only (routing table below); prints the verdict
 #   scripts/wave.sh sweep                    one pass over the open PRs: review heads that lack a verdict, ship the ones the
-#                                            owner labelled. A scheduled agent runs it, so the owner only uses the GitHub app.
+#                                            owner labelled. scripts/sweep-timer.sh runs it hourly; it needs no agent.
 #
 # Ship merges only after the owner applies owner:approved to the reviewed head (design audit 2026-12-21, P1);
 # without it the chain ends at OWNER. Never arm GitHub auto-merge: it would bypass that gate.
@@ -140,20 +140,20 @@ converge() {
 
 # --- sweep: unattended, so it keeps every budget cap, never fixes, and only touches branches in this repo ---
 ci_state() { # required CI jobs on the head: ok|failed|waiting
-  gq pr view "$1" --json statusCheckRollup -q '[.statusCheckRollup[]|select((.name//.context)=="check" or (.name//.context)=="deny")|(.conclusion//"")] | if any(.=="FAILURE" or .=="TIMED_OUT" or .=="CANCELLED") then "failed" elif length>=2 and all(.=="SUCCESS") then "ok" else "waiting" end'
+  gq pr view "$1" --json statusCheckRollup -q '[.statusCheckRollup[]|select(.name=="check" or .name=="deny")]|group_by(.name)|map(max_by(.startedAt//"")|.conclusion//"") | if any(.!="" and .!="SUCCESS") then "failed" elif length==2 and all(.=="SUCCESS") then "ok" else "waiting" end'
 }
-claude_wrote() { # every non-merge commit credits Claude; anything mixed or uncredited needs a person to name the maker
-  local n; n=$(gh api "repos/$GH_REPO/pulls/$1/commits" --paginate --jq '.[]|select((.parents|length)<2)|if (.commit.message|test("(?im)^co-authored-by: *claude ")) then "claude" else "other" end' 2>/dev/null) || return 1
-  [ "$(printf '%s\n' "$n" | sort -u)" = claude ]
+tell() { # print a line that needs the owner, and say it once per head on the PR, where the GitHub app shows it
+  echo "#$1: $3"
+  grep -qxF "$1 $2 $3" "$LOGD/sweep-told.txt" 2>/dev/null && return
+  gh pr comment "$1" --repo "$GH_REPO" --body "Review sweep: $3" >/dev/null 2>&1 && echo "$1 $2 $3" >> "$LOGD/sweep-told.txt"
 }
 sweep_one() {
   local pr=$1 sha v note="" tries
   sha=$(head_of "$pr"); [ -z "$sha" ] && { echo "#$pr: ERROR could not read the PR"; return; }
   if [ -z "$(vendor_of "$pr")" ]; then
-    # This script only reads labels (scripts/agent-ship.test.mjs), so the agent running it adds the label.
-    if claude_wrote "$pr"; then echo "#$pr: LABEL vendor:anthropic (every commit credits Claude), then sweep again"
-    else echo "#$pr: NEEDS a vendor:<maker> label (the maker of the model that wrote it)"; fi
-    return
+    # Only the dispatcher writes labels (scripts/agent-ship.test.mjs); it reads the maker from the commits.
+    A label "$pr" > "$LOGD/label-$pr.log" 2>&1 </dev/null
+    [ -z "$(vendor_of "$pr")" ] && { tell "$pr" "$sha" "NEEDS a vendor:<maker> label naming the maker of the model that wrote this PR"; return; }
   fi
   case "$(ci_state "$pr")" in
     ok) ;;
@@ -163,7 +163,7 @@ sweep_one() {
   v=$(verdict_of "$pr")
   if [ "$v" != success ] && [ "$v" != failure ]; then
     tries=$(grep -c "^$pr $sha$" "$LOGD/sweep-tries.txt" 2>/dev/null)
-    [ "${tries:-0}" -ge 3 ] && { echo "#$pr: STUCK no reviewer gave a verdict in 3 sweeps; see $LOGD"; return; }
+    [ "${tries:-0}" -ge 3 ] && { tell "$pr" "$sha" "STUCK: no reviewer gave a verdict in 3 tries; ask any agent to look, or push a new commit to retry"; return; }
     echo "$pr $sha" >> "$LOGD/sweep-tries.txt"
     v=$(review "$pr"); [ "$v" = fallback ] && { note=" [$FALLBACK]"; v=success; }
   fi
