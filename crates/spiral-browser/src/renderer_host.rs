@@ -904,6 +904,17 @@ impl RendererHost {
         Ok(sent)
     }
 
+    /// `tab_id` now shows a page the shell draws itself. Its last
+    /// document's renderer stays for reuse, but may not connect or
+    /// ask for permission until the tab navigates there again.
+    pub fn leave_page(&mut self, tab_id: TabId) {
+        let site = self.state.tab_sites.get(&tab_id);
+        if let Some(handle) = site.and_then(|site| self.state.renderers.get(site)) {
+            handle.grants.revoke(tab_id);
+        }
+        self.local_network.withdraw(tab_id);
+    }
+
     /// Detach `tab_id` from its renderer. The process is killed
     /// only when the tab was the site's last; other tabs on the
     /// same site keep their renderer.
@@ -1078,6 +1089,9 @@ impl RendererHost {
             "no renderer for site {site:?} (unsupported platform)"
         )))
     }
+
+    /// Off Unix/Windows there is no renderer to cut off.
+    pub fn leave_page(&mut self, _tab_id: TabId) {}
 
     /// Off Unix/Windows no tab is ever attached.
     pub async fn close_tab(&mut self, _tab_id: TabId) -> Result<bool> {
