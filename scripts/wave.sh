@@ -53,6 +53,7 @@ tier_of() { # review tier from the changed files; an unreadable list counts as c
 reviewers_for() { # $1 vendor, $2 tier
   local em="--agent opencode --model openrouter/meta/muse-ember-1.1 --timeout 40"
   local ds="--agent opencode --model openrouter/deepseek/deepseek-v4.1-flash-1214 --timeout 40"
+  local dg="--agent opencode --model opencode-go/deepseek-v4.1-flash --timeout 40"  # the same December Flash on the OpenCode Go subscription, for when the OpenRouter key is out of credit
   local glm="--agent opencode --model openrouter/z-ai/glm-5.3-flash --timeout 40"
   local ag="--agent antigravity --ignore-budget --timeout 40"
   local cl="--agent claude --ignore-budget --timeout 40"
@@ -61,21 +62,21 @@ reviewers_for() { # $1 vendor, $2 tier
   local cdx=""; available codex-cli && cdx="$cx"
   if [ "$2" = review_critical ]; then
     case "$1" in
-      anthropic) printf '%s\n' "$agy" "$em" "$ds" "$glm" ;;
+      anthropic) printf '%s\n' "$agy" "$em" "$ds" "$dg" "$glm" ;;
       deepseek)  printf '%s\n' "$agy" "$cl" "$em" "$glm" ;;
-      google)    printf '%s\n' "$cl" "$em" "$ds" "$glm" ;;
-      meta)      printf '%s\n' "$agy" "$cl" "$ds" "$glm" ;;
-      *)         printf '%s\n' "$agy" "$cl" "$em" "$ds" ;;
+      google)    printf '%s\n' "$cl" "$em" "$ds" "$dg" "$glm" ;;
+      meta)      printf '%s\n' "$agy" "$cl" "$ds" "$dg" "$glm" ;;
+      *)         printf '%s\n' "$agy" "$cl" "$em" "$ds" "$dg" ;;
     esac
     return
   fi
   case "$1" in
-    anthropic) printf '%s\n' "$em" "$ds" "$glm" "$agy" ;;
+    anthropic) printf '%s\n' "$em" "$ds" "$dg" "$glm" "$agy" ;;
     deepseek)  printf '%s\n' "$em" "$cdx" "$agy" "$cl" ;;
-    google)    printf '%s\n' "$em" "$ds" "$cl" ;;
-    meta)      printf '%s\n' "$ds" "$glm" "$agy" "$cl" ;;
-    zhipu)     printf '%s\n' "$em" "$ds" "$agy" "$cl" ;;
-    *)         printf '%s\n' "$em" "$ds" "$glm" "$agy" "$cl" ;;
+    google)    printf '%s\n' "$em" "$ds" "$dg" "$cl" ;;
+    meta)      printf '%s\n' "$ds" "$dg" "$glm" "$agy" "$cl" ;;
+    zhipu)     printf '%s\n' "$em" "$ds" "$dg" "$agy" "$cl" ;;
+    *)         printf '%s\n' "$em" "$ds" "$dg" "$glm" "$agy" "$cl" ;;
   esac
 }
 review() { # $1 pr; prints success|fallback|failure|nolabel|none (fallback: a critical PR approved by a cheap model)

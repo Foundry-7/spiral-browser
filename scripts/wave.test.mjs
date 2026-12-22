@@ -107,6 +107,14 @@ describe('wave.sh reviewer routing', { skip }, () => {
     assert.match(r.calls[0], /muse-ember.*--effort review$/);
   });
 
+  it('uses OpenCode Go when every OpenRouter model fails', () => {
+    const verdicts = { 'opencode-go/deepseek': 'success' };
+    const r = wave(['review', '7'], { labels: ['vendor:anthropic'], files: [CRITICAL], verdicts });
+    assert.match(r.out, /^#7: review success \[critical PR, but only a fallback model/);
+    const own = wave(['review', '7'], { labels: ['vendor:deepseek'], verdicts });
+    assert.ok(own.calls.every((c) => !c.includes('model openrouter/deepseek') && !c.includes('opencode-go')));
+  });
+
   it('treats an unreadable file list as critical', () => {
     const r = wave(['review', '7'], {
       labels: ['vendor:meta'],
