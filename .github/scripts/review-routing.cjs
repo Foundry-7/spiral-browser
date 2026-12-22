@@ -9,7 +9,10 @@
 //                  run the tests (scripts/wave.sh review <pr>)
 //   none           labels only
 
-const DEEPSEEK = { review_model: "openrouter/deepseek/deepseek-v4.1-flash-1214", review_maker: "deepseek" };
+// Tracks the latest Flash iteration via the tilde alias (owner
+// 2026-12-22: the dated 1214 variant's provider pool intermittently
+// server-errors in the bot; availability over snapshot reproducibility).
+const DEEPSEEK = { review_model: "openrouter/~deepseek/deepseek-flash-latest", review_maker: "deepseek" };
 const EMBER = { review_model: "openrouter/meta/muse-ember-1.1", review_maker: "meta" };
 
 function routeReview({ role, vendor: label, tier }) {

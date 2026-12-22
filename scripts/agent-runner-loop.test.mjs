@@ -178,7 +178,7 @@ describe('agent runner helpers', () => {
       reasoning: 'high',
       explicit: true,
     });
-    assert.equal(pickModel(h.opencode, 'light').model, 'openrouter/deepseek/deepseek-v4.1-flash-1214');
+    assert.equal(pickModel(h.opencode, 'light').model, 'openrouter/~deepseek/deepseek-flash-latest');
     assert.equal(
       pickModel(h.opencode, 'standard', 'opencode-go/kimi-k3').model,
       'opencode-go/kimi-k3',

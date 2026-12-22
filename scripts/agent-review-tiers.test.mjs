@@ -138,8 +138,8 @@ describe('budgets and rounds', () => {
 describe('docs reviews prefer the docs-review model', () => {
   const oc = {
     h: {
-      model: 'openrouter/deepseek/deepseek-v4.1-flash-1214',
-      model_review_docs: 'openrouter/deepseek/deepseek-v4.1-flash-1214',
+      model: 'openrouter/~deepseek/deepseek-flash-latest',
+      model_review_docs: 'openrouter/~deepseek/deepseek-flash-latest',
     },
     headroom: 10,
   };
@@ -264,7 +264,7 @@ describe('toolchain routes reviews by tier', () => {
   it('sends docs reviews to DeepSeek Flash and keeps critical reviews off OpenCode', () => {
     const t = toolchain();
     const oc = t.harnesses.opencode;
-    assert.equal(oc.model_review_docs, 'openrouter/deepseek/deepseek-v4.1-flash-1214');
+    assert.equal(oc.model_review_docs, 'openrouter/~deepseek/deepseek-flash-latest');
     assert.equal(makerOf(oc.model_review_docs, t.model_makers), 'deepseek');
     assert.equal(makerOf('opencode/hy4-flash-free', t.model_makers), 'tencent');
     assert.equal(makerOf('opencode-go/longcat-2.5', t.model_makers), 'meituan');

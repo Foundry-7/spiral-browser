@@ -55,7 +55,7 @@ tier_of() { # review tier from the changed files; an unreadable list counts as c
 # is a fallback that the final line names. One argument string per line.
 reviewers_for() { # $1 vendor, $2 tier
   local em="--agent opencode --model openrouter/meta/muse-ember-1.1 --timeout 40"
-  local ds="--agent opencode --model openrouter/deepseek/deepseek-v4.1-flash-1214 --timeout 40"
+  local ds="--agent opencode --model openrouter/~deepseek/deepseek-flash-latest --timeout 40"
   local dg="--agent opencode --model opencode-go/deepseek-v4.1-flash --timeout 40"  # the same December Flash on the OpenCode Go subscription, for when the OpenRouter key is out of credit
   local glm="--agent opencode --model openrouter/z-ai/glm-5.3-flash --timeout 40"
   local ag="--agent antigravity --ignore-budget --timeout 40"
@@ -219,7 +219,7 @@ case "${1:-}" in
       # that failed before hand-in (converge's fix changes nothing and reports ERROR); the run's exit code can't tell them apart
       ib=""; [ "${SPIRAL_IGNORE_BUDGET:-}" = 1 ] && case "$h" in claude|antigravity) ib="--ignore-budget" ;; opencode) [ "${SPIRAL_OPENCODE_OVERRIDE:-}" = 1 ] && ib="--ignore-budget" ;; esac
       rl="$LOGD/run-$id-$(ts).log"
-      mf=""; [ "$h" = opencode ] && [ -n "${SPIRAL_OPENCODE_MODEL:-}" ] && mf="--model $SPIRAL_OPENCODE_MODEL"  # e.g. openrouter/deepseek/deepseek-v4.1-flash-1214
+      mf=""; [ "$h" = opencode ] && [ -n "${SPIRAL_OPENCODE_MODEL:-}" ] && mf="--model $SPIRAL_OPENCODE_MODEL"  # e.g. openrouter/~deepseek/deepseek-flash-latest
       A run "$id" --agent "$h" $ib $mf --timeout 180 > "$rl" 2>&1
       pr=$(pr_for "$id")
       if [ -z "$pr" ]; then
