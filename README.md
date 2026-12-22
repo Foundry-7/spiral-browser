@@ -45,15 +45,15 @@ Everything else (networking, storage, IPC, crypto wrappers, the shell) is plumbi
 This is a pre-alpha engine, not a daily driver:
 
 - **End-to-end slice:** the binary fetches a page over HTTP, applies policy, parses it, lays it out, paints it, and writes a PNG. This command-line mode runs in one unsandboxed process, so use it only on pages you trust.
-- **Web Platform Tests (parser):** 654/1513 (43.2%) on the measured WPT parser harness. The tokeniser is close to complete; tree construction is the main remaining gap.
+- **Web Platform Tests (parser):** 693/1513 (45.8%) on the measured WPT parser harness. The tokeniser is close to complete; tree construction is the main remaining gap.
 - **Test262 (smoke subset):** 148/326 (45.4%), up from an 11.3% first baseline, functions, classes, promises, Proxy/Reflect, and the bytecode VM all landed through measured failure clusters.
-- **Layout & cascade:** flex, grid (including subgrid), floats, positioning, layers, and `var()`/`calc()` working. We do not publish a WPT layout score yet because that harness work is still to do.
+- **Layout & cascade:** flex, grid (including subgrid), floats, positioning, layers, and `var()`/`calc()` working. An authored layout reftest subset passes fully (M3-06); upstream WPT layout scoring is M3-46.
 - **Storage suite:** Local/Session Storage and IndexedDB/OPFS subsets, partitioned as described above.
 
 - **Windowed shell (macOS first):** a winit window with a URL bar, find-in-page, history and downloads. It loads pages over HTTPS with real DNS.
 - **Isolation (in the window):** each site is fetched, parsed and drawn in its own sandboxed process on macOS, Linux and Windows. Those processes cannot open network connections; the browser connects on their behalf.
 
-Not yet: external stylesheets, images and other subresources are not loaded; and there is no published pass rate on real sites. (Page JavaScript runs in the renderer process — M3-24; agent/MCP page sessions run there too — M3-27.) [`SECURITY.md`](SECURITY.md) lists exactly what is and isn't enforced, [`gates/M3.md`](gates/M3.md) what this phase still needs, and [`docs/architecture.md`](docs/architecture.md) how the pieces fit.
+Not yet: external stylesheets, images and other subresources are not loaded. (Page JavaScript runs in the renderer process — M3-24; agent/MCP page sessions run there too — M3-27; the snapshot real-site corpus publishes 8/8 — M3-06, with live fetching deferred to M3-46.) [`SECURITY.md`](SECURITY.md) lists exactly what is and isn't enforced, [`gates/M3.md`](gates/M3.md) what this phase still needs, and [`docs/architecture.md`](docs/architecture.md) how the pieces fit.
 
 ## Try it
 
