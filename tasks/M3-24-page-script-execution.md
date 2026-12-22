@@ -107,9 +107,10 @@ Done 2026-12-22 (wave I-4; ADR 0041).
   (with a control render proving the script would have
   changed them).
 - Commands (exact): `cargo test -p spiral-vortex --lib`
-  — 194 passed, 2 ignored (191 before review round 1).
-  `cargo test -p spiral-browser --test page_script` — 3
-  passed (2 before review round 1). `just check` — ALL
+  — 195 passed, 2 ignored (191 before the review
+  rounds). `cargo test -p spiral-browser --test
+  page_script` — 5 passed (2 before the review rounds).
+  `just check` — ALL
   GREEN on the formatted tree (fmt, clippy `-D
   warnings`, workspace tests + build, orphan-exports
   audit 0 orphans, doc-drift 0 findings; the first
@@ -130,6 +131,24 @@ Done 2026-12-22 (wave I-4; ADR 0041).
   spec `removeEventListener` arity, `hidden`/`title`
   reflected accessors. Nonce-only policies fail closed
   on external scripts (recorded in M3-45).
+- Review round 2 (cross-vendor REQUEST CHANGES; four
+  blockers, all fixed or recorded): timer budgets are
+  charged per execute/stage so fetch and script-body
+  time cannot starve due timers (slow-external-script
+  test); `appendChild(document)` is rejected at the
+  arena (cyclic-tree test); the renderer pump logs a
+  throwing callback and continues to later timers
+  (staggered-throw test); `window` not being the global
+  object is recorded in ADR 0041 and M3-45 (bare
+  `addEventListener`/`self` globals added meanwhile).
+  Suggestions taken: SRI `integrity` and JavaScript
+  MIME refusal for external scripts, `window.onload`
+  dispatch, empty-`src` skip, fresh
+  `dataset`/`classList`/`attributes` views per read,
+  first-frame pump returns early when the next timer
+  falls past the budget. Recorded in M3-45: runaway
+  script execution budget, deep-tree stack safety,
+  `<body onload>` handler attributes.
 - Size: ~1.4k counted lines (tests/lockfile excluded) —
   over the 800 aim, under the 1,500 split line; timers,
   bindings and renderer wiring are one reachable path,
@@ -147,6 +166,9 @@ Done 2026-12-22 (wave I-4; ADR 0041).
   `innerHTML`, `insertBefore`/`replaceChild`/
   `cloneNode`, true internal node slots replacing
   `__spiralNodeId`; script-error reporting over IPC
-  (renderer stderr today).
+  (renderer stderr today); `window` === global object
+  identity; a runaway-script execution budget;
+  deep-tree stack safety; `<body onload>` handler
+  content attributes.
 - Note for M3-03 (#110, parked): its rebase should drop
   the interpreter timer hunks — they land here.

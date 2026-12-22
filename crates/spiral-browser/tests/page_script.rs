@@ -60,6 +60,32 @@ const CSP_BLOCKED_HTML: &str = "<html><head><title>CSP Fixture</title></head>\
 
 const CROSS_ORIGIN_JS: &str = "document.getElementById('app').textContent = 'CrossOrigin';";
 
+const SLOW_JS: &str = "// deliberately slow external script\n";
+
+fn slow_page_html(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Slow Fixture</title>\
+         <script src=\"/slow.js\"></script></head>\
+         <body><div id=\"app\">{app_text}</div>\
+         <script>setTimeout(() => {{ \
+         document.getElementById('app').textContent = 'Ready'; }}, 0);</script>\
+         </body></html>"
+    )
+}
+
+fn throw_page_html(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Throw Fixture</title></head>\
+         <body><div id=\"app\">{app_text}</div>\
+         <script>\
+         setTimeout(() => {{ throw new Error('boom-one'); }}, 0);\
+         setTimeout(() => {{ throw new Error('boom-two'); }}, 50);\
+         setTimeout(() => {{ \
+         document.getElementById('app').textContent = 'AfterThrow'; }}, 100);\
+         </script></body></html>"
+    )
+}
+
 fn redirect_page_html(app_text: &str) -> String {
     format!(
         "<html><head><title>Redirect Fixture</title>\
@@ -119,11 +145,35 @@ impl RoutingServer {
                     .unwrap_or("/")
                     .to_string();
                 recorded.lock().expect("paths lock").push(path.clone());
+                if path == "/slow.js" {
+                    // Longer than the renderer's 1s timer
+                    // budget: fetch time must not be charged
+                    // against it (review round 2).
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
                 let (status, body, content_type, extra) = match path.as_str() {
                     "/app.js" => (
                         "200 OK",
                         EXTERNAL_JS.to_string(),
                         "text/javascript",
+                        String::new(),
+                    ),
+                    "/slow.js" => (
+                        "200 OK",
+                        SLOW_JS.to_string(),
+                        "text/javascript",
+                        String::new(),
+                    ),
+                    "/slow-page" => (
+                        "200 OK",
+                        slow_page_html("Original"),
+                        "text/html",
+                        String::new(),
+                    ),
+                    "/throw-page" => (
+                        "200 OK",
+                        throw_page_html("Original"),
+                        "text/html",
                         String::new(),
                     ),
                     "/x.js" => (
@@ -304,5 +354,54 @@ fn cross_origin_redirect_of_external_script_is_not_executed() {
         app.frame().pixels(),
         mutated.pixels(),
         "control: had the redirected body run, the frame would show its text"
+    );
+}
+
+/// Review round 2 regression: a slow external-script
+/// fetch must not consume the timer budget — a 0ms timer
+/// scheduled after the fetch still fires.
+#[test]
+fn slow_external_script_does_not_starve_later_timers() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/slow-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    let expected =
+        render_html_frame(&slow_page_html("Ready"), "http://fixture/").expect("render ready page");
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "0ms timer after a slow fetch must still fire"
+    );
+}
+
+/// Review round 2 regression: throwing timer callbacks
+/// are logged and pumping continues to later timers in
+/// the same stage.
+#[test]
+fn throwing_timers_do_not_stop_later_timers() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/throw-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    let expected = render_html_frame(&throw_page_html("AfterThrow"), "http://fixture/")
+        .expect("render after-throw page");
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "timer after two throwing timers must still fire"
+    );
+    let original = render_html_frame(&throw_page_html("Original"), "http://fixture/")
+        .expect("render original");
+    assert_ne!(
+        app.frame().pixels(),
+        original.pixels(),
+        "control: the writing timer must have run"
     );
 }

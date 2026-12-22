@@ -47,13 +47,19 @@ could reach.
    non-enumerable `__spiralNodeId` property. Lifecycle
    events are host-dispatched: `DOMContentLoaded` on
    document then window, `load` on window, with listener
-   registration in a shared registry.
+   registration in a shared registry. `window` is a
+   dedicated object carrying the timer/console globals
+   and listener registration, not the global object
+   itself: `window.x = 1` does not create a bare global
+   binding (M3-45 owns the identity fix).
 4. **Timers are interpreter state, brought across from
    PR #110.** `setTimeout`/`setInterval`/`clearTimeout`/
    `clearInterval` live in the interpreter; `run()` fires
    due timers after each script, and the renderer pumps
-   with a 1-second wall-clock budget per navigation
-   between lifecycle stages. Function callbacks only —
+   with a 1-second wall-clock budget charged per script
+   execute and per pump stage (fetch and script-body
+   time excluded; a throwing callback is logged and
+   pumping continues). Function callbacks only —
    string callbacks are a `TypeError`, never an eval.
 5. **CSP decides before execution.** Inline scripts need
    the `script-src-elem` inline verdict (hash/nonce

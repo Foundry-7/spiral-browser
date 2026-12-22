@@ -60,6 +60,20 @@ subset limits, in roughly this order:
   property with a real internal slot.
 - **Script error reporting**: failures are renderer
   stderr only today; surface them over IPC.
+- **`window` identity**: `window` is a dedicated object,
+  not the global object (`window.x = 1` creates no bare
+  global; `var` declarations do not land on `window`).
+- **Runaway script budget**: no execution deadline/fuel
+  bounds a tight script loop; the shell times out the
+  navigation but the renderer process keeps the core.
+  Needs an interpreter budget and a renderer
+  termination policy.
+- **Deep-tree stack safety**: script-built deep chains
+  reach recursive walkers (`textContent`, id/tag lookup,
+  layout) that can overflow the stack.
+- **Event-handler content attributes**: `<body onload>`
+  and friends do not run (`window.onload` property and
+  `addEventListener` do).
 
 ## Integration sketch
 

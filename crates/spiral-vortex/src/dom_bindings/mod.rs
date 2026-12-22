@@ -573,21 +573,10 @@ fn shallow_element_object(arena: &Dom, id: NodeId) -> Option<JsObject> {
             _ => "ltr".to_string(),
         }),
     );
-    let class_list = arena.class_token_list(id);
-    obj.set(
-        "classList",
-        JsValue::Object(dom::create_dom_token_list_object(&class_list, arena)),
-    );
-    if let Some(map) = arena.named_node_map(id) {
-        obj.set(
-            "attributes",
-            JsValue::Object(dom::create_named_node_map_object(&map)),
-        );
-    }
-    obj.set(
-        "dataset",
-        JsValue::Object(dom::create_dataset_object(id, arena)),
-    );
+    // `classList`/`attributes`/`dataset` are getter-only
+    // accessors defined by `enrich_node` (review round 2):
+    // each read builds a fresh view of the current
+    // attributes instead of freezing one at build time.
     Some(obj)
 }
 
@@ -699,6 +688,39 @@ fn make_child_collection_accessor(
     })
 }
 
+/// Fresh `classList` view per read (review round 2).
+fn make_class_list_accessor(interp: &mut Interpreter, page_dom: &PageDom, id: NodeId) -> JsValue {
+    let handle = Rc::clone(page_dom);
+    interp.make_native("get classList", 0, move |_interp, _this, _args, _new| {
+        let arena = handle.borrow();
+        let list = arena.class_token_list(id);
+        Ok(JsValue::Object(dom::create_dom_token_list_object(
+            &list, &arena,
+        )))
+    })
+}
+
+/// Fresh `attributes` NamedNodeMap per read (review round 2).
+fn make_attributes_accessor(interp: &mut Interpreter, page_dom: &PageDom, id: NodeId) -> JsValue {
+    let handle = Rc::clone(page_dom);
+    interp.make_native("get attributes", 0, move |_interp, _this, _args, _new| {
+        let arena = handle.borrow();
+        Ok(match arena.named_node_map(id) {
+            Some(map) => JsValue::Object(dom::create_named_node_map_object(&map)),
+            None => JsValue::Null,
+        })
+    })
+}
+
+/// Fresh `dataset` DOMStringMap per read (review round 2).
+fn make_dataset_accessor(interp: &mut Interpreter, page_dom: &PageDom, id: NodeId) -> JsValue {
+    let handle = Rc::clone(page_dom);
+    interp.make_native("get dataset", 0, move |_interp, _this, _args, _new| {
+        let arena = handle.borrow();
+        Ok(JsValue::Object(dom::create_dataset_object(id, &arena)))
+    })
+}
+
 fn enrich_node(
     interp: &mut Interpreter,
     obj: &JsObject,
@@ -796,6 +818,34 @@ fn enrich_node(
                 obj.define_descriptor(
                     "title",
                     PropDesc::accessor(Some(get), Some(set), true, true),
+                );
+                // Fresh views per read (review round 2).
+                obj.define_descriptor(
+                    "classList",
+                    PropDesc::accessor(
+                        Some(make_class_list_accessor(interp, dom, id)),
+                        None,
+                        true,
+                        true,
+                    ),
+                );
+                obj.define_descriptor(
+                    "attributes",
+                    PropDesc::accessor(
+                        Some(make_attributes_accessor(interp, dom, id)),
+                        None,
+                        true,
+                        true,
+                    ),
+                );
+                obj.define_descriptor(
+                    "dataset",
+                    PropDesc::accessor(
+                        Some(make_dataset_accessor(interp, dom, id)),
+                        None,
+                        true,
+                        true,
+                    ),
                 );
                 obj.set("setAttribute", make_set_attribute(interp, dom, id));
                 obj.set("getAttribute", make_get_attribute(interp, dom, id));
@@ -1059,15 +1109,24 @@ pub(crate) fn install_page_dom(
     window_obj.set("document", document.clone());
     window_obj.set("window", JsValue::Object(window_obj.clone()));
     window_obj.set("self", JsValue::Object(window_obj.clone()));
-    for name in ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] {
+    for name in [
+        "setTimeout",
+        "setInterval",
+        "clearTimeout",
+        "clearInterval",
+        "queueMicrotask",
+        "console",
+    ] {
         if let Some(timer_fn) = interp.global_value(name) {
             window_obj.set(name, timer_fn);
         }
     }
-    window_obj.set(
-        "addEventListener",
-        make_add_event_listener(interp, "window".to_string(), &listeners),
-    );
+    // Bare `addEventListener` in page scope registers on
+    // the window (review round 2); `window.addEventListener`
+    // is the same native value.
+    let add_listener = make_add_event_listener(interp, "window".to_string(), &listeners);
+    window_obj.set("addEventListener", add_listener.clone());
+    interp.define_global("addEventListener", add_listener);
     window_obj.set(
         "removeEventListener",
         make_remove_event_listener(interp, "window".to_string(), &listeners),
@@ -1076,6 +1135,11 @@ pub(crate) fn install_page_dom(
 
     interp.define_global("document", document.clone());
     interp.define_global("window", window.clone());
+    // `self` is the window in page scope. Note `window` is
+    // still not the global object itself (`window.x = 1`
+    // does not create a bare global `x`): recorded in
+    // ADR 0041 / M3-45.
+    interp.define_global("self", window.clone());
     (document, window)
 }
 
@@ -1341,12 +1405,52 @@ mod tests {
                  } \
                  app.textContent = 'Emptied'; \
                  app.hidden = true; \
-                 app.title = 'Hint';",
+                 app.title = 'Hint'; \
+                 app.setAttribute('data-x', '1'); \
+                 globalThis.__dx = app.dataset.x; \
+                 app.setAttribute('class', 'alpha'); \
+                 globalThis.__cl = app.classList[0];",
             )
             .expect("removal loop runs");
+        // Fresh views per read (review round 2): dataset
+        // and classList observe attributes set after the
+        // node object was built.
+        assert_eq!(
+            vortex.execute("globalThis.__dx").unwrap(),
+            JsValue::String("1".to_string())
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__cl").unwrap(),
+            JsValue::String("alpha".to_string())
+        );
         let arena = handle.borrow();
         assert_eq!(text_content_of(&arena, app), "Emptied");
         assert!(arena.reflected_hidden(app));
         assert_eq!(arena.reflected_title(app), "Hint");
+    }
+
+    #[test]
+    fn appending_the_document_is_rejected() {
+        // Review round 2: document carries the root id, so
+        // without an explicit guard `d.appendChild(document)`
+        // built a cyclic tree and later walks never ended.
+        let (handle, app, _body) = sample_page();
+        let listeners = new_listener_registry();
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.attach_page_dom(Rc::clone(&handle), listeners);
+        vortex
+            .execute(
+                "globalThis.__ok = 'no'; \
+                 const d = document.createElement('div'); \
+                 try { d.appendChild(document); } catch (e) { globalThis.__ok = 'yes'; }",
+            )
+            .expect("append attempt runs");
+        assert_eq!(
+            vortex.execute("globalThis.__ok").unwrap(),
+            JsValue::String("yes".to_string())
+        );
+        // The tree is still walkable afterwards.
+        assert_eq!(text_content_of(&handle.borrow(), app), "Original");
     }
 }

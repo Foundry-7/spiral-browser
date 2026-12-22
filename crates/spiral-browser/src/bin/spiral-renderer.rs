@@ -66,7 +66,7 @@ use spiral_ipc::IpcTransport;
 #[cfg(any(unix, windows))]
 use spiral_network::merge_hsts_snapshots;
 #[cfg(any(unix, windows))]
-use spiral_network::policy::{csp_allows_eval, CspFetchKind};
+use spiral_network::policy::{csp_allows_eval, sri_matches, CspFetchKind};
 use spiral_network::policy::{
     decode_hsts_snapshot, encode_hsts_snapshot, HstsSnapshotEntry, HstsStore,
 };
@@ -79,7 +79,7 @@ use spiral_socket_handoff::HandoffChannel;
 #[cfg(any(unix, windows))]
 use spiral_vortex::dom_bindings::{dispatch_page_event, new_listener_registry, PageDom};
 #[cfg(any(unix, windows))]
-use spiral_vortex::Vortex;
+use spiral_vortex::{JsValue, Vortex};
 #[cfg(any(unix, windows))]
 use std::cell::RefCell;
 #[cfg(any(unix, windows))]
@@ -297,15 +297,19 @@ enum PageScript {
     },
     External {
         resolved: String,
+        integrity: Option<String>,
     },
 }
 
-/// Total wall-clock budget for firing page timers during
-/// one navigation's lifecycle (M3-24). A page scheduling
-/// distant or endless timers delays its first frame by at
-/// most this much; the timers stay scheduled in the
-/// (discarded) runtime either way — a retained event loop
-/// across frames is later work.
+/// Wall-clock budget charged per timer-pump stage and per
+/// script `execute` (M3-24, review round 2): only time in
+/// timer callbacks and waits counts — script fetch and
+/// script-body execution time never silently drop due
+/// timers. A page scheduling distant or endless timers
+/// delays its first frame by at most a few budgets; the
+/// timers stay scheduled in the (discarded) runtime
+/// either way — a retained event loop across frames is
+/// later work (M3-45).
 #[cfg(any(unix, windows))]
 const PAGE_TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_000);
 
@@ -355,14 +359,17 @@ fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
             }
             _ => continue,
         }
-        let src = dom
-            .get_attribute(id, "src")
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+        let src = dom.get_attribute(id, "src").map(str::trim);
         match src {
+            // Present-but-empty src fetches nothing and
+            // suppresses the inline body (review round 2).
+            Some("") => {
+                eprintln!("spiral-renderer: empty script src; skipping");
+            }
             Some(src) => match Url::parse_with_base(src, base) {
                 Ok(resolved) => scripts.push(PageScript::External {
                     resolved: resolved.as_str(),
+                    integrity: dom.get_attribute(id, "integrity").map(str::to_string),
                 }),
                 Err(err) => {
                     eprintln!("spiral-renderer: unresolvable script src {src:?}: {err}");
@@ -393,18 +400,52 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         && a.serialised_origin() == b.serialised_origin()
 }
 
-/// Fire due page timers until none remain or `deadline`
-/// passes, sleeping between pumps for at most the next
-/// timer's wait (M3-24).
+/// Whether a MIME essence is a JavaScript MIME type
+/// (HTML spec list, classic-script subset). A present but
+/// non-JavaScript `Content-Type` refuses the script body
+/// (review round 2); an absent header is allowed.
 #[cfg(any(unix, windows))]
-async fn pump_page_timers(vortex: &mut Vortex, deadline: std::time::Instant) {
+fn is_javascript_mime(essence: &str) -> bool {
+    matches!(
+        essence,
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
+/// Fire due page timers until none remain or this stage's
+/// fresh `budget` passes, sleeping between pumps for at
+/// most the next timer's wait (M3-24).
+///
+/// The budget is charged per stage (review round 2): the
+/// deadline is set here, at stage entry, so time spent
+/// fetching scripts or executing script/listener bodies
+/// before the stage never counts against it and due
+/// timers are not silently dropped. A throwing callback
+/// is logged and pumping continues — later timers inside
+/// the budget still run. A next timer past the remaining
+/// budget returns at once instead of holding the frame.
+#[cfg(any(unix, windows))]
+async fn pump_page_timers(vortex: &mut Vortex, budget: std::time::Duration) {
+    let deadline = std::time::Instant::now() + budget;
+    vortex.set_timer_deadline(Some(deadline));
     loop {
-        match vortex.pump() {
-            Ok(_) => {}
-            Err(err) => {
-                eprintln!("spiral-renderer: page timer pump failed: {err:?}");
-                return;
-            }
+        if let Err(err) = vortex.pump() {
+            eprintln!("spiral-renderer: page timer callback failed: {err:?}");
         }
         let Some(wait) = vortex.next_timer_in() else {
             return;
@@ -413,9 +454,11 @@ async fn pump_page_timers(vortex: &mut Vortex, deadline: std::time::Instant) {
         if now >= deadline {
             return;
         }
-        let sleep_for = wait
-            .min(deadline - now)
-            .min(std::time::Duration::from_millis(50));
+        let remaining = deadline - now;
+        if wait > remaining {
+            return;
+        }
+        let sleep_for = wait.min(std::time::Duration::from_millis(50));
         if sleep_for.is_zero() {
             continue;
         }
@@ -501,7 +544,12 @@ impl RendererSession {
     /// document security context — M3-24). `None` (logged)
     /// on any failure or oversize body: a failed script
     /// fetch never fails the navigation.
-    async fn fetch_script_text(&self, url: &str, document: &Url) -> Option<String> {
+    async fn fetch_script_text(
+        &self,
+        url: &str,
+        document: &Url,
+        integrity: Option<&str>,
+    ) -> Option<String> {
         let mut response = match self.client.get_streaming(url).await {
             Ok(response) => response,
             Err(err) => {
@@ -529,6 +577,22 @@ impl RendererSession {
             );
             return None;
         }
+        // A present Content-Type must be a JavaScript MIME
+        // type (review round 2): HTML or JSON served as a
+        // script does not execute.
+        let headers = response.headers().clone();
+        if let Some(content_type) = headers.get("content-type") {
+            let essence = content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if !is_javascript_mime(&essence) {
+                eprintln!("spiral-renderer: script {url} served as {essence:?}; skipping");
+                return None;
+            }
+        }
         let mut body: Vec<u8> = Vec::new();
         loop {
             match response.next_chunk().await {
@@ -546,6 +610,15 @@ impl RendererSession {
                     eprintln!("spiral-renderer: script fetch {url} failed mid-body: {err}");
                     return None;
                 }
+            }
+        }
+        // Subresource Integrity (review round 2): a
+        // present integrity attribute must match the body
+        // (sha256 tokens, per `sri_matches`).
+        if let Some(integrity) = integrity.filter(|value| !value.trim().is_empty()) {
+            if !sri_matches(integrity, &body) {
+                eprintln!("spiral-renderer: script {url} failed its integrity check; skipping");
+                return None;
             }
         }
         Some(String::from_utf8_lossy(&body).into_owned())
@@ -585,12 +658,11 @@ impl RendererSession {
         let (document, window) = vortex.attach_page_dom(Rc::clone(dom), Rc::clone(&listeners));
         let eval_allowed = headers.csp_policies().iter().all(csp_allows_eval);
         vortex.set_eval_allowed(eval_allowed);
-        // One shared deadline bounds every pump from here
-        // on — including the due-timer pump inside each
-        // script's `execute` (review round 1), not just the
-        // explicit pumps below.
-        let deadline = std::time::Instant::now() + PAGE_TIMER_BUDGET;
-        vortex.set_timer_deadline(Some(deadline));
+        // Timer budgets are charged per execute/pump stage
+        // (review round 2): the deadline is refreshed right
+        // before each script's `execute` below and at each
+        // pump stage, so fetch time and script-body time
+        // never silently drop due timers.
         for script in &scripts {
             let source = match script {
                 PageScript::Inline { source, nonce } => {
@@ -605,7 +677,10 @@ impl RendererSession {
                     }
                     source.clone()
                 }
-                PageScript::External { resolved } => {
+                PageScript::External {
+                    resolved,
+                    integrity,
+                } => {
                     let Ok(target) = Url::parse(resolved) else {
                         continue;
                     };
@@ -627,12 +702,16 @@ impl RendererSession {
                         );
                         continue;
                     }
-                    match self.fetch_script_text(resolved, final_url).await {
+                    match self
+                        .fetch_script_text(resolved, final_url, integrity.as_deref())
+                        .await
+                    {
                         Some(text) => text,
                         None => continue,
                     }
                 }
             };
+            vortex.set_timer_deadline(Some(std::time::Instant::now() + PAGE_TIMER_BUDGET));
             if let Err(err) = vortex.execute(&source) {
                 eprintln!("spiral-renderer: page script failed: {err:?}");
             }
@@ -645,11 +724,30 @@ impl RendererSession {
                 eprintln!("spiral-renderer: {ty} listener failed: {err:?}");
             }
         }
-        pump_page_timers(&mut vortex, deadline).await;
+        pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
         if let Err(err) = dispatch_page_event(&mut vortex, &listeners, "window", "load", &window) {
             eprintln!("spiral-renderer: load listener failed: {err:?}");
         }
-        pump_page_timers(&mut vortex, deadline).await;
+        // `window.onload` property handler (subset: runs
+        // after registered load listeners; `<body onload>`
+        // content attributes are M3-45).
+        let onload = match &window {
+            JsValue::Object(obj) => obj.get("onload"),
+            _ => None,
+        };
+        if let Some(handler @ (JsValue::Function(_) | JsValue::Object(_))) = onload {
+            let event = spiral_vortex::value::object::JsObject::new("Event");
+            event.set("type", JsValue::String("load".to_string()));
+            event.set("target", window.clone());
+            event.set("currentTarget", window.clone());
+            event.set("bubbles", JsValue::Bool(false));
+            if let Err(err) =
+                vortex.call_value(handler, window.clone(), vec![JsValue::Object(event)])
+            {
+                eprintln!("spiral-renderer: window.onload handler failed: {err:?}");
+            }
+        }
+        pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
     }
 
     fn document_title(&self) -> String {
