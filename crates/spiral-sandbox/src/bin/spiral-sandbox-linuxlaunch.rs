@@ -479,6 +479,7 @@ mod linux {
                     .unwrap_or_else(|| args.program.clone()),
             ),
             ipc_socket: args.ipc_socket.clone(),
+            ipc_pipe_handle: None,
             base_policy: Default::default(),
         };
         if let Err(reason) = profile.validate() {

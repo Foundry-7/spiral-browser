@@ -56,9 +56,9 @@ mod win {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-        NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
-        TRUSTEE_W,
+        GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetNamedSecurityInfoW,
+        SetSecurityInfo, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT,
+        SE_KERNEL_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -66,10 +66,10 @@ mod win {
     };
     use windows::Win32::Security::{
         CreateRestrictedToken, CreateWellKnownSid, LookupPrivilegeValueW,
-        WinCapabilityInternetClientSid, ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION,
-        DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
+        WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACE_FLAGS, ACL,
+        DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
 
     // NOTE: `windows` 0.62 has no CreateAppContainerToken wrapper,
@@ -106,8 +106,9 @@ mod win {
         }
     }
     use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::DuplicateHandle;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE,
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_TRAVERSE,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -117,7 +118,7 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +140,8 @@ mod win {
         disabled_privileges: Vec<String>,
         writable_dirs: Vec<PathBuf>,
         readable_dirs: Vec<PathBuf>,
+        grant_pipe_handle: Option<u64>,
+        grant_pipe_owner_pid: Option<u32>,
         cwd: Option<PathBuf>,
         program: OsString,
         program_args: Vec<OsString>,
@@ -157,6 +160,8 @@ mod win {
         let mut disabled_privileges: Vec<String> = Vec::new();
         let mut writable_dirs: Vec<PathBuf> = Vec::new();
         let mut readable_dirs: Vec<PathBuf> = Vec::new();
+        let mut grant_pipe_handle: Option<u64> = None;
+        let mut grant_pipe_owner_pid: Option<u32> = None;
         let mut cwd: Option<PathBuf> = None;
         let mut i = 0;
         let value = |argv: &[OsString], i: &mut usize, flag: &str| -> Result<OsString, String> {
@@ -246,6 +251,22 @@ mod win {
                 "--readable" => {
                     readable_dirs.push(PathBuf::from(value(&argv, &mut i, "--readable")?));
                 }
+                "--grant-pipe-handle" => {
+                    let v = value(&argv, &mut i, "--grant-pipe-handle")?;
+                    let s = v.to_string_lossy();
+                    grant_pipe_handle = Some(
+                        s.parse::<u64>()
+                            .map_err(|_| format!("bad --grant-pipe-handle {s:?}"))?,
+                    );
+                }
+                "--grant-pipe-owner-pid" => {
+                    let v = value(&argv, &mut i, "--grant-pipe-owner-pid")?;
+                    let s = v.to_string_lossy();
+                    grant_pipe_owner_pid = Some(
+                        s.parse::<u32>()
+                            .map_err(|_| format!("bad --grant-pipe-owner-pid {s:?}"))?,
+                    );
+                }
                 "--cwd" => cwd = Some(PathBuf::from(value(&argv, &mut i, "--cwd")?)),
                 "--" => {
                     let program = argv
@@ -265,6 +286,8 @@ mod win {
                         disabled_privileges,
                         writable_dirs,
                         readable_dirs,
+                        grant_pipe_handle,
+                        grant_pipe_owner_pid,
                         cwd,
                         program,
                         program_args,
@@ -568,6 +591,108 @@ mod win {
         result
     }
 
+    /// Grant `rights` to `sid` on an already-open handle's DACL
+    /// (the handle-based form of [`grant_acl`], for objects the
+    /// by-name APIs reject — named pipes: `SE_FILE_OBJECT` by
+    /// name fails `ERROR_INVALID_PARAMETER`, `SE_KERNEL_OBJECT`
+    /// by name fails `ERROR_BAD_PATHNAME`; measured on
+    /// `test-windows`, M3-08).
+    unsafe fn grant_dacl_on_handle(handle: HANDLE, sid: PSID, rights: u32) -> WinResult<()> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let err = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut sd as *mut _),
+        );
+        if err != ERROR_SUCCESS {
+            return Err(format!("GetSecurityInfo(pipe): WIN32_ERROR({})", err.0));
+        }
+        if acl_already_grants(dacl, sid, rights, 0) {
+            local_free(sd.0);
+            return Ok(());
+        }
+        let trustee = TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: PWSTR(sid.0 as *mut u16),
+        };
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: rights,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: ACE_FLAGS(0),
+            Trustee: trustee,
+        };
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let err = SetEntriesInAclW(Some(&[ea]), Some(dacl), &mut new_dacl);
+        let result = if err != ERROR_SUCCESS {
+            Err(format!("SetEntriesInAclW(pipe): WIN32_ERROR({})", err.0))
+        } else {
+            let err2 = SetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(new_dacl),
+                None,
+            );
+            if err2 == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("SetSecurityInfo(pipe): WIN32_ERROR({})", err2.0))
+            }
+        };
+        local_free(new_dacl as *mut std::ffi::c_void);
+        local_free(sd.0);
+        result
+    }
+
+    /// Duplicate the browser's pipe-server handle (named by raw
+    /// value + owner pid) into this process and grant `rights`
+    /// to `sid` on it. The browser passes the handle value as a
+    /// plain integer so no `unsafe` is needed outside this
+    /// crate; all handle manipulation stays here.
+    unsafe fn grant_pipe_handle_acl(
+        handle_value: u64,
+        owner_pid: u32,
+        sid: PSID,
+        rights: u32,
+    ) -> WinResult<()> {
+        let source_process = OpenProcess(PROCESS_DUP_HANDLE, false, owner_pid)
+            .map_err(|e| format!("OpenProcess({owner_pid}) for pipe grant: {e}"))?;
+        let mut dup = HANDLE::default();
+        // DUPLICATE_SAME_ACCESS: requesting GENERIC_ALL here
+        // fails ACCESS_DENIED (measured on `test-windows`) —
+        // the pipe handle's granted rights lack bits
+        // GENERIC_ALL maps to (EA rights). Same-access gives
+        // the duplicate exactly the source handle's rights,
+        // which include READ_CONTROL + WRITE_DAC for the
+        // security-info calls below.
+        let dup_result = DuplicateHandle(
+            source_process,
+            HANDLE(handle_value as *mut std::ffi::c_void),
+            GetCurrentProcess(),
+            &mut dup,
+            0,
+            false,
+            windows::Win32::Foundation::DUPLICATE_HANDLE_OPTIONS(0x0000_0002),
+        );
+        let _ = CloseHandle(source_process);
+        dup_result.map_err(|e| format!("DuplicateHandle(pipe): {e}"))?;
+        let result = grant_dacl_on_handle(dup, sid, rights);
+        let _ = CloseHandle(dup);
+        result
+    }
+
     /// Best-effort traverse grant for one ancestor directory.
     ///
     /// Ancestors we cannot modify (`C:\Users` returns access
@@ -628,32 +753,44 @@ mod win {
     /// the dynamically resolved CreateAppContainerToken.
     unsafe fn setup_appcontainer(cfg: &Config) -> WinResult<AppContainerSetup> {
         trace("setup_appcontainer start");
-        // Capability SID buffer (internet client only when asked).
-        let mut cap_buf: Vec<u8> = Vec::new();
+        // Capability SID buffers (network capabilities only
+        // when asked): internet client for routed destinations
+        // plus private-network client/server for loopback and
+        // LAN — internetClient alone does not reach loopback
+        // (measured on `test-windows`, M3-08: the renderer's
+        // fetch to 127.0.0.1 timed out under internetClient).
+        let mut cap_bufs: Vec<Vec<u8>> = Vec::new();
         let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if cfg.network_internet {
-            // Sizing probe: with no buffer the call fails with
-            // ERROR_INSUFFICIENT_BUFFER (0x8007007A) and `size`
-            // set to the required length — that outcome is the
-            // success path here, not an error (found via the
-            // `test-windows` failure in M3-08, where the
-            // network-allow renderer spawn hit exactly it).
-            let mut size: u32 = 0;
-            match CreateWellKnownSid(WinCapabilityInternetClientSid, None, None, &mut size) {
-                Ok(()) => {}
-                Err(e) if e.code().0 as u32 == 0x8007_007Au32 => {}
-                Err(e) => {
-                    return Err(format!("CreateWellKnownSid sizing: {e}"));
+            for well_known in [
+                WinCapabilityInternetClientSid,
+                WinCapabilityPrivateNetworkClientServerSid,
+            ] {
+                // Sizing probe: with no buffer the call fails
+                // with ERROR_INSUFFICIENT_BUFFER (0x8007007A)
+                // and `size` set to the required length — that
+                // outcome is the success path here, not an
+                // error (found via the `test-windows` failure
+                // in M3-08, where the network-allow renderer
+                // spawn hit exactly it).
+                let mut size: u32 = 0;
+                match CreateWellKnownSid(well_known, None, None, &mut size) {
+                    Ok(()) => {}
+                    Err(e) if e.code().0 as u32 == 0x8007_007Au32 => {}
+                    Err(e) => {
+                        return Err(format!("CreateWellKnownSid sizing: {e}"));
+                    }
                 }
+                let mut buf = vec![0u8; size as usize];
+                let psid = PSID(buf.as_mut_ptr() as *mut std::ffi::c_void);
+                CreateWellKnownSid(well_known, None, Some(psid), &mut size)
+                    .map_err(|e| format!("CreateWellKnownSid: {e}"))?;
+                cap_attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: psid,
+                    Attributes: 0,
+                });
+                cap_bufs.push(buf);
             }
-            cap_buf = vec![0u8; size as usize];
-            let psid = PSID(cap_buf.as_mut_ptr() as *mut std::ffi::c_void);
-            CreateWellKnownSid(WinCapabilityInternetClientSid, None, Some(psid), &mut size)
-                .map_err(|e| format!("CreateWellKnownSid: {e}"))?;
-            cap_attrs.push(SID_AND_ATTRIBUTES {
-                Sid: psid,
-                Attributes: 0,
-            });
         }
         let name_wide = wide(std::ffi::OsStr::new(&cfg.appcontainer_name));
         let display_wide = wide(std::ffi::OsStr::new("Spiral renderer sandbox"));
@@ -682,6 +819,32 @@ mod win {
             }
             Err(e) => return Err(format!("CreateAppContainerProfile: {e}")),
         };
+        // The confined program connects back to the browser over
+        // a named pipe the browser created before spawning us;
+        // the default pipe DACL does not grant this AppContainer
+        // SID, so an AppContainer client connect is refused
+        // (measured on `test-windows`, M3-08: "renderer did not
+        // connect within 5s"). Grant read+write on the pipe
+        // object now, before the child is resumed — fatal when
+        // refused, since the spawn's IPC handshake depends on it.
+        if let Some(handle_value) = cfg.grant_pipe_handle {
+            // By-name security APIs reject pipes outright
+            // (SE_FILE_OBJECT: ERROR_INVALID_PARAMETER;
+            // SE_KERNEL_OBJECT: ERROR_BAD_PATHNAME — both
+            // measured on `test-windows`), so the browser
+            // passes its pipe server handle by value and we
+            // duplicate + grant on the handle (see
+            // `grant_pipe_handle_acl`).
+            let owner_pid = cfg
+                .grant_pipe_owner_pid
+                .ok_or("--grant-pipe-handle requires --grant-pipe-owner-pid")?;
+            grant_pipe_handle_acl(
+                handle_value,
+                owner_pid,
+                profile_sid,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+            )?;
+        }
         // Filesystem grants: full control (inheriting to new files
         // and subdirectories: OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE
         // = 0x3) on each writable root; traverse-only on every
@@ -734,12 +897,15 @@ mod win {
         }
         let mut cap_token_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
         if cfg.network_internet {
-            // Rebuild a token-side capability entry pointing at the
-            // same well-known SID buffer (kept alive in cap_buf).
-            cap_token_attrs.push(SID_AND_ATTRIBUTES {
-                Sid: PSID(cap_buf.as_mut_ptr() as *mut std::ffi::c_void),
-                Attributes: 0,
-            });
+            // Rebuild token-side capability entries pointing at
+            // the same well-known SID buffers (kept alive in
+            // cap_bufs).
+            for buf in &mut cap_bufs {
+                cap_token_attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: PSID(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                    Attributes: 0,
+                });
+            }
         }
         trace("setup_appcontainer grants done");
         let caps = SECURITY_CAPABILITIES {

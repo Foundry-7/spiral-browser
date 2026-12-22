@@ -235,6 +235,19 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
     for dir in &appcontainer.writable_dirs {
         command.arg("--writable").arg(dir);
     }
+    // The browser's named-pipe server handle (value in this
+    // process): the helper duplicates it and grants the
+    // derived AppContainer SID on the handle before resuming
+    // the child, whose connect the default pipe DACL refuses.
+    // (`spawn_windows` runs in the browser process, so our pid
+    // is the handle's owner.)
+    if let Some(handle) = profile.ipc_pipe_handle {
+        command
+            .arg("--grant-pipe-handle")
+            .arg(handle.to_string())
+            .arg("--grant-pipe-owner-pid")
+            .arg(std::process::id().to_string());
+    }
     // Readable roots that are also writable keep their (stronger)
     // writable grant; passing them as readable too would let the
     // applicator's read grant replace the write grant.

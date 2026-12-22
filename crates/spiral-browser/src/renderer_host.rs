@@ -221,6 +221,15 @@ enum PlatformListener {
 
 #[cfg(any(unix, windows))]
 impl PlatformListener {
+    /// Windows only: raw handle value of the pipe server
+    /// instance in this process (see `PipeListener::instance_handle`).
+    #[cfg(windows)]
+    async fn instance_handle(&self) -> Option<u64> {
+        match self {
+            PlatformListener::Pipe(listener) => listener.instance_handle().await,
+        }
+    }
+
     async fn accept(&self) -> Result<Box<dyn IpcTransport>> {
         match self {
             #[cfg(unix)]
@@ -403,10 +412,9 @@ impl RendererHost {
         #[cfg(windows)]
         let (endpoint, listener) = {
             // No filesystem endpoint on Windows: the pipe instance
-            // is created when `accept` is polled (in finish_spawn,
-            // after the child spawns); the renderer retries its
-            // connect until the instance exists, mirroring the
-            // named-pipe echo test in spiral-ipc.
+            // is created by `bind`, before the child spawns, so
+            // winlaunch can grant the AppContainer on its handle;
+            // `accept` (in finish_spawn) only waits for the client.
             let pipe_seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pipe_name = format!(
                 r"\\.\pipe\spiral-renderer-{}-{pipe_seq}",
@@ -439,12 +447,17 @@ impl RendererHost {
         })?;
         #[cfg(unix)]
         let ipc_socket = Some(socket_path.clone());
-        #[cfg(not(unix))]
-        let ipc_socket: Option<PathBuf> = None;
+        #[cfg(windows)]
+        let ipc_socket = Some(PathBuf::from(endpoint.clone()));
+        #[cfg(windows)]
+        let ipc_pipe_handle = listener.instance_handle().await;
+        #[cfg(not(windows))]
+        let ipc_pipe_handle: Option<u64> = None;
         let profile = renderer_confinement_profile(
             &scratch_dir,
             &self.program,
             ipc_socket.as_deref(),
+            ipc_pipe_handle,
             self.profile_dir.as_deref(),
         )?;
         let program_string = profile
@@ -734,6 +747,7 @@ fn renderer_confinement_profile(
     scratch_dir: &Path,
     program: &Path,
     ipc_socket: Option<&Path>,
+    ipc_pipe_handle: Option<u64>,
     profile_dir: Option<&Path>,
 ) -> Result<ConfinementProfile> {
     let program = if program.is_absolute() {
@@ -752,6 +766,9 @@ fn renderer_confinement_profile(
         ConfinementProfile::renderer(scratch_dir, &program).with_network(NetworkAccess::Allow);
     if let Some(socket) = ipc_socket {
         profile = profile.with_ipc_socket(socket);
+    }
+    if let Some(handle) = ipc_pipe_handle {
+        profile = profile.with_ipc_pipe_handle(handle);
     }
     if let Some(dir) = profile_dir {
         std::fs::create_dir_all(dir).map_err(|e| {

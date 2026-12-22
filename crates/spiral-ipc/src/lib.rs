@@ -359,23 +359,44 @@ pub mod pipe {
     /// Listens on a Windows named pipe for incoming IPC connections.
     pub struct PipeListener {
         pipe_name: String,
+        /// The pipe instance, created eagerly by [`Self::bind`]
+        /// (not lazily in `accept`) so callers can adjust the
+        /// pipe object's security descriptor before any client
+        /// connects — the confined-renderer spawn grants the
+        /// child's AppContainer SID on it (M3-08; an
+        /// AppContainer client is refused by the default DACL).
+        server: tokio::sync::Mutex<Option<NamedPipeServer>>,
     }
 
     impl PipeListener {
-        /// Create a named pipe listener on `pipe_name` (e.g. `\\.\pipe\spiral-ipc`).
+        /// Create a named pipe listener on `pipe_name` (e.g. `\\.\pipe\spiral-ipc`),
+        /// creating the first pipe instance immediately.
         pub fn bind(pipe_name: &str) -> Result<Self> {
+            // `write_dac(true)`: the creator handle must carry
+            // WRITE_DAC so the security descriptor can be
+            // adjusted on a duplicated handle later (the
+            // winlaunch pipe grant for confined renderers,
+            // M3-08 — without it SetSecurityInfo on the
+            // duplicate fails ACCESS_DENIED).
+            let server = ServerOptions::new()
+                .first_pipe_instance(false)
+                .write_dac(true)
+                .create(pipe_name)
+                .map_err(|e| Error::Ipc(format!("Pipe create failed: {e}")))?;
             debug!("Named pipe IPC listener registered for {pipe_name}");
             Ok(Self {
                 pipe_name: pipe_name.to_string(),
+                server: tokio::sync::Mutex::new(Some(server)),
             })
         }
 
-        /// Accept the next incoming connection.
+        /// Accept the next incoming connection (once: the
+        /// listener holds a single pipe instance).
         pub async fn accept(&self) -> Result<PipeTransport> {
-            let server = ServerOptions::new()
-                .first_pipe_instance(false)
-                .create(&self.pipe_name)
-                .map_err(|e| Error::Ipc(format!("Pipe create failed: {e}")))?;
+            let mut guard = self.server.lock().await;
+            let server = guard.take().ok_or_else(|| {
+                Error::Ipc("named pipe listener already accepted its instance".to_string())
+            })?;
             server
                 .connect()
                 .await
@@ -388,6 +409,21 @@ pub mod pipe {
 
         pub fn pipe_name(&self) -> &str {
             &self.pipe_name
+        }
+
+        /// The raw handle value of the pipe server instance in
+        /// this process, as a plain integer. Callers that must
+        /// adjust the pipe object's security descriptor before
+        /// accepting (the confined-renderer spawn grants the
+        /// child AppContainer SID via the winlaunch helper,
+        /// which duplicates the handle) pass this value across;
+        /// no `unsafe` is exposed here.
+        pub async fn instance_handle(&self) -> Option<u64> {
+            use std::os::windows::io::AsRawHandle;
+            let guard = self.server.lock().await;
+            guard
+                .as_ref()
+                .map(|server| server.as_raw_handle() as usize as u64)
         }
     }
 
@@ -886,9 +922,8 @@ mod tests {
     // -- Named pipe transport integration test (Windows) -------------------
     //
     // Mirror of `unix_echo_round_trip` for the Windows backend. The client
-    // connect is retried briefly because `PipeListener::accept` creates the
-    // pipe instance inside the spawned task, so an immediate single open
-    // can race ahead of the server.
+    // `PipeListener::bind` creates the pipe instance, so the first open
+    // should succeed; the brief retry only tolerates a slow CI runner.
 
     #[cfg(windows)]
     #[tokio::test]

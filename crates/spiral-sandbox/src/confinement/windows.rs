@@ -113,8 +113,10 @@ pub const APP_CONTAINER_PROFILE_NAME: &str = "spiral-browser-renderer";
 /// filesystem grants a confined process receives. With no network
 /// capability an AppContainer process cannot reach loopback, LAN,
 /// or internet destinations (measured on Windows 11, ADR 0028);
-/// the internet-client capability is the *only* network grant and
-/// is set only when the profile allows the network.
+/// the network-allow profile grants the internet-client and
+/// private-network-client/server capabilities (the latter is
+/// what reaches loopback/LAN — internetClient alone timed out
+/// on a loopback fetch, measured on `test-windows`, M3-08).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsAppContainerSpec {
     /// Base `CreateAppContainerProfile` name (see

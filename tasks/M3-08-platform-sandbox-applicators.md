@@ -182,7 +182,23 @@ cost, spawn deadline 120s). Recorded deviation outside
 `crates/spiral-browser/src/window.rs` raised 15s → 90s
 (assertions unchanged; calibrated for confined spawning).
 `test-linux` is green on the round-2 head, proving the
-Linux applicator end to end in CI.
+Linux applicator end to end in CI. Next Windows failure
+(on the approved head): the confined renderer spawned
+fine but never connected to the browser's named pipe
+within the 5s handshake — the default pipe DACL refuses
+AppContainer clients. Fix: `spiral-ipc`'s `PipeListener`
+now creates its instance eagerly at `bind`, `RendererHost`
+names the pipe through the profile's `ipc_socket` on
+Windows too, and winlaunch grants the derived AppContainer
+SID read+write on the pipe object before resuming the
+child (ADR 0037 consequences updated). The first grant
+attempt by pipe *name* failed on `test-windows` both ways
+(`SE_FILE_OBJECT` → `ERROR_INVALID_PARAMETER`,
+`SE_KERNEL_OBJECT` → `ERROR_BAD_PATHNAME`): by-name security
+APIs reject pipes. Final form: the browser passes the pipe
+server handle value as a plain integer through the profile
+(`ipc_pipe_handle`, no `unsafe` in `spiral-ipc`/`spiral-browser`);
+winlaunch duplicates it and grants on the handle.
 
 **Left over**
 

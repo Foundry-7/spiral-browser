@@ -108,3 +108,19 @@ navigation errored before dialling) and the resolver reads
   closed to per-site processes, which then refuse to spawn).
 - New dependencies, Linux-target only: `landlock` 0.4,
   `seccompiler` 0.5, `libc` 0.2 (deny-clean).
+- Windows IPC: an AppContainer renderer is refused by the
+  default named-pipe DACL (measured on `test-windows`: the
+  handshake connect timed out). The pipe instance is now
+  created eagerly at bind (`spiral-ipc`); the browser passes
+  the server handle *value* through the profile
+  (`ipc_pipe_handle`), and winlaunch — before resuming the
+  child — duplicates it and grants the derived AppContainer
+  SID read+write on the handle. By-name security APIs reject
+  pipes (`SE_FILE_OBJECT` → `ERROR_INVALID_PARAMETER`,
+  `SE_KERNEL_OBJECT` → `ERROR_BAD_PATHNAME`, both measured),
+  hence the handle route. No `unsafe` outside winlaunch.
+  The same `test-windows` evidence chain shows loopback
+  fetch needs the private-network-client/server capability
+  alongside internetClient (internetClient alone times out
+  on 127.0.0.1); winlaunch grants both under a
+  network-allow profile.
