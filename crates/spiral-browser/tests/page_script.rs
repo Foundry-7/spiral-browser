@@ -58,6 +58,16 @@ const CSP_BLOCKED_HTML: &str = "<html><head><title>CSP Fixture</title></head>\
     <script>document.getElementById('app').textContent = 'Blocked';</script>\
     </body></html>";
 
+const CROSS_ORIGIN_JS: &str = "document.getElementById('app').textContent = 'CrossOrigin';";
+
+fn redirect_page_html(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Redirect Fixture</title>\
+         <script src=\"/redir.js\"></script></head>\
+         <body><div id=\"app\">{app_text}</div></body></html>"
+    )
+}
+
 /// Loopback server routing by path and recording every
 /// requested path (the external-script fetch is part of
 /// the evidence).
@@ -68,10 +78,21 @@ struct RoutingServer {
 
 impl RoutingServer {
     fn start() -> Self {
+        Self::start_inner(None)
+    }
+
+    /// A server whose `/redir.js` answers a 302 to
+    /// `redirect_target` (the cross-origin redirect case).
+    fn start_with_redirect(redirect_target: String) -> Self {
+        Self::start_inner(Some(redirect_target))
+    }
+
+    fn start_inner(redirect_target: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind routing server");
         let port = listener.local_addr().expect("routing addr").port();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&paths);
+        let redirect_target = redirect_target.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -98,22 +119,50 @@ impl RoutingServer {
                     .unwrap_or("/")
                     .to_string();
                 recorded.lock().expect("paths lock").push(path.clone());
-                let (body, content_type, extra) = match path.as_str() {
-                    "/app.js" => (EXTERNAL_JS.to_string(), "text/javascript", String::new()),
+                let (status, body, content_type, extra) = match path.as_str() {
+                    "/app.js" => (
+                        "200 OK",
+                        EXTERNAL_JS.to_string(),
+                        "text/javascript",
+                        String::new(),
+                    ),
+                    "/x.js" => (
+                        "200 OK",
+                        CROSS_ORIGIN_JS.to_string(),
+                        "text/javascript",
+                        String::new(),
+                    ),
+                    "/redir.js" => match &redirect_target {
+                        Some(target) => (
+                            "302 Found",
+                            String::new(),
+                            "text/plain",
+                            format!("location: {target}\r\n"),
+                        ),
+                        None => ("404 Not Found", String::new(), "text/plain", String::new()),
+                    },
+                    "/redir-page" => (
+                        "200 OK",
+                        redirect_page_html("Original"),
+                        "text/html",
+                        String::new(),
+                    ),
                     "/csp" => (
+                        "200 OK",
                         CSP_HTML.to_string(),
                         "text/html",
                         "content-security-policy: script-src 'none'\r\n".to_string(),
                     ),
                     "/page" => (
+                        "200 OK",
                         page_html("Original", "ExternalOriginal", false),
                         "text/html",
                         String::new(),
                     ),
-                    _ => (String::new(), "text/plain", String::new()),
+                    _ => ("404 Not Found", String::new(), "text/plain", String::new()),
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -220,5 +269,40 @@ fn csp_script_src_none_blocks_inline_page_script() {
         app.frame().pixels(),
         blocked.pixels(),
         "control: had the script run, the frame would show its text"
+    );
+}
+
+/// Review round 1 regression: a same-origin `src` that
+/// redirects cross-origin must not execute the
+/// cross-origin body (the same-origin subset applies to
+/// the redirect-final URL, not just the initial `src`).
+#[test]
+fn cross_origin_redirect_of_external_script_is_not_executed() {
+    let origin_b = RoutingServer::start();
+    let server_a = RoutingServer::start_with_redirect(origin_b.url("/x.js"));
+    let mut app = shell();
+    app.navigate_to(&server_a.url("/redir-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    assert!(
+        origin_b.saw("/x.js"),
+        "control: the redirect must actually have been followed; B saw: {:?}",
+        origin_b.paths.lock().expect("paths lock")
+    );
+    let expected = render_html_frame(&redirect_page_html("Original"), "http://fixture/")
+        .expect("render redirect page as served");
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "cross-origin redirect body must not execute"
+    );
+    let mutated = render_html_frame(&redirect_page_html("CrossOrigin"), "http://fixture/")
+        .expect("render mutated page");
+    assert_ne!(
+        app.frame().pixels(),
+        mutated.pixels(),
+        "control: had the redirected body run, the frame would show its text"
     );
 }

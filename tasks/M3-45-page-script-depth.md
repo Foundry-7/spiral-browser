@@ -33,7 +33,9 @@ subset limits, in roughly this order:
 - **Cross-origin external classic scripts** allowed by
   the document CSP (the M3-24 same-origin gate lifts;
   mixed-content/CORS verdicts ride the installed document
-  `SecurityContext`).
+  `SecurityContext`; nonce-authorised external scripts
+  included — URL verdicts take no nonce input today, so
+  a nonce-only policy fails closed on external scripts).
 - **Module scripts** (`type="module"`): same-origin module
   graph fetch through the renderer client, deferred
   execution order, `import`/`export` surface as far as
@@ -48,7 +50,8 @@ subset limits, in roughly this order:
   runtime is discarded after a 1s timer budget).
   Input-event dispatch to page listeners lands here or
   in the shell input task that owns it — say which in
-  this task's Result.
+  this task's Result. Element listeners registered today
+  (`node:<id>` targets) are stored but never dispatched.
 - **DOM API depth**: `querySelector(All)` over a real
   selector engine, `innerHTML`, `insertBefore`/
   `replaceChild`/`cloneNode`, live `NodeList` objects in

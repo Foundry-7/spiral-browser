@@ -107,14 +107,29 @@ Done 2026-12-22 (wave I-4; ADR 0041).
   (with a control render proving the script would have
   changed them).
 - Commands (exact): `cargo test -p spiral-vortex --lib`
-  — 191 passed, 2 ignored. `cargo test -p
-  spiral-browser --test page_script` — 2 passed.
-  `just check` — ALL GREEN on the formatted tree (fmt,
-  clippy `-D warnings`, workspace tests + build,
-  orphan-exports audit 0 orphans, doc-drift 0 findings;
-  the first attempt failed clippy `redundant_closure`
-  and fmt drift, both fixed and re-run).
-  `bash scripts/doctor.sh` healthy at claim time.
+  — 194 passed, 2 ignored (191 before review round 1).
+  `cargo test -p spiral-browser --test page_script` — 3
+  passed (2 before review round 1). `just check` — ALL
+  GREEN on the formatted tree (fmt, clippy `-D
+  warnings`, workspace tests + build, orphan-exports
+  audit 0 orphans, doc-drift 0 findings; the first
+  attempt failed clippy `redundant_closure` and fmt
+  drift, both fixed and re-run). `bash scripts/doctor.sh`
+  healthy at claim time.
+- Review round 1 (cross-vendor REQUEST CHANGES; three
+  blockers, all fixed and regression-tested): live-node
+  building is now shallow + lazy + identity-cached (the
+  recursive snapshot builder was exponential in nesting
+  depth; deep/wide-tree test); timer pumping takes a
+  host deadline checked between firings, including the
+  pump inside `run()` (self-rescheduling-timer test);
+  external-script same-origin is re-checked on the
+  redirect-final URL (two-origin test). Suggestions
+  also taken: throwing timer callbacks no longer fail
+  the scheduling script, listener de-duplication,
+  spec `removeEventListener` arity, `hidden`/`title`
+  reflected accessors. Nonce-only policies fail closed
+  on external scripts (recorded in M3-45).
 - Size: ~1.4k counted lines (tests/lockfile excluded) —
   over the 800 aim, under the 1,500 split line; timers,
   bindings and renderer wiring are one reachable path,

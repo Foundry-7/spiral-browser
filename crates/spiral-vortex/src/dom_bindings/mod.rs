@@ -97,6 +97,13 @@ pub struct ListenerEntry {
 /// [`dispatch_page_event`].
 pub type PageListeners = Rc<RefCell<Vec<ListenerEntry>>>;
 
+/// Identity cache for live node objects (review fix round
+/// 1): one JS object per arena node per page, so repeated
+/// lookups return the identical object (`===`) and building
+/// a node never recurses into its subtree. Created per
+/// `install_page_dom`, threaded through the builders.
+pub(crate) type PageNodeCache = Rc<RefCell<std::collections::HashMap<NodeId, JsValue>>>;
+
 /// A fresh, empty listener registry.
 pub fn new_listener_registry() -> PageListeners {
     Rc::new(RefCell::new(Vec::new()))
@@ -270,6 +277,8 @@ fn define_node_id(obj: &JsObject, id: NodeId) {
 enum Reflected {
     Id,
     ClassName,
+    Hidden,
+    Title,
 }
 
 /// The live `textContent` accessor pair for `id`.
@@ -295,7 +304,7 @@ fn make_text_content_accessor(
 }
 
 /// The live reflected-attribute accessor pair (`id` /
-/// `className`) for `id`.
+/// `className` / `hidden` / element `title`) for `id`.
 fn make_reflected_accessor(
     interp: &mut Interpreter,
     dom: &PageDom,
@@ -305,24 +314,48 @@ fn make_reflected_accessor(
     let (get_name, set_name) = match which {
         Reflected::Id => ("get id", "set id"),
         Reflected::ClassName => ("get className", "set className"),
+        Reflected::Hidden => ("get hidden", "set hidden"),
+        Reflected::Title => ("get title", "set title"),
     };
     let dom_get = Rc::clone(dom);
     let getter = interp.make_native(get_name, 0, move |_interp, _this, _args, _new| {
         let arena = dom_get.borrow();
         let value = match which {
-            Reflected::Id => arena.reflected_id(id),
-            Reflected::ClassName => arena.reflected_class_name(id),
+            Reflected::Id => JsValue::String(arena.reflected_id(id)),
+            Reflected::ClassName => JsValue::String(arena.reflected_class_name(id)),
+            Reflected::Hidden => JsValue::Bool(arena.reflected_hidden(id)),
+            Reflected::Title => JsValue::String(arena.reflected_title(id)),
         };
-        Ok(JsValue::String(value))
+        Ok(value)
     });
     let dom_set = Rc::clone(dom);
     let setter = interp.make_native(set_name, 1, move |interp, _this, args, _new| {
         let value = args.first().cloned().unwrap_or(JsValue::Undefined);
-        let text = text_value_string(interp, &value)?;
         let mut arena = dom_set.borrow_mut();
         let result = match which {
-            Reflected::Id => arena.set_reflected_id(id, &text),
-            Reflected::ClassName => arena.set_reflected_class_name(id, &text),
+            Reflected::Id => {
+                let text = text_value_string(interp, &value)?;
+                arena.set_reflected_id(id, &text)
+            }
+            Reflected::ClassName => {
+                let text = text_value_string(interp, &value)?;
+                arena.set_reflected_class_name(id, &text)
+            }
+            Reflected::Hidden => {
+                // IDL boolean conversion (subset): JS truthiness.
+                let flag = match &value {
+                    JsValue::Bool(flag) => *flag,
+                    JsValue::Null | JsValue::Undefined => false,
+                    JsValue::Number(n) => *n != 0.0 && !n.is_nan(),
+                    JsValue::String(text) => !text.is_empty(),
+                    _ => true,
+                };
+                arena.set_reflected_hidden(id, flag)
+            }
+            Reflected::Title => {
+                let text = text_value_string(interp, &value)?;
+                arena.set_reflected_string(id, "title", &text)
+            }
         };
         result.map_err(map_dom_error)?;
         Ok(JsValue::Undefined)
@@ -345,11 +378,19 @@ fn make_add_event_listener(
                 "addEventListener callback is not a function",
             ));
         }
-        registry.borrow_mut().push(ListenerEntry {
-            target: target.clone(),
-            ty,
-            callback,
+        let mut registry = registry.borrow_mut();
+        // Spec de-duplication: the same (target, type,
+        // callback) registers once.
+        let duplicate = registry.iter().any(|entry| {
+            entry.target == target && entry.ty == ty && same_callable(&entry.callback, &callback)
         });
+        if !duplicate {
+            registry.push(ListenerEntry {
+                target: target.clone(),
+                ty,
+                callback,
+            });
+        }
         Ok(JsValue::Undefined)
     })
 }
@@ -374,13 +415,16 @@ fn make_remove_event_listener(
         2,
         move |interp, _this, args, _new| {
             let ty = arg_string(interp, &args, 0)?;
-            let callback = args.get(1).cloned();
+            // Unlike addEventListener, a missing callback
+            // is a TypeError, not "remove everything"
+            // (WebIDL required argument).
+            let Some(callback) = args.get(1).cloned() else {
+                return Err(dom_type_error("removeEventListener requires a callback"));
+            };
             registry.borrow_mut().retain(|entry| {
                 !(entry.target == target
                     && entry.ty == ty
-                    && callback
-                        .as_ref()
-                        .is_none_or(|cb| same_callable(&entry.callback, cb)))
+                    && same_callable(&entry.callback, &callback))
             });
             Ok(JsValue::Undefined)
         },
@@ -474,13 +518,14 @@ fn make_live_collection(
     interp: &mut Interpreter,
     dom: &PageDom,
     listeners: &PageListeners,
+    cache: &PageNodeCache,
     class: &'static str,
     ids: Vec<NodeId>,
 ) -> JsObject {
     let obj = JsObject::new(class);
     let mut count = 0usize;
     for id in ids {
-        if let Some(item) = live_node_value(interp, dom, listeners, id) {
+        if let Some(item) = live_node_value(interp, dom, listeners, cache, id) {
             obj.set(count.to_string(), item);
             count += 1;
         }
@@ -489,25 +534,169 @@ fn make_live_collection(
     obj
 }
 
-/// Build the live JS object for arena node `id`: the
-/// snapshot shape from `builtins::dom` enriched with its
-/// arena id, live accessors, and mutating methods.
+/// Shallow element object: the reflected scalar props and
+/// shallow collection views from `builtins::dom`, but NOT
+/// `childNodes`/`children` — the recursive snapshot builder
+/// costs exponential time in nesting depth (review round
+/// 1), so live nodes build shallow and expose children
+/// through lazy accessors instead. `id`/`className`/
+/// `hidden`/`title` data props are likewise left to the
+/// live accessors `enrich_node` defines.
+fn shallow_element_object(arena: &Dom, id: NodeId) -> Option<JsObject> {
+    let tag = arena.get_tag(id)?.to_string();
+    let obj = JsObject::new("Element");
+    obj.set("tagName", JsValue::String(tag.to_uppercase()));
+    obj.set("localName", JsValue::String(tag));
+    obj.set(
+        "tabIndex",
+        JsValue::Number(arena.reflected_tabindex(id) as f64),
+    );
+    obj.set(
+        "contentEditable",
+        JsValue::String(arena.reflected_content_editable(id)),
+    );
+    obj.set("inert", JsValue::Bool(arena.reflected_inert(id)));
+    obj.set(
+        "popover",
+        if arena.has_attribute(id, "popover") {
+            JsValue::String(arena.reflected_popover(id))
+        } else {
+            JsValue::Null
+        },
+    );
+    obj.set("lang", JsValue::String(arena.reflected_string(id, "lang")));
+    obj.set(
+        "dir",
+        JsValue::String(match arena.get_attribute(id, "dir") {
+            Some(v) if v.eq_ignore_ascii_case("rtl") => "rtl".to_string(),
+            Some(v) if v.eq_ignore_ascii_case("auto") => "auto".to_string(),
+            _ => "ltr".to_string(),
+        }),
+    );
+    let class_list = arena.class_token_list(id);
+    obj.set(
+        "classList",
+        JsValue::Object(dom::create_dom_token_list_object(&class_list, arena)),
+    );
+    if let Some(map) = arena.named_node_map(id) {
+        obj.set(
+            "attributes",
+            JsValue::Object(dom::create_named_node_map_object(&map)),
+        );
+    }
+    obj.set(
+        "dataset",
+        JsValue::Object(dom::create_dataset_object(id, arena)),
+    );
+    Some(obj)
+}
+
+/// Shallow JS object for any arena node (see
+/// `shallow_element_object`): no subtree walking.
+fn shallow_node_object(arena: &Dom, id: NodeId) -> Option<JsValue> {
+    match arena.node_kind(id)? {
+        NodeKind::Element => Some(JsValue::Object(shallow_element_object(arena, id)?)),
+        NodeKind::Text => {
+            let obj = JsObject::new("Text");
+            obj.set(
+                "data",
+                JsValue::String(
+                    arena
+                        .get_text(id)
+                        .map(|text| text.content.clone())
+                        .unwrap_or_default(),
+                ),
+            );
+            Some(JsValue::Object(obj))
+        }
+        NodeKind::Comment => {
+            let obj = JsObject::new("Comment");
+            obj.set(
+                "data",
+                JsValue::String(
+                    arena
+                        .get_node(id)
+                        .and_then(|node| match node {
+                            spiral_dom::Node::Comment(comment) => Some(comment.content.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                ),
+            );
+            Some(JsValue::Object(obj))
+        }
+        NodeKind::DocumentFragment => Some(JsValue::Object(JsObject::new("DocumentFragment"))),
+        NodeKind::DocumentType => dom::create_document_type_object(id, arena).map(JsValue::Object),
+        NodeKind::Document => None,
+    }
+}
+
+/// The live JS object for arena node `id`, from the
+/// per-page identity cache: built shallow on first use
+/// (never recursing into children), then enriched with
+/// its arena id, live accessors, and mutating methods.
+/// Repeated lookups return the identical object.
 /// `None` for unknown ids and the document root.
 fn live_node_value(
     interp: &mut Interpreter,
     dom: &PageDom,
     listeners: &PageListeners,
+    cache: &PageNodeCache,
     id: NodeId,
 ) -> Option<JsValue> {
-    let snapshot = {
+    if let Some(cached) = cache.borrow().get(&id) {
+        return Some(cached.clone());
+    }
+    let built = {
         let arena = dom.borrow();
-        dom::create_node_object(id, &arena)?
+        shallow_node_object(&arena, id)?
     };
-    let JsValue::Object(obj) = snapshot else {
-        return Some(snapshot);
+    let JsValue::Object(obj) = &built else {
+        return Some(built);
     };
-    enrich_node(interp, &obj, dom, listeners, id);
-    Some(JsValue::Object(obj))
+    enrich_node(interp, obj, dom, listeners, cache, id);
+    cache.borrow_mut().insert(id, built.clone());
+    Some(built)
+}
+
+/// Lazy `childNodes`/`children` getter: resolves the
+/// collection and builds its (cached) items at access
+/// time, so building or holding a node never walks its
+/// subtree, and collections observe later mutations.
+fn make_child_collection_accessor(
+    interp: &mut Interpreter,
+    dom: &PageDom,
+    listeners: &PageListeners,
+    cache: &PageNodeCache,
+    id: NodeId,
+    children_only: bool,
+) -> JsValue {
+    let arena = Rc::clone(dom);
+    let listeners = Rc::clone(listeners);
+    let cache = Rc::clone(cache);
+    let name = if children_only {
+        "get children"
+    } else {
+        "get childNodes"
+    };
+    interp.make_native(name, 0, move |interp, _this, _args, _new| {
+        let ids = {
+            let arena = arena.borrow();
+            if children_only {
+                arena.element_children(id).resolve(&arena)
+            } else {
+                arena.child_node_list(id).resolve(&arena)
+            }
+        };
+        let class = if children_only {
+            "HTMLCollection"
+        } else {
+            "NodeList"
+        };
+        Ok(JsValue::Object(make_live_collection(
+            interp, &arena, &listeners, &cache, class, ids,
+        )))
+    })
 }
 
 fn enrich_node(
@@ -515,6 +704,7 @@ fn enrich_node(
     obj: &JsObject,
     dom: &PageDom,
     listeners: &PageListeners,
+    cache: &PageNodeCache,
     id: NodeId,
 ) {
     define_node_id(obj, id);
@@ -573,34 +763,21 @@ fn enrich_node(
                 "removeEventListener",
                 make_remove_event_listener(interp, format!("node:{id}"), listeners),
             );
-            // Live child collections (items are live objects,
-            // unlike the snapshot builder's frozen ones).
-            let (child_nodes, children) = {
-                let arena = dom.borrow();
-                (
-                    arena.child_node_list(id).resolve(&arena),
-                    arena.element_children(id).resolve(&arena),
-                )
-            };
-            obj.set(
+            // Lazy child collections: resolved and built
+            // (from the identity cache) only when read, so
+            // neither building this node nor holding it
+            // walks the subtree, and reads observe later
+            // mutations.
+            let child_nodes =
+                make_child_collection_accessor(interp, dom, listeners, cache, id, false);
+            obj.define_descriptor(
                 "childNodes",
-                JsValue::Object(make_live_collection(
-                    interp,
-                    dom,
-                    listeners,
-                    "NodeList",
-                    child_nodes,
-                )),
+                PropDesc::accessor(Some(child_nodes), None, true, true),
             );
-            obj.set(
+            let children = make_child_collection_accessor(interp, dom, listeners, cache, id, true);
+            obj.define_descriptor(
                 "children",
-                JsValue::Object(make_live_collection(
-                    interp,
-                    dom,
-                    listeners,
-                    "HTMLCollection",
-                    children,
-                )),
+                PropDesc::accessor(Some(children), None, true, true),
             );
             if kind == Some(NodeKind::Element) {
                 let (get, set) = make_reflected_accessor(interp, dom, id, Reflected::Id);
@@ -608,6 +785,16 @@ fn enrich_node(
                 let (get, set) = make_reflected_accessor(interp, dom, id, Reflected::ClassName);
                 obj.define_descriptor(
                     "className",
+                    PropDesc::accessor(Some(get), Some(set), true, true),
+                );
+                let (get, set) = make_reflected_accessor(interp, dom, id, Reflected::Hidden);
+                obj.define_descriptor(
+                    "hidden",
+                    PropDesc::accessor(Some(get), Some(set), true, true),
+                );
+                let (get, set) = make_reflected_accessor(interp, dom, id, Reflected::Title);
+                obj.define_descriptor(
+                    "title",
                     PropDesc::accessor(Some(get), Some(set), true, true),
                 );
                 obj.set("setAttribute", make_set_attribute(interp, dom, id));
@@ -682,8 +869,15 @@ fn enrich_document(
     doc: &JsObject,
     dom: &PageDom,
     listeners: &PageListeners,
+    cache: &PageNodeCache,
 ) {
     define_node_id(doc, dom.borrow().root);
+    let root_id = dom.borrow().root;
+    let child_nodes = make_child_collection_accessor(interp, dom, listeners, cache, root_id, false);
+    doc.define_descriptor(
+        "childNodes",
+        PropDesc::accessor(Some(child_nodes), None, true, true),
+    );
 
     let document_element = {
         let arena = dom.borrow();
@@ -696,7 +890,7 @@ fn enrich_document(
     doc.set(
         "documentElement",
         document_element
-            .and_then(|id| live_node_value(interp, dom, listeners, id))
+            .and_then(|id| live_node_value(interp, dom, listeners, cache, id))
             .unwrap_or(JsValue::Null),
     );
     let body = {
@@ -708,7 +902,7 @@ fn enrich_document(
     };
     doc.set(
         "body",
-        body.and_then(|id| live_node_value(interp, dom, listeners, id))
+        body.and_then(|id| live_node_value(interp, dom, listeners, cache, id))
             .unwrap_or(JsValue::Null),
     );
 
@@ -720,6 +914,7 @@ fn enrich_document(
 
     let dom_lookup = Rc::clone(dom);
     let listeners_lookup = Rc::clone(listeners);
+    let cache_lookup = Rc::clone(cache);
     let get_by_id = interp.make_native("getElementById", 1, move |interp, _this, args, _new| {
         let sought = arg_string(interp, &args, 0)?;
         if sought.is_empty() {
@@ -730,13 +925,16 @@ fn enrich_document(
             find_element_by_id(&arena, &sought)
         };
         Ok(found
-            .and_then(|id| live_node_value(interp, &dom_lookup, &listeners_lookup, id))
+            .and_then(|id| {
+                live_node_value(interp, &dom_lookup, &listeners_lookup, &cache_lookup, id)
+            })
             .unwrap_or(JsValue::Null))
     });
     doc.set("getElementById", get_by_id);
 
     let dom_tags = Rc::clone(dom);
     let listeners_tags = Rc::clone(listeners);
+    let cache_tags = Rc::clone(cache);
     let get_by_tag = interp.make_native(
         "getElementsByTagName",
         1,
@@ -756,6 +954,7 @@ fn enrich_document(
                 interp,
                 &dom_tags,
                 &listeners_tags,
+                &cache_tags,
                 "HTMLCollection",
                 ids,
             )))
@@ -765,6 +964,7 @@ fn enrich_document(
 
     let dom_create = Rc::clone(dom);
     let listeners_create = Rc::clone(listeners);
+    let cache_create = Rc::clone(cache);
     let create_element =
         interp.make_native("createElement", 1, move |interp, _this, args, _new| {
             let tag = arg_string(interp, &args, 0)?;
@@ -775,7 +975,7 @@ fn enrich_document(
             }
             let id = dom_create.borrow_mut().create_element(&tag.to_lowercase());
             Ok(
-                live_node_value(interp, &dom_create, &listeners_create, id)
+                live_node_value(interp, &dom_create, &listeners_create, &cache_create, id)
                     .unwrap_or(JsValue::Null),
             )
         });
@@ -783,25 +983,34 @@ fn enrich_document(
 
     let dom_text = Rc::clone(dom);
     let listeners_text = Rc::clone(listeners);
+    let cache_text = Rc::clone(cache);
     let create_text_node =
         interp.make_native("createTextNode", 1, move |interp, _this, args, _new| {
             let text = arg_string(interp, &args, 0)?;
             let id = dom_text.borrow_mut().create_text(&text);
-            Ok(live_node_value(interp, &dom_text, &listeners_text, id).unwrap_or(JsValue::Null))
+            Ok(
+                live_node_value(interp, &dom_text, &listeners_text, &cache_text, id)
+                    .unwrap_or(JsValue::Null),
+            )
         });
     doc.set("createTextNode", create_text_node);
 
     let dom_fragment = Rc::clone(dom);
     let listeners_fragment = Rc::clone(listeners);
+    let cache_fragment = Rc::clone(cache);
     let create_fragment = interp.make_native(
         "createDocumentFragment",
         0,
         move |interp, _this, _args, _new| {
             let id = dom_fragment.borrow_mut().create_document_fragment();
-            Ok(
-                live_node_value(interp, &dom_fragment, &listeners_fragment, id)
-                    .unwrap_or(JsValue::Null),
+            Ok(live_node_value(
+                interp,
+                &dom_fragment,
+                &listeners_fragment,
+                &cache_fragment,
+                id,
             )
+            .unwrap_or(JsValue::Null))
         },
     );
     doc.set("createDocumentFragment", create_fragment);
@@ -826,11 +1035,24 @@ pub(crate) fn install_page_dom(
     dom: PageDom,
     listeners: PageListeners,
 ) -> (JsValue, JsValue) {
-    let doc_obj = {
+    // Shallow document object (review round 1): the
+    // snapshot `create_document_object` recurses through
+    // the whole subtree building frozen child collections
+    // — exponential in nesting depth. `enrich_document`
+    // replaces the placeholders with live values.
+    let doc_obj = JsObject::new("Document");
+    let doctype = {
         let arena = dom.borrow();
-        create_document_object(&arena)
+        arena
+            .doctype_id()
+            .and_then(|id| dom::create_document_type_object(id, &arena))
+            .map_or(JsValue::Null, JsValue::Object)
     };
-    enrich_document(interp, &doc_obj, &dom, &listeners);
+    doc_obj.set("doctype", doctype);
+    doc_obj.set("documentElement", JsValue::Null);
+    doc_obj.set("childNodes", JsValue::Null);
+    let cache: PageNodeCache = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    enrich_document(interp, &doc_obj, &dom, &listeners, &cache);
     let document = JsValue::Object(doc_obj);
 
     let window_obj = create_window_object();
@@ -1050,5 +1272,81 @@ mod tests {
             )
             .expect("tag query script runs");
         assert_eq!(text_content_of(&handle.borrow(), app), "ByTag");
+    }
+
+    #[test]
+    fn deep_and_wide_trees_attach_without_recursion() {
+        // Review round 1 regression: building live objects
+        // through the recursive snapshot builder cost
+        // ~depth·2^depth. A 300-deep chain (and a 300-wide
+        // sibling list) must attach and resolve by id
+        // immediately, with identical objects per lookup.
+        let mut dom = Dom::new();
+        let html = dom.create_element("html");
+        let body = dom.create_element("body");
+        dom.append_child(html, body).unwrap();
+        dom.append_child(dom.root, html).unwrap();
+        let mut parent = body;
+        let mut deepest = body;
+        for _ in 0..300 {
+            let div = dom.create_element("div");
+            dom.append_child(parent, div).unwrap();
+            parent = div;
+            deepest = div;
+        }
+        dom.set_attribute(deepest, "id", "deep").unwrap();
+        for _ in 0..300 {
+            let span = dom.create_element("span");
+            dom.append_child(body, span).unwrap();
+        }
+        let handle: PageDom = Rc::new(RefCell::new(dom));
+        let listeners = new_listener_registry();
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.attach_page_dom(Rc::clone(&handle), listeners);
+        let same = vortex
+            .execute("document.getElementById('deep') === document.getElementById('deep')")
+            .unwrap();
+        assert_eq!(same, JsValue::Bool(true), "one cached object per node");
+        vortex
+            .execute("document.getElementById('deep').textContent = 'Bottom';")
+            .unwrap();
+        assert_eq!(text_content_of(&handle.borrow(), deepest), "Bottom");
+        // Wide side: the lazy children collection builds
+        // all siblings on access, in linear time.
+        let wide = vortex
+            .execute("document.body.children.length + document.getElementsByTagName('span').length")
+            .unwrap();
+        // body children = 300 spans + 1 div chain head = 301;
+        // spans = 300.
+        assert_eq!(wide, JsValue::Number(601.0));
+    }
+
+    #[test]
+    fn child_collections_observe_mutations() {
+        // Lazy accessors (review round 1): removing via a
+        // freshly-read childNodes each pass must terminate
+        // and empty the element.
+        let (handle, app, _body) = sample_page();
+        let listeners = new_listener_registry();
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.attach_page_dom(Rc::clone(&handle), listeners);
+        vortex
+            .execute(
+                "const app = document.getElementById('app'); \
+                 app.appendChild(document.createTextNode('two')); \
+                 while (app.childNodes.length > 0) { \
+                     app.removeChild(app.childNodes[0]); \
+                 } \
+                 app.textContent = 'Emptied'; \
+                 app.hidden = true; \
+                 app.title = 'Hint';",
+            )
+            .expect("removal loop runs");
+        let arena = handle.borrow();
+        assert_eq!(text_content_of(&arena, app), "Emptied");
+        assert!(arena.reflected_hidden(app));
+        assert_eq!(arena.reflected_title(app), "Hint");
     }
 }

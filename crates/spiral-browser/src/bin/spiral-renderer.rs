@@ -501,7 +501,7 @@ impl RendererSession {
     /// document security context — M3-24). `None` (logged)
     /// on any failure or oversize body: a failed script
     /// fetch never fails the navigation.
-    async fn fetch_script_text(&self, url: &str) -> Option<String> {
+    async fn fetch_script_text(&self, url: &str, document: &Url) -> Option<String> {
         let mut response = match self.client.get_streaming(url).await {
             Ok(response) => response,
             Err(err) => {
@@ -512,6 +512,21 @@ impl RendererSession {
         let status = response.status();
         if !(200..300).contains(&status) {
             eprintln!("spiral-renderer: script fetch {url} answered status {status}");
+            return None;
+        }
+        // Review round 1: the same-origin subset applies
+        // to the redirect-final URL too — a same-origin
+        // src that redirects cross-origin must not smuggle
+        // a cross-origin body into execution.
+        let final_url = response.final_url().to_string();
+        let blocked = match Url::parse(&final_url) {
+            Ok(final_parsed) => !same_origin(&final_parsed, document),
+            Err(_) => true,
+        };
+        if blocked {
+            eprintln!(
+                "spiral-renderer: script {url} redirected cross-origin to {final_url}; skipping"
+            );
             return None;
         }
         let mut body: Vec<u8> = Vec::new();
@@ -570,6 +585,12 @@ impl RendererSession {
         let (document, window) = vortex.attach_page_dom(Rc::clone(dom), Rc::clone(&listeners));
         let eval_allowed = headers.csp_policies().iter().all(csp_allows_eval);
         vortex.set_eval_allowed(eval_allowed);
+        // One shared deadline bounds every pump from here
+        // on — including the due-timer pump inside each
+        // script's `execute` (review round 1), not just the
+        // explicit pumps below.
+        let deadline = std::time::Instant::now() + PAGE_TIMER_BUDGET;
+        vortex.set_timer_deadline(Some(deadline));
         for script in &scripts {
             let source = match script {
                 PageScript::Inline { source, nonce } => {
@@ -594,6 +615,11 @@ impl RendererSession {
                         );
                         continue;
                     }
+                    // Nonce/hash verdicts apply to inline
+                    // scripts only (the URL verdict has no
+                    // nonce input): a nonce-only policy
+                    // fails closed here. M3-45 owns lifting
+                    // this with cross-origin scripts.
                     let verdict = headers.csp_allows(CspFetchKind::ScriptElem, final_url, &target);
                     if !verdict.is_allowed() {
                         eprintln!(
@@ -601,7 +627,7 @@ impl RendererSession {
                         );
                         continue;
                     }
-                    match self.fetch_script_text(resolved).await {
+                    match self.fetch_script_text(resolved, final_url).await {
                         Some(text) => text,
                         None => continue,
                     }
@@ -611,7 +637,6 @@ impl RendererSession {
                 eprintln!("spiral-renderer: page script failed: {err:?}");
             }
         }
-        let deadline = std::time::Instant::now() + PAGE_TIMER_BUDGET;
         for (target, ty, value) in [
             ("document", "DOMContentLoaded", &document),
             ("window", "DOMContentLoaded", &window),

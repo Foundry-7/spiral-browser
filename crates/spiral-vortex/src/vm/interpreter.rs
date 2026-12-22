@@ -378,6 +378,12 @@ pub struct Interpreter {
     /// Interval ids cleared while firing (a callback clearing
     /// its own interval must not resurrect on reinsert).
     cancelled_timer_ids: HashSet<u64>,
+    /// Host deadline for timer pumping (review round 1):
+    /// `pump_events` stops between firings once past it, so
+    /// a self-rescheduling timer cannot hold `run()` far
+    /// beyond the host's budget. `None` means unbounded
+    /// (the pre-host behaviour for embedders/tests).
+    pump_deadline: Option<Instant>,
     /// CSP `'unsafe-eval'` verdict for this realm (M3-24):
     /// when false, the `Function` constructor refuses to
     /// build code. Hosts running untrusted pages set it from
@@ -421,6 +427,7 @@ impl Interpreter {
             timers: Vec::new(),
             next_timer_id: 1,
             cancelled_timer_ids: HashSet::new(),
+            pump_deadline: None,
             eval_allowed: true,
             frames: Vec::new(),
             await_ctx: None,
@@ -605,8 +612,21 @@ impl Interpreter {
             self.cancelled_timer_ids.clear();
         }
         let mut fired = 0usize;
+        // A throwing callback is recorded and pumping
+        // continues with the remaining due timers (review
+        // round 1); the first failure surfaces at the end.
+        let mut first_error: Option<VortexError> = None;
         loop {
-            self.drain_microtasks()?;
+            if let Err(error) = self.drain_microtasks() {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            if let Some(deadline) = self.pump_deadline {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
             let now = Instant::now();
             let due_index = self
                 .timers
@@ -645,7 +665,10 @@ impl Interpreter {
                 break;
             }
         }
-        Ok(fired)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(fired),
+        }
     }
 
     /// Set the CSP `'unsafe-eval'` verdict for this realm
@@ -654,6 +677,15 @@ impl Interpreter {
     /// field.
     pub(crate) fn set_eval_allowed(&mut self, allowed: bool) {
         self.eval_allowed = allowed;
+    }
+
+    /// Set (or clear, with `None`) the host deadline
+    /// `pump_events` checks between timer firings (review
+    /// round 1). Applies to the pump inside `run()` too, so
+    /// no single `execute` can spend unbounded time in
+    /// timer callbacks.
+    pub(crate) fn set_pump_deadline(&mut self, deadline: Option<Instant>) {
+        self.pump_deadline = deadline;
     }
 
     fn install_function_prototype_props(&mut self) {
@@ -5266,7 +5298,13 @@ impl Interpreter {
         let result = self.run_inner(program);
         let drain = self.drain_microtasks();
         if result.is_ok() && drain.is_ok() {
-            self.pump_events()?;
+            // A throwing timer callback is reported, not a
+            // failure of the script that scheduled it
+            // (review round 1); `pump_events` still ran
+            // every other due callback.
+            if let Err(err) = self.pump_events() {
+                log::info!("timer callback failed: {err:?}");
+            }
         }
         match (result, drain) {
             (Ok(value), Ok(())) => Ok(value),

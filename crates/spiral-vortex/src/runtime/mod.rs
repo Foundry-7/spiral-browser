@@ -89,6 +89,15 @@ impl Vortex {
         self.interpreter.next_timer_in()
     }
 
+    /// Set (or clear, with `None`) the host deadline for
+    /// timer pumping (review round 1): every pump — the one
+    /// inside `execute` included — stops between firings
+    /// once past it, bounding self-rescheduling timers to
+    /// the host's budget.
+    pub fn set_timer_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.interpreter.set_pump_deadline(deadline);
+    }
+
     /// Set the CSP `'unsafe-eval'` verdict for this realm
     /// (M3-24): when false, `new Function` refuses to build
     /// code. Untrusted-page hosts pass the document
@@ -212,6 +221,50 @@ mod tests {
         );
         vortex.set_eval_allowed(true);
         assert!(vortex.execute("new Function('return 1')()").is_ok());
+    }
+
+    #[test]
+    fn test_pump_deadline_bounds_self_rescheduling_timers() {
+        // Review round 1: without a deadline this script's
+        // execute() fires the callback up to the 10,000 cap
+        // (minutes at this callback cost). With a 100ms
+        // deadline it must stop between firings.
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.set_timer_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(100),
+        ));
+        let started = std::time::Instant::now();
+        vortex
+            .execute(
+                "globalThis.__n = 0; \
+                 const f = () => { \
+                     globalThis.__n += 1; \
+                     let x = 0; \
+                     for (let i = 0; i < 5000; i++) { x += i; } \
+                     globalThis.__x = x; \
+                     setTimeout(f, 0); \
+                 }; \
+                 setTimeout(f, 0);",
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "execute must return near the deadline, took {:?}",
+            started.elapsed()
+        );
+        // Read with the deadline still set (now in the
+        // past): this execute's own pump stops at once.
+        // Clearing it first would let the read's pump run
+        // the self-rescheduling timer to the firing cap.
+        let n = match vortex.execute("globalThis.__n").unwrap() {
+            JsValue::Number(n) => n,
+            other => panic!("expected count, got {other:?}"),
+        };
+        assert!(
+            (1.0..5000.0).contains(&n),
+            "deadline should stop far below the 10,000 firing cap, got {n}"
+        );
     }
 
     #[test]
