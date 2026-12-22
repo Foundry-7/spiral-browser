@@ -2,7 +2,7 @@
 id: M3-34
 title: Renderer networking through a browser socket broker
 status: claimed
-branch: task/M3-34-broker
+branch: task/M3-34-deny
 agent: claude-code/claude-opus-5.5
 depends_on:
   - M3-08
@@ -345,3 +345,47 @@ Asserting a direct renderer connect is exactly what slice 3
 inverts (deny network; the probe's own connect must be `ERR` while
 the page loads via the broker), so the fix lands there. Linux
 failed only on a counting race in the new budget test, now fixed.
+
+### Slice 3 — `task/M3-34-deny` (in progress)
+
+- `RendererHost`'s renderer profile is `NetworkAccess::Deny` on
+  every platform: Seatbelt `(deny network*)` with the main and
+  broker unix-socket exceptions; Landlock TCP connect/bind
+  handled plus seccomp refusing `socket(AF_INET|AF_INET6)`;
+  AppContainer with no network capability (the internet/private-
+  network capabilities stay available to profiles that allow
+  network, but the renderer no longer asks for them). The macOS
+  resolver-file reads are gone: the renderer never resolves.
+- `spiral-confined-probe` rewrites its report after every probe
+  and bounds its own TCP connect (1.5 s), so a slow AppContainer
+  refusal can no longer outlast the host's handshake kill and
+  lose the evidence.
+- `renderer_host_confined` now asserts `TCP_CONNECT:ERR` from the
+  probe while phase 1's real renderer loads its page under the
+  same profile through the broker: the broker is the only path.
+  (The handed-over socket under the macOS deny-default profile was
+  measured in slice 1's `confined_handoff`.)
+
+Commands run (macOS): `renderer_host_confined`,
+`renderer_host_spawn`, `renderer_broker` and the `spiral-browser`
+lib suite pass with network denied.
+
+- **Pre-existing Windows bug found and fixed (M3-08):** renderer
+  scratch directories on Windows were named process-wide
+  (`spiral-renderer-scratch-<pid>-<counter>`, with a counter that
+  restarts per host). Parallel shells in one process shared a
+  directory, and one host's teardown deleted another's live
+  scratch: `CreateProcessAsUserW: The directory name is invalid`,
+  measured with a temporary diagnosis workflow (runs 50939049590
+  and 50939863813, since removed). Scratch now lives under the
+  per-host runtime directory on every platform, as it already did
+  on Unix. It had never surfaced because `test-windows` stopped at
+  #131's lib failure before reaching the shell suites.
+- **CI on PR #134 (run 50941115345): every job green, including
+  `test-windows`.** That covers the whole workspace on Windows
+  with the renderer under AppContainer and no network capability.
+- Residual: the diagnosis workflow's first parallel run of
+  `shell_security_policy` on a fresh runner hit that test's own
+  20 s settle deadline (first AppContainer spawns are slow,
+  ADR 0028). The next 3 parallel runs and the CI run passed. The
+  test is outside this task's `owns:`; owned by M3-35.

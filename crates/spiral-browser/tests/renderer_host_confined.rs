@@ -6,7 +6,8 @@
 //!
 //! 1. Positive: the real `spiral-renderer` is spawned by the
 //!    host under its confinement profile and completes a
-//!    loopback navigation — fetch included — and persists its
+//!    loopback navigation — fetched through the browser's socket
+//!    broker, since its profile denies network — and persists its
 //!    HSTS store into the host's profile directory (the only
 //!    writable root besides its scratch). This phase passes
 //!    only if the confined spawn actually works end to end on
@@ -19,9 +20,13 @@
 //!    into its scratch directory, and exits. The host's
 //!    handshake with it necessarily times out; the report is
 //!    then asserted line by line: writes inside the scratch
-//!    root succeed, writes outside every granted root and
-//!    exec of another program fail, and a TCP connect (the
-//!    renderer's fetch path) succeeds. Reads outside the
+//!    root succeed, and writes outside every granted root, exec
+//!    of another program, and the probe's own TCP connect fail.
+//!    Since M3-34 (ADR 0039) the renderer has no network path of
+//!    its own: phase 1's page load succeeded through the
+//!    browser's socket broker, and this phase proves a direct
+//!    connect from the same profile is refused — so the broker
+//!    is the only way out. Reads outside the
 //!    granted roots fail on macOS and Linux; on Windows the
 //!    AppContainer grants only writes, and world-readable
 //!    files stay readable (ADR 0028), so no read assertion is
@@ -105,36 +110,19 @@ impl Drop for TempRoot {
 }
 
 /// Find the probe report under any host-created scratch
-/// directory (runtime directory on Unix, system temp on
-/// Windows). Stale scratch directories from earlier local
-/// runs are cleared by the caller before phase 2.
+/// directory in the host's runtime directory (fresh per test, so
+/// no stale reports can match).
 fn find_probe_report(runtime: &Path) -> Option<String> {
-    for base in [runtime.to_path_buf(), std::env::temp_dir()] {
-        let Ok(entries) = std::fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("renderer-scratch-") || name.starts_with("spiral-renderer-scratch-")
-            {
-                if let Ok(report) = std::fs::read_to_string(entry.path().join("probe-report.txt")) {
-                    return Some(report);
-                }
+    let entries = std::fs::read_dir(runtime).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("renderer-scratch-") {
+            if let Ok(report) = std::fs::read_to_string(entry.path().join("probe-report.txt")) {
+                return Some(report);
             }
         }
     }
     None
-}
-
-fn clear_stale_scratch() {
-    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("spiral-renderer-scratch-") {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
 }
 
 #[tokio::test]
@@ -187,7 +175,6 @@ async fn renderer_host_spawns_confined() {
     // Phase 2: the probe program, spawned by the host under
     // the same profile, is refused the operations the
     // profile forbids.
-    clear_stale_scratch();
     let runtime2 = TempRoot::new("runtime2");
     let outside = TempRoot::new("outside");
     std::fs::write(outside.dir.join("secret.txt"), "secret-data").unwrap();
@@ -197,13 +184,9 @@ async fn renderer_host_spawns_confined() {
     // The host's first spawn in a fresh host uses counter 1,
     // so the scratch path is deterministic (the probe cannot
     // list the runtime directory under its profile to find
-    // it). Unix: under the runtime directory; Windows: in the
-    // system temp directory named for this test process.
-    #[cfg(unix)]
+    // it). It lives under the host's runtime directory on every
+    // platform.
     let scratch_dir = runtime2.dir.join("renderer-scratch-1");
-    #[cfg(windows)]
-    let scratch_dir =
-        std::env::temp_dir().join(format!("spiral-renderer-scratch-{}-1", std::process::id()));
     std::env::set_var("SPIRAL_M3_08_RUNTIME_DIR", &runtime2.dir);
     std::env::set_var("SPIRAL_M3_08_SCRATCH_DIR", &scratch_dir);
     std::env::set_var("SPIRAL_M3_08_OUTSIDE_DIR", &outside.dir);
@@ -256,10 +239,9 @@ async fn renderer_host_spawns_confined() {
         line("EXEC:").starts_with("EXEC:ERR"),
         "confined probe executed another program:\n{report}"
     );
-    assert_eq!(
-        line("TCP_CONNECT:"),
-        "TCP_CONNECT:OK",
-        "fetch-path connect must work confined:\n{report}"
+    assert!(
+        line("TCP_CONNECT:").starts_with("TCP_CONNECT:ERR"),
+        "the renderer profile must deny the probe's own connect (the broker is the only path):\n{report}"
     );
     #[cfg(unix)]
     assert!(
