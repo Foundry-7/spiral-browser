@@ -143,6 +143,10 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         // presentation), so a frame updates URL/title like
         // DOMLoaded and is otherwise dropped.
         RendererToBrowser::FindResult { .. } => ProcessOutcome::Idle,
+        // M3-27 protocol v5: agent action results are
+        // consumed by the AgentPageSession worker that
+        // issued them, never by this chrome-state loop.
+        RendererToBrowser::AgentResult { .. } => ProcessOutcome::Idle,
         RendererToBrowser::Frame {
             tab_id, url, title, ..
         } => {

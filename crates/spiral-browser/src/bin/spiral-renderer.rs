@@ -52,10 +52,16 @@ use std::process::ExitCode;
 #[cfg(any(unix, windows))]
 use spiral_browser::broker::{BrokerClient, BrokerOnlyResolver, BrokeredConnector};
 #[cfg(any(unix, windows))]
+use spiral_browser::mcp::{
+    apply_click, apply_type, find_first, form_encode, form_fields, page_signals_for, resolve_url,
+    snapshot_text_of, McpSessionError,
+};
+#[cfg(any(unix, windows))]
 use spiral_browser::FindSession;
 #[cfg(any(unix, windows))]
 use spiral_core::{
-    validate_frame_rgba, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId, Url,
+    validate_frame_rgba, AgentAction, AgentError, AgentErrorKind, AgentFormSignal, AgentOutcome,
+    AgentPageSignals, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId, Url,
 };
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeTransport;
@@ -476,9 +482,62 @@ struct RendererSession {
     url: Option<String>,
     final_url: Option<String>,
     find: FindSession,
+    /// Typed error of the last failed navigation (M3-27):
+    /// a bare `NavigateComplete` carries no detail, so the
+    /// agent worker asks for this after a failed drive.
+    last_navigation_error: Option<McpSessionError>,
 }
 
+/// Map a session error to its wire form (M3-27) so the
+/// browser reconstructs the identical variant and message.
 #[cfg(any(unix, windows))]
+fn agent_error_from_session(err: McpSessionError) -> AgentError {
+    match err {
+        McpSessionError::Network(detail) => AgentError {
+            kind: AgentErrorKind::Network,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+        McpSessionError::BadStatus(status, url) => AgentError {
+            kind: AgentErrorKind::BadStatus,
+            status,
+            url,
+            detail: String::new(),
+        },
+        McpSessionError::Parse(url, detail) => AgentError {
+            kind: AgentErrorKind::Parse,
+            status: 0,
+            url,
+            detail,
+        },
+        McpSessionError::NoPage => AgentError {
+            kind: AgentErrorKind::NoPage,
+            status: 0,
+            url: String::new(),
+            detail: String::new(),
+        },
+        McpSessionError::NoMatch(detail) => AgentError {
+            kind: AgentErrorKind::NoMatch,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+        McpSessionError::BadSelector(detail) => AgentError {
+            kind: AgentErrorKind::BadSelector,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+        McpSessionError::InvalidConfig(detail) => AgentError {
+            kind: AgentErrorKind::Network,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+    }
+}
+
 impl RendererSession {
     /// Fetch and parse `url` under the security-policy suite
     /// (M3-22): a navigation context first (HSTS/filter per
@@ -487,18 +546,40 @@ impl RendererSession {
     /// subsequent fetches through this client. Non-2xx and
     /// parse/navigation failures leave the previous page in
     /// place and report `Err`.
-    async fn navigate(&mut self, url: &str) -> Result<(), String> {
-        let parsed = Url::parse(url).map_err(|err| err.to_string())?;
+    async fn navigate(&mut self, url: &str) -> Result<usize, McpSessionError> {
+        // Snapshot the previous document context: the inner
+        // navigation installs a navigation context before
+        // fetching, and every failure path must restore the
+        // context that belongs to the DOM it leaves current
+        // (review round 2) — otherwise later subresource
+        // fetches inherit the failed URL's empty navigation
+        // context instead of the retained page's policies.
+        let previous_context = self.client.security_context();
+        match self.navigate_inner(url).await {
+            Ok(bytes) => {
+                self.last_navigation_error = None;
+                Ok(bytes)
+            }
+            Err(err) => {
+                self.client.set_security_context(previous_context);
+                self.last_navigation_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    async fn navigate_inner(&mut self, url: &str) -> Result<usize, McpSessionError> {
+        let parsed = Url::parse(url).map_err(|err| McpSessionError::Network(err.to_string()))?;
         self.client
             .set_security_context(Some(navigation_security_context(&parsed)));
         let mut response = self
             .client
             .get_streaming(url)
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| McpSessionError::Network(err.to_string()))?;
         let status = response.status();
         if !(200..300).contains(&status) {
-            return Err(format!("bad status {status} for {url}"));
+            return Err(McpSessionError::BadStatus(status, url.to_string()));
         }
         let final_url = response.final_url().to_string();
         let headers: Vec<(String, String)> = response
@@ -507,11 +588,16 @@ impl RendererSession {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.next_chunk().await.map_err(|err| err.to_string())? {
+        while let Some(chunk) = response
+            .next_chunk()
+            .await
+            .map_err(|err| McpSessionError::Network(err.to_string()))?
+        {
             body.extend_from_slice(&chunk);
         }
         let html = String::from_utf8_lossy(&body).into_owned();
-        let dom = spiral_fmt::parse_html(&html).map_err(|err| format!("parse failed: {err}"))?;
+        let dom = spiral_fmt::parse_html(&html)
+            .map_err(|err| McpSessionError::Parse(url.to_string(), err.to_string()))?;
         let final_parsed = Url::parse(&final_url).unwrap_or(parsed);
         let bundle = ResponseSecurityHeaders::collect(&headers);
         let meta = spiral_fmt::extract_meta_policies(&dom);
@@ -536,7 +622,7 @@ impl RendererSession {
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
         self.find.clear();
-        Ok(())
+        Ok(body.len())
     }
 
     /// Fetch one external script's text through this
@@ -750,6 +836,298 @@ impl RendererSession {
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
     }
 
+    fn require_dom(&self) -> Result<&spiral_dom::Dom, McpSessionError> {
+        self.dom.as_ref().ok_or(McpSessionError::NoPage)
+    }
+
+    fn agent_snapshot(&self, max_chars: Option<usize>) -> Result<String, McpSessionError> {
+        let dom = self.require_dom()?;
+        Ok(snapshot_text_of(dom, self.url.as_deref(), max_chars))
+    }
+
+    fn agent_signals(&self) -> Result<AgentPageSignals, McpSessionError> {
+        let dom = self.require_dom()?;
+        let page_url = self
+            .final_url
+            .as_deref()
+            .or(self.url.as_deref())
+            .ok_or(McpSessionError::NoPage)?;
+        let redirect_observed = match (&self.url, &self.final_url) {
+            (Some(requested), Some(final_url)) => requested != final_url,
+            _ => false,
+        };
+        let signals = page_signals_for(dom, page_url, redirect_observed)?;
+        Ok(AgentPageSignals {
+            origin_host: signals.origin_host,
+            origin_https: signals.origin_https,
+            forms: signals
+                .forms
+                .into_iter()
+                .map(|form| AgentFormSignal {
+                    action_host: form.action_host,
+                    has_password_field: form.has_password_field,
+                    has_payment_field: form.has_payment_field,
+                    field_count: form.field_count,
+                    method_post: form.method_post,
+                })
+                .collect(),
+            redirect_chain_len: signals.redirect_chain_len,
+        })
+    }
+
+    fn agent_attribute(
+        &self,
+        selector: &str,
+        name: &str,
+    ) -> Result<Option<String>, McpSessionError> {
+        let dom = self.require_dom()?;
+        let id = find_first(dom, selector)?;
+        Ok(dom.get_attribute(id, name).map(str::to_string))
+    }
+
+    fn agent_click(&mut self, selector: &str) -> Result<String, McpSessionError> {
+        let id = {
+            let dom = self.require_dom()?;
+            find_first(dom, selector)?
+        };
+        let dom = self.dom.as_mut().expect("dom checked above");
+        apply_click(dom, id, selector)
+    }
+
+    fn agent_type_text(&mut self, selector: &str, text: &str) -> Result<String, McpSessionError> {
+        let id = {
+            let dom = self.require_dom()?;
+            find_first(dom, selector)?
+        };
+        let dom = self.dom.as_mut().expect("dom checked above");
+        apply_type(dom, id, selector, text)
+    }
+
+    /// Resolve a form's submission plan without fetching
+    /// (M3-27 review round 1): GET submissions are driven
+    /// by the browser as real navigations (the broker
+    /// grant covers the fetch); POSTs use `agent_submit_post`.
+    /// Returns `(method, target_url, encoded_fields)`.
+    fn agent_prepare_submit(
+        &self,
+        selector: &str,
+    ) -> Result<(String, String, String), McpSessionError> {
+        let dom = self.require_dom()?;
+        let id = find_first(dom, selector)?;
+        if dom.get_tag(id) != Some("form") {
+            return Err(McpSessionError::BadSelector(format!(
+                "{selector:?} matched a non-form element"
+            )));
+        }
+        let action_raw = dom
+            .get_attribute(id, "action")
+            .map(str::to_string)
+            .unwrap_or_default();
+        let method = dom
+            .get_attribute(id, "method")
+            .unwrap_or("get")
+            .to_ascii_lowercase();
+        let fields = form_fields(dom, id);
+        let current = self
+            .final_url
+            .as_deref()
+            .or(self.url.as_deref())
+            .ok_or(McpSessionError::NoPage)?;
+        let target = resolve_url(current, &action_raw)?;
+        // `form-action` verdict for BOTH methods (review
+        // round 2): GET plans are driven by the browser as
+        // navigations (which never check form-action), so
+        // the submitting document's policies — every header
+        // plus `<meta>` policy in the installed context —
+        // are judged here before any fetch. POSTs re-check
+        // identically through the client's Form fetch kind.
+        if let Some(context) = self.client.security_context() {
+            let target_url =
+                Url::parse(&target).map_err(|e| McpSessionError::Network(e.to_string()))?;
+            for policy in context.document_headers.csp_policies() {
+                let allowed = spiral_network::policy::csp_allows_form_action(
+                    &policy,
+                    &context.document_url,
+                    &target_url,
+                );
+                if !allowed {
+                    return Err(McpSessionError::Network(format!(
+                        "blocked by Content-Security-Policy (form-action): {target}"
+                    )));
+                }
+            }
+        }
+        Ok((method, target, form_encode(&fields)))
+    }
+
+    /// POST a prepared form body through this session's
+    /// client and adopt the response as the current page.
+    /// Returns `(message, page_url, title)`; the submitted
+    /// target is also the final URL (the buffered client
+    /// path does not report redirect finals, as before).
+    ///
+    /// Policy handling (review round 1): the submission is
+    /// judged by `form-action` against the submitting
+    /// document's policies — not by the previous document's
+    /// `script-src` subresource context it would otherwise
+    /// inherit from the installed document context (the
+    /// context's fetch kind is swapped to `Form` for the
+    /// POST and restored on failure). On success the
+    /// response's own document context (headers and
+    /// `<meta>` policies) is installed and its scripts run,
+    /// exactly as `navigate` does for a GET page.
+    async fn agent_submit_post(
+        &mut self,
+        target: &str,
+        encoded: &str,
+    ) -> Result<(String, String, String), McpSessionError> {
+        let target_url = Url::parse(target).map_err(|e| McpSessionError::Network(e.to_string()))?;
+        // Swap the installed document context's fetch kind
+        // to Form for the POST: the client then applies the
+        // `form-action` chain (not `script-src`) and reports
+        // a subresource purpose to the broker. The previous
+        // context is restored on any failure below.
+        let previous_context = self
+            .client
+            .security_context()
+            .ok_or(McpSessionError::NoPage)?;
+        let mut form_context = previous_context.clone();
+        form_context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
+        self.client.set_security_context(Some(form_context));
+        let response = match self.client.post(target, encoded.as_bytes()).await {
+            Ok(response) => response,
+            Err(err) => {
+                self.client.set_security_context(Some(previous_context));
+                return Err(McpSessionError::Network(err.to_string()));
+            }
+        };
+        if !(200..300).contains(&response.status) {
+            self.client.set_security_context(Some(previous_context));
+            return Err(McpSessionError::BadStatus(
+                response.status,
+                target.to_string(),
+            ));
+        }
+        let headers: Vec<(String, String)> = response
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let html = String::from_utf8_lossy(&response.body).into_owned();
+        let dom = match spiral_fmt::parse_html(&html) {
+            Ok(dom) => dom,
+            Err(err) => {
+                self.client.set_security_context(Some(previous_context));
+                return Err(McpSessionError::Parse(target.to_string(), err.to_string()));
+            }
+        };
+        let bundle = ResponseSecurityHeaders::collect(&headers);
+        let meta = spiral_fmt::extract_meta_policies(&dom);
+        self.client
+            .set_security_context(Some(document_security_context(
+                &target_url,
+                &bundle,
+                &meta.csp_policies,
+                meta.referrer_policy.as_deref(),
+            )));
+        let dom_handle = Rc::new(RefCell::new(dom));
+        self.run_page_scripts(&dom_handle, &target_url).await;
+        let dom = {
+            let mut arena = dom_handle.borrow_mut();
+            std::mem::replace(&mut *arena, spiral_dom::Dom::new())
+        };
+        self.dom = Some(dom);
+        self.url = Some(target.to_string());
+        self.final_url = Some(target.to_string());
+        self.find.clear();
+        Ok((
+            format!("submitted; now on {target}"),
+            target.to_string(),
+            self.document_title(),
+        ))
+    }
+
+    /// Run one agent action over this session's DOM and
+    /// package its outcome (M3-27). Failures become the
+    /// outcome's typed error, never a dropped reply.
+    async fn agent_action(&mut self, action: AgentAction) -> AgentOutcome {
+        let mut outcome = AgentOutcome {
+            message: String::new(),
+            error: None,
+            snapshot: None,
+            signals: None,
+            attribute: None,
+            page_url: None,
+            requested_url: None,
+            title: None,
+            submit_method: None,
+            submit_url: None,
+            submit_body: None,
+        };
+        let result: Result<(), McpSessionError> = match &action {
+            AgentAction::Snapshot { max_chars } => match self.agent_snapshot(*max_chars) {
+                Ok(text) => {
+                    outcome.snapshot = Some(text);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            AgentAction::PageSignals => match self.agent_signals() {
+                Ok(signals) => {
+                    outcome.signals = Some(signals);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            AgentAction::Attribute { selector, name } => {
+                match self.agent_attribute(selector, name) {
+                    Ok(value) => {
+                        outcome.attribute = Some(value);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            AgentAction::Click { selector } => self
+                .agent_click(selector)
+                .map(|message| outcome.message = message),
+            AgentAction::TypeText { selector, text } => self
+                .agent_type_text(selector, text)
+                .map(|message| outcome.message = message),
+            AgentAction::PrepareSubmit { selector } => match self.agent_prepare_submit(selector) {
+                Ok((method, target, encoded)) => {
+                    outcome.submit_method = Some(method);
+                    outcome.submit_url = Some(target);
+                    outcome.submit_body = Some(encoded);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            AgentAction::LastNavigationError => match &self.last_navigation_error {
+                Some(err) => Err(err.clone()),
+                None => Err(McpSessionError::Network(
+                    "renderer failed to load page".to_string(),
+                )),
+            },
+            AgentAction::SubmitPost { url, body } => {
+                match self.agent_submit_post(url, body).await {
+                    Ok((message, page_url, title)) => {
+                        outcome.message = message;
+                        outcome.requested_url = Some(url.clone());
+                        outcome.page_url = Some(page_url);
+                        outcome.title = Some(title);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        if let Err(err) = result {
+            outcome.error = Some(agent_error_from_session(err));
+        }
+        outcome
+    }
+
     fn document_title(&self) -> String {
         let Some(dom) = &self.dom else {
             return String::new();
@@ -848,6 +1226,7 @@ fn make_session(
         url: None,
         final_url: None,
         find: FindSession::new(),
+        last_navigation_error: None,
     })
 }
 
@@ -895,6 +1274,14 @@ async fn serve_navigation(
         },
     };
     session.refresh_hsts(profile_dir);
+    // Snapshot the committed page so a render/validation
+    // failure after a successful fetch can roll the session
+    // back (review round 2): the bare completion must not
+    // leave the new DOM described by the old page's facts.
+    let previous_dom = session.dom.clone();
+    let previous_url = session.url.clone();
+    let previous_final = session.final_url.clone();
+    let previous_context = session.client.security_context();
     if let Err(err) = session.navigate(url).await {
         eprintln!("spiral-renderer: navigate {url} failed: {err}");
         // An https error response can still carry a valid HSTS
@@ -906,14 +1293,24 @@ async fn serve_navigation(
     session.persist_hsts(profile_dir);
     let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
     let title = session.document_title();
-    let Some(dom) = session.dom.as_ref() else {
-        return send_bare_complete(transport, tab_id, url.to_string()).await;
+    let rendered = {
+        let Some(dom) = session.dom.as_ref() else {
+            return send_bare_complete(transport, tab_id, url.to_string()).await;
+        };
+        spiral_browser::render_dom_frame(dom)
     };
-    let frame = match spiral_browser::render_dom_frame(dom) {
+    let frame = match rendered {
         Ok(frame) => frame,
         Err(err) => {
             eprintln!("spiral-renderer: render {url} failed: {err}");
-            return send_bare_complete(transport, tab_id, final_url).await;
+            session.dom = previous_dom;
+            session.url = previous_url;
+            session.final_url = previous_final;
+            session.client.set_security_context(previous_context);
+            session.last_navigation_error = Some(McpSessionError::Network(format!(
+                "render failed for {url}: {err}"
+            )));
+            return send_bare_complete(transport, tab_id, url.to_string()).await;
         }
     };
     let (width, height) = (frame.width(), frame.height());
@@ -923,7 +1320,14 @@ async fn serve_navigation(
     }
     if let Err(err) = validate_frame_rgba(width, height, &rgba) {
         eprintln!("spiral-renderer: refusing to send invalid frame for {url}: {err}");
-        return send_bare_complete(transport, tab_id, final_url).await;
+        session.dom = previous_dom;
+        session.url = previous_url;
+        session.final_url = previous_final;
+        session.client.set_security_context(previous_context);
+        session.last_navigation_error = Some(McpSessionError::Network(format!(
+            "invalid frame for {url}: {err}"
+        )));
+        return send_bare_complete(transport, tab_id, url.to_string()).await;
     }
     transport
         .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
@@ -1029,6 +1433,37 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                         send_bare_complete(&mut transport, tab_id, String::new()).await?;
                     }
                 }
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::AgentRequest {
+                tab_id,
+                request_id,
+                action,
+            }) => {
+                let outcome = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.agent_action(action).await,
+                    None => AgentOutcome {
+                        message: String::new(),
+                        error: Some(agent_error_from_session(McpSessionError::NoPage)),
+                        snapshot: None,
+                        signals: None,
+                        attribute: None,
+                        page_url: None,
+                        requested_url: None,
+                        title: None,
+                        submit_method: None,
+                        submit_url: None,
+                        submit_body: None,
+                    },
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::AgentResult {
+                            tab_id,
+                            request_id,
+                            outcome: Box::new(outcome),
+                        },
+                    ))
+                    .await?;
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindText {
                 tab_id,

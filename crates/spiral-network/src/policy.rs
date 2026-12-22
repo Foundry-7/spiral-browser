@@ -1635,6 +1635,10 @@ pub fn fallback_chain(kind: CspFetchKind) -> &'static [&'static str] {
         CspFetchKind::Object => &["object-src", "default-src"],
         CspFetchKind::Manifest => &["manifest-src", "default-src"],
         CspFetchKind::Frame => &["frame-src", "child-src", "default-src"],
+        // `form-action` does not fall back to `default-src`
+        // (absent directive ⇒ unrestricted, matching
+        // `csp_allows_form_action`).
+        CspFetchKind::Form => &["form-action"],
     }
 }
 
@@ -1671,6 +1675,10 @@ pub enum CspFetchKind {
     Manifest,
     /// `<iframe>`/frameset navigation targets.
     Frame,
+    /// Form submissions (`form-action` chain; M3-27 review
+    /// round 1: a POST submission is a subresource connect
+    /// judged by `form-action`, not `script-src`).
+    Form,
 }
 
 /// The CSP verdict for one fetch.

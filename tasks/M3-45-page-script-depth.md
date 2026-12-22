@@ -60,6 +60,14 @@ subset limits, in roughly this order:
   property with a real internal slot.
 - **Script error reporting**: failures are renderer
   stderr only today; surface them over IPC.
+- **Broker-attested agent session origin** (M3-27
+  leftover, ADR 0042): trust classification consumes the
+  renderer-reported final URL; attest it from the
+  browser-side broker's observed dials instead.
+- **Agent renderer profile persistence** (M3-27
+  leftover): agent renderers keep HSTS in memory unless
+  an embedder passes the shell profile directory through
+  `AgentRendererConfig`.
 - **`window` identity**: `window` is a dedicated object,
   not the global object (`window.x = 1` creates no bare
   global; `var` declarations do not land on `window`).

@@ -12,13 +12,16 @@
 //! MCP client cannot perform itself — presenting a token
 //! reference without an operator grant executes nothing.
 //!
-//! Tool effects run against an in-process [`PageSession`]:
-//! navigate fetches through the confined network client and
-//! parses; snapshot renders the stored page's text outline;
-//! click/type_text/submit_form act on the stored DOM
+//! Tool effects run against an [`AgentPageSession`] in
+//! per-site renderer processes (M3-27, ADR 0042):
+//! navigate/snapshot/click/type_text/submit_form are
+//! renderer IPC requests over the renderer's DOM
 //! (documented selector subset: `tag`, `#id`, `.class`);
-//! send_message posts to the current origin's `/api/messages`
-//! endpoint through the confined client.
+//! send_message posts to the current origin's
+//! `/api/messages` endpoint through the confined client
+//! without parsing any response. The shell's trusted
+//! fixture surfaces keep the separate in-process
+//! [`PageSession`].
 //!
 //! Trust is derived from the page per tool call (M3-20,
 //! ADR 0036): the bridge holds only the operator's enrolled
@@ -32,8 +35,9 @@
 //! is unchanged — the spawning process is its trust boundary.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
@@ -47,13 +51,18 @@ use spiral_agent::{
     ActionKind, AgentMode, ApprovalToken, AuthorizeCall, CertificateState, FormSignal,
     GateDecision, OriginTrust, PageSignals,
 };
+use spiral_core::{
+    validate_frame_rgba, AgentAction, AgentError, AgentErrorKind, AgentOutcome, BrowserToRenderer,
+    IPCMessage, RendererToBrowser, TabId,
+};
 use spiral_dom::{Dom, NodeId, NodeKind};
-use spiral_net::DnsResolver;
+use spiral_net::{DnsResolver, EgressPolicy};
 use spiral_network::Client;
 use thiserror::Error;
 
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
+use crate::renderer_host::{EnsureOutcome, RendererHost};
 
 /// Gate/ledger grant id presented for MCP-originated calls.
 const MCP_GRANT_ID: &str = "mcp";
@@ -76,7 +85,7 @@ fn unix_now() -> u64 {
 }
 
 /// Page-session failures surfaced to MCP callers as tool errors.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum McpSessionError {
     #[error("network: {0}")]
     Network(String),
@@ -326,121 +335,109 @@ impl PageSession {
     pub fn page_signals(&self) -> Result<PageSignals, McpSessionError> {
         let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
         let url = self.url.as_ref().ok_or(McpSessionError::NoPage)?;
-        let parsed = spiral_core::Url::parse(url)
-            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
-        let origin_host = parsed.host_str().unwrap_or_default();
-        let origin_https = parsed.scheme() == "https";
-        let mut forms = Vec::new();
-        for form_id in dom.descendants_by_tag(dom.root, "form") {
-            let action_raw = dom.get_attribute(form_id, "action").unwrap_or("");
-            let action_host = if action_raw.is_empty() {
-                origin_host.clone()
-            } else {
-                resolve_url(url, action_raw)
-                    .ok()
-                    .and_then(|resolved| spiral_core::Url::parse(&resolved).ok())
-                    .and_then(|resolved| resolved.host_str())
-                    .unwrap_or_else(|| origin_host.clone())
-            };
-            let method_post = dom
-                .get_attribute(form_id, "method")
-                .is_some_and(|method| method.eq_ignore_ascii_case("post"));
-            let inputs = dom.descendants_by_tag(form_id, "input");
-            let has_password_field = inputs.iter().any(|id| {
-                dom.get_attribute(*id, "type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("password"))
-            });
-            let has_payment_field = inputs.iter().any(|id| {
-                ["autocomplete", "name", "id"].iter().any(|attr| {
-                    dom.get_attribute(*id, attr).is_some_and(|value| {
-                        let value = value.to_ascii_lowercase();
-                        value.contains("cc-")
-                            || value.contains("card")
-                            || value.contains("cvv")
-                            || value.contains("expiry")
-                    })
-                })
-            });
-            let field_count = (inputs.len()
-                + dom.descendants_by_tag(form_id, "textarea").len()
-                + dom.descendants_by_tag(form_id, "select").len())
-                as u32;
-            forms.push(FormSignal {
-                action_host,
-                has_password_field,
-                has_payment_field,
-                field_count,
-                method_post,
-            });
-        }
-        Ok(PageSignals {
-            origin_host,
-            origin_https,
-            forms,
-            domain_age_days: None,
-            certificate: if origin_https {
-                CertificateState::Valid
-            } else {
-                CertificateState::Absent
-            },
-            permission_prompts: Vec::new(),
-            dark_patterns: Vec::new(),
-            redirect_chain_len: u32::from(self.redirect_observed),
-        })
+        let page_url = self.final_url.as_deref().unwrap_or(url);
+        page_signals_for(dom, page_url, self.redirect_observed)
     }
+}
 
+/// Structural page signals for one parsed DOM at `page_url`
+/// (the redirect-final URL when one settled, so origin
+/// facts and form-action resolution describe the page that
+/// actually loaded). Shared by the in-process session above
+/// and the renderer binary (M3-27), which computes signals
+/// over its own DOM for the bridge.
+pub fn page_signals_for(
+    dom: &Dom,
+    url: &str,
+    redirect_observed: bool,
+) -> Result<PageSignals, McpSessionError> {
+    let parsed = spiral_core::Url::parse(url)
+        .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+    let origin_host = parsed.host_str().unwrap_or_default();
+    let origin_https = parsed.scheme() == "https";
+    let mut forms = Vec::new();
+    for form_id in dom.descendants_by_tag(dom.root, "form") {
+        let action_raw = dom.get_attribute(form_id, "action").unwrap_or("");
+        let action_host = if action_raw.is_empty() {
+            origin_host.clone()
+        } else {
+            resolve_url(url, action_raw)
+                .ok()
+                .and_then(|resolved| spiral_core::Url::parse(&resolved).ok())
+                .and_then(|resolved| resolved.host_str())
+                .unwrap_or_else(|| origin_host.clone())
+        };
+        let method_post = dom
+            .get_attribute(form_id, "method")
+            .is_some_and(|method| method.eq_ignore_ascii_case("post"));
+        let inputs = dom.descendants_by_tag(form_id, "input");
+        let has_password_field = inputs.iter().any(|id| {
+            dom.get_attribute(*id, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+        });
+        let has_payment_field = inputs.iter().any(|id| {
+            ["autocomplete", "name", "id"].iter().any(|attr| {
+                dom.get_attribute(*id, attr).is_some_and(|value| {
+                    let value = value.to_ascii_lowercase();
+                    value.contains("cc-")
+                        || value.contains("card")
+                        || value.contains("cvv")
+                        || value.contains("expiry")
+                })
+            })
+        });
+        let field_count = (inputs.len()
+            + dom.descendants_by_tag(form_id, "textarea").len()
+            + dom.descendants_by_tag(form_id, "select").len()) as u32;
+        forms.push(FormSignal {
+            action_host,
+            has_password_field,
+            has_payment_field,
+            field_count,
+            method_post,
+        });
+    }
+    Ok(PageSignals {
+        origin_host,
+        origin_https,
+        forms,
+        domain_age_days: None,
+        certificate: if origin_https {
+            CertificateState::Valid
+        } else {
+            CertificateState::Absent
+        },
+        permission_prompts: Vec::new(),
+        dark_patterns: Vec::new(),
+        redirect_chain_len: u32::from(redirect_observed),
+    })
+}
+
+impl PageSession {
     /// Text outline of the current page: non-empty text nodes
     /// in document order, capped at `max_chars`.
     pub fn snapshot(&self, max_chars: Option<usize>) -> Result<String, McpSessionError> {
         let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
-        let cap = max_chars.unwrap_or(4_000).min(32_000);
-        let mut lines: Vec<String> = Vec::new();
-        collect_text(dom, dom.root, &mut lines);
-        let mut out = String::new();
-        match self.current_url() {
-            Some(url) => out.push_str(&format!("URL: {url}\n")),
-            None => out.push_str("URL: (none)\n"),
-        }
-        for line in lines {
-            if out.len() >= cap {
-                break;
-            }
-            out.push_str(&line);
-            out.push('\n');
-        }
-        out.truncate(cap);
-        Ok(out)
+        Ok(snapshot_text_of(dom, self.current_url(), max_chars))
     }
 
     fn find(&self, selector: &str) -> Result<NodeId, McpSessionError> {
         let dom = self.dom.as_ref().ok_or(McpSessionError::NoPage)?;
-        let mut all = Vec::new();
-        collect_elements(dom, dom.root, &mut all);
-        all.into_iter()
-            .find(|id| selector_matches(dom, *id, selector))
-            .ok_or_else(|| match parse_selector(selector) {
-                Ok(_) => McpSessionError::NoMatch(selector.to_string()),
-                Err(()) => McpSessionError::BadSelector(selector.to_string()),
-            })
+        find_first(dom, selector)
     }
 
     /// Mark the first match clicked (`data-spiral-clicked`).
     pub fn click(&mut self, selector: &str) -> Result<String, McpSessionError> {
         let id = self.find(selector)?;
         let dom = self.dom.as_mut().expect("page checked above");
-        let tag = dom.get_tag(id).unwrap_or("?").to_string();
-        dom.set_attribute(id, "data-spiral-clicked", "true")
-            .map_err(|e| McpSessionError::Network(format!("dom mutation failed: {e}")))?;
-        Ok(format!("clicked {tag} matching {selector:?}"))
+        apply_click(dom, id, selector)
     }
 
     /// Set the `value` attribute of the first match.
     pub fn type_text(&mut self, selector: &str, text: &str) -> Result<String, McpSessionError> {
         let id = self.find(selector)?;
         let dom = self.dom.as_mut().expect("page checked above");
-        dom.set_attribute(id, "value", text)
-            .map_err(|e| McpSessionError::Network(format!("dom mutation failed: {e}")))?;
-        Ok(format!("typed {} chars into {selector:?}", text.len()))
+        apply_type(dom, id, selector, text)
     }
 
     /// Submit the first matching form: collect its named
@@ -465,17 +462,7 @@ impl PageSession {
                 .get_attribute(id, "method")
                 .unwrap_or("get")
                 .to_ascii_lowercase();
-            let mut fields = Vec::new();
-            let mut descendants = Vec::new();
-            collect_elements(dom, id, &mut descendants);
-            for field_id in descendants {
-                if dom.get_tag(field_id) == Some("input") {
-                    if let Some(name) = dom.get_attribute(field_id, "name") {
-                        let value = dom.get_attribute(field_id, "value").unwrap_or("");
-                        fields.push((name.to_string(), value.to_string()));
-                    }
-                }
-            }
+            let fields = form_fields(dom, id);
             (action, method, fields)
         };
         let current = self.url.clone().ok_or(McpSessionError::NoPage)?;
@@ -539,7 +526,794 @@ impl PageSession {
     }
 }
 
-fn collect_text(dom: &Dom, id: NodeId, out: &mut Vec<String>) {
+/// Tab id agent sessions use inside their own
+/// `RendererHost` (the shell's host uses tab 1 in its own
+/// host instance; hosts never share renderer processes).
+const AGENT_TAB_ID: TabId = TabId(1_000_000);
+/// Viewport agent navigations lay out at (the shell default).
+const AGENT_VIEWPORT: (f32, f32) = (1024.0, 768.0);
+/// Bound on one renderer navigation/action round-trip,
+/// mirroring the shell host worker's navigation timeout.
+const AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Locate the `spiral-renderer` binary for this executable
+/// (mirrors the shell's locator in `window.rs`):
+/// `SPIRAL_RENDERER_PATH` when set is authoritative,
+/// otherwise walk the executable directory's ancestors.
+pub fn located_renderer_program() -> PathBuf {
+    if let Ok(override_path) = std::env::var("SPIRAL_RENDERER_PATH") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("spiral-browser"));
+    let dir = exe
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = if cfg!(windows) {
+        "spiral-renderer.exe"
+    } else {
+        "spiral-renderer"
+    };
+    for ancestor in dir.ancestors() {
+        let candidate = ancestor.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    dir.join(name)
+}
+
+/// Per-session renderer socket/scratch directory.
+fn agent_runtime_dir() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("spiral-agent-{}-{seq}", std::process::id()))
+}
+
+/// Construction config for an [`AgentPageSession`].
+#[derive(Clone, Debug)]
+pub struct AgentRendererConfig {
+    /// The `spiral-renderer` binary to spawn.
+    pub program: PathBuf,
+    /// Socket/scratch directory for spawned renderers.
+    pub runtime_dir: PathBuf,
+    /// Profile directory handed to renderers (`None` keeps
+    /// their security state, e.g. HSTS, in memory only).
+    pub profile_dir: Option<PathBuf>,
+    /// Egress policy the broker applies to every dial the
+    /// session's renderers make (and the `send_message`
+    /// client): production is confined; tests allow their
+    /// loopback fixture explicitly.
+    pub broker_egress: Option<EgressPolicy>,
+}
+
+/// Commands from an [`AgentPageSession`] to its worker
+/// thread, which owns the `RendererHost` on its own
+/// current-thread runtime (transports are runtime-bound:
+/// the host never migrates, mirroring the shell worker).
+enum AgentCommand {
+    Navigate {
+        url: String,
+        reply: tokio::sync::oneshot::Sender<AgentNavReply>,
+    },
+    Request {
+        request_id: u64,
+        action: AgentAction,
+        reply: tokio::sync::oneshot::Sender<Result<AgentOutcome, McpSessionError>>,
+    },
+    RendererCount {
+        reply: tokio::sync::oneshot::Sender<usize>,
+    },
+}
+
+/// What a completed agent navigation reports back.
+#[derive(Clone)]
+struct AgentNavReport {
+    requested_url: String,
+    final_url: String,
+    title: String,
+}
+
+/// The outcome of one worker navigation drive (review
+/// round 1): on success `report` is the new committed
+/// page; on failure it is the restored previous page
+/// when rollback succeeded, `clear` tells the browser
+/// session to drop its page facts when neither a page
+/// nor a restore survives, and `error` is the original
+/// navigation failure either way.
+struct AgentNavReply {
+    report: Option<AgentNavReport>,
+    clear: bool,
+    error: Option<McpSessionError>,
+}
+
+/// The MCP/agent page session (M3-27): every tool effect
+/// runs in the per-site renderer process over IPC; this
+/// browser-process handle keeps only the session facts the
+/// gate needs (requested/final URL, title, page presence)
+/// plus the confined `send_message` POST client (an egress
+/// effect with no page parsing — see ADR 0042). Page bytes
+/// are fetched, parsed, scripted and acted on only inside
+/// the renderer; the gate and ledger never leave this
+/// process.
+pub struct AgentPageSession {
+    commands: std::sync::mpsc::Sender<AgentCommand>,
+    send_client: Client<DnsResolver>,
+    url: Option<String>,
+    final_url: Option<String>,
+    redirect_observed: bool,
+    title: Option<String>,
+    has_page: bool,
+    next_request_id: u64,
+}
+
+impl AgentPageSession {
+    /// A production session: located renderer binary,
+    /// unique runtime dir, confined broker egress (the
+    /// M2-18 posture), in-memory renderer profile state.
+    pub fn new() -> Result<Self, McpSessionError> {
+        Self::with_config(AgentRendererConfig {
+            program: located_renderer_program(),
+            runtime_dir: agent_runtime_dir(),
+            profile_dir: None,
+            broker_egress: Some(EgressPolicy::confined()),
+        })
+    }
+
+    /// A session over an explicit host config (tests pin
+    /// the program and their loopback egress allowance).
+    pub fn with_config(config: AgentRendererConfig) -> Result<Self, McpSessionError> {
+        let mut resolver = DnsResolver::new();
+        resolver
+            .init()
+            .map_err(|e| McpSessionError::Network(e.to_string()))?;
+        let mut send_client = Client::new(resolver);
+        send_client.set_egress_policy(config.broker_egress.clone());
+        let mut host = RendererHost::new(
+            &config.program,
+            &config.runtime_dir,
+            Vec::new(),
+            config.profile_dir.clone(),
+        )
+        .map_err(|e| McpSessionError::Network(format!("renderer host unavailable: {e}")))?;
+        host.set_broker_egress_policy(config.broker_egress);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || agent_worker_loop(host, rx));
+        Ok(Self {
+            commands: tx,
+            send_client,
+            url: None,
+            final_url: None,
+            redirect_observed: false,
+            title: None,
+            has_page: false,
+            next_request_id: 1,
+        })
+    }
+
+    /// Serialised origin of the loaded page, if any
+    /// (governed by the redirect-final URL at classify time,
+    /// exactly as the in-process session supplied it).
+    #[must_use]
+    pub fn current_origin(&self) -> Option<String> {
+        let url = self.url.as_ref()?;
+        spiral_core::Url::parse(url)
+            .ok()
+            .map(|parsed| parsed.serialised_origin())
+    }
+
+    /// The loaded page URL, if any.
+    #[must_use]
+    pub fn current_url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// Resolved final URL of the loaded page after redirects.
+    #[must_use]
+    pub fn current_final_url(&self) -> Option<&str> {
+        self.final_url.as_deref()
+    }
+
+    /// Document title reported by the renderer for the
+    /// loaded page, if it has one.
+    #[must_use]
+    pub fn document_title(&self) -> Option<String> {
+        self.title.clone()
+    }
+
+    /// Live renderer processes serving this session's sites.
+    pub async fn renderer_count(&self) -> usize {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .commands
+            .send(AgentCommand::RendererCount { reply: tx })
+            .is_err()
+        {
+            return 0;
+        }
+        rx.await.unwrap_or(0)
+    }
+
+    /// One IPC round-trip: send the action, await its
+    /// outcome, and reconstruct session errors so tool-error
+    /// text matches the in-process session exactly.
+    async fn round_trip(&mut self, action: AgentAction) -> Result<AgentOutcome, McpSessionError> {
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(AgentCommand::Request {
+                request_id,
+                action,
+                reply: tx,
+            })
+            .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?;
+        rx.await
+            .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?
+    }
+
+    /// Fold a submit outcome's URL/title into the mirror state.
+    fn apply_outcome_page(&mut self, outcome: &AgentOutcome) {
+        if let Some(page_url) = &outcome.page_url {
+            let requested = outcome
+                .requested_url
+                .clone()
+                .unwrap_or_else(|| page_url.clone());
+            self.redirect_observed = requested != *page_url;
+            self.url = Some(requested);
+            self.final_url = Some(page_url.clone());
+            self.has_page = true;
+        }
+        if let Some(title) = &outcome.title {
+            self.title = (!title.trim().is_empty()).then(|| title.clone());
+        }
+    }
+
+    /// Fetch and parse `url` in the site's renderer,
+    /// replacing the current page. On failure the
+    /// previous committed page stays current (the worker
+    /// rolls the tab binding back; review round 1), or
+    /// the session clears to no-page when no restore is
+    /// possible — browser facts and the renderer that
+    /// will receive actions always agree.
+    pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(AgentCommand::Navigate {
+                url: url.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?;
+        let reply = rx
+            .await
+            .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?;
+        if let Some(report) = &reply.report {
+            self.redirect_observed = report.final_url != report.requested_url;
+            self.url = Some(report.requested_url.clone());
+            self.final_url = Some(report.final_url.clone());
+            self.title = (!report.title.trim().is_empty()).then(|| report.title.clone());
+            self.has_page = true;
+        } else if reply.clear {
+            self.url = None;
+            self.final_url = None;
+            self.title = None;
+            self.redirect_observed = false;
+            self.has_page = false;
+        }
+        match reply.error {
+            Some(err) => Err(err),
+            None => Ok(format!("loaded {url}")),
+        }
+    }
+
+    /// Text outline of the current page, produced in the
+    /// renderer from its DOM.
+    pub async fn snapshot(&mut self, max_chars: Option<usize>) -> Result<String, McpSessionError> {
+        if !self.has_page {
+            return Err(McpSessionError::NoPage);
+        }
+        let outcome = self.round_trip(AgentAction::Snapshot { max_chars }).await?;
+        outcome
+            .snapshot
+            .ok_or_else(|| McpSessionError::Network("renderer returned no snapshot".into()))
+    }
+
+    /// Structural page signals computed in the renderer
+    /// over its DOM (form shapes and origin facts only).
+    pub async fn page_signals(&mut self) -> Result<PageSignals, McpSessionError> {
+        if !self.has_page {
+            return Err(McpSessionError::NoPage);
+        }
+        let outcome = self.round_trip(AgentAction::PageSignals).await?;
+        let wire = outcome
+            .signals
+            .ok_or_else(|| McpSessionError::Network("renderer returned no signals".into()))?;
+        Ok(PageSignals {
+            origin_host: wire.origin_host,
+            origin_https: wire.origin_https,
+            forms: wire
+                .forms
+                .into_iter()
+                .map(|form| FormSignal {
+                    action_host: form.action_host,
+                    has_password_field: form.has_password_field,
+                    has_payment_field: form.has_payment_field,
+                    field_count: form.field_count,
+                    method_post: form.method_post,
+                })
+                .collect(),
+            domain_age_days: None,
+            certificate: if wire.origin_https {
+                CertificateState::Valid
+            } else {
+                CertificateState::Absent
+            },
+            permission_prompts: Vec::new(),
+            dark_patterns: Vec::new(),
+            redirect_chain_len: wire.redirect_chain_len,
+        })
+    }
+
+    /// One attribute of the first selector match, read in
+    /// the renderer (operator/test introspection).
+    pub async fn attribute(
+        &mut self,
+        selector: &str,
+        name: &str,
+    ) -> Result<Option<String>, McpSessionError> {
+        if !self.has_page {
+            return Err(McpSessionError::NoPage);
+        }
+        let outcome = self
+            .round_trip(AgentAction::Attribute {
+                selector: selector.to_string(),
+                name: name.to_string(),
+            })
+            .await?;
+        outcome
+            .attribute
+            .ok_or_else(|| McpSessionError::Network("renderer returned no attribute".into()))
+    }
+
+    /// Click the first selector match in the renderer.
+    pub async fn click(&mut self, selector: &str) -> Result<String, McpSessionError> {
+        let outcome = self
+            .round_trip(AgentAction::Click {
+                selector: selector.to_string(),
+            })
+            .await?;
+        self.apply_outcome_page(&outcome);
+        Ok(outcome.message)
+    }
+
+    /// Type into the first selector match in the renderer.
+    pub async fn type_text(
+        &mut self,
+        selector: &str,
+        text: &str,
+    ) -> Result<String, McpSessionError> {
+        let outcome = self
+            .round_trip(AgentAction::TypeText {
+                selector: selector.to_string(),
+                text: text.to_string(),
+            })
+            .await?;
+        self.apply_outcome_page(&outcome);
+        Ok(outcome.message)
+    }
+
+    /// Submit the first matching form in the renderer; the
+    /// response page (GET navigation or POST result) becomes
+    /// the current page there.
+    pub async fn submit_form(&mut self, selector: &str) -> Result<String, McpSessionError> {
+        // Two-phase (review round 1): the renderer resolves
+        // the plan; GET target navigations are driven here
+        // as real navigations so the broker navigation grant
+        // covers the fetch, POSTs round-trip as one action.
+        let plan = self
+            .round_trip(AgentAction::PrepareSubmit {
+                selector: selector.to_string(),
+            })
+            .await?;
+        let no_plan = || McpSessionError::Network("renderer returned no submit plan".into());
+        let method = plan.submit_method.ok_or_else(no_plan)?;
+        let target = plan.submit_url.ok_or_else(no_plan)?;
+        let encoded = plan.submit_body.unwrap_or_default();
+        if method == "post" {
+            let outcome = self
+                .round_trip(AgentAction::SubmitPost {
+                    url: target,
+                    body: encoded,
+                })
+                .await?;
+            self.apply_outcome_page(&outcome);
+            Ok(outcome.message)
+        } else {
+            let separator = if target.contains('?') { '&' } else { '?' };
+            let url = if encoded.is_empty() {
+                target
+            } else {
+                format!("{target}{separator}{encoded}")
+            };
+            self.navigate(&url).await
+        }
+    }
+
+    /// Egress-class send: POST the text as JSON to the
+    /// current origin's `/api/messages` through the confined
+    /// client. The response body is never parsed and the
+    /// page does not change (unchanged from the in-process
+    /// session; ADR 0042).
+    pub async fn send_message(&self, text: &str) -> Result<String, McpSessionError> {
+        let origin = self.current_origin().ok_or(McpSessionError::NoPage)?;
+        let url = format!("{origin}/api/messages");
+        let body = json!({"text": text}).to_string();
+        let response = self
+            .send_client
+            .post(&url, body.as_bytes())
+            .await
+            .map_err(|e| McpSessionError::Network(e.to_string()))?;
+        Ok(format!(
+            "posted {} chars to {url} (HTTP {})",
+            text.len(),
+            response.status
+        ))
+    }
+}
+
+/// Worker thread body: owns the `RendererHost` on its own
+/// current-thread runtime, serving session commands
+/// sequentially until the command channel closes (session
+/// dropped), then shutting the host down so no renderer
+/// outlives the session. Mirrors the shell host worker.
+fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<AgentCommand>) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return,
+    };
+    runtime.block_on(async move {
+        let mut last_site: Option<String> = None;
+        let mut committed: Option<AgentNavReport> = None;
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                AgentCommand::Navigate { url, reply } => {
+                    let _ = reply.send(
+                        drive_agent_navigation(&mut host, &url, &mut last_site, &mut committed)
+                            .await,
+                    );
+                }
+                AgentCommand::Request {
+                    request_id,
+                    action,
+                    reply,
+                } => {
+                    // A successful POST adopts a new page in
+                    // the renderer (review round 2): committed
+                    // must follow it, or a later rollback
+                    // would restore the pre-POST page.
+                    let is_submit_post = matches!(action, AgentAction::SubmitPost { .. });
+                    let result =
+                        exchange_agent_action(&mut host, &last_site, request_id, action).await;
+                    if is_submit_post {
+                        if let Ok(outcome) = &result {
+                            if let Some(page_url) = &outcome.page_url {
+                                committed = Some(AgentNavReport {
+                                    requested_url: outcome
+                                        .requested_url
+                                        .clone()
+                                        .unwrap_or_else(|| page_url.clone()),
+                                    final_url: page_url.clone(),
+                                    title: outcome.title.clone().unwrap_or_default(),
+                                });
+                            }
+                        }
+                    }
+                    let _ = reply.send(result);
+                }
+                AgentCommand::RendererCount { reply } => {
+                    let _ = reply.send(host.renderer_count());
+                }
+            }
+        }
+        host.shutdown().await;
+    });
+}
+
+/// Drive one agent navigation with commit/rollback
+/// (review round 1): `ensure_renderer` re-attaches the tab
+/// to the new site before the outcome is known, so a
+/// failed cross-site navigation must either restore the
+/// previous committed page (re-driving its URL in its
+/// renderer) or clear the session — browser facts and
+/// the renderer receiving actions must always agree on
+/// which page is current. A same-site failure needs no
+/// rollback: the renderer kept its previous DOM.
+async fn drive_agent_navigation(
+    host: &mut RendererHost,
+    url: &str,
+    last_site: &mut Option<String>,
+    committed: &mut Option<AgentNavReport>,
+) -> AgentNavReply {
+    let previous = committed.clone();
+    match drive_to_report(host, url).await {
+        Ok((site, report)) => {
+            *last_site = Some(site);
+            *committed = Some(report.clone());
+            AgentNavReply {
+                report: Some(report),
+                clear: false,
+                error: None,
+            }
+        }
+        Err(err) => match previous {
+            None => {
+                *last_site = None;
+                AgentNavReply {
+                    report: None,
+                    clear: true,
+                    error: Some(err),
+                }
+            }
+            Some(prev) => {
+                // Roll back by re-driving the committed page
+                // (review round 2): unconditional, including
+                // same-site failures — a failure after the
+                // renderer committed a new DOM (e.g. render
+                // failure) must not be assumed to have kept
+                // the previous one. The renderer also
+                // restores its own snapshot on render failure;
+                // the re-drive makes both sides agree either
+                // way, at the cost of one refetch.
+                match drive_to_report(host, &prev.requested_url).await {
+                    Ok((site, restored)) => {
+                        *last_site = Some(site);
+                        *committed = Some(restored.clone());
+                        AgentNavReply {
+                            report: Some(restored),
+                            clear: false,
+                            error: Some(err),
+                        }
+                    }
+                    Err(_) => {
+                        *last_site = None;
+                        *committed = None;
+                        AgentNavReply {
+                            report: None,
+                            clear: true,
+                            error: Some(err),
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// One navigation drive: ensure the site's renderer,
+/// await its frame (a bare completion is the renderer's
+/// failure answer; the typed failure is then asked for
+/// explicitly), and drain the trailing completion.
+async fn drive_to_report(
+    host: &mut RendererHost,
+    url: &str,
+) -> Result<(String, AgentNavReport), McpSessionError> {
+    let outcome = host
+        .ensure_renderer(AGENT_TAB_ID, url, AGENT_VIEWPORT)
+        .await
+        .map_err(|err| McpSessionError::Network(format!("renderer spawn failed: {err}")))?;
+    let site = match outcome {
+        EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => site,
+        EnsureOutcome::SharedTrusted { .. } => {
+            return Err(McpSessionError::Network(format!(
+                "agent sessions cannot load shared-trusted URL {url:?} in a renderer"
+            )));
+        }
+    };
+    let wait = async {
+        loop {
+            let msg = host
+                .next_message(&site)
+                .await
+                .map_err(|err| McpSessionError::Network(err.to_string()))?;
+            match msg {
+                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                    url: final_url,
+                    title,
+                    width,
+                    height,
+                    rgba,
+                    ..
+                }) => {
+                    validate_frame_rgba(width, height, &rgba)
+                        .map_err(|err| McpSessionError::Network(err.to_string()))?;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), host.next_message(&site))
+                        .await;
+                    return Ok(AgentNavReport {
+                        requested_url: url.to_string(),
+                        final_url,
+                        title,
+                    });
+                }
+                IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                    // Typed failure recall (review round 1):
+                    // the bare completion carries no detail.
+                    let typed =
+                        exchange_agent_action_raw(host, &site, 0, AgentAction::LastNavigationError)
+                            .await?;
+                    return Err(match typed.error {
+                        Some(wire) => session_error_from_wire(wire),
+                        None => McpSessionError::Network(format!("renderer failed to load {url}")),
+                    });
+                }
+                _ => continue,
+            }
+        }
+    };
+    let report = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
+        .await
+        .map_err(|_| McpSessionError::Network("renderer navigation timed out".into()))??;
+    Ok((site, report))
+}
+
+/// One agent-action exchange: queue+flush the request,
+/// then await the matching `AgentResult`. Raw form: the
+/// outcome's typed error travels intact for callers that
+/// interpret it themselves (navigation failure recall).
+async fn exchange_agent_action_raw(
+    host: &mut RendererHost,
+    site: &str,
+    request_id: u64,
+    action: AgentAction,
+) -> Result<AgentOutcome, McpSessionError> {
+    host.queue_message(
+        AGENT_TAB_ID,
+        IPCMessage::BrowserToRenderer(BrowserToRenderer::AgentRequest {
+            tab_id: AGENT_TAB_ID,
+            request_id,
+            action,
+        }),
+    )
+    .map_err(|err| McpSessionError::Network(err.to_string()))?;
+    host.flush(AGENT_TAB_ID)
+        .await
+        .map_err(|err| McpSessionError::Network(err.to_string()))?;
+    let wait = async {
+        loop {
+            let incoming = host
+                .next_message(site)
+                .await
+                .map_err(|err| McpSessionError::Network(err.to_string()))?;
+            if let IPCMessage::RendererToBrowser(RendererToBrowser::AgentResult {
+                request_id: got,
+                outcome,
+                ..
+            }) = incoming
+            {
+                if got == request_id {
+                    return Ok(*outcome);
+                }
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
+        .await
+        .map_err(|_| McpSessionError::Network("renderer action timed out".into()))??;
+    Ok(outcome)
+}
+
+/// Agent-action exchange with typed-error reconstruction
+/// into browser session errors.
+async fn exchange_agent_action(
+    host: &mut RendererHost,
+    last_site: &Option<String>,
+    request_id: u64,
+    action: AgentAction,
+) -> Result<AgentOutcome, McpSessionError> {
+    let Some(site) = last_site else {
+        return Err(McpSessionError::NoPage);
+    };
+    let outcome = exchange_agent_action_raw(host, site, request_id, action).await?;
+    match outcome.error {
+        Some(wire) => Err(session_error_from_wire(wire)),
+        None => Ok(outcome),
+    }
+}
+
+/// Reconstruct a session error from its wire form so
+/// tool-error text matches the in-process session exactly.
+fn session_error_from_wire(err: AgentError) -> McpSessionError {
+    match err.kind {
+        AgentErrorKind::Network => McpSessionError::Network(err.detail),
+        AgentErrorKind::BadStatus => McpSessionError::BadStatus(err.status, err.url),
+        AgentErrorKind::Parse => McpSessionError::Parse(err.url, err.detail),
+        AgentErrorKind::NoPage => McpSessionError::NoPage,
+        AgentErrorKind::NoMatch => McpSessionError::NoMatch(err.detail),
+        AgentErrorKind::BadSelector => McpSessionError::BadSelector(err.detail),
+    }
+}
+
+/// Text outline of a parsed page (M3-27): shared by the
+/// in-process session and the renderer binary, which
+/// produces snapshots over its own DOM for the bridge.
+pub fn snapshot_text_of(dom: &Dom, url: Option<&str>, max_chars: Option<usize>) -> String {
+    let cap = max_chars.unwrap_or(4_000).min(32_000);
+    let mut lines: Vec<String> = Vec::new();
+    collect_text(dom, dom.root, &mut lines);
+    let mut out = String::new();
+    match url {
+        Some(url) => out.push_str(&format!("URL: {url}\n")),
+        None => out.push_str("URL: (none)\n"),
+    }
+    for line in lines {
+        if out.len() >= cap {
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.truncate(cap);
+    out
+}
+
+/// First element matching `selector` (documented subset:
+/// `tag`, `#id`, `.class`) in document order.
+pub fn find_first(dom: &Dom, selector: &str) -> Result<NodeId, McpSessionError> {
+    let mut all = Vec::new();
+    collect_elements(dom, dom.root, &mut all);
+    all.into_iter()
+        .find(|id| selector_matches(dom, *id, selector))
+        .ok_or_else(|| match parse_selector(selector) {
+            Ok(_) => McpSessionError::NoMatch(selector.to_string()),
+            Err(()) => McpSessionError::BadSelector(selector.to_string()),
+        })
+}
+
+/// Mark `id` clicked (`data-spiral-clicked`); returns the
+/// tool-result message.
+pub fn apply_click(dom: &mut Dom, id: NodeId, selector: &str) -> Result<String, McpSessionError> {
+    let tag = dom.get_tag(id).unwrap_or("?").to_string();
+    dom.set_attribute(id, "data-spiral-clicked", "true")
+        .map_err(|e| McpSessionError::Network(format!("dom mutation failed: {e}")))?;
+    Ok(format!("clicked {tag} matching {selector:?}"))
+}
+
+/// Set the `value` attribute of `id`; returns the
+/// tool-result message.
+pub fn apply_type(
+    dom: &mut Dom,
+    id: NodeId,
+    selector: &str,
+    text: &str,
+) -> Result<String, McpSessionError> {
+    dom.set_attribute(id, "value", text)
+        .map_err(|e| McpSessionError::Network(format!("dom mutation failed: {e}")))?;
+    Ok(format!("typed {} chars into {selector:?}", text.len()))
+}
+
+/// Named input fields of a form, in document order.
+pub fn form_fields(dom: &Dom, form_id: NodeId) -> Vec<(String, String)> {
+    let mut descendants = Vec::new();
+    collect_elements(dom, form_id, &mut descendants);
+    let mut fields = Vec::new();
+    for field_id in descendants {
+        if dom.get_tag(field_id) == Some("input") {
+            if let Some(name) = dom.get_attribute(field_id, "name") {
+                let value = dom.get_attribute(field_id, "value").unwrap_or("");
+                fields.push((name.to_string(), value.to_string()));
+            }
+        }
+    }
+    fields
+}
+
+/// Non-empty trimmed text nodes under `id`, in document
+/// order (each entry one trimmed run).
+pub fn collect_text(dom: &Dom, id: NodeId, out: &mut Vec<String>) {
     if dom.node_kind(id) == Some(NodeKind::Text) {
         if let Some(text) = dom.get_text(id) {
             let trimmed = text.content.trim();
@@ -553,7 +1327,7 @@ fn collect_text(dom: &Dom, id: NodeId, out: &mut Vec<String>) {
     }
 }
 
-fn collect_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+pub fn collect_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
     if dom.node_kind(id) == Some(NodeKind::Element) {
         out.push(id);
     }
@@ -603,7 +1377,7 @@ fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
     }
 }
 
-fn resolve_url(base: &str, action: &str) -> Result<String, McpSessionError> {
+pub fn resolve_url(base: &str, action: &str) -> Result<String, McpSessionError> {
     if action.is_empty() {
         return Ok(base.to_string());
     }
@@ -628,7 +1402,7 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-fn form_encode(fields: &[(String, String)]) -> String {
+pub fn form_encode(fields: &[(String, String)]) -> String {
     fields
         .iter()
         .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
@@ -674,7 +1448,7 @@ impl Default for HttpListenConfig {
 /// session navigates to origin B.
 pub struct McpBridge {
     runtime: Arc<AgentRuntime>,
-    session: Arc<tokio::sync::Mutex<PageSession>>,
+    session: Arc<tokio::sync::Mutex<AgentPageSession>>,
     /// Operator-enrolled origins (as supplied; classification
     /// normalises each entry through the URL parser).
     trusted_origins: Vec<String>,
@@ -695,7 +1469,7 @@ impl McpBridge {
     #[must_use]
     pub fn new(
         runtime: Arc<AgentRuntime>,
-        session: PageSession,
+        session: AgentPageSession,
         trusted_origins: Vec<String>,
         mode: AgentMode,
     ) -> Arc<Self> {
@@ -711,7 +1485,7 @@ impl McpBridge {
 
     /// The page session (operator/test introspection).
     #[must_use]
-    pub fn session(&self) -> &Arc<tokio::sync::Mutex<PageSession>> {
+    pub fn session(&self) -> &Arc<tokio::sync::Mutex<AgentPageSession>> {
         &self.session
     }
 
@@ -750,7 +1524,7 @@ impl McpBridge {
     /// cannot land between the trust read and the effect.
     async fn execute_tool(
         &self,
-        session: &mut PageSession,
+        session: &mut AgentPageSession,
         tool: &str,
         params: &Value,
     ) -> Result<String, McpSessionError> {
@@ -763,13 +1537,13 @@ impl McpBridge {
             }
             "snapshot" => {
                 let max_chars = params["max_chars"].as_u64().map(|n| n as usize);
-                session.snapshot(max_chars)
+                session.snapshot(max_chars).await
             }
             "click" => {
                 let selector = params["selector"].as_str().ok_or_else(|| {
                     McpSessionError::BadSelector("click requires string selector".to_string())
                 })?;
-                session.click(selector)
+                session.click(selector).await
             }
             "type_text" => {
                 let selector = params["selector"].as_str().ok_or_else(|| {
@@ -778,7 +1552,7 @@ impl McpBridge {
                 let text = params["text"].as_str().ok_or_else(|| {
                     McpSessionError::BadSelector("type_text requires string text".to_string())
                 })?;
-                session.type_text(selector, text)
+                session.type_text(selector, text).await
             }
             "submit_form" => {
                 let selector = params["selector"].as_str().ok_or_else(|| {

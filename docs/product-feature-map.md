@@ -46,7 +46,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
 | Local Network Access permission | M3-34 | M3-36 |
 | Security-policy suite on navigation | M3-22 | — |
-| Agent trust from origin, MCP token | M3-20 | M3-27 |
+| Agent trust from origin, MCP token | M3-20, M3-27 | M3-45 |
 | Readable page text | M3-38, M3-39 | M3-41 |
 | Page JavaScript execution | M3-24 | M3-45 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |

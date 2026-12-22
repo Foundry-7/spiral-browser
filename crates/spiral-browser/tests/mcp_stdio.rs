@@ -10,9 +10,9 @@ use std::time::Duration;
 use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock};
 use serde_json::{json, Map, Value};
 use spiral_agent::AgentMode;
-use spiral_browser::{AgentRuntime, McpBridge, PageSession};
-use spiral_net::{DnsResolver, EgressPolicy};
-use spiral_network::Client;
+use spiral_browser::mcp::{located_renderer_program, AgentPageSession, AgentRendererConfig};
+use spiral_browser::{AgentRuntime, McpBridge};
+use spiral_net::EgressPolicy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PAGE_HTML: &str = "<html><head><title>Fixture</title></head><body><h1>Hello MCP</h1>\
@@ -56,17 +56,20 @@ async fn spawn_fixture_server() -> (u16, tokio::task::JoinHandle<()>) {
     (port, server)
 }
 
-fn loopback_session(port: u16) -> PageSession {
-    let mut resolver = DnsResolver::new();
-    let _ = resolver.init();
-    let mut client = Client::new(resolver);
-    client.set_egress_policy(Some(
-        EgressPolicy::confined()
-            .with_allowed_hosts(["127.0.0.1"])
-            .with_allowed_ports([port])
-            .with_loopback_allowed(true),
-    ));
-    PageSession::with_client(client)
+fn loopback_session(port: u16) -> AgentPageSession {
+    AgentPageSession::with_config(AgentRendererConfig {
+        program: located_renderer_program(),
+        runtime_dir: std::env::temp_dir()
+            .join(format!("spiral-agent-stdio-{}-{port}", std::process::id())),
+        profile_dir: None,
+        broker_egress: Some(
+            EgressPolicy::confined()
+                .with_allowed_hosts(["127.0.0.1"])
+                .with_allowed_ports([port])
+                .with_loopback_allowed(true),
+        ),
+    })
+    .expect("agent session")
 }
 
 fn temp_runtime(name: &str) -> (Arc<AgentRuntime>, PathBuf) {
@@ -194,10 +197,11 @@ async fn mcp_stdio_end_to_end_gate_flow() {
         "plain-language summary present: {ask_json}"
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             None,
             "nothing executed before operator grant"
@@ -237,10 +241,11 @@ async fn mcp_stdio_end_to_end_gate_flow() {
         result_text(&granted)
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             Some("true".to_string())
         );

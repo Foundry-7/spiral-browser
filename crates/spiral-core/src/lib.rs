@@ -189,7 +189,14 @@ impl HelloMessage {
     /// ([`BrokerRequest`]). A version-3 renderer would dial
     /// directly, which the sandbox is about to deny, so the
     /// handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 4;
+    ///
+    /// Version 5 (M3-27): agent/MCP page actions join the
+    /// protocol ([`BrowserToRenderer::AgentRequest`] /
+    /// [`RendererToBrowser::AgentResult`]) so tool effects run
+    /// against the renderer's DOM while the gate and ledger
+    /// stay in the browser process. A version-4 peer has no
+    /// such variants, so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 5;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -405,6 +412,18 @@ pub enum BrowserToRenderer {
         /// Tab to clear.
         tab_id: TabId,
     },
+    /// Run one agent/MCP page action over the tab's parsed
+    /// DOM (M3-27). Answered by `AgentResult`. Authorisation
+    /// and ledgering happen in the browser process before
+    /// this is sent; only the DOM effect runs here.
+    AgentRequest {
+        /// Tab to act on.
+        tab_id: TabId,
+        /// Correlates the `AgentResult` reply.
+        request_id: u64,
+        /// The action to run.
+        action: AgentAction,
+    },
     /// Log a message to the renderer's logger.
     Log {
         /// Severity.
@@ -486,6 +505,19 @@ pub enum RendererToBrowser {
         /// Total matches.
         total: usize,
     },
+    /// Result of an `AgentRequest` (M3-27): the tool-effect
+    /// message plus whichever page facts the action produced
+    /// (snapshot text, structural signals, an attribute
+    /// value, or the URL/title after a form submission).
+    AgentResult {
+        /// Tab the result belongs to.
+        tab_id: TabId,
+        /// Correlates the request.
+        request_id: u64,
+        /// The action's outcome (boxed: the outcome is the
+        /// protocol's largest payload shape).
+        outcome: Box<AgentOutcome>,
+    },
     /// Request navigation (link click, form submission).
     RequestNavigate {
         /// Tab the event refers to.
@@ -516,6 +548,166 @@ pub enum RendererToBrowser {
         /// Opaque request id to correlate the eventual ack / response.
         request_id: u64,
     },
+}
+
+/// One agent/MCP tool effect over a renderer's parsed DOM
+/// (M3-27). Selector strings use the bridge's documented
+/// subset (`tag`, `#id`, `.class`); the renderer resolves
+/// them against its own DOM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentAction {
+    /// Text outline of the page (`max_chars` cap applied
+    /// renderer-side).
+    Snapshot {
+        /// Character cap requested by the caller.
+        max_chars: Option<usize>,
+    },
+    /// Structural page signals (form shapes and origin facts;
+    /// never form values or page text).
+    PageSignals,
+    /// One attribute of the first selector match.
+    Attribute {
+        /// Selector in the documented subset.
+        selector: String,
+        /// Attribute name.
+        name: String,
+    },
+    /// Click the first selector match.
+    Click {
+        /// Selector in the documented subset.
+        selector: String,
+    },
+    /// Set the `value` of the first selector match.
+    TypeText {
+        /// Selector in the documented subset.
+        selector: String,
+        /// Text to type.
+        text: String,
+    },
+    /// Resolve a form's submission plan (method, target URL,
+    /// encoded fields) without fetching (M3-27 review round
+    /// 1): GET submissions are then driven by the browser
+    /// as real navigations so the broker navigation grant
+    /// covers the fetch; POSTs go through `SubmitPost`.
+    PrepareSubmit {
+        /// Selector in the documented subset.
+        selector: String,
+    },
+    /// POST a prepared form body to `url` in the renderer
+    /// and adopt the response as the current page.
+    SubmitPost {
+        /// Submission target URL.
+        url: String,
+        /// Form-encoded body.
+        body: String,
+    },
+    /// Report the last failed navigation's typed error
+    /// (M3-27 review round 1), if any: a bare
+    /// `NavigateComplete` carries no failure detail, so the
+    /// browser asks after an unsuccessful navigation drive.
+    LastNavigationError,
+}
+
+/// The outcome of one [`AgentAction`] (M3-27). Exactly the
+/// fields the action produces are `Some`; `message` always
+/// carries the tool-result text (or, with `error`, the
+/// failure detail reconstructed browser-side).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOutcome {
+    /// Tool-result message (mirrors the in-process session's
+    /// wording).
+    pub message: String,
+    /// Failure, when the action did not run to completion.
+    pub error: Option<AgentError>,
+    /// Snapshot text (`Snapshot` actions).
+    pub snapshot: Option<String>,
+    /// Structural signals (`PageSignals` actions).
+    pub signals: Option<AgentPageSignals>,
+    /// Attribute value (`Attribute` actions): outer `None`
+    /// when the action is not an attribute read, inner
+    /// `None` when the attribute is absent.
+    pub attribute: Option<Option<String>>,
+    /// Page URL after the action (`SubmitForm` only).
+    pub page_url: Option<String>,
+    /// URL the action navigated/submitted to, before any
+    /// redirects (`SubmitForm` only).
+    pub requested_url: Option<String>,
+    /// Document title after the action (`SubmitForm` only).
+    pub title: Option<String>,
+    /// Submission method (`post`/`get`) from a
+    /// `PrepareSubmit` plan.
+    pub submit_method: Option<String>,
+    /// Submission target URL from a `PrepareSubmit` plan
+    /// (query appended browser-side for GET).
+    pub submit_url: Option<String>,
+    /// Form-encoded fields from a `PrepareSubmit` plan.
+    pub submit_body: Option<String>,
+}
+
+/// A typed agent-action failure (M3-27), reconstructed into
+/// the bridge's session-error variants in the browser
+/// process so tool-error text matches the pre-renderer
+/// session exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentError {
+    /// Which session-error variant this was.
+    pub kind: AgentErrorKind,
+    /// HTTP status (`BadStatus` only; 0 otherwise).
+    pub status: u16,
+    /// URL the failure concerns (`BadStatus`/`Parse`).
+    pub url: String,
+    /// Variant payload: network/parse detail, selector text
+    /// (`NoMatch`), or the bad-selector payload.
+    pub detail: String,
+}
+
+/// Session-error kinds that can cross the IPC boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentErrorKind {
+    /// Transport/network failure.
+    Network,
+    /// Non-2xx page fetch.
+    BadStatus,
+    /// Page parse failure.
+    Parse,
+    /// No page loaded in the session.
+    NoPage,
+    /// Selector matched nothing.
+    NoMatch,
+    /// Unsupported selector or tool-parameter shape.
+    BadSelector,
+}
+
+/// Wire mirror of one form's structural signal (M3-27):
+/// host and shape facts only, never values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFormSignal {
+    /// Host the form action resolves to.
+    pub action_host: String,
+    /// A password field is present.
+    pub has_password_field: bool,
+    /// A payment-shaped field is present.
+    pub has_payment_field: bool,
+    /// Input/textarea/select count.
+    pub field_count: u32,
+    /// The form method is POST.
+    pub method_post: bool,
+}
+
+/// Wire mirror of the structural page signals (M3-27). The
+/// remaining agent-side facts (certificate state, domain
+/// age) are derived browser-side from `origin_https`
+/// exactly as the in-process extractor derived them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPageSignals {
+    /// Page origin host (no path, query or fragment).
+    pub origin_host: String,
+    /// The origin is served over TLS.
+    pub origin_https: bool,
+    /// Forms on the page, in document order.
+    pub forms: Vec<AgentFormSignal>,
+    /// Redirects observed to reach this page (lower bound).
+    pub redirect_chain_len: u32,
 }
 
 /// DOM manipulation operations.
