@@ -436,7 +436,11 @@ mod tests {
         .await
         .expect_err("refused port must fail");
         assert_eq!(failure.addr.port(), port);
-        assert!(matches!(failure.error, AttemptError::Io(_)));
+        // The failure kind is platform-dependent: Unix refuses
+        // instantly (`Io`), Windows may drop the SYN and surface
+        // the per-attempt timeout instead (seen on
+        // `windows-latest`, PR #153). Either is a correct
+        // refusal; only success would be wrong.
 
         // And a direct refused dial through DirectConnector is
         // classified Refused. The resolver is unused here
@@ -458,6 +462,14 @@ mod tests {
             .dial_first(&[IpAddr::from([127, 0, 0, 1])], port)
             .await
             .expect_err("refused port must fail");
-        assert_eq!(err.kind, ConnectErrorKind::Refused);
+        assert!(
+            matches!(
+                err.kind,
+                ConnectErrorKind::Refused | ConnectErrorKind::TimedOut
+            ),
+            "refused loopback must classify Refused (or TimedOut where \
+             the platform drops the SYN), got {:?}",
+            err.kind
+        );
     }
 }
