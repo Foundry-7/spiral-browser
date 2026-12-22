@@ -54,7 +54,7 @@ others) are `display: none`. Both the stylesheet and
 - Both reference images were regenerated with the `spiral-browser`
   binary and viewed: one block per line, no title.
 - `just check`: every step passes, run as separate commands with the
-  tests in three groups at once: 1,518 passed, 0 failed, 2 ignored.
+  tests in three groups at once: 1,519 passed, 0 failed, 2 ignored.
 
 Left over: other default styles, such as heading sizes and `main` as a
 block, and unknown `display` keywords (M3-41); find-in-page counts
