@@ -6,6 +6,8 @@
 #   scripts/wave.sh pr <n>                   review + ship for a glue/spec PR, no fix rounds
 #   scripts/wave.sh pass <pr> <brief.md>     owner-granted extra fix pass: post the brief as REQUEST CHANGES, fix, review, ship
 #   scripts/wave.sh review <pr>              cross-vendor review only (routing table below); prints the verdict
+#   scripts/wave.sh sweep                    one pass over the open PRs: review heads that lack a verdict, ship the ones the
+#                                            owner labelled. A scheduled agent runs it, so the owner only uses the GitHub app.
 #
 # Ship merges only after the owner applies owner:approved to the reviewed head (design audit 2026-12-21, P1);
 # without it the chain ends at OWNER. Never arm GitHub auto-merge: it would bypass that gate.
@@ -15,7 +17,8 @@
 # Final line: "<id|#pr>: MERGED|BLOCKED|CAPPED|OWNER|REFUSED|ERROR <detail>". REFUSED = a budget or limit stopped the run before any PR; it is queued in $LOGD/retry.txt; retry manually when quota moves. Logs: ../spiral-wt/_logs/wave/.
 set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-LOGD="${SPIRAL_WAVE_LOGS:-$REPO/../spiral-wt/_logs/wave}"  # tests point this at a temporary folder
+MAIN="$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")"  # the main checkout, also from a linked worktree
+LOGD="${SPIRAL_WAVE_LOGS:-$MAIN/../spiral-wt/_logs/wave}"  # tests point this at a temporary folder
 GH_REPO="Foundry-7/spiral-browser"
 mkdir -p "$LOGD"; cd "$REPO" || exit 1
 A() { node scripts/agent/agent.mjs "$@"; }
@@ -60,6 +63,7 @@ reviewers_for() { # $1 vendor, $2 tier
   local cx="--agent codex --ignore-budget --timeout 40"
   local agy=""; available antigravity-cli && agy="$ag"
   local cdx=""; available codex-cli && cdx="$cx"
+  if [ "${SPIRAL_KEEP_BUDGET:-}" = 1 ]; then ag="${ag/ --ignore-budget/}"; cl="${cl/ --ignore-budget/}"; cx="${cx/ --ignore-budget/}"; agy="${agy/ --ignore-budget/}"; cdx="${cdx/ --ignore-budget/}"; fi
   if [ "$2" = review_critical ]; then
     case "$1" in
       anthropic) printf '%s\n' "$agy" "$em" "$ds" "$dg" "$glm" ;;
@@ -121,7 +125,7 @@ converge() {
     v=$(review "$pr"); note=""; [ "$v" = fallback ] && note=" [$FALLBACK]"
     case "$v" in
       success|fallback)
-               if ! owner_ok "$pr"; then echo "$id: OWNER #$pr review passed$note; awaiting the owner's owner:approved label, then: scripts/agent.sh ship $pr --wait"; return; fi
+               if ! owner_ok "$pr"; then echo "$id: OWNER #$pr review passed$note; awaiting the owner's owner:approved label (the next sweep then merges it)"; return; fi
                if ship "$pr"; then echo "$id: MERGED #$pr (fix rounds $fixes)$note"
                else echo "$id: OWNER #$pr approved but ship stopped; see $LOGD/ship-$pr-*.log"; fi; return ;;
       failure) [ "$fixes" -ge 2 ] && { echo "$id: CAPPED #$pr 2 fix rounds used; owner decides another pass"; return; }
@@ -134,7 +138,58 @@ converge() {
   done
 }
 
+# --- sweep: unattended, so it keeps every budget cap, never fixes, and only touches branches in this repo ---
+ci_state() { # required CI jobs on the head: ok|failed|waiting
+  gq pr view "$1" --json statusCheckRollup -q '[.statusCheckRollup[]|select((.name//.context)=="check" or (.name//.context)=="deny")|(.conclusion//"")] | if any(.=="FAILURE" or .=="TIMED_OUT" or .=="CANCELLED") then "failed" elif length>=2 and all(.=="SUCCESS") then "ok" else "waiting" end'
+}
+claude_wrote() { # every non-merge commit credits Claude; anything mixed or uncredited needs a person to name the maker
+  local n; n=$(gh api "repos/$GH_REPO/pulls/$1/commits" --paginate --jq '.[]|select((.parents|length)<2)|if (.commit.message|test("(?im)^co-authored-by: *claude ")) then "claude" else "other" end' 2>/dev/null) || return 1
+  [ "$(printf '%s\n' "$n" | sort -u)" = claude ]
+}
+sweep_one() {
+  local pr=$1 sha v note="" tries
+  sha=$(head_of "$pr"); [ -z "$sha" ] && { echo "#$pr: ERROR could not read the PR"; return; }
+  if [ -z "$(vendor_of "$pr")" ]; then
+    # This script only reads labels (scripts/agent-ship.test.mjs), so the agent running it adds the label.
+    if claude_wrote "$pr"; then echo "#$pr: LABEL vendor:anthropic (every commit credits Claude), then sweep again"
+    else echo "#$pr: NEEDS a vendor:<maker> label (the maker of the model that wrote it)"; fi
+    return
+  fi
+  case "$(ci_state "$pr")" in
+    ok) ;;
+    failed) echo "#$pr: NEEDS a fix; required CI failed"; return ;;
+    *) echo "#$pr: WAITING for CI"; return ;;
+  esac
+  v=$(verdict_of "$pr")
+  if [ "$v" != success ] && [ "$v" != failure ]; then
+    tries=$(grep -c "^$pr $sha$" "$LOGD/sweep-tries.txt" 2>/dev/null)
+    [ "${tries:-0}" -ge 3 ] && { echo "#$pr: STUCK no reviewer gave a verdict in 3 sweeps; see $LOGD"; return; }
+    echo "$pr $sha" >> "$LOGD/sweep-tries.txt"
+    v=$(review "$pr"); [ "$v" = fallback ] && { note=" [$FALLBACK]"; v=success; }
+  fi
+  case "$v" in
+    success) if ! owner_ok "$pr"; then echo "#$pr: READY for the owner: merge it, or add owner:approved$note"
+             elif ship "$pr"; then echo "#$pr: MERGED$note"
+             else echo "#$pr: ERROR approved but ship stopped; see $LOGD/ship-$pr-*.log"; fi ;;
+    failure) echo "#$pr: NEEDS a fix; the reviewer requested changes" ;;
+    *) echo "#$pr: ERROR no reviewer gave a verdict; the next sweep retries" ;;
+  esac
+}
+sweep() {
+  local lock="$LOGD/sweep.lock" prs
+  if ! mkdir "$lock" 2>/dev/null; then
+    kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null && { echo "sweep: already running"; return; }
+    rm -f "$lock/pid"  # left by a sweep that was killed; the folder is reused
+  fi
+  echo $$ > "$lock/pid"; trap 'rm -f "$LOGD/sweep.lock/pid"; rmdir "$LOGD/sweep.lock"' EXIT
+  export SPIRAL_KEEP_BUDGET=1
+  prs=$(gh pr list --repo "$GH_REPO" --state open --limit 50 --json number,isDraft,isCrossRepository,baseRefName -q '.[]|select((.isDraft or .isCrossRepository|not) and .baseRefName=="main")|.number' 2>/dev/null) || { echo "sweep: ERROR could not list the open PRs"; return; }
+  [ -z "$prs" ] && { echo "sweep: nothing open"; return; }
+  local pr; for pr in $prs; do sweep_one "$pr" </dev/null; done
+}
+
 case "${1:-}" in
+  sweep) sweep ;;
   pr)
     pr=$2; ci_done "$pr"; v=$(review "$pr"); note=""
     [ "$v" = fallback ] && { note=" [$FALLBACK]"; v=success; }
@@ -159,7 +214,7 @@ case "${1:-}" in
     id=$2; h=${3:-auto}
     pr=$(pr_for "$id")
     if [ -z "$pr" ]; then
-      [ -e "../spiral-wt/$id" ] && { echo "$id: ERROR ../spiral-wt/$id exists (leftover worktree); stash or remove it, then rerun"; exit 0; }
+      [ -e "$MAIN/../spiral-wt/$id" ] && { echo "$id: ERROR ../spiral-wt/$id exists (leftover worktree); stash or remove it, then rerun"; exit 0; }
       # a draft PR after the run is either blocked (checked below), a verification failure (converge fixes it) or a run
       # that failed before hand-in (converge's fix changes nothing and reports ERROR); the run's exit code can't tell them apart
       ib=""; [ "${SPIRAL_IGNORE_BUDGET:-}" = 1 ] && case "$h" in claude|antigravity) ib="--ignore-budget" ;; opencode) [ "${SPIRAL_OPENCODE_OVERRIDE:-}" = 1 ] && ib="--ignore-budget" ;; esac
@@ -179,5 +234,5 @@ case "${1:-}" in
     st=$(git show "origin/task/$id:$(git ls-tree --name-only origin/main tasks/ | grep "/$id-")" 2>/dev/null | sed -n 's/^status: //p' | head -1)
     [ "$st" = blocked ] && { echo "$id: BLOCKED #$pr task says blocked; its Result names the owner action"; exit 0; }
     converge "$pr" "$id" "$h" 0 ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
 esac

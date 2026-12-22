@@ -1,7 +1,7 @@
 // Runs scripts/wave.sh against a fake gh and fake reviewers: no network, no CLI, no spend.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -11,13 +11,18 @@ const CRITICAL = 'crates/spiral-ipc/src/lib.rs';
 const CODE = 'crates/spiral-gyre/src/lib.rs';
 
 /** verdicts: harness or model substring -> success | failure; a reviewer not listed posts nothing. */
-function wave(args, { labels = [], files = [CODE], verdicts = {}, status = '' }) {
+function wave(args, { labels = [], files = [CODE], verdicts = {}, status = '', prs = ['7'], ci = 'ok', authors = ['claude'], tries = 0 }) {
   const dir = mkdtempSync(join(tmpdir(), 'spiral-wave-'));
   try {
     const at = (f) => join(dir, f);
     writeFileSync(at('labels'), labels.map((l) => `${l}\n`).join(''));
     writeFileSync(at('files'), files.map((f) => `${f}\n`).join(''));
     writeFileSync(at('status'), status);
+    writeFileSync(at('prs'), prs.join('\n'));
+    writeFileSync(at('ci'), ci);
+    writeFileSync(at('authors'), authors.join('\n'));
+    mkdirSync(at('logs'));
+    writeFileSync(at('logs/sweep-tries.txt'), '7 abc123\n'.repeat(tries));
     writeFileSync(at('verdicts'), Object.entries(verdicts).map((e) => `${e.join(' ')}\n`).join(''));
     writeFileSync(
       at('gh'),
@@ -26,6 +31,10 @@ case "$*" in
   *"[0].state"*) cut -d' ' -f2 "$FAKE/status" ;;
   *"[0].id"*) cut -d' ' -f1 "$FAKE/status" ;;
   *pulls/*/files*) [ -s "$FAKE/files" ] || exit 1; cat "$FAKE/files" ;;
+  "pr list"*) cat "$FAKE/prs" ;;
+  *pulls/*/commits*) cat "$FAKE/authors" ;;
+  *"--json state "*) [ -e "$FAKE/shipped" ] && echo MERGED || echo OPEN ;;
+  *'"deny"'*) cat "$FAKE/ci" ;;
   *"--json labels"*) cat "$FAKE/labels" ;;
   *headRefOid*) echo abc123 ;;
   *isDraft*) echo false ;;
@@ -43,6 +52,7 @@ case "$1 $2" in
       case "$*" in *"$who"*) echo "$RANDOM$RANDOM $verdict" > "$FAKE/status"; exit 0 ;; esac
     done < "$FAKE/verdicts"
     exit 1 ;;
+  "scripts/agent/agent.mjs ship") echo "$*" >> "$FAKE/calls"; touch "$FAKE/shipped" ;;
   *) exec "$REAL_NODE" "$@" ;;
 esac
 `,
@@ -135,5 +145,51 @@ describe('wave.sh reviewer routing', { skip }, () => {
     const r = wave(['review', '7'], { verdicts: { deepseek: 'success' } });
     assert.match(r.out, /ERROR has no vendor:<maker> label/);
     assert.deepEqual(r.calls, []);
+  });
+});
+
+describe('wave.sh sweep', { skip }, () => {
+  const ok = { labels: ['vendor:anthropic'], verdicts: { 'muse-ember': 'success' } };
+
+  it('reviews a head without a verdict and leaves the merge to the owner', () => {
+    const r = wave(['sweep'], ok);
+    assert.match(r.out, /^#7: READY for the owner/);
+    assert.equal(r.calls.length, 1);
+  });
+
+  it('merges only what the owner labelled', () => {
+    const r = wave(['sweep'], { labels: ['vendor:anthropic', 'owner:approved'], status: '41 success' });
+    assert.equal(r.out, '#7: MERGED');
+    assert.deepEqual(r.calls, ['scripts/agent/agent.mjs ship 7 --wait']);
+    const failed = wave(['sweep'], { labels: ['vendor:anthropic', 'owner:approved'], status: '41 failure' });
+    assert.match(failed.out, /NEEDS a fix; the reviewer/);
+    assert.deepEqual(failed.calls, []);
+  });
+
+  it('names a missing vendor label only when every commit credits Claude', () => {
+    assert.match(wave(['sweep'], { ...ok, labels: [] }).out, /^#7: LABEL vendor:anthropic/);
+    for (const authors of [['claude', 'other'], ['other'], []]) {
+      const r = wave(['sweep'], { ...ok, labels: [], authors });
+      assert.match(r.out, /NEEDS a vendor/);
+      assert.deepEqual(r.calls, []);
+    }
+  });
+
+  it('spends nothing while CI is running or failed, or after three tries', () => {
+    for (const [extra, want] of [[{ ci: 'waiting' }, /WAITING/], [{ ci: 'failed' }, /CI failed/], [{ tries: 3 }, /STUCK/]]) {
+      const r = wave(['sweep'], { ...ok, ...extra });
+      assert.match(r.out, want);
+      assert.deepEqual(r.calls, []);
+    }
+  });
+
+  it('keeps the usage caps', () => {
+    const r = wave(['sweep'], { labels: ['vendor:meta'], files: [CRITICAL] });
+    assert.ok(r.calls.some((c) => c.includes('--agent claude')));
+    assert.ok(r.calls.every((c) => !c.includes('--ignore-budget')));
+  });
+
+  it('says so when nothing is open', () => {
+    assert.equal(wave(['sweep'], { prs: [] }).out, 'sweep: nothing open');
   });
 });
