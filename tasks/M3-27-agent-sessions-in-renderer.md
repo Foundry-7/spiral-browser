@@ -1,9 +1,9 @@
 ---
 id: M3-27
 title: Agent and MCP page sessions in renderer processes
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-27
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-19
   - M3-20
