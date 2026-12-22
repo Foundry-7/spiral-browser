@@ -440,6 +440,22 @@ impl RendererHost {
         url: &str,
         viewport: (f32, f32),
     ) -> Result<EnsureOutcome> {
+        self.ensure_renderer_from(tab_id, url, viewport, None).await
+    }
+
+    /// [`Self::ensure_renderer`] for a navigation started by the page
+    /// at `initiator`, such as a form it submitted (M3-49).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ensure_renderer`].
+    pub async fn ensure_renderer_from(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        viewport: (f32, f32),
+        initiator: Option<&str>,
+    ) -> Result<EnsureOutcome> {
         if self.classification(url) == IsolationClass::SharedTrusted {
             return Ok(EnsureOutcome::SharedTrusted { tab_id });
         }
@@ -454,13 +470,15 @@ impl RendererHost {
                     BrowserToRenderer::Navigate {
                         tab_id,
                         url: url.to_string(),
+                        initiator: initiator.map(str::to_string),
                     },
                 ))
                 .await?;
             self.attach_tab(tab_id, &site);
             return Ok(EnsureOutcome::Reused { site, tab_id });
         }
-        self.spawn_renderer(site, tab_id, url, viewport).await
+        self.spawn_renderer(site, tab_id, url, viewport, initiator)
+            .await
     }
 
     /// `tab_id` is now served by `site`'s renderer; the one it left
@@ -488,6 +506,7 @@ impl RendererHost {
         tab_id: TabId,
         url: &str,
         viewport: (f32, f32),
+        initiator: Option<&str>,
     ) -> Result<EnsureOutcome> {
         self.state.spawn_counter += 1;
         let counter = self.state.spawn_counter;
@@ -687,7 +706,10 @@ impl RendererHost {
         // The initial navigation is in flight from here.
         grants.open(tab_id);
 
-        let transport = match self.finish_spawn(&listener, &mut child, tab_id, url).await {
+        let transport = match self
+            .finish_spawn(&listener, &mut child, tab_id, url, initiator)
+            .await
+        {
             Ok(transport) => transport,
             Err(err) => {
                 broker.abort();
@@ -726,6 +748,7 @@ impl RendererHost {
         child: &mut std::process::Child,
         tab_id: TabId,
         url: &str,
+        initiator: Option<&str>,
     ) -> Result<Box<dyn IpcTransport>> {
         let (mut transport, (width, height)) =
             self.accept_and_hello(listener, child, tab_id).await?;
@@ -745,6 +768,7 @@ impl RendererHost {
                 BrowserToRenderer::Navigate {
                     tab_id,
                     url: url.to_string(),
+                    initiator: initiator.map(str::to_string),
                 },
             ))
             .await
@@ -1061,6 +1085,18 @@ impl RendererHost {
         _tab_id: TabId,
         _url: &str,
         _viewport: (f32, f32),
+    ) -> Result<EnsureOutcome> {
+        self.ensure_renderer_from(_tab_id, _url, _viewport, None)
+            .await
+    }
+
+    /// As [`Self::ensure_renderer`]: refuses, spawns nothing.
+    pub async fn ensure_renderer_from(
+        &mut self,
+        _tab_id: TabId,
+        _url: &str,
+        _viewport: (f32, f32),
+        _initiator: Option<&str>,
     ) -> Result<EnsureOutcome> {
         Err(Error::Ipc(format!(
             "renderer processes are not supported on {} yet; refusing to render untrusted content in-process",

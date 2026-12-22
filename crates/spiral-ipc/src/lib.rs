@@ -652,6 +652,7 @@ mod tests {
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TAB,
             url: "https://example.com".to_string(),
+            initiator: None,
         });
         let frame = encode_message(&msg).unwrap();
         let (decoded, consumed) = decode_message(&frame).unwrap();
@@ -670,6 +671,7 @@ mod tests {
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TAB,
             url: large_url.clone(),
+            initiator: None,
         });
         let frame = encode_message(&msg).unwrap();
         assert!(frame.len() > 100_000);
@@ -787,6 +789,7 @@ mod tests {
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TAB,
             url: "https://spiral-browser.example".to_string(),
+            initiator: None,
         });
         client.send(&msg).await.unwrap();
         let received = server.recv().await.unwrap();
@@ -812,6 +815,7 @@ mod tests {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
                 tab_id: TAB,
                 url: "https://one.example".to_string(),
+                initiator: None,
             }),
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: TAB }),
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Stop { tab_id: TAB }),
@@ -877,6 +881,7 @@ mod tests {
         let msg_a = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TAB,
             url: "a->b".to_string(),
+            initiator: None,
         });
         let msg_b = IPCMessage::RendererToBrowser(RendererToBrowser::DOMLoaded {
             tab_id: TAB,
@@ -988,6 +993,7 @@ mod tests {
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TAB,
             url: "https://unix-socket-test.example".to_string(),
+            initiator: None,
         });
         client.send(&msg).await.unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(5), client.recv())
@@ -1043,6 +1049,7 @@ mod tests {
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TAB,
             url: "https://named-pipe-test.example".to_string(),
+            initiator: None,
         });
         client.send(&msg).await.unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(5), client.recv())
@@ -1071,6 +1078,7 @@ mod tests {
                 BrowserToRenderer::Navigate {
                     tab_id: TAB,
                     url: "https://spiral.example".to_string(),
+                    initiator: None,
                 },
             ))
             .await

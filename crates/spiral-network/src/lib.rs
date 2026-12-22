@@ -554,6 +554,11 @@ pub struct SecurityContext {
     /// image, connect, …; the wire client does not). Ignored
     /// for navigations.
     pub fetch_kind: policy::CspFetchKind,
+    /// The page that started a top-level navigation, or `None`
+    /// when no page did (a typed address). Its site is compared
+    /// with each hop's to decide whether `SameSite=Strict`
+    /// cookies may be sent (M3-49). Ignored for subresources.
+    pub navigation_initiator: Option<Url>,
 }
 
 /// The context installed *before* fetching a top-level
@@ -567,6 +572,7 @@ pub fn navigation_security_context(url: &Url) -> SecurityContext {
         document_headers: ResponseSecurityHeaders::default(),
         is_navigation: true,
         fetch_kind: policy::CspFetchKind::ScriptElem,
+        navigation_initiator: None,
     }
 }
 
@@ -597,6 +603,7 @@ pub fn document_security_context(
         document_headers: merged,
         is_navigation: false,
         fetch_kind: policy::CspFetchKind::ScriptElem,
+        navigation_initiator: None,
     }
 }
 
@@ -986,7 +993,7 @@ impl<R: Resolver> Client<R> {
         } else {
             parsed_url_from_url(&rewritten, &rewritten.to_string())?
         };
-        let (mixed_content_blocked, referer, derived_top_site, form_document_url) = {
+        let (mixed_content_blocked, referer, derived_top_site, sending_page) = {
             let state = self
                 .security
                 .lock()
@@ -1030,10 +1037,11 @@ impl<R: Resolver> Client<R> {
                         Origin::parse(&context.document_url.to_string())
                             .map(|document_origin| psl::site_for_origin(&document_origin))
                     };
-                    let form_document_url = is_form.then(|| context.document_url.clone());
-                    (blocked, referer, derived_top_site, form_document_url)
+                    let sending_page = is_form.then(|| context.document_url.clone());
+                    (blocked, referer, derived_top_site, sending_page)
                 }
-                _ => (false, None, None, None),
+                Some(context) => (false, None, None, context.navigation_initiator.clone()),
+                None => (false, None, None, None),
             }
         };
         if mixed_content_blocked {
@@ -1079,8 +1087,11 @@ impl<R: Resolver> Client<R> {
                 // first-party navigation cookies), with
                 // top_level true so the Lax-by-default POST
                 // allowance applies as for any top-level POST
-                // (critical-review round 2).
-                let same_site = form_document_url
+                // (critical-review round 2). A navigation a page
+                // started, such as its GET form, is judged the
+                // same way (M3-49); one no page started is
+                // same-site.
+                let same_site = sending_page
                     .as_ref()
                     .is_none_or(|document| policy::is_same_site(document, &effective.url));
                 (StorageKey::first_party(origin), same_site, true)

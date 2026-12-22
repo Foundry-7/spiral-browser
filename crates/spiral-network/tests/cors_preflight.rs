@@ -17,6 +17,7 @@ fn doc_context(document: &str) -> SecurityContext {
         document_headers: ResponseSecurityHeaders::default(),
         is_navigation: false,
         fetch_kind: CspFetchKind::Connect,
+        navigation_initiator: None,
     }
 }
 

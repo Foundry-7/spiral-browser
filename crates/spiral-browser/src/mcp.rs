@@ -596,6 +596,9 @@ pub struct AgentRendererConfig {
 enum AgentCommand {
     Navigate {
         url: String,
+        /// The page whose form this is; `None` for an address the
+        /// agent named.
+        initiator: Option<String>,
         reply: tokio::sync::oneshot::Sender<AgentNavReply>,
     },
     Request {
@@ -614,6 +617,9 @@ struct AgentNavReport {
     requested_url: String,
     final_url: String,
     title: String,
+    /// What started the navigation, kept so that restoring the
+    /// page sends the same cookies as loading it did.
+    initiator: Option<String>,
 }
 
 /// The outcome of one worker navigation drive (review
@@ -779,10 +785,19 @@ impl AgentPageSession {
     /// possible — browser facts and the renderer that
     /// will receive actions always agree.
     pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
+        self.navigate_from(url, None).await
+    }
+
+    async fn navigate_from(
+        &mut self,
+        url: &str,
+        initiator: Option<String>,
+    ) -> Result<String, McpSessionError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.commands
             .send(AgentCommand::Navigate {
                 url: url.to_string(),
+                initiator,
                 reply: tx,
             })
             .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?;
@@ -937,7 +952,11 @@ impl AgentPageSession {
             } else {
                 format!("{target}{separator}{encoded}")
             };
-            self.navigate(&url).await
+            // The submitting page decides which cookies may go
+            // (M3-49): the browser's record of it, not the
+            // renderer's claim.
+            let initiator = self.final_url.clone();
+            self.navigate_from(&url, initiator).await
         }
     }
 
@@ -981,10 +1000,20 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
         let mut committed: Option<AgentNavReport> = None;
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
-                AgentCommand::Navigate { url, reply } => {
+                AgentCommand::Navigate {
+                    url,
+                    initiator,
+                    reply,
+                } => {
                     let _ = reply.send(
-                        drive_agent_navigation(&mut host, &url, &mut last_site, &mut committed)
-                            .await,
+                        drive_agent_navigation(
+                            &mut host,
+                            &url,
+                            initiator,
+                            &mut last_site,
+                            &mut committed,
+                        )
+                        .await,
                     );
                 }
                 AgentCommand::Request {
@@ -1009,6 +1038,7 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
                                         .unwrap_or_else(|| page_url.clone()),
                                     final_url: page_url.clone(),
                                     title: outcome.title.clone().unwrap_or_default(),
+                                    initiator: committed.take().map(|page| page.final_url),
                                 });
                             }
                         }
@@ -1036,11 +1066,12 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
 async fn drive_agent_navigation(
     host: &mut RendererHost,
     url: &str,
+    initiator: Option<String>,
     last_site: &mut Option<String>,
     committed: &mut Option<AgentNavReport>,
 ) -> AgentNavReply {
     let previous = committed.clone();
-    match drive_to_report(host, url).await {
+    match drive_to_report(host, url, initiator).await {
         Ok((site, report)) => {
             *last_site = Some(site);
             *committed = Some(report.clone());
@@ -1069,7 +1100,7 @@ async fn drive_agent_navigation(
                 // restores its own snapshot on render failure;
                 // the re-drive makes both sides agree either
                 // way, at the cost of one refetch.
-                match drive_to_report(host, &prev.requested_url).await {
+                match drive_to_report(host, &prev.requested_url, prev.initiator).await {
                     Ok((site, restored)) => {
                         *last_site = Some(site);
                         *committed = Some(restored.clone());
@@ -1101,9 +1132,10 @@ async fn drive_agent_navigation(
 async fn drive_to_report(
     host: &mut RendererHost,
     url: &str,
+    initiator: Option<String>,
 ) -> Result<(String, AgentNavReport), McpSessionError> {
     let outcome = host
-        .ensure_renderer(AGENT_TAB_ID, url, AGENT_VIEWPORT)
+        .ensure_renderer_from(AGENT_TAB_ID, url, AGENT_VIEWPORT, initiator.as_deref())
         .await
         .map_err(|err| McpSessionError::Network(format!("renderer spawn failed: {err}")))?;
     let site = match outcome {
@@ -1137,6 +1169,7 @@ async fn drive_to_report(
                         requested_url: url.to_string(),
                         final_url,
                         title,
+                        initiator,
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {

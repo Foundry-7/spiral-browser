@@ -74,14 +74,20 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         }
         RendererToBrowser::RequestNavigate { tab_id, url } => {
             info!("renderer requests navigate tab {tab_id} -> {url}");
+            let mut initiator = None;
             if let Some(t) = registry.get_mut(tab_id) {
-                t.url = url.clone();
+                initiator = Some(std::mem::replace(&mut t.url, url.clone()))
+                    .filter(|page| !page.is_empty());
                 t.loading = true;
                 t.progress = 0.0;
                 t.loaded_at = None;
             }
             ProcessOutcome::Reply(vec![IPCMessage::BrowserToRenderer(
-                BrowserToRenderer::Navigate { tab_id, url },
+                BrowserToRenderer::Navigate {
+                    tab_id,
+                    url,
+                    initiator,
+                },
             )])
         }
         RendererToBrowser::NavigateComplete { tab_id, url, title } => {
@@ -277,6 +283,11 @@ mod tests {
                     &replies[0],
                     IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { url, .. })
                         if url == "https://example.com/next"
+                ));
+                assert!(matches!(
+                    &replies[0],
+                    IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { initiator, .. })
+                        if initiator.as_deref() == Some("https://example.com/")
                 ));
             }
             other => panic!("expected Reply, got {other:?}"),
