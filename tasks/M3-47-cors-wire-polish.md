@@ -36,6 +36,17 @@ task's headline scope:
    response is not recorded: `websocket::perform_handshake`
    does not surface response headers to the client. Surface
    them and record like the https path.
+4. **TLS-failure fallback across addresses.** `dial_any` and
+   the WebSocket dial try TLS/handshake only on the TCP race
+   winner; before racing, a TLS failure on one address fell
+   through to the next. One broken node or IPv6 middlebox
+   can now fail a request another address would have served
+   (critical-review round 2 suggestion).
+5. **Actual-response CORS check.** A preflighted request's
+   actual response is not checked for
+   `Access-Control-Allow-Origin`; it should be, before page
+   script (`fetch`, M3-45) consumes responses
+   (critical-review round 2 suggestion).
 
 ## Integration sketch
 

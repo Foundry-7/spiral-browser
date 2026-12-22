@@ -1350,9 +1350,14 @@ fn allow_methods_of(response_headers: &[(String, String)]) -> Vec<String> {
 /// allow-methods list, with the `*` credential rule applied:
 /// `*` matches any method only when `credentials` is false.
 fn method_allowed(allow_methods: &[String], method: &str, credentials: bool) -> bool {
-    allow_methods
-        .iter()
-        .any(|m| m == method || (m == "*" && !credentials))
+    // Fetch §3.2.5: the preflight fails only when the method is
+    // neither listed nor a CORS-safelisted method — `GET`,
+    // `HEAD` and `POST` are always allowed, listed or not
+    // (critical-review round 2).
+    is_safelisted_method(method)
+        || allow_methods
+            .iter()
+            .any(|m| m == method || (m == "*" && !credentials))
 }
 
 /// Whether `name` (already lowercased) is a CORS-safelisted
@@ -3110,6 +3115,41 @@ mod tests {
             ),
             CorsPreflightVerdict::Allowed
         );
+        // CORS-safelisted methods need no Access-Control-Allow-
+        // Methods listing (Fetch §3.2.5; critical-review
+        // round 2): a POST preflight answered with origin and
+        // header grants only still authorises.
+        let no_methods = vec![
+            (
+                "access-control-allow-origin".to_string(),
+                "https://example.com".to_string(),
+            ),
+            (
+                "access-control-allow-headers".to_string(),
+                "content-type".to_string(),
+            ),
+        ];
+        assert_eq!(
+            check_preflight(
+                &no_methods,
+                "https://example.com",
+                "POST",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Allowed
+        );
+        // A non-safelisted method still needs its listing.
+        assert!(matches!(
+            check_preflight(
+                &no_methods,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
         // A non-"true" ACAC value does not count.
         let mut false_acac = covered.clone();
         false_acac.push((

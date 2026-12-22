@@ -1,7 +1,7 @@
 ---
 id: M3-07
 title: Networking completion 2 — HTTP/2, PSL, hardening
-status: claimed
+status: done
 branch: task/M3-07
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -135,10 +135,9 @@ path) and multiply the `just check` cycles. The independent
 polish pieces found along the way were split out instead
 (M3-47) rather than the ticketed items.
 
-Status note: implementation is complete and every `accept:`
-item passes, but `status:` stays `claimed` here because
-flipping it to `done` trips the doc-drift STATE lag check
-(`STATE_LAG_LIMIT = 4`; M3-06/M3-24/M3-27/M3-43 are done but
-not yet recorded in `STATE.md`, which task PRs must not edit
-per AGENTS.md §4.5). The orchestrator flips this to `done`
-when recording the wave in `STATE.md`.
+Status note: `status:` was held at `claimed` while the
+doc-drift STATE lag limit was saturated by the unrecorded
+I-4/I-5 wave; PR #152 recorded that wave in `STATE.md`, this
+branch merged it, and the status flipped to `done` here
+with the feature-map row moved to Shipped. Every `accept:`
+item passes.

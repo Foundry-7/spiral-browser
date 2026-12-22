@@ -604,7 +604,14 @@ fn same_site_allows(cookie: &Cookie, context: SendContext, now: SystemTime) -> b
     match cookie.same_site {
         SameSite::Strict => context.same_site,
         SameSite::None => true,
-        SameSite::Lax | SameSite::Default => {
+        // Explicit `Lax`: same-site, plus top-level cross-site
+        // GETs. No POST allowance (critical-review round 2).
+        SameSite::Lax => context.same_site || (context.top_level && context.method_is_get),
+        // Lax-by-default (attribute absent): additionally the
+        // two-minute Lax-Allow-Unsafe window for top-level
+        // cross-site POSTs (RFC 6265bis §5.2 — the allowance
+        // applies to defaulted cookies only, not explicit Lax).
+        SameSite::Default => {
             context.same_site
                 || (context.top_level
                     && (context.method_is_get
@@ -674,12 +681,22 @@ fn parse_set_cookie(
                 if !candidate.is_empty() {
                     // A Domain covering the request host (exact
                     // or suffix) is the only storable kind, and
-                    // it must not be a public suffix itself
-                    // (M3-07): `Domain=github.io` from
-                    // `a.github.io` would scope the cookie to
-                    // every tenant of the suffix.
+                    // a *parent* Domain must not be a public
+                    // suffix itself (M3-07): `Domain=github.io`
+                    // from `a.github.io` would scope the cookie
+                    // to every tenant of the suffix. When the
+                    // attribute equals the request host the
+                    // cookie is host-only instead of rejected
+                    // (RFC 6265bis canonicalisation) — that is
+                    // what keeps `Domain=localhost` on
+                    // `localhost`, or `Domain=github.io` on
+                    // `github.io` itself, working
+                    // (critical-review round 2).
                     let suffix = format!(".{candidate}");
-                    if request.host == candidate || request.host.ends_with(&suffix) {
+                    if request.host == candidate {
+                        // Host-only: `domain`/`host_only` already
+                        // hold the request-host defaults.
+                    } else if request.host.ends_with(&suffix) {
                         if crate::psl::is_public_suffix(&candidate) {
                             return Err(CookieReject::PublicSuffixDomain);
                         }
@@ -1161,9 +1178,12 @@ mod tests {
             SendContext::cross_site_top_level(false),
             t0 + Duration::from_secs(30),
         );
-        // Within two minutes Lax-Allow-Unsafe sends Lax+Default on
-        // a cross-site top-level POST; Strict stays behind.
-        assert!(cross_post.contains("lax=1"), "{cross_post}");
+        // Within two minutes Lax-Allow-Unsafe sends only the
+        // Lax-by-default cookie on a cross-site top-level POST
+        // (RFC 6265bis §5.2: the allowance does not extend to
+        // explicit `SameSite=Lax`); Strict and explicit Lax
+        // stay behind.
+        assert!(!cross_post.contains("lax=1"), "{cross_post}");
         assert!(cross_post.contains("def=1"), "{cross_post}");
         assert!(cross_post.contains("none=1"), "{cross_post}");
         assert!(!cross_post.contains("strict=1"), "{cross_post}");
@@ -1468,6 +1488,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(jar.len(), 1);
+    }
+
+    #[test]
+    fn domain_equal_host_is_host_only_not_rejected() {
+        // Critical-review round 2: `Domain=` equal to the
+        // request host canonicalises to a host-only cookie
+        // (RFC 6265bis) even when the host is a public suffix
+        // or single label — dev servers (`Domain=localhost`)
+        // and suffix hosts themselves keep working, while a
+        // *parent* suffix Domain is still refused (see
+        // `public_suffix_domain_rejected`).
+        let mut jar = CookieJar::new();
+        let local_key = first_party("http://localhost:8080/");
+        jar.set_from_header(
+            "sid=1; Domain=localhost; Path=/",
+            &req("http://localhost:8080/login"),
+            &local_key,
+            now(),
+        )
+        .unwrap();
+        let pages_key = first_party("https://github.io/");
+        jar.set_from_header(
+            "sid=2; Domain=github.io; Path=/",
+            &req("https://github.io/"),
+            &pages_key,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(jar.len(), 2);
+        assert!(jar.cookies.iter().all(|c| c.is_host_only()));
+        assert!(jar.cookies.iter().all(|c| c.name == "sid"));
     }
 
     #[test]

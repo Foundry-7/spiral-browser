@@ -986,7 +986,7 @@ impl<R: Resolver> Client<R> {
         } else {
             parsed_url_from_url(&rewritten, &rewritten.to_string())?
         };
-        let (mixed_content_blocked, referer, derived_top_site) = {
+        let (mixed_content_blocked, referer, derived_top_site, form_document_url) = {
             let state = self
                 .security
                 .lock()
@@ -1009,24 +1009,31 @@ impl<R: Resolver> Client<R> {
                     // depend on a caller pre-reducing (or even
                     // supplying) the embedding origin.
                     //
-                    // Form submissions are exempt: in this
-                    // client model a form POST adopts the
-                    // response as the new top-level document
-                    // (the renderer's `agent_submit_post`
-                    // swaps fetch_kind to Form for exactly
-                    // this), so the target is first-party —
-                    // its cookies are navigation cookies, not
-                    // third-party ones to partition away
-                    // (critical-review round 1).
-                    let derived_top_site = if context.fetch_kind == policy::CspFetchKind::Form {
+                    // Form submissions are exempt from derived
+                    // partitioning: in this client model a form
+                    // POST adopts the response as the new
+                    // top-level document (the renderer's
+                    // `agent_submit_post` swaps fetch_kind to
+                    // Form for exactly this), so the target's
+                    // storage key is first-party — its cookies
+                    // are navigation cookies, not third-party
+                    // ones to partition away (critical-review
+                    // round 1). The SameSite *sending* context
+                    // is still computed against the submitting
+                    // document below (round 2): first-party
+                    // storage does not make a cross-site form
+                    // POST same-site for Strict/Lax sending.
+                    let is_form = context.fetch_kind == policy::CspFetchKind::Form;
+                    let derived_top_site = if is_form {
                         None
                     } else {
                         Origin::parse(&context.document_url.to_string())
                             .map(|document_origin| psl::site_for_origin(&document_origin))
                     };
-                    (blocked, referer, derived_top_site)
+                    let form_document_url = is_form.then(|| context.document_url.clone());
+                    (blocked, referer, derived_top_site, form_document_url)
                 }
-                _ => (false, None, None),
+                _ => (false, None, None, None),
             }
         };
         if mixed_content_blocked {
@@ -1063,7 +1070,21 @@ impl<R: Resolver> Client<R> {
                 cookies::is_same_site(&effective.url, top),
                 false,
             ),
-            _ => (StorageKey::first_party(origin), true, true),
+            _ => {
+                // First-party storage. For a form submission
+                // the SameSite sending context is still judged
+                // against the submitting document (a cross-site
+                // form POST is cross-site for Strict/Lax
+                // sending even though its response cookies are
+                // first-party navigation cookies), with
+                // top_level true so the Lax-by-default POST
+                // allowance applies as for any top-level POST
+                // (critical-review round 2).
+                let same_site = form_document_url
+                    .as_ref()
+                    .is_none_or(|document| policy::is_same_site(document, &effective.url));
+                (StorageKey::first_party(origin), same_site, true)
+            }
         };
         let purpose_top_level = {
             let state = self

@@ -226,13 +226,19 @@ async fn form_context_treats_target_as_first_party() {
     // origin is first-party — its ordinary (unpartitioned)
     // cookies are stored and sent, not rejected as third-party
     // under the submitting document's derived site.
-    let server = start(|req| match req.path.as_str() {
+    let server = start(|req| {
+        match req.path.as_str() {
         "/set-plain" => {
             "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 2\r\n\r\nok"
                 .to_string()
         }
+        "/set-strict" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: strict=1; Path=/; SameSite=Strict\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
         "/echo" => cookie_echo(req),
         _ => ok("unexpected"),
+    }
     });
     let base = server.base();
     let client = loopback_client();
@@ -256,4 +262,27 @@ async fn form_context_treats_target_as_first_party() {
     let echoed = client.post(&format!("{base}/echo"), b"ping").await.unwrap();
     assert_eq!(echoed.body, b"sid=abc");
     assert_eq!(server.requests()[1].header("cookie"), Some("sid=abc"));
+
+    // Critical-review round 2: first-party *storage* does not
+    // make the cross-site form POST same-site for sending. A
+    // Strict cookie set by the target is stored first-party
+    // but withheld on the next cross-site form POST, while
+    // the Lax-by-default cookie still rides the two-minute
+    // top-level POST allowance.
+    client
+        .post(&format!("{base}/set-strict"), b"user=y")
+        .await
+        .unwrap();
+    assert_eq!(client.cookie_count(), 2);
+    let echoed = client.post(&format!("{base}/echo"), b"ping").await.unwrap();
+    let text = String::from_utf8_lossy(&echoed.body).into_owned();
+    assert!(text.contains("sid=abc"), "{text}");
+    assert!(
+        !text.contains("strict=1"),
+        "Strict must be withheld cross-site: {text}"
+    );
+    assert_eq!(
+        server.requests().last().and_then(|r| r.header("cookie")),
+        Some("sid=abc")
+    );
 }
