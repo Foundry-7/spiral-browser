@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use spiral_browser::mcp::{located_renderer_program, AgentPageSession, AgentRendererConfig};
+use spiral_browser::RendererHost;
+use spiral_core::{BrowserToRenderer, IPCMessage, RendererToBrowser, TabId};
 use spiral_net::EgressPolicy;
 
 /// Loopback server recording each request's target and `Cookie`.
@@ -156,4 +158,71 @@ async fn same_site_forms_and_direct_navigations_keep_strict_cookies() {
     assert_eq!(shop.cookies_for("/form"), "strict=1; lax=1");
     session.submit_form("#own").await.unwrap();
     assert_eq!(shop.cookies_for("/echo"), "strict=1; lax=1");
+}
+
+/// Wait for the navigation to finish; true when a page was drawn (a
+/// failed one is answered with a bare completion).
+async fn finished(host: &mut RendererHost, site: &str) -> bool {
+    let mut drawn = false;
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(15), host.next_message(site))
+            .await
+            .expect("renderer answers in time")
+            .expect("renderer channel open");
+        match message {
+            IPCMessage::RendererToBrowser(RendererToBrowser::Frame { .. }) => drawn = true,
+            IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                return drawn
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_or_a_bad_initiator_never_adds_strict_cookies() {
+    const TAB: TabId = TabId(1);
+    const VIEW: (f32, f32) = (1024.0, 768.0);
+    let shop = Server::start("/unused");
+    let site = format!("http://127.0.0.1:{}", shop.port);
+    let runtime = std::env::temp_dir().join(format!("sfr-{}", std::process::id()));
+    let mut host = RendererHost::new(located_renderer_program(), &runtime, Vec::new(), None)
+        .expect("renderer host");
+    host.ensure_renderer(TAB, &format!("{site}/set"), VIEW)
+        .await
+        .unwrap();
+    assert!(finished(&mut host, &site).await);
+
+    // Reached from another site's form, then reloaded.
+    host.ensure_renderer_from(
+        TAB,
+        &format!("{site}/echo"),
+        VIEW,
+        Some("http://localhost/form"),
+    )
+    .await
+    .unwrap();
+    assert!(finished(&mut host, &site).await);
+    host.queue_message(
+        TAB,
+        IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id: TAB }),
+    )
+    .unwrap();
+    host.flush(TAB).await.unwrap();
+    assert!(finished(&mut host, &site).await);
+
+    // An initiator that is not a URL: no page, and no request at all.
+    host.ensure_renderer_from(TAB, &format!("{site}/bad-from"), VIEW, Some("not a url"))
+        .await
+        .unwrap();
+    assert!(!finished(&mut host, &site).await);
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&runtime);
+
+    let seen = shop.requests.lock().expect("lock").clone();
+    let expected = [("/set", ""), ("/echo", "lax=1"), ("/echo", "lax=1")];
+    assert_eq!(
+        seen,
+        expected.map(|(path, cookie)| (path.to_string(), cookie.to_string()))
+    );
 }

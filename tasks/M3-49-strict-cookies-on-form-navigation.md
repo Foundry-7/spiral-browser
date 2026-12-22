@@ -14,6 +14,7 @@ owns:
   - crates/spiral-browser/src/
   - crates/spiral-browser/tests/agent_form_cookies.rs
   - docs/decisions/0042-agent-sessions-in-renderer.md
+  - docs/decisions/README.md
   - tasks/M3-49-strict-cookies-on-form-navigation.md
 accept:
   - "cargo test -p spiral-browser --test agent_form_cookies"
@@ -68,4 +69,9 @@ Done 2026-12-23.
   even if a page suggested the URL.
 - The in-process `PageSession` is unchanged: it serves only the
   shell's built-in pages.
+- `cargo test -p spiral-browser --test agent_form_cookies`: 3 passed.
+  Covers the cross-site form, a same-site form, a typed address, a
+  restore after failure, a reload, and an initiator that is not a URL.
+- `cargo test -p spiral-network --test cookies_client`: 9 passed,
+  including a redirect that crosses from the starting site to another.
 - `just check` on macOS: ALL GREEN.
