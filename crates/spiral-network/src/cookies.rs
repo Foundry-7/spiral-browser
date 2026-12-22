@@ -653,6 +653,9 @@ fn parse_set_cookie(
     let mut http_only = false;
     let mut same_site = SameSite::Default;
     let mut partitioned = false;
+    // Any non-empty `Domain=` attribute, for the `__Host-`
+    // prefix contract (which forbids the attribute outright).
+    let mut saw_domain_attr = false;
     let mut max_age: Option<i64> = None;
     let mut expires_attr: Option<SystemTime> = None;
 
@@ -692,10 +695,20 @@ fn parse_set_cookie(
                     // `localhost`, or `Domain=github.io` on
                     // `github.io` itself, working
                     // (critical-review round 2).
+                    saw_domain_attr = true;
                     let suffix = format!(".{candidate}");
                     if request.host == candidate {
-                        // Host-only: `domain`/`host_only` already
-                        // hold the request-host defaults.
+                        // Only a public-suffix host itself
+                        // canonicalises to host-only (above);
+                        // an ordinary registrable host keeps
+                        // today's domain-cookie behaviour, so
+                        // `Domain=example.com` from
+                        // `example.com` still reaches
+                        // `www.example.com` (round 3).
+                        if !crate::psl::is_public_suffix(&candidate) {
+                            domain = candidate;
+                            host_only = false;
+                        }
                     } else if request.host.ends_with(&suffix) {
                         if crate::psl::is_public_suffix(&candidate) {
                             return Err(CookieReject::PublicSuffixDomain);
@@ -734,7 +747,12 @@ fn parse_set_cookie(
     // so a `__Host-` violation reports as what it is.
     let lower_name = name.to_ascii_lowercase();
     if lower_name.starts_with("__host-") {
-        if !(secure && host_only && path.as_deref() == Some("/") && request.secure_transport) {
+        if !(secure
+            && host_only
+            && !saw_domain_attr
+            && path.as_deref() == Some("/")
+            && request.secure_transport)
+        {
             return Err(CookieReject::PrefixViolation);
         }
     } else if lower_name.starts_with("__secure-") && !secure {
@@ -1519,6 +1537,50 @@ mod tests {
         assert_eq!(jar.len(), 2);
         assert!(jar.cookies.iter().all(|c| c.is_host_only()));
         assert!(jar.cookies.iter().all(|c| c.name == "sid"));
+
+        // Round 3: an ordinary registrable host with
+        // `Domain=` equal to itself stays a *domain* cookie —
+        // sent to sub-domains, as before this PR.
+        let mut jar2 = CookieJar::new();
+        let example_key = first_party("https://example.com/");
+        jar2.set_from_header(
+            "wide=1; Domain=example.com; Path=/",
+            &req("https://example.com/"),
+            &example_key,
+            now(),
+        )
+        .unwrap();
+        assert!(!jar2.cookies[0].is_host_only());
+        assert_eq!(
+            jar2.cookie_header(
+                &RequestInfo::new("https", "www.example.com", "/", true),
+                &example_key,
+                SendContext::same_site(),
+                now()
+            ),
+            "wide=1"
+        );
+
+        // `__Host-` forbids a Domain attribute outright, even
+        // one equal to the host (registrable or suffix alike).
+        assert_eq!(
+            jar2.set_from_header(
+                "__Host-a=1; Secure; Path=/; Domain=example.com",
+                &req("https://example.com/"),
+                &example_key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
+        assert_eq!(
+            jar.set_from_header(
+                "__Host-b=1; Secure; Path=/; Domain=localhost",
+                &RequestInfo::new("https", "localhost", "/", true),
+                &local_key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
     }
 
     #[test]
