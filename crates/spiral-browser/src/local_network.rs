@@ -58,9 +58,10 @@ impl AddressSpace {
             AddressClass::Public => Some(Self::Public),
             AddressClass::Private | AddressClass::LinkLocal => Some(Self::Local),
             AddressClass::Loopback => Some(Self::Loopback),
-            AddressClass::Multicast | AddressClass::Unspecified | AddressClass::Documentation => {
-                None
-            }
+            AddressClass::Multicast
+            | AddressClass::Unspecified
+            | AddressClass::Documentation
+            | AddressClass::Reserved => None,
         }
     }
 }

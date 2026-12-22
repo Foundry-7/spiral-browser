@@ -120,3 +120,11 @@ one `Url` type, `spiral-core` as owner, WHATWG URL §4 parsing,
 Implemented by task M2-02 in this PR. Verification:
 `cargo test -p spiral-core`, `cargo test -p spiral-network`,
 `cargo deny check`, and `just check`.
+
+## Addendum (M3-07, 2026-12-22)
+
+The recorded leftover above is closed: `spiral-filter`'s
+`extract_host` now parses with `spiral_core::Url` and returns
+the canonical dialled host (M3-07, ADR 0043), so no second
+host splitter remains. The IPC `url: String` fields and the
+deferred Type-Verified URL layer are unchanged.

@@ -147,14 +147,13 @@ fn secure_class(scheme: &str) -> bool {
 /// either host is an IP literal, in which case only exact
 /// equality counts. Ports are ignored (site ignores ports).
 ///
-/// This is the same test the cookie jar already applies to the
-/// *site-for-cookies* input; it lives here so the security
-/// suite has one spelling, and the cookie jar keeps its own
-/// helper for the already-reduced site input. Host suffix
-/// matching is an approximation of eTLD+1: the registrable
-/// domain computation (public suffix list) is the navigation
-/// layer's input, per `StorageKey`'s contract, and this helper
-/// deliberately does not invent one.
+/// Hosts are reduced to registrable domains (eTLD+1) under
+/// the public suffix list (M3-07, [`crate::psl`]): two hosts
+/// are same-site iff their registrable domains are equal, so
+/// `a.github.io` / `b.github.io` are cross-site while
+/// `news.example.com` / `blog.example.com` are same-site. This
+/// is the same test the cookie jar applies; it lives here so
+/// the security suite has one spelling.
 #[must_use]
 pub fn is_same_site(a: &Url, b: &Url) -> bool {
     if secure_class(a.scheme()) != secure_class(b.scheme()) {
@@ -168,10 +167,7 @@ pub fn is_same_site(a: &Url, b: &Url) -> bool {
     if ah.is_empty() || bh.is_empty() {
         return false;
     }
-    if is_ip_host(&ah) || is_ip_host(&bh) {
-        return ah == bh;
-    }
-    ah == bh || ah.ends_with(&format!(".{bh}")) || bh.ends_with(&format!(".{ah}"))
+    crate::psl::hosts_same_site(&ah, &bh)
 }
 
 // ---------------------------------------------------------------------------
@@ -580,17 +576,21 @@ fn valid_snapshot_host(host: &str) -> bool {
         })
 }
 
-/// Rewrite an `http://` URL to `https://` under HSTS. Returns
-/// the rewritten URL when [`HstsStore::should_upgrade`] holds
-/// for its host and the scheme is `http`; otherwise returns the
-/// input unchanged. Default port (`80` elided) becomes the
-/// https default (`443` elided) — an explicit non-default port
-/// is preserved, per RFC 6797 §6.2.1.
+/// Rewrite a plain-scheme URL to its secure counterpart under
+/// HSTS: `http://` → `https://` and (M3-07) `ws://` → `wss://`.
+/// Returns the rewritten URL when [`HstsStore::should_upgrade`]
+/// holds for its host; otherwise returns the input unchanged.
+/// Default ports (`80`/`443` elided for http/ws) become the
+/// secure defaults — an explicit non-default port is preserved,
+/// per RFC 6797 §6.2.1, and re-elided by the parser when it
+/// becomes the secure scheme's default.
 #[must_use]
 pub fn hsts_rewrite(url: &Url, store: &HstsStore, now: Duration) -> Url {
-    if url.scheme() != "http" {
-        return url.clone();
-    }
+    let secure_scheme = match url.scheme() {
+        "http" => "https",
+        "ws" => "wss",
+        _ => return url.clone(),
+    };
     let Some(host) = url.host_str() else {
         return url.clone();
     };
@@ -598,8 +598,9 @@ pub fn hsts_rewrite(url: &Url, store: &HstsStore, now: Duration) -> Url {
         return url.clone();
     }
     let mut text = url.to_string();
-    // Scheme is exactly "http" (the parser normalises case).
-    text.replace_range(..4, "https");
+    // The scheme is exactly the matched token (the parser
+    // normalises case), so a prefix-range replace is exact.
+    text.replace_range(..url.scheme().len(), secure_scheme);
     Url::parse(&text).unwrap_or_else(|_| url.clone())
 }
 
@@ -1258,9 +1259,17 @@ pub enum CorsPreflightVerdict {
 /// Rules (Fetch §3.2.5): `Access-Control-Allow-Origin` must be
 /// the exact origin or `*` (with credentials, `*` is refused —
 /// the wildcard never satisfies a credentialed request);
-/// the method must appear in `Access-Control-Allow-Methods`;
-/// every request header must appear in
-/// `Access-Control-Allow-Headers` (or be safelisted).
+/// credentialed requests additionally require
+/// `Access-Control-Allow-Credentials: true`; the method must
+/// appear in `Access-Control-Allow-Methods`; every request
+/// header the caller lists must appear in
+/// `Access-Control-Allow-Headers` unless it is safelisted by
+/// name regardless of value (`Accept`, `Accept-Language`,
+/// `Content-Language`). `Content-Type` is deliberately not
+/// exempted here: safelisting depends on its value, and
+/// callers list the name only when the value is
+/// non-safelisted, so coverage must be demanded (M3-07 review
+/// round 1).
 #[must_use]
 pub fn check_preflight(
     response_headers: &[(String, String)],
@@ -1278,6 +1287,20 @@ pub fn check_preflight(
         return CorsPreflightVerdict::Refused(format!(
             "Access-Control-Allow-Origin {acao:?} does not authorise origin {origin:?}"
         ));
+    }
+    // Fetch §3.2.5: a credentialed request needs the explicit
+    // credentials grant, not merely a matching origin.
+    if credentials {
+        let acac = header_value(response_headers, "access-control-allow-credentials")
+            .unwrap_or("")
+            .trim();
+        if !acac.eq_ignore_ascii_case("true") {
+            return CorsPreflightVerdict::Refused(
+                "credentialed preflight without \
+                 Access-Control-Allow-Credentials: true"
+                    .to_string(),
+            );
+        }
     }
     let allow_methods: Vec<String> = allow_methods_of(response_headers);
     if !method_allowed(&allow_methods, method, credentials) {
@@ -1327,18 +1350,27 @@ fn allow_methods_of(response_headers: &[(String, String)]) -> Vec<String> {
 /// allow-methods list, with the `*` credential rule applied:
 /// `*` matches any method only when `credentials` is false.
 fn method_allowed(allow_methods: &[String], method: &str, credentials: bool) -> bool {
-    allow_methods
-        .iter()
-        .any(|m| m == method || (m == "*" && !credentials))
+    // Fetch §3.2.5: the preflight fails only when the method is
+    // neither listed nor a CORS-safelisted method — `GET`,
+    // `HEAD` and `POST` are always allowed, listed or not
+    // (critical-review round 2).
+    is_safelisted_method(method)
+        || allow_methods
+            .iter()
+            .any(|m| m == method || (m == "*" && !credentials))
 }
 
 /// Whether `name` (already lowercased) is a CORS-safelisted
-/// request header (Fetch §2.2.2.1: `Accept`, `Accept-Language`,
-/// `Content-Language`, `Content-Type`).
+/// request header regardless of value (Fetch §2.2.2.1:
+/// `Accept`, `Accept-Language`, `Content-Language`).
+/// `Content-Type` is excluded on purpose: its safelist status
+/// depends on the value, which this predicate does not see —
+/// callers that listed it in `header_names` have a
+/// non-safelisted value and must demand coverage.
 fn is_safelisted_request_header(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "accept" | "accept-language" | "content-language" | "content-type"
+        "accept" | "accept-language" | "content-language"
     )
 }
 
@@ -2326,6 +2358,21 @@ mod tests {
             &url("http://127.0.0.1:8080/"),
             &url("http://127.0.0.1/")
         ));
+        // M3-07 PSL cases: private-section public suffixes make
+        // each sub-domain its own site (the old suffix
+        // approximation called these same-site).
+        assert!(!is_same_site(
+            &url("https://a.github.io/"),
+            &url("https://b.github.io/")
+        ));
+        assert!(is_same_site(
+            &url("https://a.github.io/"),
+            &url("https://www.a.github.io/")
+        ));
+        assert!(is_same_site(
+            &url("https://x.example.co.uk/"),
+            &url("https://y.example.co.uk/")
+        ));
     }
 
     #[test]
@@ -2505,6 +2552,44 @@ mod tests {
         assert_eq!(
             hsts_rewrite(&other, &store, Duration::from_secs(1)).to_string(),
             "http://other.org/x"
+        );
+    }
+
+    #[test]
+    fn hsts_rewrite_upgrades_ws_to_wss() {
+        // M3-07: `ws:` dials upgrade under the same stored
+        // policy the https dial recorded.
+        let mut store = HstsStore::new();
+        store.store(
+            "example.com",
+            parse_hsts("max-age=100; includeSubDomains").unwrap(),
+            Duration::ZERO,
+        );
+        let ws = url("ws://example.com/chat?room=1");
+        let upgraded = hsts_rewrite(&ws, &store, Duration::from_secs(1));
+        assert_eq!(upgraded.scheme(), "wss");
+        assert_eq!(upgraded.to_string(), "wss://example.com/chat?room=1");
+        assert_eq!(upgraded.port_or_known_default(), Some(443));
+        // Sub-domain coverage applies; explicit non-default
+        // port preserved.
+        let sub = url("ws://api.example.com:9000/socket");
+        assert_eq!(
+            hsts_rewrite(&sub, &store, Duration::from_secs(1)).to_string(),
+            "wss://api.example.com:9000/socket"
+        );
+        // wss input and unknown hosts are unchanged.
+        assert_eq!(
+            hsts_rewrite(
+                &url("wss://example.com/chat"),
+                &store,
+                Duration::from_secs(1)
+            )
+            .to_string(),
+            "wss://example.com/chat"
+        );
+        assert_eq!(
+            hsts_rewrite(&url("ws://other.org/chat"), &store, Duration::from_secs(1)).to_string(),
+            "ws://other.org/chat"
         );
     }
 
@@ -2959,6 +3044,128 @@ mod tests {
             check_preflight(&star, "https://example.com", "GET", &[], false),
             CorsPreflightVerdict::Allowed
         );
+    }
+
+    #[test]
+    fn cors_preflight_content_type_coverage_and_credentials() {
+        // M3-07 review round 1: `Content-Type` listed in
+        // header_names carries a non-safelisted value (the
+        // caller only lists it then), so missing ACAH coverage
+        // must refuse — the name-only safelist exemption used
+        // to wave it through.
+        let uncovered = vec![
+            (
+                "access-control-allow-origin".to_string(),
+                "https://example.com".to_string(),
+            ),
+            (
+                "access-control-allow-methods".to_string(),
+                "PUT".to_string(),
+            ),
+        ];
+        assert!(matches!(
+            check_preflight(
+                &uncovered,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
+        // Covered content-type is allowed.
+        let mut covered = uncovered.clone();
+        covered.push((
+            "access-control-allow-headers".to_string(),
+            "content-type".to_string(),
+        ));
+        assert_eq!(
+            check_preflight(
+                &covered,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Allowed
+        );
+        // Credentialed requests require the explicit grant.
+        assert!(matches!(
+            check_preflight(
+                &covered,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                true
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
+        let mut credentialed = covered.clone();
+        credentialed.push((
+            "access-control-allow-credentials".to_string(),
+            "true".to_string(),
+        ));
+        assert_eq!(
+            check_preflight(
+                &credentialed,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                true
+            ),
+            CorsPreflightVerdict::Allowed
+        );
+        // CORS-safelisted methods need no Access-Control-Allow-
+        // Methods listing (Fetch §3.2.5; critical-review
+        // round 2): a POST preflight answered with origin and
+        // header grants only still authorises.
+        let no_methods = vec![
+            (
+                "access-control-allow-origin".to_string(),
+                "https://example.com".to_string(),
+            ),
+            (
+                "access-control-allow-headers".to_string(),
+                "content-type".to_string(),
+            ),
+        ];
+        assert_eq!(
+            check_preflight(
+                &no_methods,
+                "https://example.com",
+                "POST",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Allowed
+        );
+        // A non-safelisted method still needs its listing.
+        assert!(matches!(
+            check_preflight(
+                &no_methods,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
+        // A non-"true" ACAC value does not count.
+        let mut false_acac = covered.clone();
+        false_acac.push((
+            "access-control-allow-credentials".to_string(),
+            "false".to_string(),
+        ));
+        assert!(matches!(
+            check_preflight(
+                &false_acac,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                true
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
     }
 
     #[test]

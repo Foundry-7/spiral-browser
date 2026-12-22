@@ -1,40 +1,45 @@
-//! URL host extraction — small, dependency-free, and only the
-//! bits the filter needs.
+//! URL host extraction — the host the browser will dial.
 //!
-//! The trait [`crate::runtime::FilterHook::should_block`] takes
-//! `&str` (not `&url::Url`) so that `spiral-filter` does not force
-//! the `url` crate on its consumers. This module is the host
-//! extractor: it returns the bare host string from a URL, or
-//! `None` if the input is not a recognisable http/https URL.
+//! Migration (M3-07, completing the M2-02 follow-up): host
+//! extraction runs on the single-owner `spiral_core::Url`
+//! parser (ADR 0012) instead of a hand splitter. The old
+//! splitter searched the whole string for the last `@`, so a
+//! literal `@` in the path made it read the path segment as
+//! the host while the dial went to the authority (the M2-02
+//! canonicalisation divergence); WHATWG canonicalisation
+//! tricks (`doubleclick%2Enet`, integer-form IPs, backslash
+//! separators, excess slashes) likewise produced a different
+//! host here than at dial time. Parsing with the same parser
+//! the network layer dials from closes that class by
+//! construction: the host extracted here is the host the
+//! client resolves.
 //!
-//! Supported forms (Phase 1):
-//!
-//! - `http://host[/path][?query][#fragment]`
-//! - `https://host[:port][/path][?query][#fragment]`
-//! - `https://user:pass@host[:port]/...` (userinfo stripped)
-//!
-//! IPv6 brackets and exotic schemes are deferred to M5+.
+//! Supported forms: `http://`/`https://` URLs (the schemes the
+//! network layer dials). Other schemes return `None`, as do
+//! unparseable inputs and URLs with no host. The returned host
+//! is the parser's canonical form: lowercased punycode domain,
+//! dotted IPv4, or unbracketed IPv6 literal.
 
-/// Extract the host from a URL string. Returns `None` for inputs
-/// that don't have a recognisable http/https scheme or have an
-/// empty host.
+/// Extract the canonical host from an `http://`/`https://` URL
+/// string. Returns `None` for other schemes, unparseable
+/// input, or a URL with no host.
 #[must_use]
 pub fn extract_host(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
-
-    // Userinfo: strip `user[:pass]@` if present.
-    let after_userinfo = match rest.rfind('@') {
-        Some(idx) => &rest[idx + 1..],
-        None => rest,
-    };
-
-    // Host ends at the first '/', ':', '?', or '#'.
-    let host_end = after_userinfo
-        .find(['/', ':', '?', '#'])
-        .unwrap_or(after_userinfo.len());
-    let host = &after_userinfo[..host_end];
+    let parsed = spiral_core::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    // `host_str` is the serialised form (IPv6 bracketed); the
+    // filter matches against unbracketed host names, the same
+    // form the resolver and pool keys use.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|stripped| stripped.strip_suffix(']'))
+        .unwrap_or(&host);
     if host.is_empty() {
         None
     } else {
@@ -103,11 +108,59 @@ mod tests {
         assert_eq!(extract_host("ftp://example.com"), None);
         assert_eq!(extract_host("file:///etc/passwd"), None);
         assert_eq!(extract_host("javascript:alert(1)"), None);
+        assert_eq!(extract_host("ws://example.com/socket"), None);
     }
 
     #[test]
-    fn rejects_empty_host() {
-        assert_eq!(extract_host("https:///foo"), None);
+    fn rejects_empty_host_and_garbage() {
+        assert_eq!(extract_host("https://"), None);
         assert_eq!(extract_host("not a url"), None);
+        assert_eq!(extract_host(""), None);
+    }
+
+    #[test]
+    fn canonical_host_is_the_dialled_host() {
+        // M3-07 migration cases: shapes where the old splitter
+        // and the dialling parser disagreed on the host. The
+        // filter must see the host the client resolves.
+        //
+        // `@` in the path, not userinfo.
+        assert_eq!(
+            extract_host("https://doubleclick.net/@example.com/"),
+            Some("doubleclick.net".to_string())
+        );
+        // Backslash ends the authority for special schemes.
+        assert_eq!(
+            extract_host("https://doubleclick.net\\@example.com/"),
+            Some("doubleclick.net".to_string())
+        );
+        // Percent-encoded dot in the host decodes.
+        assert_eq!(
+            extract_host("https://doubleclick%2Enet/"),
+            Some("doubleclick.net".to_string())
+        );
+        // Excess slashes collapse (WHATWG special-scheme rule):
+        // `https:///foo` dials host `foo`, so the filter sees
+        // `foo` — the pre-migration `None` here was the
+        // divergence this migration removes.
+        assert_eq!(extract_host("https:///foo"), Some("foo".to_string()));
+        // Integer-form IPv4 host canonicalises to dotted quad.
+        assert_eq!(
+            extract_host("https://2130706433/"),
+            Some("127.0.0.1".to_string())
+        );
+        // IDNA hosts reach the filter in punycode, as dialled.
+        assert_eq!(
+            extract_host("https://bücher.de/"),
+            Some("xn--bcher-kva.de".to_string())
+        );
+    }
+
+    #[test]
+    fn ipv6_host_is_unbracketed() {
+        assert_eq!(
+            extract_host("https://[::1]:8080/x"),
+            Some("::1".to_string())
+        );
     }
 }

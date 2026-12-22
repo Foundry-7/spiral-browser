@@ -45,7 +45,7 @@ without executing scripts.
 | `spiral-paint` | **Works.** Builds the retained display list from layout, DOM and styles. No stacking contexts. |
 | `spiral-render` | **Works, software only.** Tiled rasteriser to RGBA8 and PNG, with a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are declared but unused (M3-12). |
 | `spiral-filter` | **Works.** Rule engine; the default "worst offenders" network rules run on every page fetch. Content transforms stay off until their gate passes (M3-11). |
-| `spiral-network` | **Works.** HTTP/1.1 client over rustls: redirects, pooling, partitioned cookies, streaming, WebSockets, and the security-policy suite (HSTS, mixed content, CSP, CORS and others). Takes its connections from a `Connector`, which is how renderers use the broker. HTTP/2 is M3-07. |
+| `spiral-network` | **Works.** HTTP/1.1 and HTTP/2 (by ALPN, M3-07) client over rustls: redirects, pooling, partitioned cookies, streaming, WebSockets, automatic CORS preflight, and the security-policy suite (HSTS, mixed content, CSP, CORS and others). Takes its connections from a `Connector`, which is how renderers use the broker. |
 | `spiral-net` | **Works.** DNS (hickory), the TLS connector, and egress policy by address class. |
 | `spiral-browser` | **Works, pre-alpha.** The window, per-site renderer host, socket broker, Local Network Access prompt, history, downloads, find-in-page, and the MCP server over the agent gate. The binary does not start the MCP server yet. |
 | `spiral-agent` | **Works, partly wired.** Enforcement gate, trust from page origin, parameter-bound approvals, hash-chained egress ledger, spend limits, model providers, advisory copilot. The shell shows only the provider picker data (`--agent-settings`). |

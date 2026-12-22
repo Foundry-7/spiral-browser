@@ -152,11 +152,17 @@ fn tls_helpers_from_consumer_crate() {
 
     let (_config, root_der) = test_certs();
     let built = build_client_config([root_der]).expect("config from test root");
-    assert_eq!(built.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    assert_eq!(
+        built.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
     assert!(build_client_config(Vec::<Vec<u8>>::new()).is_err());
 
     let webpki = webpki_client_config().expect("webpki config");
-    assert_eq!(webpki.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    assert_eq!(
+        webpki.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
 
     assert!(server_name_for_host("example.com").is_ok());
     assert!(server_name_for_host("127.0.0.1").is_ok());

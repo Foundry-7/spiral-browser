@@ -30,12 +30,15 @@
 //!   (IMF-fixdate, RFC 850, asctime) parse; an already-expired
 //!   cookie deletes its stored twin instead of being kept.
 //!
-//! Site computation itself (registrable domain via the public
-//! suffix list) is the navigation layer's input, per
-//! `StorageKey`'s contract: callers pass the already-reduced
-//! top-level site, and this module only compares hosts for the
-//! same-site test. A per-partition cap of 180 cookies (the
-//! RFC 6265bis recommendation) bounds growth, oldest first.
+//! Site computation (registrable domain via the public suffix
+//! list, [`crate::psl`]) landed in M3-07: the same-site test
+//! reduces both hosts with the list, and a `Domain=` attribute
+//! naming a public suffix is refused at store time. Callers
+//! still supply the top-level site for partitioning (the
+//! client reduces it with [`crate::psl::site_for_origin`]
+//! before constructing the `StorageKey`). A per-partition cap
+//! of 180 cookies (the RFC 6265bis recommendation) bounds
+//! growth, oldest first.
 
 use std::time::{Duration, SystemTime};
 
@@ -174,6 +177,10 @@ pub enum CookieReject {
     Malformed,
     /// The `Domain` attribute does not cover the request host.
     DomainMismatch,
+    /// The `Domain` attribute is itself a public suffix
+    /// (`github.io`, `co.uk`, …): no registrable domain may set
+    /// a cookie scoped to the whole suffix (M3-07, RFC 6265bis).
+    PublicSuffixDomain,
     /// A `Secure` cookie arrived over insecure transport (or an
     /// insecure origin), or `SameSite=None`/`Partitioned` was
     /// used without `Secure`.
@@ -193,6 +200,7 @@ impl std::fmt::Display for CookieReject {
         let text = match self {
             Self::Malformed => "malformed Set-Cookie header",
             Self::DomainMismatch => "cookie Domain does not cover the request host",
+            Self::PublicSuffixDomain => "cookie Domain is a public suffix",
             Self::SecureRequired => "cookie requires Secure on a secure transport",
             Self::PartitionedRequiresPartition => {
                 "Partitioned cookie outside a partitioned context"
@@ -521,12 +529,16 @@ impl CookieJar {
 /// Whether a request to `request_url` is same-site with the
 /// embedding top-level `site`.
 ///
-/// The site is the already-reduced registrable site the caller
-/// supplies (see [`StorageKey`]); this helper only compares: the
-/// hosts are equal or one is a subdomain of the other, and both
-/// schemes are in the same security class (secure `https`/`wss`
-/// vs plain `http`/`ws`). IP-literal hosts compare by equality
-/// only (subdomain suffixes do not apply to literals).
+/// Both hosts are reduced to registrable domains under the
+/// public suffix list (M3-07, [`crate::psl`]) before comparing
+/// — so `a.github.io` is not same-site with a `github.io` site
+/// input beyond its own registrable domain, while sub-domains
+/// of one registrable domain are — and both schemes must be in
+/// the same security class (secure `https`/`wss` vs plain
+/// `http`/`ws`). IP-literal hosts compare by equality only.
+/// The supplied `site` may be an unreduced embedding origin;
+/// reduction here makes the answer independent of how reduced
+/// the caller's input was.
 #[must_use]
 pub fn is_same_site(request_url: &Url, site: &Origin) -> bool {
     let request_host = normalise_host(&request_url.host_str().unwrap_or_default());
@@ -537,14 +549,7 @@ pub fn is_same_site(request_url: &Url, site: &Origin) -> bool {
     if secure_class(request_url.scheme()) != secure_class(site.scheme()) {
         return false;
     }
-    let request_is_ip = request_host.parse::<std::net::IpAddr>().is_ok();
-    let site_is_ip = site_host.parse::<std::net::IpAddr>().is_ok();
-    if request_is_ip || site_is_ip {
-        return request_host == site_host;
-    }
-    request_host == site_host
-        || request_host.ends_with(&format!(".{site_host}"))
-        || site_host.ends_with(&format!(".{request_host}"))
+    crate::psl::hosts_same_site(&request_host, &site_host)
 }
 
 /// True for the secure scheme class (`https`, `wss`).
@@ -599,7 +604,14 @@ fn same_site_allows(cookie: &Cookie, context: SendContext, now: SystemTime) -> b
     match cookie.same_site {
         SameSite::Strict => context.same_site,
         SameSite::None => true,
-        SameSite::Lax | SameSite::Default => {
+        // Explicit `Lax`: same-site, plus top-level cross-site
+        // GETs. No POST allowance (critical-review round 2).
+        SameSite::Lax => context.same_site || (context.top_level && context.method_is_get),
+        // Lax-by-default (attribute absent): additionally the
+        // two-minute Lax-Allow-Unsafe window for top-level
+        // cross-site POSTs (RFC 6265bis §5.2 — the allowance
+        // applies to defaulted cookies only, not explicit Lax).
+        SameSite::Default => {
             context.same_site
                 || (context.top_level
                     && (context.method_is_get
@@ -641,6 +653,9 @@ fn parse_set_cookie(
     let mut http_only = false;
     let mut same_site = SameSite::Default;
     let mut partitioned = false;
+    // Any non-empty `Domain=` attribute, for the `__Host-`
+    // prefix contract (which forbids the attribute outright).
+    let mut saw_domain_attr = false;
     let mut max_age: Option<i64> = None;
     let mut expires_attr: Option<SystemTime> = None;
 
@@ -668,9 +683,36 @@ fn parse_set_cookie(
                 let candidate = normalise_host(attr_value.trim_start_matches('.'));
                 if !candidate.is_empty() {
                     // A Domain covering the request host (exact
-                    // or suffix) is the only storable kind.
+                    // or suffix) is the only storable kind, and
+                    // a *parent* Domain must not be a public
+                    // suffix itself (M3-07): `Domain=github.io`
+                    // from `a.github.io` would scope the cookie
+                    // to every tenant of the suffix. When the
+                    // attribute equals the request host the
+                    // cookie is host-only instead of rejected
+                    // (RFC 6265bis canonicalisation) — that is
+                    // what keeps `Domain=localhost` on
+                    // `localhost`, or `Domain=github.io` on
+                    // `github.io` itself, working
+                    // (critical-review round 2).
+                    saw_domain_attr = true;
                     let suffix = format!(".{candidate}");
-                    if request.host == candidate || request.host.ends_with(&suffix) {
+                    if request.host == candidate {
+                        // Only a public-suffix host itself
+                        // canonicalises to host-only (above);
+                        // an ordinary registrable host keeps
+                        // today's domain-cookie behaviour, so
+                        // `Domain=example.com` from
+                        // `example.com` still reaches
+                        // `www.example.com` (round 3).
+                        if !crate::psl::is_public_suffix(&candidate) {
+                            domain = candidate;
+                            host_only = false;
+                        }
+                    } else if request.host.ends_with(&suffix) {
+                        if crate::psl::is_public_suffix(&candidate) {
+                            return Err(CookieReject::PublicSuffixDomain);
+                        }
                         domain = candidate;
                         host_only = false;
                     } else {
@@ -705,7 +747,12 @@ fn parse_set_cookie(
     // so a `__Host-` violation reports as what it is.
     let lower_name = name.to_ascii_lowercase();
     if lower_name.starts_with("__host-") {
-        if !(secure && host_only && path.as_deref() == Some("/") && request.secure_transport) {
+        if !(secure
+            && host_only
+            && !saw_domain_attr
+            && path.as_deref() == Some("/")
+            && request.secure_transport)
+        {
             return Err(CookieReject::PrefixViolation);
         }
     } else if lower_name.starts_with("__secure-") && !secure {
@@ -1149,9 +1196,12 @@ mod tests {
             SendContext::cross_site_top_level(false),
             t0 + Duration::from_secs(30),
         );
-        // Within two minutes Lax-Allow-Unsafe sends Lax+Default on
-        // a cross-site top-level POST; Strict stays behind.
-        assert!(cross_post.contains("lax=1"), "{cross_post}");
+        // Within two minutes Lax-Allow-Unsafe sends only the
+        // Lax-by-default cookie on a cross-site top-level POST
+        // (RFC 6265bis §5.2: the allowance does not extend to
+        // explicit `SameSite=Lax`); Strict and explicit Lax
+        // stay behind.
+        assert!(!cross_post.contains("lax=1"), "{cross_post}");
         assert!(cross_post.contains("def=1"), "{cross_post}");
         assert!(cross_post.contains("none=1"), "{cross_post}");
         assert!(!cross_post.contains("strict=1"), "{cross_post}");
@@ -1397,6 +1447,18 @@ mod tests {
             &Url::parse("http://example.com/").unwrap(),
             &top
         ));
+        // M3-07 PSL: tenants of a private public suffix are
+        // distinct sites (the old suffix approximation merged
+        // them).
+        let pages_top = Origin::parse("https://a.github.io/").unwrap();
+        assert!(!is_same_site(
+            &Url::parse("https://b.github.io/").unwrap(),
+            &pages_top
+        ));
+        assert!(is_same_site(
+            &Url::parse("https://www.a.github.io/").unwrap(),
+            &pages_top
+        ));
         // IP literals compare by equality only.
         let ip_top = Origin::parse("http://127.0.0.1:9000/").unwrap();
         assert!(is_same_site(
@@ -1407,6 +1469,118 @@ mod tests {
             &Url::parse("http://127.0.0.2/").unwrap(),
             &ip_top
         ));
+    }
+
+    #[test]
+    fn public_suffix_domain_rejected() {
+        // M3-07: a Domain attribute naming a public suffix is
+        // refused even when it covers the request host.
+        let mut jar = CookieJar::new();
+        let pages_key = first_party("https://a.github.io/");
+        assert_eq!(
+            jar.set_from_header(
+                "x=1; Domain=github.io; Path=/",
+                &req("https://a.github.io/"),
+                &pages_key,
+                now()
+            ),
+            Err(CookieReject::PublicSuffixDomain)
+        );
+        let uk_key = first_party("https://shop.example.co.uk/");
+        assert_eq!(
+            jar.set_from_header(
+                "y=1; Domain=co.uk; Path=/",
+                &req("https://shop.example.co.uk/"),
+                &uk_key,
+                now()
+            ),
+            Err(CookieReject::PublicSuffixDomain)
+        );
+        // The registrable domain itself remains storable and
+        // is sent to sub-domains.
+        jar.set_from_header(
+            "z=1; Domain=example.co.uk; Path=/",
+            &req("https://shop.example.co.uk/"),
+            &uk_key,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(jar.len(), 1);
+    }
+
+    #[test]
+    fn domain_equal_host_is_host_only_not_rejected() {
+        // Critical-review round 2: `Domain=` equal to the
+        // request host canonicalises to a host-only cookie
+        // (RFC 6265bis) even when the host is a public suffix
+        // or single label — dev servers (`Domain=localhost`)
+        // and suffix hosts themselves keep working, while a
+        // *parent* suffix Domain is still refused (see
+        // `public_suffix_domain_rejected`).
+        let mut jar = CookieJar::new();
+        let local_key = first_party("http://localhost:8080/");
+        jar.set_from_header(
+            "sid=1; Domain=localhost; Path=/",
+            &req("http://localhost:8080/login"),
+            &local_key,
+            now(),
+        )
+        .unwrap();
+        let pages_key = first_party("https://github.io/");
+        jar.set_from_header(
+            "sid=2; Domain=github.io; Path=/",
+            &req("https://github.io/"),
+            &pages_key,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(jar.len(), 2);
+        assert!(jar.cookies.iter().all(|c| c.is_host_only()));
+        assert!(jar.cookies.iter().all(|c| c.name == "sid"));
+
+        // Round 3: an ordinary registrable host with
+        // `Domain=` equal to itself stays a *domain* cookie —
+        // sent to sub-domains, as before this PR.
+        let mut jar2 = CookieJar::new();
+        let example_key = first_party("https://example.com/");
+        jar2.set_from_header(
+            "wide=1; Domain=example.com; Path=/",
+            &req("https://example.com/"),
+            &example_key,
+            now(),
+        )
+        .unwrap();
+        assert!(!jar2.cookies[0].is_host_only());
+        assert_eq!(
+            jar2.cookie_header(
+                &RequestInfo::new("https", "www.example.com", "/", true),
+                &example_key,
+                SendContext::same_site(),
+                now()
+            ),
+            "wide=1"
+        );
+
+        // `__Host-` forbids a Domain attribute outright, even
+        // one equal to the host (registrable or suffix alike).
+        assert_eq!(
+            jar2.set_from_header(
+                "__Host-a=1; Secure; Path=/; Domain=example.com",
+                &req("https://example.com/"),
+                &example_key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
+        assert_eq!(
+            jar.set_from_header(
+                "__Host-b=1; Secure; Path=/; Domain=localhost",
+                &RequestInfo::new("https", "localhost", "/", true),
+                &local_key,
+                now()
+            ),
+            Err(CookieReject::PrefixViolation)
+        );
     }
 
     #[test]

@@ -6,7 +6,9 @@ mod common;
 
 use common::{loopback_client, ok, start};
 use spiral_context::Origin;
-use spiral_network::Client;
+use spiral_core::Url;
+use spiral_network::policy::{CspFetchKind, ResponseSecurityHeaders};
+use spiral_network::{Client, SecurityContext};
 
 fn cookie_echo(req: &common::RecordedRequest) -> String {
     match req.header("cookie") {
@@ -145,4 +147,142 @@ async fn partitioned_context_isolates_cookies_by_top_site() {
     let first_party = loopback_client();
     let echoed = first_party.get(&format!("{base}/echo")).await.unwrap();
     assert_eq!(echoed.body, b"none");
+}
+
+fn document_context(document: &str) -> SecurityContext {
+    document_context_with_kind(document, CspFetchKind::Img)
+}
+
+fn document_context_with_kind(document: &str, fetch_kind: CspFetchKind) -> SecurityContext {
+    SecurityContext {
+        document_url: Url::parse(document).expect("document url"),
+        document_headers: ResponseSecurityHeaders::default(),
+        is_navigation: false,
+        fetch_kind,
+    }
+}
+
+#[tokio::test]
+async fn top_site_is_derived_from_document_context_via_psl() {
+    // M3-07: with no caller-supplied top site, the client
+    // derives it from the embedding document's security
+    // context, PSL-reduced: sub-domains of one registrable
+    // domain share a partition; a different registrable domain
+    // (or a sibling tenant of a public suffix) does not.
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set-chip" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+    let client = loopback_client();
+
+    // Embedded under news.example.com: the CHIPS cookie is
+    // stored partitioned by site example.com.
+    client.set_security_context(Some(document_context("http://news.example.com/page")));
+    client.get(&format!("{base}/set-chip")).await.unwrap();
+    assert_eq!(client.cookie_count(), 1);
+
+    // Same registrable domain (different sub-domain) shares
+    // the partition.
+    client.set_security_context(Some(document_context("http://blog.example.com/other")));
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(
+        echoed.body, b"chip=1",
+        "same-site document shares the partition"
+    );
+
+    // A different registrable domain does not.
+    client.set_security_context(Some(document_context("http://other.example.org/page")));
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(
+        echoed.body, b"none",
+        "cross-site document is partitioned away"
+    );
+
+    // Tenant of a private public suffix: a.github.io is its
+    // own site, distinct from b.github.io.
+    client.set_security_context(Some(document_context("http://a.github.io/page")));
+    client.get(&format!("{base}/set-chip")).await.unwrap();
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"chip=1");
+    client.set_security_context(Some(document_context("http://b.github.io/page")));
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(
+        echoed.body, b"none",
+        "sibling suffix tenant is another site"
+    );
+}
+
+#[tokio::test]
+async fn form_context_treats_target_as_first_party() {
+    // Critical-review round 1: a form submission adopts the
+    // response as the new top-level document, so the target
+    // origin is first-party — its ordinary (unpartitioned)
+    // cookies are stored and sent, not rejected as third-party
+    // under the submitting document's derived site.
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set-plain" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/set-strict" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: strict=1; Path=/; SameSite=Strict\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+    let client = loopback_client();
+    client.set_security_context(Some(document_context_with_kind(
+        "http://news.example.com/page",
+        CspFetchKind::Form,
+    )));
+
+    client
+        .post(&format!("{base}/set-plain"), b"user=x")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.cookie_count(),
+        1,
+        "form target cookie must be stored first-party"
+    );
+
+    // Sent again under the same form context (the follow-up
+    // submission/navigation), and recorded on the wire.
+    let echoed = client.post(&format!("{base}/echo"), b"ping").await.unwrap();
+    assert_eq!(echoed.body, b"sid=abc");
+    assert_eq!(server.requests()[1].header("cookie"), Some("sid=abc"));
+
+    // Critical-review round 2: first-party *storage* does not
+    // make the cross-site form POST same-site for sending. A
+    // Strict cookie set by the target is stored first-party
+    // but withheld on the next cross-site form POST, while
+    // the Lax-by-default cookie still rides the two-minute
+    // top-level POST allowance.
+    client
+        .post(&format!("{base}/set-strict"), b"user=y")
+        .await
+        .unwrap();
+    assert_eq!(client.cookie_count(), 2);
+    let echoed = client.post(&format!("{base}/echo"), b"ping").await.unwrap();
+    let text = String::from_utf8_lossy(&echoed.body).into_owned();
+    assert!(text.contains("sid=abc"), "{text}");
+    assert!(
+        !text.contains("strict=1"),
+        "Strict must be withheld cross-site: {text}"
+    );
+    assert_eq!(
+        server.requests().last().and_then(|r| r.header("cookie")),
+        Some("sid=abc")
+    );
 }

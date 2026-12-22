@@ -14,6 +14,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use spiral_core::Resolver;
@@ -183,34 +184,40 @@ impl<R: Resolver> DirectConnector<R> {
         Ok(addresses)
     }
 
-    /// Dial `addresses` in order on `port`; the first that accepts
-    /// wins, else the last error is returned.
+    /// Dial `addresses` on `port` with address-family racing
+    /// (M3-07): attempts start staggered by
+    /// [`ADDRESS_RACE_STAGGER`] (a fast failure starts the next
+    /// attempt immediately), and the first connection to
+    /// establish wins. An unreachable first address — the
+    /// measured M3-06 failure, where a dead IPv6 address ate
+    /// the whole request timeout before IPv4 was tried — no
+    /// longer serialises the request behind its timeout.
     ///
     /// # Errors
     ///
-    /// The last address's failure, classified.
+    /// The last recorded attempt failure, classified, when no
+    /// address connects.
     pub async fn dial_first(
         &self,
         addresses: &[IpAddr],
         port: u16,
     ) -> std::result::Result<TcpStream, ConnectError> {
-        let mut last: Option<ConnectError> = None;
-        for ip in addresses {
-            let addr = SocketAddr::new(*ip, port);
-            match timeout(self.connect_timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last = Some(ConnectError::from_io(addr, &e)),
-                Err(_) => {
-                    last = Some(ConnectError::new(
-                        ConnectErrorKind::TimedOut,
-                        format!("connect to {addr} timed out"),
-                    ));
-                }
-            }
+        if addresses.is_empty() {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Dns,
+                "no addresses to dial".to_string(),
+            ));
         }
-        Err(last.unwrap_or_else(|| {
-            ConnectError::new(ConnectErrorKind::Dns, "no addresses to dial".to_string())
-        }))
+        match race_tcp_connect(addresses, port, self.connect_timeout, ADDRESS_RACE_STAGGER).await {
+            Ok(stream) => Ok(stream),
+            Err(failure) => Err(match failure.error {
+                AttemptError::Io(error) => ConnectError::from_io(failure.addr, &error),
+                AttemptError::TimedOut => ConnectError::new(
+                    ConnectErrorKind::TimedOut,
+                    format!("connect to {} timed out", failure.addr),
+                ),
+            }),
+        }
     }
 }
 
@@ -220,5 +227,249 @@ impl<R: Resolver> Connector for DirectConnector<R> {
             let addresses = self.resolve(&request.host).await?;
             self.dial_first(&addresses, request.port).await
         })
+    }
+}
+
+/// Stagger between starting successive address attempts when
+/// racing (M3-07): RFC 8305 §4 recommends 250 ms. A failed
+/// attempt starts the next one immediately regardless.
+pub(crate) const ADDRESS_RACE_STAGGER: Duration = Duration::from_millis(250);
+
+/// Why one raced connect attempt failed.
+#[derive(Debug)]
+pub(crate) enum AttemptError {
+    /// The connect returned an I/O error.
+    Io(std::io::Error),
+    /// The attempt exceeded its per-attempt timeout.
+    TimedOut,
+}
+
+/// The last recorded failure of a [`race_tcp_connect`] call.
+#[derive(Debug)]
+pub(crate) struct RaceFailure {
+    /// The address that failed last.
+    pub addr: SocketAddr,
+    /// How it failed.
+    pub error: AttemptError,
+}
+
+impl fmt::Display for RaceFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.error {
+            AttemptError::Io(error) => write!(f, "connect to {} failed: {error}", self.addr),
+            AttemptError::TimedOut => write!(f, "connect to {} timed out", self.addr),
+        }
+    }
+}
+
+/// Race TCP connects to `addresses` on `port` (M3-07
+/// address-family racing, a simplified RFC 8305 "Happy
+/// Eyeballs"): the first attempt starts immediately, each
+/// subsequent one starts after `stagger` or as soon as an
+/// earlier attempt fails, and the first established
+/// connection wins (losing attempts are dropped, which closes
+/// their sockets). Attempts still in flight when a winner
+/// emerges are cancelled with the future drop, never awaited.
+///
+/// Every attempt gets `per_attempt_timeout`; an attempt that
+/// times out is a failure like any other and does not block
+/// later addresses beyond the stagger.
+///
+/// # Errors
+///
+/// Returns the last recorded attempt failure when no address
+/// connects. `addresses` must be non-empty (callers check and
+/// produce their own empty-resolution error); an empty slice
+/// yields a failure against an unspecified address rather than
+/// panicking.
+pub(crate) async fn race_tcp_connect(
+    addresses: &[IpAddr],
+    port: u16,
+    per_attempt_timeout: Duration,
+    stagger: Duration,
+) -> std::result::Result<TcpStream, RaceFailure> {
+    if addresses.is_empty() {
+        return Err(RaceFailure {
+            addr: SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port),
+            error: AttemptError::TimedOut,
+        });
+    }
+    type AttemptFuture = Pin<
+        Box<dyn Future<Output = (SocketAddr, std::result::Result<TcpStream, AttemptError>)> + Send>,
+    >;
+    let mut inflight: Vec<(SocketAddr, AttemptFuture)> = Vec::new();
+    let mut next = 0usize;
+    let mut last_err: Option<RaceFailure> = None;
+    let mut last_start: Option<tokio::time::Instant> = None;
+    let mut start_next_now = true;
+    // Persistent stagger timer: a `Sleep` future dropped between
+    // polls loses its waker registration with the timer wheel,
+    // so the same future must live across polls until it fires.
+    let mut stagger_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+    std::future::poll_fn(|cx: &mut Context<'_>| loop {
+        // Start any attempt that is due: the first immediately,
+        // later ones on stagger expiry or after a fast failure.
+        let due = next < addresses.len()
+            && (start_next_now || last_start.is_some_and(|started| started.elapsed() >= stagger));
+        if due {
+            let addr = SocketAddr::new(addresses[next], port);
+            next += 1;
+            last_start = Some(tokio::time::Instant::now());
+            start_next_now = false;
+            stagger_sleep = None;
+            let attempt = async move {
+                match timeout(per_attempt_timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => (addr, Ok(stream)),
+                    Ok(Err(error)) => (addr, Err(AttemptError::Io(error))),
+                    Err(_) => (addr, Err(AttemptError::TimedOut)),
+                }
+            };
+            inflight.push((addr, Box::pin(attempt)));
+            continue;
+        }
+
+        // Poll in-flight attempts.
+        let mut progressed = false;
+        let mut index = 0;
+        while index < inflight.len() {
+            match inflight[index].1.as_mut().poll(cx) {
+                Poll::Ready((_, Ok(stream))) => return Poll::Ready(Ok(stream)),
+                Poll::Ready((_, Err(error))) => {
+                    let addr = inflight.remove(index).0;
+                    last_err = Some(RaceFailure { addr, error });
+                    // A fast failure accelerates the next start.
+                    start_next_now = true;
+                    progressed = true;
+                }
+                Poll::Pending => index += 1,
+            }
+        }
+        if progressed {
+            continue;
+        }
+
+        if inflight.is_empty() && next >= addresses.len() {
+            return Poll::Ready(Err(last_err.take().unwrap_or_else(|| RaceFailure {
+                addr: SocketAddr::new(addresses[addresses.len() - 1], port),
+                error: AttemptError::TimedOut,
+            })));
+        }
+
+        // Wait for the stagger deadline so the waker fires when
+        // the next attempt comes due even if in-flight attempts
+        // stay pending.
+        if next < addresses.len() {
+            if stagger_sleep.is_none() {
+                let remaining = last_start.map_or(Duration::ZERO, |started| {
+                    stagger
+                        .checked_sub(started.elapsed())
+                        .unwrap_or(Duration::ZERO)
+                });
+                stagger_sleep = Some(Box::pin(tokio::time::sleep(remaining)));
+            }
+            if let Some(sleep) = stagger_sleep.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    stagger_sleep = None;
+                    start_next_now = true;
+                    continue;
+                }
+            }
+        }
+        return Poll::Pending;
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn race_skips_unreachable_first_address() {
+        // A listening loopback peer behind an unreachable
+        // documentation-range IPv6 first address: the race must
+        // reach loopback by fast failure and/or stagger, not by
+        // waiting out the first attempt's 5s timeout.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let addresses = vec![
+            "2001:db8::1".parse::<IpAddr>().expect("v6 literal"),
+            IpAddr::from([127, 0, 0, 1]),
+        ];
+        let started = std::time::Instant::now();
+        let stream = race_tcp_connect(
+            &addresses,
+            port,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("loopback attempt wins the race");
+        assert_eq!(
+            stream.peer_addr().expect("peer").ip(),
+            IpAddr::from([127, 0, 0, 1])
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "racing must not wait out the unreachable address timeout (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn race_single_address_and_all_refused() {
+        // Bind then drop to obtain a refused port.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        let failure = race_tcp_connect(
+            &[IpAddr::from([127, 0, 0, 1])],
+            port,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("refused port must fail");
+        assert_eq!(failure.addr.port(), port);
+        // The failure kind is platform-dependent: Unix refuses
+        // instantly (`Io`), Windows may drop the SYN and surface
+        // the per-attempt timeout instead (seen on
+        // `windows-latest`, PR #153). Either is a correct
+        // refusal; only success would be wrong.
+
+        // And a direct refused dial through DirectConnector is
+        // classified Refused. The resolver is unused here
+        // because dial_first takes pre-resolved addresses.
+        struct NoResolver;
+        impl Resolver for NoResolver {
+            // Mirrors the trait's RPITIT shape, like every
+            // other Resolver test double in the workspace.
+            #[allow(clippy::manual_async_fn)]
+            fn resolve(
+                &self,
+                _domain: &str,
+            ) -> impl Future<Output = spiral_core::Result<Vec<IpAddr>>> + Send {
+                async move { Ok(Vec::new()) }
+            }
+        }
+        let connector = DirectConnector::new(NoResolver);
+        let err = connector
+            .dial_first(&[IpAddr::from([127, 0, 0, 1])], port)
+            .await
+            .expect_err("refused port must fail");
+        assert!(
+            matches!(
+                err.kind,
+                ConnectErrorKind::Refused | ConnectErrorKind::TimedOut
+            ),
+            "refused loopback must classify Refused (or TimedOut where \
+             the platform drops the SYN), got {:?}",
+            err.kind
+        );
     }
 }

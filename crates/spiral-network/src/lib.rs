@@ -27,11 +27,15 @@
 //!   retried once on a fresh connection for idempotent methods.
 //! - **TLS**: `https://` dials through `spiral_net::TlsConnector`
 //!   (rustls + webpki-roots, no plaintext fallback). ALPN
-//!   advertises `http/1.1` only — HTTP/2 is a spike-note item in
-//!   the M2-10 PR, HTTP/3 is deferred to M3.
+//!   advertises `h2` then `http/1.1` (M3-07); the negotiated
+//!   protocol selects the hyper HTTP/2 or HTTP/1.1 sender per
+//!   connection, pooled alike. WebSocket dials advertise
+//!   `http/1.1` only. HTTP/3 is deferred.
 //! - **Cookies**: a partitioned jar (see [`cookies`]) keyed by
 //!   `spiral-context`'s `StorageKey`; the embedding top-level
-//!   site is installed with [`Client::set_top_level_site`].
+//!   site is installed with [`Client::set_top_level_site`] or
+//!   derived per hop from the security context's document URL,
+//!   PSL-reduced either way (M3-07, [`psl`]).
 //! - **Streaming**: [`Client::get_streaming`] returns a
 //!   [`StreamingResponse`] whose body can be consumed chunk by
 //!   chunk; [`Client::post_chunks`] streams a multi-chunk request
@@ -65,6 +69,7 @@ pub mod connector;
 pub mod cookies;
 pub mod policy;
 pub mod pool;
+pub mod psl;
 pub mod websocket;
 
 pub use connector::{
@@ -78,7 +83,7 @@ pub use policy::{
     HstsSnapshotEntry, HstsStore, MixedContentDecision, PermissionsPolicy, ReferrerPolicy,
     ResponseSecurityHeaders,
 };
-pub use pool::{ConnectionPool, PoolKey, RequestBody};
+pub use pool::{ConnectionPool, PoolKey, RequestBody, Sender};
 pub use spiral_core::HttpResponse;
 pub use websocket::{WebSocket, WebSocketMessage};
 
@@ -180,13 +185,10 @@ fn parse_ws_url(input: &str) -> Result<ParsedUrl> {
 ///
 /// This is the parsed URL's canonical serialisation with one
 /// adjustment: every `@` after the authority is percent-encoded.
-/// Filter implementations extract the host with a plain
-/// splitter that searches for the last `@` in the whole string
-/// (`spiral-filter`'s `extract_host` today), so a literal `@`
-/// in the path would make the splitter read the path segment as
-/// the host while the dial goes to the authority. Encoding
-/// post-authority `@`s keeps the parsed authority the one host
-/// the splitter can find, without changing the dialled URL.
+/// Since M3-07 `spiral-filter`'s `extract_host` parses with the
+/// same WHATWG parser, so the encoding is now belt-and-braces:
+/// it keeps the authority the only host a plain splitter could
+/// find in the string, without changing the dialled URL.
 fn filter_consultation_url(canonical: &str) -> String {
     let Some(authority_start) = canonical.find("://") else {
         return canonical.to_string();
@@ -337,6 +339,28 @@ struct Prepared {
     /// navigations.
     purpose_top_level: bool,
     referer: Option<String>,
+}
+
+/// Per-exchange knobs for one hop beyond method/body/target:
+/// the `Content-Type` to send, extra exchange headers (CORS
+/// preflight, M3-07), and whether jar cookies ride along
+/// (preflights never carry cookies).
+#[derive(Debug, Clone, Copy)]
+struct HopOptions<'a> {
+    content_type: Option<&'a str>,
+    extra_headers: &'a [(String, String)],
+    send_cookies: bool,
+}
+
+impl<'a> HopOptions<'a> {
+    /// The ordinary exchange: cookies on, no extra headers.
+    fn standard(content_type: Option<&'a str>) -> Self {
+        Self {
+            content_type,
+            extra_headers: &[],
+            send_cookies: true,
+        }
+    }
 }
 
 /// A streamed response: headers are final (redirects already
@@ -731,10 +755,16 @@ impl<R: Resolver> Client<R> {
 
     /// Set the embedding top-level site for cookie partitioning
     /// (`Some`) or first-party operation (`None`, the default).
-    /// The site must already be reduced to scheme + registrable
-    /// domain by the caller (see `StorageKey`).
+    ///
+    /// M3-07: the supplied origin is reduced here to its site
+    /// (scheme + registrable domain under the public suffix
+    /// list, port dropped — [`psl::site_for_origin`]), so
+    /// callers may pass any origin on the embedding site
+    /// instead of pre-reducing it. When no site is set, the
+    /// site is derived per hop from the installed
+    /// [`SecurityContext`]'s document URL (see `prepare`).
     pub fn set_top_level_site(&mut self, site: Option<Origin>) {
-        self.top_site = site;
+        self.top_site = site.map(|origin| psl::site_for_origin(&origin));
     }
 
     /// The shared connection pool (inspection and cap changes
@@ -899,13 +929,10 @@ impl<R: Resolver> Client<R> {
         let document = &context.document_url;
         let request = &prepared.parsed.url;
         let same_origin = policy::is_same_origin(document, request);
-        // Same-site here uses `policy::is_same_site`'s documented
-        // suffix approximation of eTLD+1: registrable-domain
-        // reduction (public suffix list) is the navigation
-        // layer's input per `StorageKey`'s contract and has not
-        // landed, so e.g. `a.github.io` / `b.github.io` are
-        // treated as same-site until that reduction exists.
-        // Recorded in the M2-11 task Result as left open.
+        // Same-site reduces both hosts to registrable domains
+        // under the public suffix list (M3-07): `a.github.io` /
+        // `b.github.io` are cross-site, so a `same-site` CORP
+        // grant no longer covers a sibling tenant of a suffix.
         let same_site = policy::is_same_site(document, request);
         let corp = response_headers
             .iter()
@@ -959,7 +986,7 @@ impl<R: Resolver> Client<R> {
         } else {
             parsed_url_from_url(&rewritten, &rewritten.to_string())?
         };
-        let (mixed_content_blocked, referer) = {
+        let (mixed_content_blocked, referer, derived_top_site, form_document_url) = {
             let state = self
                 .security
                 .lock()
@@ -974,9 +1001,39 @@ impl<R: Resolver> Client<R> {
                         &effective.url,
                         context.document_headers.referrer_policy(),
                     );
-                    (blocked, referer)
+                    // M3-07: the embedding document is the
+                    // requester context. Its site (scheme +
+                    // registrable domain, PSL-reduced) is the
+                    // top-level site for partitioning, so
+                    // partitioned cookies/storage no longer
+                    // depend on a caller pre-reducing (or even
+                    // supplying) the embedding origin.
+                    //
+                    // Form submissions are exempt from derived
+                    // partitioning: in this client model a form
+                    // POST adopts the response as the new
+                    // top-level document (the renderer's
+                    // `agent_submit_post` swaps fetch_kind to
+                    // Form for exactly this), so the target's
+                    // storage key is first-party — its cookies
+                    // are navigation cookies, not third-party
+                    // ones to partition away (critical-review
+                    // round 1). The SameSite *sending* context
+                    // is still computed against the submitting
+                    // document below (round 2): first-party
+                    // storage does not make a cross-site form
+                    // POST same-site for Strict/Lax sending.
+                    let is_form = context.fetch_kind == policy::CspFetchKind::Form;
+                    let derived_top_site = if is_form {
+                        None
+                    } else {
+                        Origin::parse(&context.document_url.to_string())
+                            .map(|document_origin| psl::site_for_origin(&document_origin))
+                    };
+                    let form_document_url = is_form.then(|| context.document_url.clone());
+                    (blocked, referer, derived_top_site, form_document_url)
                 }
-                _ => (false, None),
+                _ => (false, None, None, None),
             }
         };
         if mixed_content_blocked {
@@ -998,13 +1055,36 @@ impl<R: Resolver> Client<R> {
                 effective.canonical
             ))
         })?;
-        let (storage_key, same_site, top_level) = match &self.top_site {
-            Some(top) if *top != origin => (
+        // The explicit top site wins; otherwise the site derived
+        // from the embedding document's security context (above).
+        // Both are already PSL-reduced to scheme + registrable
+        // domain, so the comparison is against the request
+        // origin's own site: a same-site request (including a
+        // sub-domain of the embedding registrable domain) is
+        // first-party, anything else partitions by the top site.
+        let effective_top_site = self.top_site.clone().or(derived_top_site);
+        let origin_site = psl::site_for_origin(&origin);
+        let (storage_key, same_site, top_level) = match &effective_top_site {
+            Some(top) if *top != origin_site => (
                 StorageKey::partitioned(origin, top.clone()),
                 cookies::is_same_site(&effective.url, top),
                 false,
             ),
-            _ => (StorageKey::first_party(origin), true, true),
+            _ => {
+                // First-party storage. For a form submission
+                // the SameSite sending context is still judged
+                // against the submitting document (a cross-site
+                // form POST is cross-site for Strict/Lax
+                // sending even though its response cookies are
+                // first-party navigation cookies), with
+                // top_level true so the Lax-by-default POST
+                // allowance applies as for any top-level POST
+                // (critical-review round 2).
+                let same_site = form_document_url
+                    .as_ref()
+                    .is_none_or(|document| policy::is_same_site(document, &effective.url));
+                (StorageKey::first_party(origin), same_site, true)
+            }
         };
         let purpose_top_level = {
             let state = self
@@ -1116,16 +1196,6 @@ impl<R: Resolver> Client<R> {
         Ok(addresses)
     }
 
-    /// Dial one address: TCP connect, TLS upgrade when secure,
-    /// hyper handshake, connection driver spawned.
-    async fn dial(&self, parsed: &ParsedUrl, addr: SocketAddr) -> Result<pool::Sender> {
-        let stream = timeout(REQUEST_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| Error::Network(format!("connect to {addr} timed out")))?
-            .map_err(|e| Error::Network(format!("connect to {addr} failed: {e}")))?;
-        self.finish_dial(parsed, stream).await
-    }
-
     /// Over a connected stream: TLS upgrade when secure, hyper
     /// handshake, connection driver spawned.
     async fn finish_dial(&self, parsed: &ParsedUrl, stream: TcpStream) -> Result<pool::Sender> {
@@ -1142,26 +1212,198 @@ impl<R: Resolver> Client<R> {
                 }
             };
             let tls_stream = connector.connect(stream, &parsed.host).await?;
-            handshake_sender(TokioIo::new(tls_stream), addr).await
+            // M3-07: the HTTP version is the server's ALPN
+            // choice. `h2` drives an HTTP/2 handshake; anything
+            // else (including no selection) is HTTP/1.1, which
+            // is also the pre-HTTP/2 behaviour for servers that
+            // do not speak ALPN at all.
+            if spiral_net::tls::negotiated_alpn(&tls_stream) == Some(b"h2".as_slice()) {
+                handshake_sender_http2(TokioIo::new(tls_stream), addr).await
+            } else {
+                handshake_sender_http1(TokioIo::new(tls_stream), addr).await
+            }
         } else {
-            handshake_sender(TokioIo::new(stream), addr).await
+            handshake_sender_http1(TokioIo::new(stream), addr).await
         }
     }
 
-    /// Dial the first address that accepts a connection +
-    /// handshake; the last error is returned when none do.
+    /// Dial with address-family racing (M3-07): TCP connects
+    /// to `addresses` race (see
+    /// [`connector::race_tcp_connect`]); TLS upgrade and the
+    /// hyper handshake run once, on the winning stream. An
+    /// unreachable first address (dead IPv6) no longer consumes
+    /// the whole request timeout before the next family is
+    /// tried — the M3-06 measurement this item exists for.
     async fn dial_any(&self, prepared: &Prepared, addresses: &[IpAddr]) -> Result<pool::Sender> {
         let parsed = &prepared.parsed;
-        let mut last_err: Option<Error> = None;
-        for ip in addresses {
-            let addr = SocketAddr::new(*ip, parsed.port);
-            match self.dial(parsed, addr).await {
-                Ok(sender) => return Ok(sender),
-                Err(e) => last_err = Some(e),
-            }
+        if addresses.is_empty() {
+            return Err(Error::Network(format!(
+                "no addresses to dial for {}",
+                parsed.host
+            )));
         }
-        Err(last_err
-            .unwrap_or_else(|| Error::Network(format!("no addresses to dial for {}", parsed.host))))
+        let stream = connector::race_tcp_connect(
+            addresses,
+            parsed.port,
+            REQUEST_TIMEOUT,
+            connector::ADDRESS_RACE_STAGGER,
+        )
+        .await
+        .map_err(|failure| Error::Network(failure.to_string()))?;
+        self.finish_dial(parsed, stream).await
+    }
+
+    /// The `Cookie` header value for one hop (jar lookup under
+    /// the hop's partition and SameSite context).
+    fn cookie_header_for(&self, prepared: &Prepared, method: &Method) -> String {
+        let context = SendContext {
+            same_site: prepared.same_site,
+            top_level: prepared.top_level,
+            method_is_get: *method == Method::GET,
+        };
+        self.jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookie_header(
+                &prepared.request_info,
+                &prepared.storage_key,
+                context,
+                SystemTime::now(),
+            )
+    }
+
+    /// Automatic CORS preflight for one hop (M3-07, Fetch
+    /// §3.2.5), now that a requester context exists: when a
+    /// non-navigation [`SecurityContext`] is installed and the
+    /// hop is cross-origin with the embedding document and
+    /// non-simple (non-safelisted method, or a non-safelisted
+    /// `Content-Type` — the only caller-controlled header this
+    /// client's API sends), an `OPTIONS` preflight goes through
+    /// the normal hop machinery first (egress, filter, TLS as
+    /// usual; no cookies, per spec) and
+    /// [`policy::check_preflight`] decides whether the actual
+    /// request may proceed. Simple and same-origin requests,
+    /// navigations, form submissions (`fetch_kind == Form`:
+    /// navigations in this client model, never preflighted),
+    /// and fetches with no context installed are untouched.
+    /// Credentials are modelled as "the jar would
+    /// send at least one cookie on this hop", the only
+    /// credentialed signal this layer has.
+    async fn maybe_cors_preflight(
+        &self,
+        prepared: &Prepared,
+        method: &Method,
+        content_type: Option<&str>,
+        original: &str,
+    ) -> Result<()> {
+        let document_url = {
+            let state = self
+                .security
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(context) = &state.context else {
+                return Ok(());
+            };
+            if context.is_navigation {
+                return Ok(());
+            }
+            // Form submissions are navigations (no-cors): they
+            // are never preflighted, whatever the underlying
+            // method/content-type this client sends (the
+            // renderer's `agent_submit_post` marks them via
+            // fetch_kind; critical-review round 1).
+            if context.fetch_kind == policy::CspFetchKind::Form {
+                return Ok(());
+            }
+            context.document_url.clone()
+        };
+        if policy::is_same_origin(&document_url, &prepared.parsed.url) {
+            return Ok(());
+        }
+        // Opaque document origins serialise as the literal
+        // `null` and preflight like any other origin (`Origin:
+        // null`, ACAO must echo it): skipping them would send
+        // the actual request ungated (M3-07 review round 1).
+        let origin = document_url.serialised_origin();
+        // The headers the actual request would carry that count
+        // for CORS simplicity. Forbidden headers (Host, Cookie,
+        // Referer, User-Agent) never do.
+        let mut planned_headers: Vec<(String, String)> = Vec::new();
+        if let Some(content_type) = content_type {
+            planned_headers.push(("content-type".to_string(), content_type.to_string()));
+        }
+        let method_str = method.as_str();
+        if policy::is_simple_request(method_str, &planned_headers) {
+            return Ok(());
+        }
+        let request_header_names: Vec<String> = planned_headers
+            .iter()
+            .filter(|(name, value)| {
+                name == "content-type" && !policy::is_safelisted_content_type(value)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let credentials = !self.cookie_header_for(prepared, method).is_empty();
+
+        let mut extra_headers = vec![
+            ("origin".to_string(), origin.clone()),
+            (
+                "access-control-request-method".to_string(),
+                method_str.to_string(),
+            ),
+        ];
+        if !request_header_names.is_empty() {
+            extra_headers.push((
+                "access-control-request-headers".to_string(),
+                request_header_names.join(", "),
+            ));
+        }
+        let hop = self
+            .hop(
+                prepared,
+                &Method::OPTIONS,
+                &[],
+                original,
+                HopOptions {
+                    content_type: None,
+                    extra_headers: &extra_headers,
+                    send_cookies: false,
+                },
+            )
+            .await?;
+        let headers = hop.headers.clone();
+        let status = hop.status;
+        hop.body.collect().await.map_err(|e| {
+            Error::Network(format!(
+                "reading CORS preflight body from {} failed: {e}",
+                hop.key.host()
+            ))
+        })?;
+        if !self.pool.checkin(hop.key.clone(), hop.sender) {
+            log::debug!("preflight connection not pooled for {}", hop.key.host());
+        }
+        // Fetch §3.2.5: a non-2xx preflight response refuses
+        // outright, whatever allow headers it happens to carry
+        // (M3-07 review round 1).
+        if !(200..300).contains(&status) {
+            return Err(Error::Network(format!(
+                "CORS preflight refused for {}: preflight status {status}",
+                prepared.parsed.canonical
+            )));
+        }
+        match policy::check_preflight(
+            &headers,
+            &origin,
+            method_str,
+            &request_header_names,
+            credentials,
+        ) {
+            policy::CorsPreflightVerdict::Allowed => Ok(()),
+            policy::CorsPreflightVerdict::Refused(reason) => Err(Error::Network(format!(
+                "CORS preflight refused for {}: {reason}",
+                prepared.parsed.canonical
+            ))),
+        }
     }
 
     /// One HTTP exchange (no redirect handling): pooled reuse
@@ -1172,8 +1414,8 @@ impl<R: Resolver> Client<R> {
         prepared: &Prepared,
         method: &Method,
         chunks: &[Bytes],
-        content_type: Option<&str>,
         original: &str,
+        options: HopOptions<'_>,
     ) -> Result<RawHop> {
         let parsed = &prepared.parsed;
         let route = match &self.connector {
@@ -1182,21 +1424,12 @@ impl<R: Resolver> Client<R> {
         };
         let key = PoolKey::new(&parsed.scheme, &parsed.host, parsed.port);
 
-        let cookie_header = {
-            let context = SendContext {
-                same_site: prepared.same_site,
-                top_level: prepared.top_level,
-                method_is_get: *method == Method::GET,
-            };
-            self.jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cookie_header(
-                    &prepared.request_info,
-                    &prepared.storage_key,
-                    context,
-                    SystemTime::now(),
-                )
+        // CORS preflights (`send_cookies == false`) carry no
+        // cookies, per Fetch §3.2.5.
+        let cookie_header = if options.send_cookies {
+            self.cookie_header_for(prepared, method)
+        } else {
+            String::new()
         };
 
         let pooled = self.pool.checkout(&key);
@@ -1224,14 +1457,23 @@ impl<R: Resolver> Client<R> {
                     }
                 },
             };
+            let version = if active.is_http2() {
+                Version::HTTP_2
+            } else {
+                Version::HTTP_11
+            };
             let request = build_request(
                 parsed,
                 method,
                 chunks,
-                content_type,
                 &self.user_agent,
                 &cookie_header,
                 prepared.referer.as_deref(),
+                RequestSpec {
+                    content_type: options.content_type,
+                    extra_headers: options.extra_headers,
+                    version,
+                },
             )?;
             match active.send_request(request).await {
                 Ok(response) => {
@@ -1310,13 +1552,22 @@ impl<R: Resolver> Client<R> {
     ) -> Result<HttpResponse> {
         let mut method = method.clone();
         let mut chunks = chunks;
+        let mut content_type = content_type;
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
         loop {
             let prepared = self.prepare(&current)?;
             let original = current.canonical.clone();
+            self.maybe_cors_preflight(&prepared, &method, content_type, &original)
+                .await?;
             let hop = self
-                .hop(&prepared, &method, &chunks, content_type, &original)
+                .hop(
+                    &prepared,
+                    &method,
+                    &chunks,
+                    &original,
+                    HopOptions::standard(content_type),
+                )
                 .await?;
             self.store_cookies(&prepared, &hop.headers);
             self.record_hsts_for_hop(&prepared, &hop.headers);
@@ -1375,6 +1626,16 @@ impl<R: Resolver> Client<R> {
                 }
                 let (next_method, next_chunks) = redirect_rewrite(status, &method, &chunks);
                 method = next_method;
+                // A redirect that drops the body (303, or
+                // 301/302 POST→GET) drops its Content-Type too:
+                // a bodyless GET/HEAD must not carry the old
+                // request's non-safelisted type into the next
+                // hop, where it would (wrongly) read as a
+                // non-simple CORS request and draw a preflight
+                // (critical-review round 1).
+                if next_chunks.is_empty() {
+                    content_type = None;
+                }
                 chunks = next_chunks;
                 redirects_done += 1;
                 current = parsed_url_from_url(&next_url, &next_url.to_string())?;
@@ -1488,8 +1749,19 @@ impl<R: Resolver> Client<R> {
         loop {
             let prepared = self.prepare(&current)?;
             let original = current.canonical.clone();
+            // GET is always simple, so this is a no-op today; it
+            // keeps the streaming entry point on the same
+            // per-hop CORS gate as the buffered one.
+            self.maybe_cors_preflight(&prepared, &Method::GET, None, &original)
+                .await?;
             let hop = self
-                .hop(&prepared, &Method::GET, &[], None, &original)
+                .hop(
+                    &prepared,
+                    &Method::GET,
+                    &[],
+                    &original,
+                    HopOptions::standard(None),
+                )
                 .await?;
             self.store_cookies(&prepared, &hop.headers);
             self.record_hsts_for_hop(&prepared, &hop.headers);
@@ -1554,11 +1826,20 @@ impl<R: Resolver> Client<R> {
     /// the CSP `connect-src` verdict for subresource contexts,
     /// mirroring `prepare` for HTTP fetches); egress policy and
     /// the filter hook are consulted exactly as for HTTP
-    /// requests. HSTS rewriting covers `http` fetches (see
-    /// `prepare`); a `ws:` → `wss:` upgrade under a stored HSTS
-    /// policy is not wired here and is recorded left open.
+    /// requests. A stored HSTS policy upgrades `ws:` → `wss:`
+    /// before any of those checks (M3-07), so an upgraded dial
+    /// is neither mixed content nor plaintext. Direct dials
+    /// race addresses (M3-07, as in `dial_any`); `wss` TLS
+    /// advertises HTTP/1.1 only, because the RFC 6455 upgrade
+    /// is not an HTTP/2 exchange.
     pub async fn connect_websocket(&self, url: &str) -> Result<websocket::WebSocket> {
         let parsed = parse_ws_url(url)?;
+        let rewritten = self.hsts_rewrite_url(&parsed.url);
+        let parsed = if rewritten == parsed.url {
+            parsed
+        } else {
+            parsed_url_from_url(&rewritten, &rewritten.to_string())?
+        };
         self.check_ws_security_context(&parsed)?;
         if let Some(policy) = &self.egress_policy {
             policy
@@ -1596,32 +1877,20 @@ impl<R: Resolver> Client<R> {
             .map_err(|_| Error::Network(format!("WebSocket dial to {url} timed out")))?;
         }
         let addresses = self.resolve_addresses(&prepared_like, url).await?;
-        let mut last_err: Option<Error> = None;
-        for ip in addresses {
-            let addr = SocketAddr::new(ip, parsed.port);
-            let stream = match timeout(REQUEST_TIMEOUT, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    last_err = Some(Error::Network(format!("connect to {addr} failed: {e}")));
-                    continue;
-                }
-                Err(_) => {
-                    last_err = Some(Error::Network(format!("connect to {addr} timed out")));
-                    continue;
-                }
-            };
-            let attempt = self.websocket_over(&parsed, &host_header, stream);
-            match timeout(REQUEST_TIMEOUT, attempt).await {
-                Ok(Ok(socket)) => return Ok(socket),
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => {
-                    last_err = Some(Error::Network(format!("WebSocket dial to {url} timed out")));
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            Error::Network(format!("WebSocket dial to {url} failed: no addresses"))
-        }))
+        let stream = connector::race_tcp_connect(
+            &addresses,
+            parsed.port,
+            REQUEST_TIMEOUT,
+            connector::ADDRESS_RACE_STAGGER,
+        )
+        .await
+        .map_err(|failure| Error::Network(failure.to_string()))?;
+        timeout(
+            REQUEST_TIMEOUT,
+            self.websocket_over(&parsed, &host_header, stream),
+        )
+        .await
+        .map_err(|_| Error::Network(format!("WebSocket dial to {url} timed out")))?
     }
 
     /// WebSocket opening handshake over a connected stream (TLS
@@ -1641,7 +1910,12 @@ impl<R: Resolver> Client<R> {
                     )));
                 }
             };
-            let tls_stream = connector.connect(stream, &parsed.host).await?;
+            // WebSocket upgrades are HTTP/1.1: never let ALPN
+            // negotiate HTTP/2 for this handshake (M3-07).
+            let tls_stream = connector
+                .http11_only()
+                .connect(stream, &parsed.host)
+                .await?;
             websocket::perform_handshake(tls_stream, host_header, &parsed.path, None).await
         } else {
             websocket::perform_handshake(stream, host_header, &parsed.path, None).await
@@ -1649,20 +1923,44 @@ impl<R: Resolver> Client<R> {
     }
 }
 
+/// The exchange-specific parts of [`build_request`]: content
+/// type, extra headers, and the HTTP version to serialise.
+struct RequestSpec<'a> {
+    content_type: Option<&'a str>,
+    extra_headers: &'a [(String, String)],
+    version: Version,
+}
+
 /// Build one hyper request for a hop.
 fn build_request(
     parsed: &ParsedUrl,
     method: &Method,
     chunks: &[Bytes],
-    content_type: Option<&str>,
     user_agent: &str,
     cookie_header: &str,
     referer: Option<&str>,
+    spec: RequestSpec<'_>,
 ) -> Result<Request<RequestBody>> {
-    let target = if parsed.path.starts_with('/') {
+    let RequestSpec {
+        content_type,
+        extra_headers,
+        version,
+    } = spec;
+    let host_value = host_header(&parsed.host, parsed.port, parsed.secure);
+    let path = if parsed.path.starts_with('/') {
         parsed.path.clone()
     } else {
         format!("/{}", parsed.path)
+    };
+    // HTTP/2 requests need scheme + authority in the URI (the
+    // `:scheme`/`:authority` pseudo-headers are taken from it;
+    // a relative URI with version HTTP/2 is rejected by the h2
+    // layer). HTTP/1.1 keeps the origin-form target plus the
+    // `host` header, as before.
+    let target = if version == Version::HTTP_2 {
+        format!("{}://{}{}", parsed.scheme, host_value, path)
+    } else {
+        path
     };
     let uri: Uri = target.parse().map_err(|e: hyper::http::uri::InvalidUri| {
         Error::Network(format!("invalid request URI: {e}"))
@@ -1670,11 +1968,8 @@ fn build_request(
     let mut builder = Request::builder()
         .method(method.clone())
         .uri(uri)
-        .version(Version::HTTP_11)
-        .header(
-            "host",
-            host_header(&parsed.host, parsed.port, parsed.secure),
-        )
+        .version(version)
+        .header("host", host_value)
         .header("user-agent", user_agent);
     if !cookie_header.is_empty() {
         builder = builder.header("cookie", cookie_header);
@@ -1685,6 +1980,12 @@ fn build_request(
     if let Some(content_type) = content_type {
         builder = builder.header("content-type", content_type);
     }
+    // Caller-supplied exchange headers (CORS preflight, M3-07):
+    // appended after the standard set; names/values are
+    // internally generated.
+    for (name, value) in extra_headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
     let body = RequestBody::new(chunks.to_vec());
     builder
         .body(body)
@@ -1693,7 +1994,7 @@ fn build_request(
 
 /// Run the hyper HTTP/1.1 handshake over `io` and spawn the
 /// connection driver task.
-async fn handshake_sender<Io>(io: TokioIo<Io>, addr: SocketAddr) -> Result<pool::Sender>
+async fn handshake_sender_http1<Io>(io: TokioIo<Io>, addr: SocketAddr) -> Result<pool::Sender>
 where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1705,7 +2006,27 @@ where
             log::debug!("HTTP connection to {addr} closed with error: {e}");
         }
     });
-    Ok(sender)
+    Ok(pool::Sender::Http1(sender))
+}
+
+/// Run the hyper HTTP/2 handshake over `io` and spawn the
+/// connection driver task (M3-07). The executor is hyper-util's
+/// Tokio executor, the same runtime the HTTP/1.1 driver tasks
+/// run on.
+async fn handshake_sender_http2<Io>(io: TokioIo<Io>, addr: SocketAddr) -> Result<pool::Sender>
+where
+    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) =
+        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+            .await
+            .map_err(|e| Error::Network(format!("HTTP/2 handshake with {addr} failed: {e}")))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            log::debug!("HTTP/2 connection to {addr} closed with error: {e}");
+        }
+    });
+    Ok(pool::Sender::Http2(sender))
 }
 
 #[cfg(test)]

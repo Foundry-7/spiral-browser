@@ -48,6 +48,9 @@ getrandom.workspace = true
 # through `spiral-crypto` (the single Spiral entry point for vetted
 # digests; AGENTS.md §6) rather than importing `sha2` directly.
 spiral-crypto.workspace = true
+# M3-07: public-suffix-list registrable-domain reduction (eTLD+1)
+# for cookie `Domain=`, same-site tests and top-site computation.
+psl.workspace = true
 
 [dev-dependencies]
 spiral-filter.workspace = true
