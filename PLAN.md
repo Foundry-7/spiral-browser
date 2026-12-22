@@ -165,7 +165,7 @@ _This list summarizes audit §8, which is normative._
   >2% already fails the speed budget).
 - **Media/DRM** (M3): MSE/ClearKey before any Widevine conversation;
   Widevine requires a legal/trust ADR — default is no.
-- **Provider support breadth** (ADR 0037): supported models are
+- **Provider support breadth** (ADR 0040): supported models are
   those reachable through the three shipped adapter shapes
   (Anthropic Messages; OpenAI-compatible endpoints, including
   Ollama; on-device voices); a models.dev listing never implies

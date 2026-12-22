@@ -17,8 +17,29 @@
 #   gates     a claimed/blocked/done task of phase M<n> (n >= 3) needs
 #             gates/M<n-1>.md at `status: passed`, or `waived` with a
 #             `waiver:` ADR that exists (P4); gate files use known values
-#   claims    front-door docs (README.md, SECURITY.md) carry no retired
-#             claim from the table in check_claims
+#
+# Docs against the code, tasks and gates (scripts/doc_drift_facts.py).
+# "Front-door docs" are README, SECURITY, CONTRIBUTING, AGENTS, PLAN,
+# docs/architecture.md and docs/product-feature-map.md:
+#   claims      no front-door doc repeats a retired claim (RETIRED table)
+#   decisions   ADR numbers are unique, titled, indexed, and every ADR a
+#               front-door doc cites exists
+#   gate-rows   a gate row is Met exactly when its tasks are done
+#   crates      every crate has a row in docs/architecture.md and
+#               AGENTS.md, no row names a missing crate, counts agree
+#   pending     no sentence calls work unfinished when the tasks it
+#               names are done; the feature map's columns agree
+#   scores      WPT/Test262 numbers match the latest row in gates/M3.md
+#   unsafe      only the two allowed crates use it, and SECURITY.md
+#               names them
+#   unused-deps docs/architecture.md lists the unused workspace deps
+#   state       STATE.md records finished tasks, at most a wave behind
+#   self-test   each check above still catches a planted mistake
+#
+# Still needs a person, once per wave: claims that name no task and
+# match no retired pattern; whether a capability description is right;
+# whether the scores were re-run; and GitHub settings such as the
+# required checks. When a claim goes stale unnoticed, add a RETIRED row.
 #
 # Usage: bash scripts/audit-doc-drift.sh [check]
 # Exit: 0 clean, 1 drift, 2 usage error.
@@ -267,26 +288,23 @@ check_gates() {
   done
 }
 
-# Retired front-door claims: pattern<TAB>why. Add a row when STATE
-# records a capability that a front-door sentence still denies, or a
-# claim the code no longer supports. Case-insensitive ERE.
-RETIRED_CLAIMS='no windowed shell	the M3-01 windowed shell landed (PR #108)
-HTTP/1\.1 today	HTTPS, DNS and TLS landed in M2-10 (PR #56)
-agent-safety grants and advisory copilot described in the README are in design	the enforcement gate and MCP bridge landed (M2-18, M2-21)'
-
-# Tripwire, not a parser: line-based, first hit per pattern, so a
-# retired claim split across lines is not caught. Reviewers still own
-# front-door accuracy; this only stops the known phrases returning.
-check_claims() {
-  local f pattern why line
-  for f in README.md SECURITY.md; do
-    [ -f "$f" ] || continue
-    while IFS='	' read -r pattern why; do
-      [ -n "$pattern" ] || continue
-      line=$(grep -niE -- "$pattern" "$f" | head -1 | cut -d: -f1)
-      [ -z "$line" ] || note "$f" "$line" "retired claim '${pattern}': ${why}"
-    done < <(printf '%s\n' "$RETIRED_CLAIMS")
-  done
+# Checks that compare the docs with the code, tasks and gates live in
+# Python: they need multi-line text and table parsing.
+check_facts() { # $1 = check name in doc_drift_facts.py
+  local out hit rest
+  if [ -z "$PYTHON_BIN" ]; then
+    note scripts/audit-doc-drift.sh 1 "python3/python missing; $1 check cannot run (install Python 3)"
+    return
+  fi
+  out=$("$PYTHON_BIN" scripts/doc_drift_facts.py . "$1" | tr -d '\r'; exit "${PIPESTATUS[0]}") \
+    || note scripts/doc_drift_facts.py 1 "$1 check failed to run"
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    rest=${hit#*:}
+    note "${hit%%:*}" "${rest%%:*}" "${rest#*: }"
+  done <<EOF
+$out
+EOF
 }
 
 check_owner() {
@@ -357,13 +375,18 @@ $out
 EOF
 }
 
-ALL="ssot tasks owner vendored toolchain links accept accept-rules gates claims"
+FACTS="claims decisions gate-rows crates pending scores unsafe unused-deps state self-test"
+ALL="ssot tasks owner vendored toolchain links accept accept-rules gates $FACTS"
 run_one() {
   case "$1" in
     ssot) check_ssot ;; tasks) check_tasks ;; owner) check_owner ;;
     vendored) check_vendored ;; toolchain) check_toolchain ;; links) check_links ;;
-    accept) check_accept ;; accept-rules) check_accept_rules ;; gates) check_gates ;; claims) check_claims ;;
-    *) echo "error: unknown check '$1' (available: $ALL)" >&2; exit 2 ;;
+    accept) check_accept ;; accept-rules) check_accept_rules ;; gates) check_gates ;;
+    *)
+      case " $FACTS " in
+        *" $1 "*) check_facts "$1" ;;
+        *) echo "error: unknown check '$1' (available: $ALL)" >&2; exit 2 ;;
+      esac ;;
   esac
 }
 if [ -n "$target" ]; then run_one "$target"; else for c in $ALL; do run_one "$c"; done; fi

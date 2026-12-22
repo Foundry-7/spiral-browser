@@ -62,6 +62,8 @@ rejected for the pinned files; M2-25),
 contract, anti-slop ratchet; internal loop exempt; M3-14),
 0028 Windows confinement applicator (dedicated winlaunch helper crate,
 AppContainer + Job Object; M2-13 follow-up),
+0029 GitHub App review bot (read-only reviewer, verdict labels, the
+`review/cross-vendor` status; M3-17),
 0030 windowed shell slice (winit + softbuffer over the tile seam,
 spiral-ui unfrozen, regenerated screenshot gate, navigate-seam
 live wiring incl. redirect-final supply, ask-budget default off;
@@ -86,16 +88,19 @@ required per fork),
 0036 agent trust from origin + MCP HTTP bearer token
 (per-call page-derived trust, fail-closed; 256-bit per-launch
 token, 401 before MCP handling; M3-20),
-0037 provider support definition (supported = three adapter
-shapes; models.dev catalogue is metadata, never a support
-promise; claim language),
+0037 Linux sandbox applicator + confined renderer spawn
+(Landlock/seccomp supervisor binary; every renderer spawns
+confined or not at all; M3-08),
 0038 adviser warns, prevention language belongs to the
 deterministic gates (verb split by layer; pattern-family
 detection claims need corpus gates per family),
 0039 renderer networking through a browser socket broker (the
 browser dials and hands over the connected socket, renderer
 sandboxes deny network; `spiral-socket-handoff` becomes the
-second FFI holder beside winlaunch, ADR 0028; M3-34).
+second FFI holder beside winlaunch, ADR 0028; M3-34),
+0040 provider support definition (supported = three adapter
+shapes; models.dev catalogue is metadata, never a support
+promise; claim language; renumbered from a duplicate 0037).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

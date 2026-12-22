@@ -39,19 +39,23 @@ candidate that fails one is redesigned or dropped, not shipped:
 
 ## 2. Already ticketed or shipped — not re-planned here
 
-| Area | State |
-|---|---|
-| History, downloads, find-in-page | Shipped (M3-02), download safety (M3-21) |
-| Windowed shell, per-site renderers, sandbox profiles | M3-01/19/25 shipped; Linux/Windows applicators M3-08 |
-| Security-policy suite on navigation | M3-22 |
-| Page JavaScript execution | M3-24 |
-| Agent trust from origin, MCP token, sessions in renderer | M3-20, M3-27 |
-| Workers / service workers | M3-03 (parked, rebases after M3-24) |
-| Media evaluation (MSE/ClearKey; Widevine gate) | M3-04 |
-| WebDriver BiDi subset | M3-05 |
-| Measurement closure (corpus, layout WPT, Speedometer) | M3-06 |
-| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-10, M3-09, M3-13, M3-12 |
-| Filter pillar conformance/breakage gate | M3-11 |
+| Area | Shipped | Open |
+|---|---|---|
+| History, downloads, find-in-page | M3-02, M3-21 | M3-42 |
+| Windowed shell, per-site renderers | M3-01, M3-19 | M3-37 |
+| Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
+| Local Network Access permission | M3-34 | M3-36 |
+| Security-policy suite on navigation | M3-22 | — |
+| Agent trust from origin, MCP token | M3-20 | M3-27 |
+| Readable page text | M3-38, M3-39 | M3-41 |
+| Page JavaScript execution | — | M3-24 |
+| Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
+| Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
+| WebDriver BiDi subset | — | M3-05 |
+| Measurement closure (corpus, layout WPT, Speedometer) | — | M3-06 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | — | M3-07, M3-10, M3-09, M3-13, M3-12 |
+| Filter pillar conformance/breakage gate | — | M3-11 |
+| Auto-update | — | M3-31 |
 
 Everything in §3–§7 is **not** in that table. That absence — not
 engine depth — is the gap this map exists to close.
@@ -198,7 +202,7 @@ The policy engine exists (M2-11); the user surface does not.
 the human-facing half is partly data-only today.
 
 - **Settings widgets** over the M3-01 settings data: provider/model
-  picker (bounded by ADR 0037's supported shapes; catalogue
+  picker (bounded by ADR 0040's supported shapes; catalogue
   entries beyond them are labelled untested), Bonsai component
   install UX (pinned revision + SHA-256 verified before load per
   M2-25, storage accounted, one-press remove), ask-budget defaults.
@@ -208,7 +212,7 @@ the human-facing half is partly data-only today.
   claim — sequenced after Tier 2 productisation (task M3-33).
 - **Provider breadth beyond the shipped shapes** (candidate):
   each new adapter shape is a spike + M2-22 harness measurement
-  + ADR amendment (ADR 0037), sequenced by demand measured from
+  + ADR amendment (ADR 0040), sequenced by demand measured from
   the M3-06 corpus — never by catalogue size.
 - **Grants manager:** view/revoke per-task capability grants;
   **ledger viewer/export:** read the append-only egress ledger in

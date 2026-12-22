@@ -33,14 +33,32 @@ Until `1.0.0` ships, security fixes land on `main` only; pre-1.0 tags are refere
 
 ## How Spiral is built to be safe
 
-- **Safe Rust, end to end.** Engine code carries no `unsafe`, verified by audit in December 2026 and kept that way by rule; CI runs clippy with warnings denied plus the full test suite on every change.
+- **Safe Rust, end to end.** Engine code carries no `unsafe`. The two exceptions in the tree are small Windows system-call wrappers, kept out of the engines on purpose: `spiral-sandbox-winlaunch` (starts the sandboxed process, ADR 0028) and `spiral-socket-handoff` (passes a connected socket to it, ADR 0039). An audit in `just check` fails if `unsafe` appears in any other crate; CI also runs clippy with warnings denied plus the full test suite.
 - **No hand-rolled cryptography.** One small wrapper crate fronts the vetted `sha2` and `getrandom` libraries; nothing else in the tree touches crypto primitives directly.
 - **Bounds-checked IPC.** Browser↔renderer messages use length-prefixed framing that checks lengths before deserialisation and rejects oversized frames (64 MiB cap), peer-supplied bytes never reach a decoder unchecked.
 - **Partitioned storage.** Web storage is keyed by origin, and third-party storage additionally by embedding top-level site, under unified per-partition quotas, so one tracker's data can't correlate across unrelated sites, and one site can't exhaust another's quota.
 - **Supply chain.** `cargo deny` gates licences, advisories, and banned crates as a required check; GitHub Actions are pinned to commit SHAs; CI runs only on ephemeral GitHub-hosted runners (fork-PR code executes on disposable VMs with read-only permissions and no persisted credentials, never on a self-hosted machine); the only workflow secrets are the review bot's, held in a protected `pr-review` environment, and the bot never posts the required review status on contributor PRs (ADR 0029 amendment); secret scanning with push protection and CodeQL are enabled; and every merge lands only after independent review.
 - **One URL parser everywhere.** Network dialling, origin identity, and content policy share a single WHATWG URL implementation. The filter/dial parsing divergence this replaced was exactly the kind of bug where policy and enforcement quietly disagree. Sharing one parser removes that disagreement.
 
-**Not enforced yet.** Spiral is pre-alpha, and this part matters. What *is* enforced today: untrusted pages are fetched, parsed and rendered inside per-site renderer processes, never the browser process (M3-19); and the agent bridge derives each call's trust from the page it acts on (failing closed on unknown origins), with the loopback MCP transport authenticated by a per-launch bearer token (M3-20). What is *not* yet enforced: the shell does not yet install the HSTS, mixed-content and CSP policy suite on the navigation path (M3-22); no OS sandbox is applied to spawned renderers — the macOS deny-default Seatbelt profile is proven (M3-25) but the spawn wiring, and the Linux and Windows applicators, are pending (M3-08). Capability types in `spiral-context` are compile-time discipline with no runtime enforcement. Enforcement will be deterministic and browser-side, model output is treated as untrusted input, and release notes will say precisely what is enforced.
+**Enforced today, in the browser window (`--window`).** Spiral is pre-alpha, so the exact boundary matters:
+
+- **Separate processes.** Untrusted pages are fetched, parsed and drawn in per-site renderer processes, never in the browser process (M3-19).
+- **OS sandbox on every renderer.** Seatbelt with a deny-by-default profile on macOS, Landlock and seccomp on Linux (kernel 6.7 or later), and an AppContainer with a Job Object on Windows (M3-25, M3-08). If the sandbox can't be applied, the renderer does not start.
+- **No direct network access from a renderer.** The browser resolves names, checks its policy, connects, and hands over the connected socket (M3-34, ADR 0039).
+- **Local Network Access.** The browser requires the user's permission before a page connects to a more private network than its own. No page script can make such a connection until M3-24.
+- **HSTS on navigation,** remembered per profile. The mixed-content and CSP rules are installed for each document (M3-22), but there is little for them to act on yet: Spiral does not load subresources or run page scripts.
+- **Agent tools** are judged by the page they act on, failing closed on unknown origins, and the loopback MCP transport needs a per-launch token (M3-20). The binary does not start the MCP server yet.
+
+**Not enforced yet.**
+
+- **The default command-line mode has none of this isolation.** Without `--window`, the binary fetches, parses and draws the page in its own unsandboxed process and writes a PNG. Use it only on pages you trust.
+- Agent and MCP page sessions fetch and parse in the browser process (M3-27).
+- On Windows the sandbox does not hide world-readable files from a renderer (ADR 0028).
+- After a redirect to another site, the page stays in the first site's renderer (M3-37).
+- Some malformed HTML crashes the parser, which ends that site's renderer process (M3-43).
+- Capability types in `spiral-context` are compile-time discipline with no runtime enforcement.
+
+Enforcement is deterministic and browser-side, model output is treated as untrusted input, and release notes will say precisely what is enforced.
 
 ## Scope
 
@@ -50,8 +68,8 @@ We want reports against these surfaces, roughly in impact order:
 
 - Memory-safety bugs in the parser/layout/JS path (Fmt, Gyre, Vortex), which process untrusted content.
 - IPC framing/deserialisation bugs, including any transport path that skips the length checks.
-- Sandbox escape, once profiles exist; same-origin policy bypasses and cross-origin leaks; any filter/dial or origin-parsing divergence.
-- TLS/certificate validation bypasses. (HTTPS wiring is still landing. Today this covers the design and any path that accepts plaintext where it should not.)
+- Sandbox escape, or any way for a renderer to open its own connection; same-origin policy bypasses and cross-origin leaks; any filter/dial or origin-parsing divergence.
+- TLS/certificate validation bypasses, and any path that accepts plaintext where it should not.
 - CI/runner safety: anything that would run untrusted code on a self-hosted runner, widen workflow permissions, persist credentials, or unpin an action.
 
 **Medium priority**
