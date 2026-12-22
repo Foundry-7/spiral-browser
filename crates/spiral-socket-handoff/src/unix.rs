@@ -15,15 +15,19 @@ use tokio::net::UnixStream;
 
 use crate::{
     ack_header, decode_header, encode_header, protocol, Header, Received, Unacked, HEADER_LEN,
+    MAX_UNACKED,
 };
 
-/// Descriptors accepted per `recvmsg`. Senders attach at most one
-/// per frame; a few frames may land in one read.
-const MAX_FDS_PER_READ: usize = 4;
+/// Descriptors that may wait for their frames. A conforming sender
+/// never has more than [`MAX_UNACKED`] outstanding; more means the
+/// peer is sending sockets the framing never claims.
+const MAX_QUEUED_FDS: usize = MAX_UNACKED;
 
-/// Descriptors that may wait for their frames. More means the peer
-/// is sending sockets the framing never claims.
-const MAX_QUEUED_FDS: usize = 16;
+/// Control space per `recvmsg`, sized for every outstanding frame
+/// with its own one-descriptor message. macOS was measured to
+/// return one such message per read, but nothing portable promises
+/// that, and truncation (`MSG_CTRUNC`) is fatal to the channel.
+const RECV_CONTROL_LEN: usize = MAX_UNACKED * rustix::cmsg_space!(ScmRights(1));
 
 /// A framed channel that can carry connected sockets.
 pub struct HandoffChannel {
@@ -136,8 +140,7 @@ impl HandoffChannel {
             let (n, fds) = self
                 .stream
                 .async_io(Interest::READABLE, || {
-                    let mut space = [MaybeUninit::<u8>::uninit();
-                        rustix::cmsg_space!(ScmRights(MAX_FDS_PER_READ))];
+                    let mut space = [MaybeUninit::<u8>::uninit(); RECV_CONTROL_LEN];
                     let mut control = RecvAncillaryBuffer::new(&mut space);
                     let mut iov = [IoSliceMut::new(&mut buf)];
                     let msg = recvmsg(&self.stream, &mut iov, &mut control, recv_flags())
