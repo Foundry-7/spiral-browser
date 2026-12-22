@@ -65,6 +65,12 @@ describe('review tiers (Last Light owner 2026-12-06: review by risk)', () => {
       '.agents/agy-settings.json',
       'crates/spiral-context/src/egress_policy.rs',
       'crates/spiral-net/src/auth.rs',
+      'crates/spiral-socket-handoff/src/lib.rs',
+      'crates/spiral-agent/src/gate.rs',
+      'crates/spiral-browser/src/broker.rs',
+      'crates/spiral-browser/src/renderer_host.rs',
+      '.claude/skills/spiral-review',
+      '.opencode/agent/spiral-review-bot.md',
     ])
       assert.equal(reviewTier(['docs/x.md', f]), 'review_critical', f);
   });
@@ -132,8 +138,8 @@ describe('budgets and rounds', () => {
 describe('docs reviews prefer the docs-review model', () => {
   const oc = {
     h: {
-      model: 'openrouter/deepseek/deepseek-v4.1-flash',
-      model_review_docs: 'openrouter/deepseek/deepseek-v4.1-flash',
+      model: 'openrouter/deepseek/deepseek-v4.1-flash-1214',
+      model_review_docs: 'openrouter/deepseek/deepseek-v4.1-flash-1214',
     },
     headroom: 10,
   };
@@ -258,7 +264,7 @@ describe('toolchain routes reviews by tier', () => {
   it('sends docs reviews to DeepSeek Flash and keeps critical reviews off OpenCode', () => {
     const t = toolchain();
     const oc = t.harnesses.opencode;
-    assert.equal(oc.model_review_docs, 'openrouter/deepseek/deepseek-v4.1-flash');
+    assert.equal(oc.model_review_docs, 'openrouter/deepseek/deepseek-v4.1-flash-1214');
     assert.equal(makerOf(oc.model_review_docs, t.model_makers), 'deepseek');
     assert.equal(makerOf('opencode/hy4-flash-free', t.model_makers), 'tencent');
     assert.equal(makerOf('opencode-go/longcat-2.5', t.model_makers), 'meituan');

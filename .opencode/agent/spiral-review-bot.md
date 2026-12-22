@@ -1,7 +1,7 @@
 ---
 mode: primary
 hidden: true
-model: openrouter/deepseek/deepseek-v4.1-flash
+model: openrouter/deepseek/deepseek-v4.1-flash-1214
 color: "#0044FF"
 permissions:
   - { action: "*", resource: "*", effect: deny }

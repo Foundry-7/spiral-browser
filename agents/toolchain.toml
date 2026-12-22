@@ -19,11 +19,11 @@ available = true
 vendor = "anthropic"
 cli = "claude"
 cli_package = "@anthropic-ai/claude-code"
-cli_version = "2.1.350"
+cli_version = "2.1.354" # first release with Opus 5.6 and Sonnet 5.6
 model_light = "claude-haiku-5-5"
-model_standard = "claude-sonnet-5-5"
-model_heavy = "claude-opus-5-5"
-model_review = "claude-sonnet-5-5"
+model_standard = "claude-sonnet-5-6"
+model_heavy = "claude-opus-5-6"
+model_review = "claude-sonnet-5-6"
 budget_five_hour = 60
 budget_weekly = 90 # standing split with desktop use (subscriptions shared with Last Light/Miton)
 # Bash permissions for headless Claude runs come from the harness trust settings for this
@@ -85,8 +85,8 @@ cli = "agy"
 cli_install = "Google's Antigravity CLI installer (see vendor docs for the macOS/Linux one-liner), manual and owner-approved, then agy login once"
 # agy self-updates in the background and has no documented switch to stop it, so the doctor checks the minor line
 # instead of an exact version; each run's spend row records the version.
-cli_version_pattern = '^1\.5\.'
-cli_version = "1.5.x"
+cli_version_pattern = '^1\.6\.'
+cli_version = "1.6.x"
 # image_gen: the CLI has a generate_image tool ("Nano Banana"; no version is exposed) that works headlessly. It saves a
 # JPEG under ~/.gemini/antigravity-cli/brain/<conversation id>/, not in the workspace, and copying it out needs a
 # permission rule (cp or Copy-Item) that the agy permissions do not grant. Tested 2026-12-10 with a plain test image.
@@ -110,7 +110,7 @@ description = "opencode CLI using OpenRouter (owner's scoped key in CLI auth): p
 available = true
 vendor = "by-model"
 # Tier picks and their rationale are kept in step with the Last Light toolchain (agents/toolchain.toml there).
-model_light = "openrouter/deepseek/deepseek-v4.1-flash"
+model_light = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 # Owner 2026-12-17: OpenRouter is the provider of record for opencode dispatch, preferred order
 # Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash. Standard/review run Ember 1.1 (heavy falls back to `model`; no heavy alias, so heavyReviewRefusal never trips on normal reviews); light/docs
 # run DeepSeek Flash; GLM 5.3 Flash is the wave.sh fallback only, never a toolchain tier default.
@@ -120,8 +120,9 @@ model_light = "openrouter/deepseek/deepseek-v4.1-flash"
 model_standard = "openrouter/meta/muse-ember-1.1"
 model = "openrouter/meta/muse-ember-1.1"
 model_review = "openrouter/meta/muse-ember-1.1"
-# Doc and record reviews go to DeepSeek Flash via OpenRouter (cheapest strong model).
-model_review_docs = "openrouter/deepseek/deepseek-v4.1-flash"
+# Doc and record reviews go to DeepSeek Flash via OpenRouter (cheapest strong model). On OpenRouter the
+# December 14 update needs the dated id; OpenCode's own providers serve it as plain deepseek-v4.1-flash.
+model_review_docs = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 # A DeepSeek-written PR cannot be reviewed by Flash (same maker): use Ember via opencode, Claude, or agy (Codex is retired).
 budget_five_hour = 80
 budget_weekly = 90 # Last Light owner 2026-12-06: same weekly limit as Claude and Codex (was 80)

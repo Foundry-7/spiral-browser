@@ -1,0 +1,139 @@
+// Runs scripts/wave.sh against a fake gh and fake reviewers: no network, no CLI, no spend.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { ROOT } from './agent/env.mjs';
+
+const CRITICAL = 'crates/spiral-ipc/src/lib.rs';
+const CODE = 'crates/spiral-gyre/src/lib.rs';
+
+/** verdicts: harness or model substring -> success | failure; a reviewer not listed posts nothing. */
+function wave(args, { labels = [], files = [CODE], verdicts = {}, status = '' }) {
+  const dir = mkdtempSync(join(tmpdir(), 'spiral-wave-'));
+  try {
+    const at = (f) => join(dir, f);
+    writeFileSync(at('labels'), labels.map((l) => `${l}\n`).join(''));
+    writeFileSync(at('files'), files.map((f) => `${f}\n`).join(''));
+    writeFileSync(at('status'), status);
+    writeFileSync(at('verdicts'), Object.entries(verdicts).map((e) => `${e.join(' ')}\n`).join(''));
+    writeFileSync(
+      at('gh'),
+      `#!/usr/bin/env bash
+case "$*" in
+  *"[0].state"*) cut -d' ' -f2 "$FAKE/status" ;;
+  *"[0].id"*) cut -d' ' -f1 "$FAKE/status" ;;
+  *pulls/*/files*) [ -s "$FAKE/files" ] || exit 1; cat "$FAKE/files" ;;
+  *"--json labels"*) cat "$FAKE/labels" ;;
+  *headRefOid*) echo abc123 ;;
+  *isDraft*) echo false ;;
+  *statusCheckRollup*) echo 0 ;;
+esac
+`,
+    );
+    writeFileSync(
+      at('node'),
+      `#!/usr/bin/env bash
+case "$1 $2" in
+  "scripts/agent/agent.mjs review")
+    echo "$*" >> "$FAKE/calls"
+    while read -r who verdict; do
+      case "$*" in *"$who"*) echo "$RANDOM$RANDOM $verdict" > "$FAKE/status"; exit 0 ;; esac
+    done < "$FAKE/verdicts"
+    exit 1 ;;
+  *) exec "$REAL_NODE" "$@" ;;
+esac
+`,
+    );
+    for (const f of ['gh', 'node']) chmodSync(at(f), 0o755);
+    const r = spawnSync('bash', [join(ROOT, 'scripts', 'wave.sh'), ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH}`,
+        FAKE: dir,
+        REAL_NODE: process.execPath,
+        SPIRAL_WAVE_LOGS: at('logs'),
+      },
+    });
+    const calls = existsSync(at('calls')) ? readFileSync(at('calls'), 'utf8').trim().split('\n') : [];
+    return { out: r.stdout.trim(), calls };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const skip = process.platform === 'win32' ? 'needs POSIX fake commands' : false;
+
+describe('wave.sh reviewer routing', { skip }, () => {
+  it('sends a critical PR to Gemini first, at the critical tier', () => {
+    const r = wave(['review', '7'], {
+      labels: ['vendor:anthropic'],
+      files: ['docs/x.md', CRITICAL],
+      verdicts: { antigravity: 'success' },
+    });
+    assert.equal(r.out, '#7: review success');
+    assert.equal(r.calls.length, 1);
+    assert.match(r.calls[0], /--agent antigravity .*--effort review_critical/);
+  });
+
+  it('says so when only a cheap model passed a critical PR', () => {
+    const r = wave(['pr', '7'], {
+      labels: ['vendor:anthropic'],
+      files: [CRITICAL],
+      verdicts: { deepseek: 'success' },
+    });
+    assert.match(r.out, /^#7: OWNER review passed \[critical PR, but only a fallback model/);
+    assert.match(r.calls[0], /antigravity/);
+  });
+
+  it('never asks Claude to review an Anthropic PR', () => {
+    for (const files of [[CRITICAL], [CODE]]) {
+      const r = wave(['review', '7'], { labels: ['vendor:anthropic'], files });
+      assert.equal(r.out, '#7: review none');
+      assert.ok(r.calls.length >= 3);
+      assert.ok(r.calls.every((c) => !c.includes('--agent claude')));
+    }
+  });
+
+  it('keeps ordinary code on the cheap reviewers, with no fallback note', () => {
+    const r = wave(['review', '7'], {
+      labels: ['vendor:anthropic'],
+      verdicts: { 'muse-ember': 'success' },
+    });
+    assert.equal(r.out, '#7: review success');
+    assert.match(r.calls[0], /muse-ember.*--effort review$/);
+  });
+
+  it('uses OpenCode Go when every OpenRouter model fails', () => {
+    const verdicts = { 'opencode-go/deepseek': 'success' };
+    const r = wave(['review', '7'], { labels: ['vendor:anthropic'], files: [CRITICAL], verdicts });
+    assert.match(r.out, /^#7: review success \[critical PR, but only a fallback model/);
+    const own = wave(['review', '7'], { labels: ['vendor:deepseek'], verdicts });
+    assert.ok(own.calls.every((c) => !c.includes('model openrouter/deepseek') && !c.includes('opencode-go')));
+  });
+
+  it('treats an unreadable file list as critical', () => {
+    const r = wave(['review', '7'], {
+      labels: ['vendor:meta'],
+      files: [],
+      verdicts: { claude: 'failure' },
+    });
+    assert.equal(r.out, '#7: review failure');
+    assert.match(r.calls[0], /--effort review_critical/);
+  });
+
+  it('does not credit a crashed critical reviewer with an earlier status', () => {
+    const old = { labels: ['vendor:anthropic'], status: '41 success' };
+    assert.equal(wave(['review', '7'], { ...old, files: [CRITICAL] }).out, '#7: review none');
+    assert.equal(wave(['review', '7'], old).out, '#7: review success');
+  });
+
+  it('refuses an unlabelled PR without starting a reviewer', () => {
+    const r = wave(['review', '7'], { verdicts: { deepseek: 'success' } });
+    assert.match(r.out, /ERROR has no vendor:<maker> label/);
+    assert.deepEqual(r.calls, []);
+  });
+});

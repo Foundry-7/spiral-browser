@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Reviews follow risk (ADR 0029 amendment).** `scripts/wave.sh` sends critical PRs to Gemini or Claude first and says so when only a cheap model reviewed one. The review bot can block a critical PR but no longer pass it, and passes nothing without a `vendor:` label. Claude Code now finds the repository's skills through `.claude/skills`.
+
 ### Fixed
 - **Headings and paragraphs stack (M3-40).** Blocks directly inside `body` were placed side by side, and the page title was drawn in the page. `html` and `body` are now blocks, and elements HTML never displays, such as `head`, `style` and `script`, are hidden.
 - **Page text no longer overlaps (M3-39).** Text was drawn about 1.7 times wider than the space laid out for it, and long paragraphs were drawn as one line running off the page. Text now takes the width layout gives it and wraps, and inherited font sizes apply.

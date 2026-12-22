@@ -155,6 +155,32 @@ recorded: the key is still in the model process's environment,
 confined only by opencode's read permissions; moving it behind a
 local proxy is follow-up work (task M3-23).
 
+## Amendment (2026-12-22, review by risk)
+
+Rule 3 is narrowed again, for maintainer-authored PRs:
+
+- **Critical tier: the bot may block, not pass.** `spiral-review`
+  sent sandbox, IPC, network and CI changes to Claude or Gemini, but
+  the bot ignored the tier. DeepSeek V4.1 Flash, with read-only
+  tools, passed the renderer socket broker (#132 to #136). The bot
+  still reviews these PRs and posts a failure when it finds a
+  defect. A pass comes from `scripts/wave.sh review <pr>`, whose
+  reviewers can run the accept commands.
+- **No `vendor:` label, no pass.** An unlabelled maintainer PR was
+  assumed to be Meta's work. #132 to #140 carried no label, and
+  M3-34 was written by Claude. After adding the label, comment
+  `/review`.
+
+The tier comes from `reviewTier` in `scripts/agent/agent.mjs` for both
+the bot and `wave.sh`. The bot's rules are in
+`.github/scripts/review-routing.cjs`.
+
+This gives back some of what this ADR gained: critical PRs need the
+owner's machine again. To keep a quota or login failure from blocking
+merges, `wave.sh` falls back to the cheap models when Gemini and
+Claude give no verdict, and says so on its final line, so the owner
+knows before applying `owner:approved`.
+
 ## Provenance
 
 Workflow structure, gate/safety/throttle patterns, and the

@@ -17,8 +17,10 @@
 #   is marker-verified by the workflow before posting as the bot.
 # * Verdicts map to review:* labels; the required
 #   `review/cross-vendor` status is posted only for maintainer-
-#   authored PRs (admin/maintain role) whose routed reviewer maker
-#   differs from the author maker (vendor: label, else meta). On a
+#   authored PRs (admin/maintain role) that carry a vendor: label
+#   naming a maker other than the reviewer's. On a critical-tier PR
+#   the bot may block but not pass: it cannot run code, so the pass
+#   comes from `scripts/wave.sh review` (ADR 0029, 2026-12-22). On a
 #   contributor PR the model reads author-controlled text, so a
 #   prompt-injected "pass" must never satisfy a required check:
 #   the verdict stays an advisory label and a maintainer posts the
@@ -27,7 +29,8 @@
 #   the OpenRouter key itself) before it is posted; a hit refuses
 #   the post and marks automation failed.
 # * Model routing by vendor: label over one OpenRouter key:
-#   vendor:deepseek -> Ember 1.1, otherwise DeepSeek V4.1 Flash.
+#   vendor:deepseek -> Ember 1.1, otherwise DeepSeek V4.1 Flash
+#   (.github/scripts/review-routing.cjs).
 name: pr-review
 
 on:
@@ -484,45 +487,21 @@ jobs:
             trusted="yes"
           fi
           echo "Trusted contributor: $trusted"
-          # Author maker: vendor: label, else maintainer => meta, else contributor.
+          # The tier comes from the dispatcher's own rules; an unreadable
+          # file list or a failed script counts as critical.
+          files="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate \
+            --jq '.[] | .filename, (.previous_filename // empty)')" || files=""
+          tier="$(printf '%s\n' "$files" | node scripts/agent/tier.mjs)" || tier="review_critical"
+          echo "Review tier: $tier"
           labels="$(gh pr view "$PR_NUMBER" --json labels --jq '[.labels[].name] | join(",")')"
           vendor_maker="$(printf '%s' "$labels" | tr ',' '\n' | sed -n 's/^vendor://p' | head -n 1)"
-          if [ -n "$vendor_maker" ]; then
-            author_maker="$vendor_maker"
-          elif [ "$role" = "admin" ] || [ "$role" = "maintain" ]; then
-            author_maker="meta"
-          else
-            author_maker="contributor"
-          fi
-          # Reviewer routing: DeepSeek by default; Ember when the
-          # author maker is DeepSeek (one OpenRouter key serves both).
-          if [ "$author_maker" = "deepseek" ]; then
-            review_model="openrouter/meta/muse-ember-1.1"
-            review_maker="meta"
-          else
-            review_model="openrouter/deepseek/deepseek-v4.1-flash"
-            review_maker="deepseek"
-          fi
-          # Only maintainer-authored PRs may receive the required
-          # status from the bot (audit D1): a contributor PR is
-          # author-controlled input to the model, and "contributor"
-          # is not a maker, so it can never prove cross-vendor.
-          if [ "$author_maker" != "contributor" ] \
-            && { [ "$role" = "admin" ] || [ "$role" = "maintain" ]; } \
-            && [ "$review_maker" != "$author_maker" ]; then
-            status_eligible=true
-          else
-            status_eligible=false
-          fi
+          routing="$(node .github/scripts/review-routing.cjs "$role" "$vendor_maker" "$tier")"
           {
             echo "role=$role"
             echo "trusted=$trusted"
-            echo "author_maker=$author_maker"
-            echo "review_model=$review_model"
-            echo "review_maker=$review_maker"
-            echo "status_eligible=$status_eligible"
+            printf '%s\n' "$routing"
           } >> "$GITHUB_OUTPUT"
-          echo "Routing: author_maker=$author_maker review_maker=$review_maker model=$review_model"
+          printf 'Routing:\n%s\n' "$routing"
 
       - name: Record review start
         if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
@@ -639,7 +618,8 @@ jobs:
           REVIEW_DURATION_SECONDS: ${{ steps.review-run.outputs.duration_seconds }}
           REVIEW_MODEL: ${{ steps.author.outputs.review_model }}
           REVIEW_MAKER: ${{ steps.author.outputs.review_maker }}
-          STATUS_ELIGIBLE: ${{ steps.author.outputs.status_eligible }}
+          STATUS_MODE: ${{ steps.author.outputs.status_mode }}
+          STATUS_REASON: ${{ steps.author.outputs.reason }}
           REACTION_ENDPOINT: ${{ steps.manual-reaction.outputs.endpoint }}
           EYES_REACTION_ID: ${{ steps.manual-reaction.outputs.reaction_id }}
         run: |
@@ -666,7 +646,7 @@ jobs:
             current_head="$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid')"
             if [ "$current_head" = "$REVIEW_HEAD_SHA" ]; then
               set_review_status "review:automation-failed"
-              if [ "$STATUS_ELIGIBLE" = "true" ]; then
+              if [ "$STATUS_MODE" = "full" ]; then
                 post_cross_vendor "failure" "automation failed"
               fi
             fi
@@ -722,10 +702,10 @@ jobs:
             fail_automation "Review metadata marker is missing, malformed, or not the final line."
           fi
           set_review_status "$review_label"
-          if [ "$STATUS_ELIGIBLE" = "true" ]; then
+          if [ "$STATUS_MODE" = "full" ] || { [ "$STATUS_MODE" = "blocking-only" ] && [ "$cross_state" = "failure" ]; }; then
             post_cross_vendor "$cross_state" "$verdict"
           else
-            echo "Status withheld (contributor PR or maker match, reviewer $REVIEW_MAKER): labels advisory; a maintainer posts review/cross-vendor."
+            echo "::notice::review/cross-vendor not posted (reviewer $REVIEW_MAKER): $STATUS_REASON"
           fi
           if [ -n "$EYES_REACTION_ID" ]; then
             gh api \

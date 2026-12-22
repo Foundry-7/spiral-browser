@@ -37,9 +37,9 @@ frontmatter field.
 | Tier | Claude | Antigravity (`agy`, effort in the slug) | OpenCode (OpenRouter) |
 |---|---|---|---|
 | light (docs, small tests, constants) | Haiku 5.5 | gemini-4-hydrogen-low | DeepSeek V4.1 Flash (OpenRouter) |
-| standard (most tasks) | Sonnet 5.5 | gemini-4-hydrogen-medium | Ember 1.1 (OpenRouter) |
-| heavy (contracts, hard bugs) | Opus 5.5 | gemini-4-hydrogen-high (escalate to gemini-4-neon-high by --model) | Ember 1.1 (named heavy only; auto excludes heavy) |
-| review | Sonnet 5.5 | gemini-4-hydrogen-medium (docs: -low; critical: -xhigh) | Ember 1.1 (OpenRouter) |
+| standard (most tasks) | Sonnet 5.6 | gemini-4-hydrogen-medium | Ember 1.1 (OpenRouter) |
+| heavy (contracts, hard bugs) | Opus 5.6 | gemini-4-neon-high | Ember 1.1 (named heavy only; auto excludes heavy) |
+| review | Sonnet 5.6 | gemini-4-hydrogen-high (docs: -low; critical: -xhigh) | Ember 1.1 (OpenRouter) |
 
 Codex is retired (ChatGPT lapsed, December 2026); its entry stays in
 the toml as `available = false`.
@@ -150,12 +150,11 @@ Ask a reviewer whose model has a different maker to review with
 `spiral-review`: in a desktop app ("review PR #<n> with the
 spiral-review skill"), or headless with
 `bash scripts/agent.sh review <pr> --agent <claude|antigravity|opencode>`,
-which refuses a same-maker reviewer. Reviewer choice
-(`scripts/wave.sh`): Anthropic PRs get Ember 1.1 via OpenRouter
-first, then DeepSeek Flash, GLM 5.3 Flash, then Gemini via agy
-(Claude never reviews Anthropic PRs); DeepSeek PRs get Ember 1.1,
-then Claude, then agy; Gemini PRs get Ember 1.1, then DeepSeek
-Flash, then Claude. No LongCat; GLM 5.3 Flash is fallback only. Green CI plus an approving cross-vendor review on the current
+which refuses a same-maker reviewer. `scripts/wave.sh review <n>`
+picks the reviewer for you, by risk tier and maker (`reviewers_for`
+in that script is the routing table; `spiral-review` explains the
+tiers). A PR with no `vendor:` label is not reviewed there, and the
+review bot will not pass it. Green CI plus an approving cross-vendor review on the current
 head makes the PR ready for the owner; the owner applies
 `owner:approved` and the orchestrator then merges with
 `bash scripts/agent.sh ship <pr>`. Never apply that label yourself
