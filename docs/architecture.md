@@ -1,7 +1,8 @@
 # Architecture — what exists today
 
 _Accuracy over aspiration: this file describes the code as of
-2026-12-22 (after wave I-3 and the renderer socket broker). Planned
+2026-12-22 (after waves I-4/I-5: page scripts and agent
+sessions in the renderer, measurement harnesses). Planned
 components are labelled as such. Strategy lives in `PLAN.md`; live
 status in `STATE.md`._
 

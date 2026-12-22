@@ -378,6 +378,7 @@ Last wave: 2026-12-22 (I-4 Page JavaScript merged: #146 M3-24 page scripts in th
 | M3-03 Workers/service workers | parked | PR #110 converted to draft 2026-12-21: built before page script execution exists; rebase after M3-24 (ADR 0033). |
 | M3-14…M3-18 Workflow tasks | done | PRs #100, #101, #103, #104, #107 merged. Bot status rule narrowed and owner gate added by PR #112 (merged 2026-12-21). |
 | Re-plan (ADR 0033) | done | PRs #111 (audit), #112 (workflow fixes), #113 (M3-21), #114 (gates, rules, tasks M3-19…M3-27) merged 2026-12-21, each after an approving cross-vendor review. Non-blocking review findings → M3-28. |
+| M3-43 Malformed HTML parser crashes | done | PR #145 merged 2026-12-22: malformed attributes (`<p =x>`), table-cell foster cases and stray end tags no longer crash the parser; WPT parser 654 → 693/1513. |
 | M3-24 Page script execution | done | PR #146 merged 2026-12-22 (ADR 0041): classic parser scripts run in the renderer (live DOM bindings, timers adopted from PR #110, CSP inline/fetch/eval verdicts). Left open → M3-45. |
 | M3-27 Agent sessions in renderer | done | PR #147 merged 2026-12-22 (ADR 0042): MCP/agent tool effects run over IPC in per-site renderers (protocol v5); gate, trust and ledger stay in the browser. Left open → M3-45. |
 | M3-06 Measurement closure | done | PR #150 merged 2026-12-22: real-site corpus 8/8 (snapshot corpus through the binary path) and layout reftests 25/25, both baseline-gated; Speedometer explicitly deferred. Left open → M3-46. |
