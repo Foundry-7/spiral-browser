@@ -1,9 +1,9 @@
 ---
 id: M3-40
 title: Headings and paragraphs share a line, and the title is drawn
-status: todo
-branch:
-agent:
+status: done
+branch: task/M3-40
+agent: claude-opus-5-6
 depends_on:
   - M3-39
 owns:
@@ -11,6 +11,8 @@ owns:
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/tests/
   - tasks/M3-40-html-body-default-display.md
+  - tasks/M3-41-remaining-default-styles.md
+  - tasks/M3-42-find-skips-hidden-text.md
   - CHANGELOG.md
 accept:
   - "cargo test -p spiral-gyre html_defaults"
@@ -41,4 +43,19 @@ page. `alpha-slice.png` shows both.
 
 ## Result
 
-_Not started._
+`html` and `body` are now blocks. The elements the HTML standard hides
+by tag name (`head`, `title`, `style`, `script`, `template` and ten
+others) are `display: none`. Both the stylesheet and
+`tag_default_display` say so.
+
+- `cargo test -p spiral-gyre html_defaults`: passes. On the old code it
+  failed because the paragraph started to the right of the heading.
+- `cargo test -p spiral-browser drawn_text_fits_layout`: passes.
+- Both reference images were regenerated with the `spiral-browser`
+  binary and viewed: one block per line, no title.
+- `just check`: every step passes, run as separate commands with the
+  tests in three groups at once: 1,518 passed, 0 failed, 2 ignored.
+
+Left over: other default styles, such as heading sizes and `main` as a
+block, and unknown `display` keywords (M3-41); find-in-page counts
+hidden text (M3-42).

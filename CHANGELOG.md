@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Headings and paragraphs stack (M3-40).** Blocks directly inside `body` were placed side by side, and the page title was drawn in the page. `html` and `body` are now blocks, and elements HTML never displays, such as `head`, `style` and `script`, are hidden.
 - **Page text no longer overlaps (M3-39).** Text was drawn about 1.7 times wider than the space laid out for it, and long paragraphs were drawn as one line running off the page. Text now takes the width layout gives it and wraps, and inherited font sizes apply.
 - **Page text is legible (M3-38).** The software renderer read the bitmap font sideways, so every letter on a page was turned and cut off. Letters are now upright and complete.
 - **Renderers no longer see the whole profile (M3-34).** Renderer processes could read and write the profile directory, including browsing history. They now get only `<profile>/renderer/`; an existing `hsts.txt` moves there.

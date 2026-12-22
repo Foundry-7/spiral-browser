@@ -391,15 +391,17 @@ impl<'a> CascadeStylesheets<'a> {
     }
 }
 
-/// The built-in UA stylesheet: only what the engine has
-/// always assumed by tag name (block-level containers are
-/// `block`, everything else `inline`), expressed as rules
-/// so author and user sheets override it through the
-/// ordinary cascade. No other UA defaults are applied, to
-/// preserve existing layout behaviour.
+/// The built-in UA stylesheet: block-level containers are
+/// `block`, elements HTML never displays are `none` and
+/// everything else is `inline`, expressed as rules so
+/// author and user sheets override it through the ordinary
+/// cascade. No other UA defaults are applied. Keep the tags
+/// in step with [`tag_default_display`].
 const USER_AGENT_CSS: &str = "* { display: inline; }\n\
-    div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, section, header, footer, \
-    nav, article, aside, hr { display: block; }";
+    html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, section, header, \
+    footer, nav, article, aside, hr { display: block; }\n\
+    area, base, basefont, datalist, head, link, meta, noembed, noframes, \
+    param, rp, script, style, template, title { display: none; }";
 
 fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
@@ -408,13 +410,15 @@ fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
     })
 }
 
-/// Inline-block-level tag fallback, used only when a
+/// Default `display` by tag, used only when a
 /// `display` value is present but is not a keyword this
 /// engine recognises.
 fn tag_default_display(tag: &str) -> &str {
     match tag.to_ascii_lowercase().as_str() {
-        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "section"
-        | "header" | "footer" | "nav" | "article" | "aside" | "hr" => "block",
+        "html" | "body" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol"
+        | "li" | "section" | "header" | "footer" | "nav" | "article" | "aside" | "hr" => "block",
+        "area" | "base" | "basefont" | "datalist" | "head" | "link" | "meta" | "noembed"
+        | "noframes" | "param" | "rp" | "script" | "style" | "template" | "title" => "none",
         _ => "inline",
     }
 }
@@ -3488,5 +3492,57 @@ mod tests {
         assert_eq!(style.font_size_px(), 16.0);
         let (_, _, style) = styled("div { font-size: 20px; }");
         assert_eq!(style.font_size_px(), 20.0);
+    }
+
+    #[test]
+    fn html_defaults() {
+        fn boxed(node: &crate::LayoutNode, id: NodeId) -> Option<&crate::LayoutNode> {
+            if node.node_id == id {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| boxed(child, id))
+        }
+
+        let dom = spiral_fmt::parse_html(
+            "<html><head><title>Title</title><style>p { color: red }</style>\
+             <script>let a;</script></head>\
+             <body><h1>Heading</h1><p>Paragraph</p></body></html>",
+        )
+        .expect("html parse");
+        let sheet = spiral_fmt::parse_css("").expect("css parse");
+        let layout = crate::LayoutEngine::new(800.0, 600.0)
+            .layout(&dom, &sheet)
+            .expect("layout");
+        let by_tag = |tag: &str| {
+            let found = dom.descendants_by_tag(dom.root, tag);
+            *found.first().unwrap_or_else(|| panic!("no <{tag}>"))
+        };
+
+        let heading = &boxed(&layout, by_tag("h1")).expect("h1 box").box_model;
+        let paragraph = &boxed(&layout, by_tag("p")).expect("p box").box_model;
+        assert_eq!(heading.content.x, paragraph.content.x);
+        assert!(paragraph.content.y >= heading.content.y + heading.content.height);
+        for tag in ["head", "title", "style", "script"] {
+            assert!(boxed(&layout, by_tag(tag)).is_none(), "<{tag}> laid out");
+        }
+
+        // The stylesheet and the fallback for a non-keyword
+        // `display` value agree.
+        let invalid = spiral_fmt::parse_css("* { display: 1px; }").expect("css parse");
+        for (tag, display) in [
+            ("html", "block"),
+            ("body", "block"),
+            ("head", "none"),
+            ("template", "none"),
+            ("span", "inline"),
+        ] {
+            let mut dom = Dom::new();
+            let node = dom.create_element(tag);
+            dom.append_child(dom.root, node).unwrap();
+            for sheet in [&sheet, &invalid] {
+                let style = ResolvedStyle::resolve(&dom, node, sheet);
+                assert_eq!(style.display, display, "<{tag}>");
+            }
+        }
     }
 }
