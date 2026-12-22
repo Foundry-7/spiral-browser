@@ -1,0 +1,284 @@
+---
+id: M3-34
+title: Renderer networking through a browser socket broker
+status: claimed
+branch: task/M3-34-handoff
+agent: claude-code/claude-opus-5.5
+depends_on:
+  - M3-08
+owns:
+  - crates/spiral-socket-handoff/
+  - crates/spiral-network/Cargo.toml
+  - crates/spiral-network/src/lib.rs
+  - crates/spiral-network/src/connector.rs
+  - crates/spiral-network/src/websocket.rs
+  - crates/spiral-network/tests/
+  - crates/spiral-net/src/egress_policy.rs
+  - crates/spiral-core/src/lib.rs
+  - crates/spiral-ipc/
+  - crates/spiral-browser/src/renderer_host.rs
+  - crates/spiral-browser/src/broker.rs
+  - crates/spiral-browser/src/lib.rs
+  - crates/spiral-browser/src/bin/spiral-renderer.rs
+  - crates/spiral-browser/src/bin/spiral-confined-probe.rs
+  - crates/spiral-browser/tests/renderer_host_confined.rs
+  - crates/spiral-browser/tests/renderer_broker.rs
+  - crates/spiral-browser/Cargo.toml
+  - crates/spiral-sandbox/
+  - crates/spiral-sandbox-winlaunch/
+  - Cargo.toml
+  - spikes/winsock-handoff/
+  - .github/workflows/spike-winsock-handoff.yml
+  - docs/decisions/
+  - docs/research/
+  - tasks/M3-34-renderer-socket-broker.md
+accept:
+  - "cargo test -p spiral-socket-handoff"
+  - "cargo test -p spiral-browser --test renderer_broker"
+  - "cargo test -p spiral-browser --test renderer_host_confined"
+  - "cargo test -p spiral-sandbox --test confined_renderer"
+  - "just check"
+---
+
+# M3-34 — Renderer networking through a browser socket broker
+
+Renderers stop opening sockets. The browser process resolves,
+applies connection policy and dials every renderer TCP connection,
+then hands the **connected socket** to the renderer, which keeps
+TLS, HTTP, pooling and WebSockets exactly as today. Renderer
+sandboxes then deny network access on all three platforms.
+
+Why: on Windows the AppContainer renderer cannot reach
+`127.0.0.1` (Network Isolation's `AppContainerLoopback` block —
+the PR #131 `test-windows` failure). A loopback exemption is
+admin-gated, all-ports and debug-only; LPAC does not help. The
+research in `docs/research/2026-12-renderer-socket-broker.md`
+measured that a browser-connected socket handed to an
+AppContainer process keeps loopback access, including across WFP
+reauthorization (WFP attributes the flow to the process that
+connected), that macOS Seatbelt does not police a passed
+connected socket under `(deny network*)`, and (from source) that
+Linux Landlock/seccomp do not re-check one. Decision: ADR 0039.
+
+## Goal
+
+1. Loopback and LAN pages load on Windows under AppContainer with
+   no exemption, no admin, and no network capability.
+2. One network security model on every platform: no renderer can
+   `connect()`; the browser decides every connection.
+3. No regression in what works today on macOS/Linux (HTTP/1.1,
+   HTTPS, redirects, pooling, WebSockets) and no per-byte cost
+   (no relay).
+
+## Design
+
+**Handoff primitive** — new crate `spiral-socket-handoff`
+(ADR 0039 designates it as the second FFI holder after
+`spiral-sandbox-winlaunch`, ADR 0028; `unsafe` stays out of the
+engine crates):
+
+- Unix: `SCM_RIGHTS` over a **dedicated** unix stream, via
+  `rustix` (`net` feature; safe API, `OwnedFd` out). Received with
+  `recvmsg` only, `MSG_CMSG_CLOEXEC`, and `MSG_CTRUNC` is a
+  protocol error. (Plain `read()` on a stream carrying
+  `SCM_RIGHTS` silently discards the fds — the reason for a
+  separate channel.) `rustix` is already in `Cargo.lock`
+  transitively; the direct dependency needs owner approval
+  (AGENTS §6) before Slice 1 starts.
+- Windows: `WSADuplicateSocketW` into the renderer's **verified**
+  pid (from winlaunch's ready file, never a pid the renderer
+  claims); the renderer rebuilds it with
+  `WSASocketW(FROM_PROTOCOL_INFO, …, WSA_FLAG_OVERLAPPED)`. The
+  browser closes its descriptor immediately and never registers
+  events on it (shared-socket semantics). The 628-byte
+  `WSAPROTOCOL_INFOW` travels as data over the broker channel.
+
+**Connector seam** — `spiral-network` gains a `Connector` trait
+(host, port, purpose → connected `TcpStream` or typed
+`ConnectError`). `DirectConnector` is today's resolve → egress
+check → `dial_any` code moved, used by the browser's broker and by
+tests; `BrokeredConnector` (renderer) asks the broker. `Client`'s
+two dial sites (HTTP hop and WebSocket) go through the seam; TLS
+and hyper stay in the renderer. Connect errors keep their kind
+(refused, timed out, unreachable, DNS failure, policy-denied) so
+error pages and retries do not regress.
+
+**Broker channel** — a second per-renderer endpoint (unix socket /
+named pipe beside the main IPC endpoint, granted the same way:
+Seatbelt/Landlock socket rule, winlaunch pipe-handle grant),
+authenticated by a per-spawn token passed on the renderer's argv.
+Messages in `spiral-core` (`BrokerRequest::Connect { id, host,
+port, purpose }`, `BrokerReply::{Connected { id, peer, handoff },
+Failed { id, kind }}`); `HelloMessage::PROTOCOL_VERSION` 3 → 4
+because the renderer's spawn contract changes. Separate from the
+main channel so a renderer mid-navigation (not reading the main
+channel) can still dial, and so connect replies never queue behind
+`Frame` payloads.
+
+**Browser policy** (`spiral-browser::broker`), enforced on the
+browser's own data, never on renderer claims:
+
+- DNS resolves in the browser; the browser dials the address it
+  checked, so rebinding has no window. The resolved set is
+  egress-checked as a whole (existing `EgressPolicy`, including
+  IPv4-embedded IPv6 forms).
+- `purpose: Navigation { navigation_id }` is honoured only while
+  the browser has that navigation in flight for the renderer's
+  tab, for at most 1 + the client's 5 redirect hops. Any address
+  space is allowed: a top-level navigation is user/browser
+  initiated, and a renderer that abuses the window gains nothing
+  it could not already get via `RequestNavigate`. This is today's
+  only reachable purpose (there is no subresource loader yet).
+- `purpose: Subresource | WebSocket { initiator }`: the
+  initiator's address space is the one the **browser** dialled
+  for the committed document; a request to a more private space
+  (public → private → loopback) is refused with
+  `ConnectError::LocalNetworkAccess` unless the origin holds the
+  matching permission (`local-network` / `loopback-network`, the
+  split Chrome shipped in 145). Permission store and prompt are
+  Slice 4.
+- Limits per renderer: 64 in-flight connects, connect timeout =
+  the client's `REQUEST_TIMEOUT`, requests dropped with the
+  renderer. Every decision logged (tab, host, port, address
+  space, verdict — never payload).
+
+**Sandboxes** — renderer profile becomes `NetworkAccess::Deny` on
+all platforms: Seatbelt `(deny network*)` plus the two named unix
+sockets; Linux Landlock TCP connect/bind denied, seccomp denies
+`socket(AF_INET|AF_INET6)` and keeps `recvmsg`; Windows
+`--network-capability none` (the PR #131
+`privateNetworkClientServer` grant is removed).
+
+## Slices (follow-up branches, AGENTS §4)
+
+1. **`task/M3-34-handoff`** — `spiral-socket-handoff` (Unix +
+   Windows) and the `Connector` seam with `DirectConnector`
+   (behaviour unchanged). Tests on each CI OS: handoff round trip,
+   TLS and IPv6 loopback over a handed-over socket, plus the
+   spike's Windows AppContainer + reauthorization case ported to a
+   test that spawns through winlaunch. Deletes `spikes/winsock-
+   handoff/` and its workflow (the decided outcome is now in a
+   production crate).
+2. **`task/M3-34-broker`** — broker channel, protocol v4,
+   `ConnectBroker` in `RendererHost`, `BrokeredConnector` in
+   `spiral-renderer`, navigation binding, egress, limits, logging.
+   Exit: `renderer_host_confined` loads its page through the
+   broker on all three platforms, and `test-windows` runs
+   `window::tests::navigate_to_loopback_records_title_and_history`
+   green under AppContainer.
+3. **`task/M3-34-deny`** — renderer profiles deny network on all
+   platforms; the probe's own `TCP_CONNECT` becomes `ERR` while
+   the page still loads via the broker (proof the broker is the
+   only path); macOS `(deny default)` handoff measured in
+   `confined_renderer`.
+4. **`task/M3-34-lna`** — Local Network Access: address-space
+   classification of the committed document, `local-network` /
+   `loopback-network` per-origin permission store (persisted per
+   profile, in-memory for ephemeral), shell prompt, WebSocket
+   purpose. Policy is unit-tested here; it becomes user-reachable
+   when a subresource loader or page script exists (M3-24).
+
+Each slice ends in reachable behaviour and stays under ~800
+counted lines. The M3-08 `owns:` paths overlap, so the slices are
+**stacked on `task/M3-08`**: the owner chose (2026-12-22) to hold
+PR #131 until the broker turns `test-windows` green rather than
+merge it red, so M3-34 is the fix for #131's failure, not a
+follow-up ticket. Each slice branch is based on the previous one.
+
+## Integration sketch
+
+Shell navigate → `RendererHost::ensure_renderer` →
+`spawn_confined(renderer profile, network Deny, main + broker
+endpoints)` → confined `spiral-renderer` → `Navigate` →
+`Client::get` → `BrokeredConnector::connect(host, port,
+Navigation{id})` → **broker channel (trust boundary: renderer →
+browser)** → `ConnectBroker` checks the token, the in-flight
+navigation, DNS (browser), `EgressPolicy` (resolved set) and
+limits → `DirectConnector` dials → `spiral-socket-handoff` sends
+the connected socket (fd / `WSAPROTOCOL_INFOW` for the verified
+pid) → renderer adopts it → TLS + hyper in the renderer as today.
+Policy it must go through: ADR 0039 broker rules + existing
+`EgressPolicy`; the OS sandbox denies any other path.
+
+## Reachability
+
+As the integration sketch, from the `spiral-browser` binary's
+shell navigate. `renderer_broker.rs` drives `RendererHost` to load
+loopback and LAN-class pages through the broker and proves the
+refusals (unknown navigation id, bad token, exhausted redirect
+budget, egress-denied set, in-flight cap). Subresource/WebSocket
+purposes are unreachable until M3-24 wires page script and
+subresource loading.
+
+## Result
+
+### Slice 1 — `task/M3-34-handoff` (in progress)
+
+Owner approvals recorded: `rustix` direct dependency approved
+2026-12-22 (AGENTS §6); PR #131 held, slices stacked (above).
+
+- New crate `spiral-socket-handoff`: framed `HandoffChannel`
+  (5-byte header, 64 KiB payload cap, socket flag). Unix:
+  `SCM_RIGHTS` via `rustix` (`recvmsg` only, close-on-exec,
+  `MSG_CTRUNC` refused, received descriptor must be a TCP/IP
+  stream socket, unclaimed-descriptor cap). Windows:
+  `WSADuplicateSocketW` into a caller-supplied (verified) pid,
+  `WSASocketW(FROM_PROTOCOL_INFO, OVERLAPPED|NO_HANDLE_INHERIT)`,
+  TCP-only protocol-info check, Winsock started on demand;
+  `unsafe` confined to `src/windows.rs` (ADR 0039).
+- **Race found and fixed (macOS):** with the sender's descriptor
+  closed immediately, an in-flight socket can be flushed by the
+  kernel's unix-socket GC when other descriptor-carrying unix
+  sockets close concurrently (receiver reads EOF at once; ~1 run
+  in 16 under load). The channel now holds a duplicate of every
+  sent socket until the receiver's automatic ack (`FLAG_ACK`
+  frames, `MAX_UNACKED` = 64, `unacknowledged()`), on both
+  platforms. Regression test
+  `handoffs_survive_concurrent_unix_socket_churn`: 188–197 of 200
+  sockets dead with the hold disabled, 0 with it; 36 parallel
+  suite runs (7,200 handoffs) clean. Recorded in the research
+  note and ADR 0039.
+- `spiral-sandbox`: `spawn_confined_child` / `ConfinedChild`
+  report the confined program's pid (winlaunch's `OK <pid>` on
+  Windows, the in-place exec pid on macOS/Linux);
+  `spawn_confined` is unchanged for existing callers.
+- `spiral-network`: `connector` module — `Connector` trait,
+  `ConnectRequest`/`ConnectPurpose`, typed `ConnectError`
+  (`Dns`/`Denied`/`Refused`/`TimedOut`/`Unreachable`/`Other`),
+  `DirectConnector` (resolve → egress-check the whole set →
+  dial first). `Client::set_connector`: with one installed the
+  HTTP hop and WebSocket dial take their stream from it (no local
+  resolution); without one, behaviour is unchanged (existing
+  suites green). The WebSocket test server moved into
+  `tests/common` for reuse.
+- Spike retired: `spikes/winsock-handoff/` and its workflow are
+  deleted; `tests/confined_handoff.rs` is the production
+  successor (spawns through `spawn_confined_child` with the
+  network-denied renderer preset on every platform).
+
+Commands run (macOS, Darwin 27):
+
+- `cargo test -p spiral-socket-handoff` — 4 unit + 10 handoff +
+  2 confined (deny-default Seatbelt: child's own connect refused,
+  handed-over socket round-trips) passed.
+- `cargo test -p spiral-network` — all suites passed, including
+  the new `connector_client` (HTTP and WebSocket over brokered
+  sockets, pooled reuse without re-dial, refusal surfacing,
+  error classification).
+- `just check` — all green (macOS).
+- CI on PR #132: `check`, `deny`, `test-linux` green.
+  `test-windows` fails only on the known #131 loopback test
+  (`window::tests::navigate_to_loopback_records_title_and_history`;
+  slice 2 is its fix). Because `cargo test --workspace` stops at
+  that crate before reaching the new ones, a temporary
+  `windows-latest` workflow (run 50830483518, removed afterwards)
+  ran `cargo test --no-fail-fast -p spiral-socket-handoff
+  -p spiral-network -p spiral-sandbox`. All passed, including
+  `confined_handoff` under winlaunch's AppContainer (no
+  capabilities): the child's own loopback connect failed
+  (`DIRECT:ERR`) and the handed-over socket round-tripped
+  (`HANDOFF:OK:echo:ping`).
+
+Reachability (slice 1): the seam and handoff crate are exercised
+by tests only; the binary path is wired by slice 2 of this task
+(`task/M3-34-broker`).

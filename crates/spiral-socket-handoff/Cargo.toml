@@ -1,0 +1,34 @@
+[package]
+name = "spiral-socket-handoff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Connected-socket handoff from the browser to a sandboxed renderer (ADR 0039)"
+
+[dependencies]
+tokio.workspace = true
+
+# Unix: SCM_RIGHTS through rustix's safe sendmsg/recvmsg (owner
+# approved the direct dependency 2026-12-22, M3-34; already in
+# the workspace via spiral-sandbox; the shared declaration is used).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+# Windows: WSADuplicateSocketW / WSASocketW. This crate is the
+# second designated FFI holder after spiral-sandbox-winlaunch
+# (ADR 0039; ADR 0028 for the first); `unsafe` is confined to its
+# `windows` module.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+spiral-sandbox.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# The churn regression test passes descriptors directly.
+rustix = { workspace = true, features = ["net"] }

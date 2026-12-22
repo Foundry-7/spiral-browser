@@ -74,12 +74,45 @@ use super::ConfinementProfile;
 ///   unrenderable, when the platform applicator is unavailable,
 ///   or when the confined spawn itself fails.
 pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]) -> Result<Child> {
+    spawn_confined_child(profile, program, args).map(|confined| confined.child)
+}
+
+/// A confined spawn plus the process id of the **confined program**
+/// itself.
+///
+/// On macOS (`sandbox-exec`) and Linux (linuxlaunch) the supervisor
+/// execs the program in place, so the id is the child's own. On
+/// Windows the child is the winlaunch supervisor and the program is
+/// a separate process whose id winlaunch reports in its ready file
+/// (`OK <pid>`). Callers that must address the confined process —
+/// the socket broker duplicating sockets into it (ADR 0039) — use
+/// this id, never one the confined process claims for itself.
+#[derive(Debug)]
+pub struct ConfinedChild {
+    /// The spawned process (the supervisor on Windows).
+    pub child: Child,
+    /// Process id of the confined program.
+    pub pid: u32,
+}
+
+/// [`spawn_confined`], also reporting the confined program's
+/// process id (see [`ConfinedChild`]).
+///
+/// # Errors
+///
+/// As [`spawn_confined`]; on Windows also when the supervisor's
+/// ready report carries no valid process id.
+pub fn spawn_confined_child(
+    profile: &ConfinementProfile,
+    program: &str,
+    args: &[&str],
+) -> Result<ConfinedChild> {
     profile
         .validate()
         .map_err(|e| Error::Sandbox(e.to_string()))?;
     #[cfg(target_os = "macos")]
     {
-        spawn_seatbelt(profile, program, args)
+        spawn_seatbelt(profile, program, args).map(in_place)
     }
     #[cfg(all(windows, not(target_os = "macos")))]
     {
@@ -87,7 +120,7 @@ pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]
     }
     #[cfg(all(target_os = "linux", not(any(target_os = "macos", windows))))]
     {
-        spawn_linux(profile, program, args)
+        spawn_linux(profile, program, args).map(in_place)
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
@@ -111,6 +144,14 @@ pub fn spawn_confined(profile: &ConfinementProfile, program: &str, args: &[&str]
                 .unwrap_or_else(|| program.to_string()),
         )))
     }
+}
+
+/// Supervisors that exec the program in place: the child's id is
+/// the program's.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn in_place(child: Child) -> ConfinedChild {
+    let pid = child.id();
+    ConfinedChild { child, pid }
 }
 
 /// macOS applicator: `sandbox-exec -p <profile> <program> <args>`.
@@ -167,7 +208,11 @@ fn locate_winlaunch_helper() -> Option<std::path::PathBuf> {
 /// handle keeps kill-on-close semantics: killing the supervisor
 /// closes the job and terminates the confined child).
 #[cfg(windows)]
-fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> Result<Child> {
+fn spawn_windows(
+    profile: &ConfinementProfile,
+    program: &str,
+    args: &[&str],
+) -> Result<ConfinedChild> {
     use std::io::Read;
     use std::path::PathBuf;
 
@@ -281,7 +326,15 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
     loop {
         if let Ok(content) = std::fs::read_to_string(&ready_file) {
             let _ = std::fs::remove_file(&ready_file);
-            if content.starts_with("OK") {
+            if let Some(reported) = content.strip_prefix("OK") {
+                let Some(pid) = reported.trim().parse::<u32>().ok().filter(|p| *p != 0) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Sandbox(format!(
+                        "windows confinement helper reported no valid pid for {program}: {}",
+                        content.trim()
+                    )));
+                };
                 // Drain the helper's stderr pipe on a thread: the
                 // confined child inherits its write end
                 // (CreateProcessAsUserW with bInheritHandles), so an
@@ -302,7 +355,7 @@ fn spawn_windows(profile: &ConfinementProfile, program: &str, args: &[&str]) -> 
                         }
                     });
                 }
-                return Ok(child);
+                return Ok(ConfinedChild { child, pid });
             }
             let _ = child.kill();
             let _ = child.wait();

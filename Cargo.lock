@@ -4189,6 +4189,7 @@ dependencies = [
  "spiral-crypto",
  "spiral-filter",
  "spiral-net",
+ "spiral-socket-handoff",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -4238,6 +4239,19 @@ version = "0.1.0"
 dependencies = [
  "spiral-sandbox",
  "windows",
+]
+
+[[package]]
+name = "spiral-socket-handoff"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustix 1.1.6",
+ "rustls",
+ "spiral-sandbox",
+ "tokio",
+ "tokio-rustls",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

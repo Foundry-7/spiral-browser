@@ -55,3 +55,6 @@ spiral-filter.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
+# M3-34: connector tests drive the client through a socket broker
+# over the real handoff channel (the renderer's production shape).
+spiral-socket-handoff.workspace = true
