@@ -281,7 +281,7 @@
 <div id="langSelector">
 This page is also available in the following languages:
 <div id="langContainer">
-<select onchange="location = this.value;">
+<select onchange="var v=this.value; if (/^index\.[a-z]+\.html$/i.test(v)) { location.href = v; }">
 <option value="" disabled selected>Select your language</option>
  <option value="index.ca.html" title="Catalan" lang="ca">catal&agrave;</option>
  <option value="index.da.html" title="Danish" lang="da">dansk</option>
