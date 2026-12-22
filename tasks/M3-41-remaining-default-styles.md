@@ -19,8 +19,8 @@ accept:
 
 # M3-41 — Headings look like body text, and some block elements are inline
 
-Found in M3-40. The built-in stylesheet (`USER_AGENT_CSS` in
-`crates/spiral-gyre/src/style.rs`) sets only `display`, and only for
+Found in M3-40. The built-in stylesheet (`builtin_user_agent_stylesheet`
+in `crates/spiral-gyre/src/style.rs`) sets only `display`, and only for
 some elements. Headings are the size of body text, blocks have no
 margins, and `main`, `figure`, `blockquote`, `pre`, `form` and others
 are inline.

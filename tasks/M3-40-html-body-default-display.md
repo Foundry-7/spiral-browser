@@ -45,8 +45,9 @@ page. `alpha-slice.png` shows both.
 
 `html` and `body` are now blocks. The elements the HTML standard hides
 by tag name (`head`, `title`, `style`, `script`, `template` and ten
-others) are `display: none`. Both the stylesheet and
-`tag_default_display` say so.
+others) are `display: none`. The stylesheet and
+`tag_default_display` now share one list of tags, so they cannot
+disagree.
 
 - `cargo test -p spiral-gyre html_defaults`: passes. On the old code it
   failed because the paragraph started to the right of the heading.
