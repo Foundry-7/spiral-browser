@@ -55,7 +55,7 @@ pub fn build_hello_display_list(tab: &TabState, theme: &BrowserTheme) -> Display
                         }
                     }
                     if let Some(logo_box) = find_layout_node(&layout, logo_id) {
-                        push_logo(&mut ops, logo_box);
+                        push_logo(&mut ops, logo_box, is_dark_surface(theme.bg_primary));
                     }
                 }
                 Err(e) => {
@@ -172,8 +172,22 @@ fn find_layout_node(node: &LayoutNode, node_id: NodeId) -> Option<&LayoutNode> {
         .find_map(|child| find_layout_node(child, node_id))
 }
 
-fn push_logo(ops: &mut Vec<RenderOp>, logo_box: &LayoutNode) {
-    let logo_bytes = include_bytes!("../../../resources/icons/logo.png");
+/// Sheet-white mark for dark surfaces (`logo.png`).
+const LOGO_SHEET: &[u8] = include_bytes!("../../../resources/icons/logo.png");
+/// Ink mark for light surfaces.
+const LOGO_INK: &[u8] = include_bytes!("../../../resources/icons/logo-ink.png");
+
+/// Whether `bg` reads as a dark surface (BT.601 luma below mid-grey).
+/// The hello logo is drawn in a surface-contrasting ink: sheet-white
+/// on dark surfaces, ink on light ones.
+fn is_dark_surface(bg: Color) -> bool {
+    let luma =
+        (0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b)) / 255.0;
+    luma < 0.5
+}
+
+fn push_logo(ops: &mut Vec<RenderOp>, logo_box: &LayoutNode, dark_surface: bool) {
+    let logo_bytes = if dark_surface { LOGO_SHEET } else { LOGO_INK };
     let decoder = spiral_imagedecoder::ImageDecoder::new();
     match decoder.decode(logo_bytes) {
         Ok(decoded) => {
@@ -201,12 +215,16 @@ mod tests {
     use spiral_theme::ThemeEngine;
 
     fn theme() -> BrowserTheme {
+        theme_with_dark_mode(false)
+    }
+
+    fn theme_with_dark_mode(dark_mode: bool) -> BrowserTheme {
         let cfg = BrowserConfig {
             homepage: "https://example.com/".to_string(),
             proxy: None,
             font_size: 16.0,
             accent_color: AccentColor::Indigo,
-            dark_mode: false,
+            dark_mode,
             tab_position: spiral_core::TabPosition::Left,
             auto_hide_chrome: false,
             sandbox_renderer: false,
@@ -269,6 +287,39 @@ mod tests {
             )),
             "expected the accent rule fill, got {:?}",
             list.ops
+        );
+    }
+
+    #[test]
+    fn logo_variant_matches_theme_surface() {
+        assert!(!is_dark_surface(theme_with_dark_mode(false).bg_primary));
+        assert!(is_dark_surface(theme_with_dark_mode(true).bg_primary));
+
+        let decoder = spiral_imagedecoder::ImageDecoder::new();
+        let ink = decoder.decode(LOGO_INK).expect("ink logo decodes");
+        let sheet = decoder.decode(LOGO_SHEET).expect("sheet logo decodes");
+        assert_ne!(ink.data, sheet.data, "the two logo variants must differ");
+
+        let tab = TabState::new(TabId(0), "https://example.com/");
+        let image_data = |dark_mode: bool| {
+            let list = build_hello_display_list(&tab, &theme_with_dark_mode(dark_mode));
+            list.ops
+                .iter()
+                .find_map(|op| match op {
+                    PaintOp::DrawImage { data, .. } => Some(data.clone()),
+                    _ => None,
+                })
+                .expect("logo DrawImage op")
+        };
+        assert_eq!(
+            image_data(false),
+            ink.data,
+            "light theme must draw the ink logo"
+        );
+        assert_eq!(
+            image_data(true),
+            sheet.data,
+            "dark theme must draw the sheet logo"
         );
     }
 
