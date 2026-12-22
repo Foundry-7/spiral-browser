@@ -53,9 +53,11 @@ pub struct ConnectRequest {
 pub enum ConnectErrorKind {
     /// Name resolution failed or returned nothing.
     Dns,
-    /// Policy refused the destination (egress or Local Network
-    /// Access).
+    /// Policy refused the destination.
     Denied,
+    /// Local Network Access refused it: the document may not reach
+    /// a more private network.
+    LocalNetworkAccess,
     /// Every address actively refused the connection.
     Refused,
     /// The connect did not complete in time.

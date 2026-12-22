@@ -27,12 +27,14 @@
 //! find/history read what those renderers report over IPC; the
 //! shell's own `PageSession` serves trusted surfaces only
 //! (fixtures, `about:`) and never sees network bytes.
+//! A page that wants to reach the local network or this computer
+//! raises a permission prompt over the page (M3-34).
 //! Everything stateful is a plain method on `ShellApp` so it
 //! tests headlessly — the loop itself is manual-only, as in
 //! M3-01, and CI gates the identical pixels and state.
 
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,6 +53,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::downloads::{
     default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
 };
+use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer};
 use crate::mcp::PageSession;
 use crate::renderer_host::{classify_url, EnsureOutcome, IsolationClass, RendererHost};
 use crate::slice::{render_dom_frame, render_html_frame, SliceError};
@@ -239,6 +242,89 @@ enum PageKind {
 /// The shell's single tab identity in the renderer host.
 const SHELL_TAB_ID: TabId = TabId(1);
 
+/// Directory under the profile that renderers may read and write
+/// (their HSTS store). History and permissions stay outside it: a
+/// compromised renderer must not read or forge them.
+const RENDERER_PROFILE_SUBDIR: &str = "renderer";
+
+/// Give renderers their own directory under `profile`, moving in an
+/// HSTS store written before the split.
+fn renderer_profile_dir(profile: &Path) -> PathBuf {
+    let dir = profile.join(RENDERER_PROFILE_SUBDIR);
+    let (old, new) = (profile.join("hsts.txt"), dir.join("hsts.txt"));
+    if old.is_file() && !new.exists() {
+        let moved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::rename(&old, &new));
+        if let Err(err) = moved {
+            log::warn!("HSTS store not moved to {new:?}: {err}");
+        }
+    }
+    dir
+}
+
+/// Height in pixels of the permission prompt strip.
+const PROMPT_HEIGHT: u32 = 88;
+
+/// Space around the prompt's text, in pixels.
+const PROMPT_MARGIN: u32 = 10;
+
+/// Whole-number enlargement of the 5x7 bitmap font.
+const PROMPT_SCALE: u32 = 2;
+
+/// How long a prompt must have been on screen before a key answers
+/// it, so typing that was already under way cannot.
+const PROMPT_ARM_DELAY: Duration = Duration::from_millis(750);
+
+/// Longest origin shown in a prompt; the end is kept, because that
+/// is the part that identifies the site.
+const PROMPT_ORIGIN_CHARS: usize = 64;
+
+/// A permission prompt as the user sees it.
+struct ShownPrompt {
+    prompt: PermissionPrompt,
+    since: Instant,
+    frame: SoftwareRenderer,
+}
+
+/// Draw `prompt` as browser chrome: three lines of the bitmap font
+/// at [`PROMPT_SCALE`]. Drawn directly, not through the page
+/// pipeline, so markup in an origin means nothing here.
+fn render_prompt(prompt: &PermissionPrompt) -> WindowResult<SoftwareRenderer> {
+    use spiral_render::font::{glyph_for_char, GLYPH_ADVANCE, GLYPH_HEIGHT};
+    const INK: Rgba = [0, 0, 0, 255];
+    let excess = prompt.origin.len().saturating_sub(PROMPT_ORIGIN_CHARS);
+    // Parsed URL origins are ASCII, so any index is a boundary.
+    let origin = prompt.origin.get(excess..).unwrap_or_default();
+    let lines = [
+        format!("{}{origin}", if excess > 0 { "..." } else { "" }),
+        format!("wants to {}.", prompt.permission.description()),
+        "Y: allow    N: block    Esc: not now".to_string(),
+    ];
+    let columns = lines.iter().map(|line| line.chars().count()).max();
+    let width = PROMPT_MARGIN * 2 + columns.unwrap_or(0) as u32 * GLYPH_ADVANCE * PROMPT_SCALE;
+    let mut pixels = vec![[255, 255, 255, 255]; (width * PROMPT_HEIGHT) as usize];
+    // A rule along the bottom separates the prompt from the page.
+    pixels[(width * (PROMPT_HEIGHT - 2)) as usize..].fill(INK);
+    for (row, line) in lines.iter().enumerate() {
+        let top = PROMPT_MARGIN + row as u32 * (GLYPH_HEIGHT + 5) * PROMPT_SCALE;
+        for (column, ch) in line.chars().enumerate() {
+            let left = PROMPT_MARGIN + column as u32 * GLYPH_ADVANCE * PROMPT_SCALE;
+            // The font table holds columns, least significant bit
+            // at the top.
+            for (x, bits) in glyph_for_char(ch).into_iter().enumerate() {
+                for y in (0..GLYPH_HEIGHT).filter(|y| bits >> y & 1 == 1) {
+                    for dy in 0..PROMPT_SCALE {
+                        let start =
+                            (top + y * PROMPT_SCALE + dy) * width + left + x as u32 * PROMPT_SCALE;
+                        pixels[start as usize..(start + PROMPT_SCALE) as usize].fill(INK);
+                    }
+                }
+            }
+        }
+    }
+    SoftwareRenderer::from_pixels(width, PROMPT_HEIGHT, pixels)
+        .map_err(|err| WindowError::Session(err.to_string()))
+}
+
 /// A finished remote frame handed back by a navigation worker.
 struct PresentedFrame {
     url: String,
@@ -338,8 +424,9 @@ fn host_worker(
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, String>)>,
     profile_dir: Option<PathBuf>,
+    permissions: LocalNetworkAccess,
 ) {
-    let host = match RendererHost::new(
+    let mut host = match RendererHost::new(
         renderer_program_path(),
         renderer_runtime_dir(),
         Vec::new(),
@@ -351,6 +438,7 @@ fn host_worker(
             return;
         }
     };
+    host.set_local_network_access(permissions);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -559,6 +647,11 @@ pub struct ShellApp {
     /// indicator is shell polish, not plumbing).
     runtime: tokio::runtime::Runtime,
     mode: ChromeMode,
+    /// Local Network Access permissions, shared with every
+    /// renderer's broker.
+    permissions: LocalNetworkAccess,
+    /// The permission prompt on screen, if any.
+    shown_prompt: Option<ShownPrompt>,
     /// Text being edited in UrlBar/Find mode.
     chrome_text: String,
     modifiers: ModifiersState,
@@ -646,16 +739,24 @@ impl ShellApp {
         // the shell talks to it over channels only.
         let (host_cmd, host_cmd_rx) = std::sync::mpsc::channel();
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
-        // M3-22: the persistent profile directory (beside the
-        // history snapshot) reaches spawned renderers so their
-        // HSTS store survives restarts. Ephemeral profiles get
+        // M3-22: spawned renderers get a directory inside the
+        // persistent profile so their HSTS store survives restarts. Ephemeral profiles get
         // no directory: renderer security state stays in memory.
         let profile_dir = if config.ephemeral {
             None
         } else {
             config.history_dir.clone()
         };
-        std::thread::spawn(move || host_worker(host_cmd_rx, frame_tx, profile_dir));
+        let permissions = LocalNetworkAccess::interactive(
+            profile_dir
+                .as_ref()
+                .map(|dir| dir.join("local-network.txt")),
+        );
+        let renderer_dir = profile_dir.as_deref().map(renderer_profile_dir);
+        let host_permissions = permissions.clone();
+        std::thread::spawn(move || {
+            host_worker(host_cmd_rx, frame_tx, renderer_dir, host_permissions);
+        });
         let downloads =
             DownloadManager::new().map_err(|err| WindowError::Session(err.to_string()))?;
         let profile = if config.ephemeral {
@@ -721,6 +822,8 @@ impl ShellApp {
             downloads_dir,
             runtime,
             mode: ChromeMode::Normal,
+            permissions,
+            shown_prompt: None,
             chrome_text: String::new(),
             modifiers: ModifiersState::empty(),
         };
@@ -1246,6 +1349,50 @@ impl ShellApp {
             .map_err(|err| WindowError::Download(err.to_string()))
     }
 
+    /// Bring the prompt on screen in line with the oldest waiting
+    /// permission question. Only remote pages ask, so nothing shows
+    /// over a trusted page; the next navigation withdraws it.
+    fn sync_prompt(&mut self, now: Instant) {
+        let current = self
+            .permissions
+            .current_prompt()
+            .filter(|_| self.kind == PageKind::Remote);
+        if current.as_ref() == self.shown_prompt.as_ref().map(|shown| &shown.prompt) {
+            return;
+        }
+        self.shown_prompt = current.and_then(|prompt| match render_prompt(&prompt) {
+            Ok(frame) => Some(ShownPrompt {
+                prompt,
+                since: now,
+                frame,
+            }),
+            Err(err) => {
+                log::error!("permission prompt failed to render: {err}");
+                self.permissions.answer(&prompt, PromptAnswer::Dismiss);
+                None
+            }
+        });
+    }
+
+    /// Answer the prompt on screen if `code` is one of its keys.
+    /// Returns whether the key was the prompt's (too early counts:
+    /// Esc must not close the window instead).
+    fn prompt_key(&mut self, code: KeyCode, now: Instant) -> bool {
+        let Some(shown) = &self.shown_prompt else {
+            return false;
+        };
+        let answer = match code {
+            KeyCode::KeyY => PromptAnswer::Allow,
+            KeyCode::KeyN => PromptAnswer::Block,
+            KeyCode::Escape => PromptAnswer::Dismiss,
+            _ => return false,
+        };
+        if now.duration_since(shown.since) >= PROMPT_ARM_DELAY {
+            self.permissions.answer(&shown.prompt, answer);
+        }
+        true
+    }
+
     fn request_redraw(&self) {
         if let Some(state) = &self.surface_state {
             state.window.request_redraw();
@@ -1262,6 +1409,9 @@ impl ShellApp {
         };
         let command = self.modifiers.super_key() || self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
+        if self.mode == ChromeMode::Normal && !command && self.prompt_key(*code, Instant::now()) {
+            return;
+        }
         match code {
             KeyCode::KeyL if command => self.begin_url_bar(),
             KeyCode::KeyF if command => self.begin_find(),
@@ -1303,6 +1453,7 @@ impl ShellApp {
     }
 
     fn draw(&mut self) {
+        self.sync_prompt(Instant::now());
         let Some(state) = self.surface_state.as_mut() else {
             return;
         };
@@ -1320,6 +1471,21 @@ impl ShellApp {
         let background = self.background;
         if let Ok(mut buffer) = state.surface.buffer_mut() {
             blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            if let Some(shown) = &self.shown_prompt {
+                // Over the page, full width, so no page content can
+                // sit beside it and pass for part of it.
+                let strip = h.min(PROMPT_HEIGHT);
+                let frame = &shown.frame;
+                blit_frame(
+                    frame.pixels(),
+                    frame.width(),
+                    frame.height(),
+                    &mut buffer[..(w * strip) as usize],
+                    w,
+                    strip,
+                    pack_pixel([255, 255, 255, 255]),
+                );
+            }
             let _ = buffer.present();
         }
     }
@@ -1371,6 +1537,11 @@ impl ApplicationHandler for ShellApp {
         );
     }
 
+    /// The waiting permission questions changed.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+        self.request_redraw();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.poll_inflight() {
             self.request_redraw();
@@ -1399,7 +1570,11 @@ impl ApplicationHandler for ShellApp {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event: key, .. }
+                if key.state == ElementState::Pressed
+                    // A held key never answers a prompt.
+                    && !(key.repeat && self.shown_prompt.is_some()) =>
+            {
                 self.on_key_press(event_loop, &key.physical_key);
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
@@ -1422,6 +1597,11 @@ pub fn run_window(config: WindowConfig, fixture: &'static FixturePage) -> Window
     }
     let event_loop = winit::event_loop::EventLoop::new()
         .map_err(|err| WindowError::EventLoop(err.to_string()))?;
+    let proxy = event_loop.create_proxy();
+    app.permissions.set_notify(move || {
+        // Fails only once the loop has ended.
+        let _ = proxy.send_event(());
+    });
     event_loop
         .run_app(&mut app)
         .map_err(|err| WindowError::EventLoop(err.to_string()))
@@ -1620,6 +1800,114 @@ mod tests {
             "{urls:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_prompt_takes_deliberate_answers_only() {
+        use crate::local_network::{Access, Initiator};
+        let dir = std::env::temp_dir().join(format!("spiral-m334-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            let config = WindowConfig {
+                history_dir: Some(dir.clone()),
+                ..WindowConfig::default()
+            };
+            ShellApp::new(config, fixture_by_name("alpha").expect("alpha")).expect("open")
+        };
+        let page = Initiator::new("https://app.example:443");
+        page.record_navigation("app.example", 443, "8.8.8.8".parse().unwrap());
+        let router = ["192.168.1.1".parse().unwrap()];
+
+        let mut app = open();
+        let start = Instant::now();
+        assert!(!app.prompt_key(KeyCode::KeyY, start), "nothing to answer");
+        let ask = |app: &ShellApp| app.permissions.check(&page, SHELL_TAB_ID, &router);
+        assert_eq!(ask(&app), Access::Pending);
+        app.sync_prompt(start);
+        assert!(app.shown_prompt.is_none(), "not over a trusted page");
+        app.kind = PageKind::Remote;
+        app.sync_prompt(start);
+        assert!(app.shown_prompt.is_some());
+        // Too soon after it appeared: swallowed, not an answer.
+        assert!(app.prompt_key(KeyCode::KeyY, start + PROMPT_ARM_DELAY / 2));
+        assert_eq!(ask(&app), Access::Pending);
+        let armed = start + PROMPT_ARM_DELAY;
+        assert!(!app.prompt_key(KeyCode::KeyA, armed), "not its key");
+        assert!(app.prompt_key(KeyCode::KeyY, armed));
+        assert_eq!(ask(&app), Access::Allowed);
+        app.sync_prompt(armed);
+        assert!(app.shown_prompt.is_none());
+
+        // Remembered across a restart, outside the directory
+        // renderers can write.
+        assert_eq!(ask(&open()), Access::Allowed);
+        assert!(dir.join("local-network.txt").is_file());
+        assert!(!dir
+            .join(RENDERER_PROFILE_SUBDIR)
+            .join("local-network.txt")
+            .exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prompt_is_legible_and_keeps_the_end_of_a_long_origin() {
+        let render = |origin: &str| {
+            let frame = render_prompt(&PermissionPrompt {
+                origin: origin.to_string(),
+                permission: crate::local_network::NetworkPermission::LoopbackNetwork,
+                tab_id: SHELL_TAB_ID,
+            })
+            .expect("renders");
+            if let Ok(dir) = std::env::var("SPIRAL_PROMPT_PNG_DIR") {
+                let name = format!("prompt-{}.png", origin.len());
+                std::fs::write(Path::new(&dir).join(name), encode_png(&frame).unwrap()).unwrap();
+            }
+            frame
+        };
+        let frame = render("https://app.example:443");
+        assert_eq!(frame.height(), PROMPT_HEIGHT);
+        // The first letter reads as an upright "h": its stem fills
+        // the left column, its arch stays in the lower rows.
+        let inked = |x: u32, y: u32| {
+            let at = |v| PROMPT_MARGIN + v * PROMPT_SCALE;
+            frame.pixels()[(at(y) * frame.width() + at(x)) as usize][0] == 0
+        };
+        assert!((0..7).all(|y| inked(0, y)), "stem");
+        assert!(!inked(4, 0) && inked(4, 6), "arch");
+
+        // Same registrable end, different padding: same prompt.
+        let long = |pad: &str| format!("https://{}.evil.example:443", pad.repeat(18));
+        let bank = render(&long("bank.example."));
+        assert_eq!(
+            bank.pixels()[..(bank.width() * 30) as usize],
+            render(&format!("https://x.{}", &long("bank.example.")[8..])).pixels()
+                [..(bank.width() * 30) as usize]
+        );
+        // Both fit the shell's default window.
+        assert!(bank.width() <= WindowConfig::default().width);
+    }
+
+    #[test]
+    fn renderers_get_their_own_profile_directory() {
+        let dir = std::env::temp_dir().join(format!("spiral-m334-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hsts.txt"), "old").unwrap();
+        let renderer = renderer_profile_dir(&dir);
+        assert_ne!(renderer, dir);
+        assert_eq!(
+            std::fs::read_to_string(renderer.join("hsts.txt")).unwrap(),
+            "old"
+        );
+        assert!(!dir.join("hsts.txt").exists());
+        // Never overwrites a store already there.
+        std::fs::write(dir.join("hsts.txt"), "stale").unwrap();
+        renderer_profile_dir(&dir);
+        assert_eq!(
+            std::fs::read_to_string(renderer.join("hsts.txt")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

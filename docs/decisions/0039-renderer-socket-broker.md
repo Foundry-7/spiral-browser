@@ -104,6 +104,13 @@ can compromise.
   200 sockets arrived dead under churn without the held reference,
   0 with it.
 - `HelloMessage::PROTOCOL_VERSION` becomes 4.
+- Local Network Access permissions are keyed by the site a renderer
+  was spawned for. Because a cross-origin redirect keeps its
+  renderer, such documents cannot use a permission until the browser
+  swaps processes on cross-origin commits (M3-37).
+- Renderers get `<profile>/renderer/`, not the profile directory
+  (narrowing the M3-22 grant), so they can neither read history nor
+  forge permissions.
 - `rustix` becomes a direct dependency (already in `Cargo.lock`
   transitively). Adding it needs owner approval (AGENTS §6).
 - Open until measured in M3-34: TLS and WebSockets over handed
