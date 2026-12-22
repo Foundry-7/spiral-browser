@@ -29,7 +29,8 @@
 #   the OpenRouter key itself) before it is posted; a hit refuses
 #   the post and marks automation failed.
 # * Model routing by vendor: label over one OpenRouter key:
-#   vendor:deepseek -> Ember 1.1, otherwise DeepSeek V4.1 Flash.
+#   vendor:deepseek -> Ember 1.1, otherwise DeepSeek V4.1 Flash
+#   (.github/scripts/review-routing.cjs).
 name: pr-review
 
 on:

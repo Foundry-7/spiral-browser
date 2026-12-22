@@ -120,8 +120,8 @@ model_light = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 model_standard = "openrouter/meta/muse-ember-1.1"
 model = "openrouter/meta/muse-ember-1.1"
 model_review = "openrouter/meta/muse-ember-1.1"
-# Doc and record reviews go to DeepSeek Flash via OpenRouter (cheapest strong model). 1214 is the December 14
-# update; the review bot stays on the undated model until its own OpenRouter key is tried with 1214.
+# Doc and record reviews go to DeepSeek Flash via OpenRouter (cheapest strong model). On OpenRouter the
+# December 14 update needs the dated id; OpenCode's own providers serve it as plain deepseek-v4.1-flash.
 model_review_docs = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 # A DeepSeek-written PR cannot be reviewed by Flash (same maker): use Ember via opencode, Claude, or agy (Codex is retired).
 budget_five_hour = 80

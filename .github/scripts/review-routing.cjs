@@ -9,7 +9,7 @@
 //                  run the tests (scripts/wave.sh review <pr>)
 //   none           labels only
 
-const DEEPSEEK = { review_model: "openrouter/deepseek/deepseek-v4.1-flash", review_maker: "deepseek" };
+const DEEPSEEK = { review_model: "openrouter/deepseek/deepseek-v4.1-flash-1214", review_maker: "deepseek" };
 const EMBER = { review_model: "openrouter/meta/muse-ember-1.1", review_maker: "meta" };
 
 function routeReview({ role, vendor, tier }) {

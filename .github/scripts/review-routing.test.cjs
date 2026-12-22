@@ -2,6 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
+const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { routeReview } = require("./review-routing.cjs");
 
@@ -35,6 +36,11 @@ test("a contributor never gets the status, even with a vendor label (audit D1)",
 test("DeepSeek work goes to Ember and everything else to DeepSeek", () => {
   assert.equal(route({ vendor: "deepseek" }).review_maker, "meta");
   for (const vendor of ["anthropic", "meta", "google", ""]) assert.equal(route({ vendor }).review_maker, "deepseek");
+});
+
+test("the bot agent's default model is the one routing picks", () => {
+  const agent = readFileSync(join(__dirname, "..", "..", ".opencode", "agent", "spiral-review-bot.md"), "utf8");
+  assert.ok(agent.includes(`\nmodel: ${route({}).review_model}\n`));
 });
 
 test("the command line prints key=value lines for GITHUB_OUTPUT", () => {
