@@ -91,7 +91,11 @@ shapes; models.dev catalogue is metadata, never a support
 promise; claim language),
 0038 adviser warns, prevention language belongs to the
 deterministic gates (verb split by layer; pattern-family
-detection claims need corpus gates per family).
+detection claims need corpus gates per family),
+0039 renderer networking through a browser socket broker (the
+browser dials and hands over the connected socket, renderer
+sandboxes deny network; `spiral-socket-handoff` becomes the
+second FFI holder beside winlaunch, ADR 0028; M3-34).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
