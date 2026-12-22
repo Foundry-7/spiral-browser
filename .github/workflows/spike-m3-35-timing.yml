@@ -1,0 +1,41 @@
+# Throwaway measurement for M3-35. Lives only on its spike branch.
+name: spike-m3-35-timing
+on:
+  push:
+    branches: [spike/M3-35-timing]
+permissions:
+  contents: read
+env:
+  RUST_BACKTRACE: 0
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+jobs:
+  timing:
+    name: ${{ matrix.arm }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arm: before-1, ref: 580a162358db999105b2cb76b7e011cf4f824990 }
+          - { arm: before-2, ref: 580a162358db999105b2cb76b7e011cf4f824990 }
+          - { arm: after-1, ref: ea6b169c78ba66ec6f4fe119a39b649ded42f32c }
+          - { arm: after-2, ref: ea6b169c78ba66ec6f4fe119a39b649ded42f32c }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ matrix.ref }}
+      - run: git checkout ea6b169c78ba66ec6f4fe119a39b649ded42f32c -- crates/spiral-sandbox-winlaunch/tests
+      - run: cargo test --locked --no-run -p spiral-browser -p spiral-sandbox-winlaunch
+      - run: find target | wc -l; find "$TEMP" | wc -l
+      - if: always()
+        run: cargo test --locked -p spiral-sandbox-winlaunch --test winlaunch_spawn -- --nocapture
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p spiral-browser --test agent_trust_from_origin --test agent_session_isolation --test shell_security_policy --test renderer_host_spawn --test page_script
+      - if: always()
+        run: cargo test --locked -p spiral-browser --test agent_trust_from_origin
