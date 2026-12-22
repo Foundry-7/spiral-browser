@@ -12,7 +12,8 @@
 const DEEPSEEK = { review_model: "openrouter/deepseek/deepseek-v4.1-flash-1214", review_maker: "deepseek" };
 const EMBER = { review_model: "openrouter/meta/muse-ember-1.1", review_maker: "meta" };
 
-function routeReview({ role, vendor, tier }) {
+function routeReview({ role, vendor: label, tier }) {
+  const vendor = (label || "").trim().toLowerCase();
   const maintainer = role === "admin" || role === "maintain";
   const author_maker = vendor || (maintainer ? "unknown" : "contributor");
   const reviewer = author_maker === "deepseek" ? EMBER : DEEPSEEK;

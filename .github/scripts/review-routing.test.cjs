@@ -38,6 +38,12 @@ test("DeepSeek work goes to Ember and everything else to DeepSeek", () => {
   for (const vendor of ["anthropic", "meta", "google", ""]) assert.equal(route({ vendor }).review_maker, "deepseek");
 });
 
+test("label casing does not hide a shared maker", () => {
+  const r = route({ vendor: "DeepSeek" });
+  assert.equal(r.author_maker, "deepseek");
+  assert.equal(r.review_maker, "meta");
+});
+
 test("the bot agent's default model is the one routing picks", () => {
   const agent = readFileSync(join(__dirname, "..", "..", ".opencode", "agent", "spiral-review-bot.md"), "utf8");
   assert.ok(agent.includes(`\nmodel: ${route({}).review_model}\n`));
