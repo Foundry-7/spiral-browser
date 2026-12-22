@@ -110,36 +110,19 @@ impl Drop for TempRoot {
 }
 
 /// Find the probe report under any host-created scratch
-/// directory (runtime directory on Unix, system temp on
-/// Windows). Stale scratch directories from earlier local
-/// runs are cleared by the caller before phase 2.
+/// directory in the host's runtime directory (fresh per test, so
+/// no stale reports can match).
 fn find_probe_report(runtime: &Path) -> Option<String> {
-    for base in [runtime.to_path_buf(), std::env::temp_dir()] {
-        let Ok(entries) = std::fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("renderer-scratch-") || name.starts_with("spiral-renderer-scratch-")
-            {
-                if let Ok(report) = std::fs::read_to_string(entry.path().join("probe-report.txt")) {
-                    return Some(report);
-                }
+    let entries = std::fs::read_dir(runtime).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("renderer-scratch-") {
+            if let Ok(report) = std::fs::read_to_string(entry.path().join("probe-report.txt")) {
+                return Some(report);
             }
         }
     }
     None
-}
-
-fn clear_stale_scratch() {
-    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("spiral-renderer-scratch-") {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
 }
 
 #[tokio::test]
@@ -192,7 +175,6 @@ async fn renderer_host_spawns_confined() {
     // Phase 2: the probe program, spawned by the host under
     // the same profile, is refused the operations the
     // profile forbids.
-    clear_stale_scratch();
     let runtime2 = TempRoot::new("runtime2");
     let outside = TempRoot::new("outside");
     std::fs::write(outside.dir.join("secret.txt"), "secret-data").unwrap();
@@ -202,13 +184,9 @@ async fn renderer_host_spawns_confined() {
     // The host's first spawn in a fresh host uses counter 1,
     // so the scratch path is deterministic (the probe cannot
     // list the runtime directory under its profile to find
-    // it). Unix: under the runtime directory; Windows: in the
-    // system temp directory named for this test process.
-    #[cfg(unix)]
+    // it). It lives under the host's runtime directory on every
+    // platform.
     let scratch_dir = runtime2.dir.join("renderer-scratch-1");
-    #[cfg(windows)]
-    let scratch_dir =
-        std::env::temp_dir().join(format!("spiral-renderer-scratch-{}-1", std::process::id()));
     std::env::set_var("SPIRAL_M3_08_RUNTIME_DIR", &runtime2.dir);
     std::env::set_var("SPIRAL_M3_08_SCRATCH_DIR", &scratch_dir);
     std::env::set_var("SPIRAL_M3_08_OUTSIDE_DIR", &outside.dir);
