@@ -119,8 +119,9 @@ scanning and push protection are enabled (free public-repo tier).
    wave, confirms done flips, and records the merge/CI evidence.
 6. **Open a PR** to `main`. The `spiral-bot` GitHub App
    (ADR 0029) reviews it read-only and posts the `review/cross-vendor`
-   status only on maintainer-authored PRs whose routed reviewer
-   maker differs from the author's (`vendor:` label, else meta).
+   status only on maintainer-authored PRs whose `vendor:` label
+   names a different maker. On critical-tier PRs it may block but
+   not pass; `bash scripts/wave.sh review <pr>` gives that review.
    On contributor PRs its verdict is an advisory label: the model
    reads author-controlled text, so a maintainer posts the status;
    `bash scripts/agent.sh review <pr> --agent auto` is the fallback
@@ -157,8 +158,8 @@ discipline starts at M1.
 
 Dispatcher-driven (`opencode run --model <provider/model>` in detached
 worktrees; every run logged to `spiral-wt/_logs/spend.jsonl`): implement/
-orchestrate Ember 1.1, review DeepSeek V4.1 Flash (GLM 5.3 Flash fallback),
-tiers in `agents/toolchain.toml`.
+orchestrate Ember 1.1; reviews by risk tier and maker (`reviewers_for` in
+`scripts/wave.sh`); model tiers in `agents/toolchain.toml`.
 Dormant bot-workflow model pins are not live routing.
 
 ## 5. Commands

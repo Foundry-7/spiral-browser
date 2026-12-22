@@ -39,7 +39,12 @@ one applies:
 |---|---|---|---|
 | `review_docs` | only docs and records (`*.md`, `docs/`, `tasks/`) | DeepSeek Flash via OpenRouter | no: CI's required `check` covers it |
 | `review` | code | Ember 1.1 via OpenRouter first, then the cheapest other maker with headroom (DeepSeek, Gemini via agy, Sonnet; Claude never reviews Anthropic PRs) | no: read CI's status; run accept commands and focused tests only |
-| `review_critical` | `crates/spiral-sandbox/`, `spiral-ipc/`, `spiral-net/`, `spiral-network/`, `spiral-crypto/`, `spiral-context/`, `.github/`, `scripts/`, `agents/prompts/`, `agents/toolchain.toml`, `Cargo.toml`/`Cargo.lock`, `deny.toml`, paths naming secrets/auth/egress/policy/sandbox | Claude or Gemini via agy (a non-Anthropic reviewer for Anthropic PRs) | no: read CI's `check` status (`.agent/pr.json` `statusCheckRollup`); run it locally only if CI has not reported |
+| `review_critical` | `crates/spiral-sandbox/`, `spiral-ipc/`, `spiral-net/`, `spiral-network/`, `spiral-crypto/`, `spiral-context/`, `spiral-agent/`, `spiral-socket-handoff/`, `spiral-sandbox-winlaunch/`, the `spiral-browser` files behind those boundaries, `.github/`, `scripts/`, `agents/prompts/`, `agents/skills/`, `agents/toolchain.toml`, `.agents/`, `.claude/`, `.opencode/`, `Cargo.toml`/`Cargo.lock`, `deny.toml`, paths naming secrets/auth/egress/policy/sandbox | Gemini via agy, then Claude (never for Anthropic PRs); `wave.sh` falls back to a cheap model and says so | no: read CI's `check` status (`.agent/pr.json` `statusCheckRollup`); run it locally only if CI has not reported |
+
+The review bot (`pr-review.yml`) can only read files, so on a critical
+PR it may block but never pass: `scripts/wave.sh review <n>` gives the
+review that can. The bot passes nothing without a `vendor:` label
+(ADR 0029, amendment 2026-12-22).
 
 Block only on real defects (a bug, a broken AGENTS.md rule, a
 contradiction, a missing requirement), each with a failure scenario.

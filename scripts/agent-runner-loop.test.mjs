@@ -171,13 +171,13 @@ describe('agent runner helpers', () => {
   it('picks the cheapest model tier that fits the task effort, and a mid tier for reviews', () => {
     const h = parseToml(readFileSync(join(ROOT, 'agents', 'toolchain.toml'), 'utf8')).harnesses;
     assert.equal(pickModel(h['claude-code'], 'light').model, 'claude-haiku-5-5');
-    assert.equal(pickModel(h['claude-code'], 'review').model, 'claude-sonnet-5-5');
+    assert.equal(pickModel(h['claude-code'], 'review').model, 'claude-sonnet-5-6');
     assert.deepEqual(pickModel(h['codex-cli'], 'heavy'), {
       model: 'gpt-6.2-astra',
       reasoning: 'high',
       explicit: true,
     });
-    assert.equal(pickModel(h.opencode, 'light').model, 'openrouter/deepseek/deepseek-v4.1-flash');
+    assert.equal(pickModel(h.opencode, 'light').model, 'openrouter/deepseek/deepseek-v4.1-flash-1214');
     assert.equal(
       pickModel(h.opencode, 'standard', 'opencode-go/kimi-k3').model,
       'opencode-go/kimi-k3',

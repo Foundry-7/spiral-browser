@@ -368,13 +368,15 @@ export const REVIEW_TIERS = ['review_docs', 'review', 'review_critical'];
 /** Paths whose mistakes cost security or release integrity: the stronger reviewer tier. */
 const CRITICAL = [
   /^crates\/(spiral-sandbox|spiral-ipc|spiral-net|spiral-network|spiral-crypto|spiral-context)\//, // sandbox, IPC, network/TLS, crypto, capability context
+  /^crates\/(spiral-sandbox-winlaunch|spiral-socket-handoff|spiral-agent)\//, // Windows sandbox launcher, socket handoff, agent gate and ledger
+  /^crates\/spiral-browser\/src\/(agent|broker|local_network|mcp|renderer_host)\.rs$/, // the browser side of those boundaries
   /^\.github\//, // CI and branch gates
   /^scripts\//, // gates, audits and the runner wrapper
   /^Cargo\.(toml|lock)$/,
   /^deny\.toml$/,
   /^agents\/(prompts|skills)\//,
   /^agents\/toolchain\.toml$/,
-  /^\.agents\//,
+  /^\.(agents|claude|opencode)\//, // harness settings, skills and the review bot's prompt
 ];
 /** Code whose name mentions secrets, auth, egress or policy, anywhere in the path (over-escalating is the safe mistake). */
 const CRITICAL_WORDS =

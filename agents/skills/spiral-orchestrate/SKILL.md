@@ -28,8 +28,8 @@ config, one-file fixes) or when the owner asks.
 
 Keep orchestration cheap and mechanical. Every chain runs through
 `scripts/wave.sh` in the background. It routes reviewers by the
-PR's `vendor:` label (a fixed table: cheapest first, then the next
-reviewer on a budget or limit failure), caps fixes at two, and
+PR's risk tier and `vendor:` label (a fixed table; the next reviewer
+is tried on a budget or limit failure), caps fixes at two, and
 prints **one final line**. Read only that line and act from this
 table. Don't open logs unless the table says to.
 
@@ -38,7 +38,7 @@ table. Don't open logs unless the table says to.
 | `MERGED` | Next task in the wave; `git pull`. |
 | `BLOCKED` | Read the task's Result. Carry owner actions to the owner as yes/no questions. |
 | `CAPPED` | Two fix rounds are used up. Ask the owner: one more pass (`wave.sh pass <pr> <brief>`, a brief made from the last review's blocking items only) or accept as is and move the rest to a follow-up task. |
-| `OWNER` | Review passed. Either it is waiting for the owner's `owner:approved` label (report the PR to the owner and stop; never apply the label yourself), or ship stopped (conflict, red CI): read the newest ship log's last `[agent]` line. |
+| `OWNER` | Review passed. If the line says only a fallback model reviewed a critical PR, tell the owner that when you ask for the label. Either it is waiting for the owner's `owner:approved` label (report the PR to the owner and stop; never apply the label yourself), or ship stopped (conflict, red CI): read the newest ship log's last `[agent]` line. |
 | `REFUSED` | Budget/limit stopped the run before any PR; queued in `$LOGD/retry.txt`; retry when quota moves. |
 | `ERROR` | Read the named log's last `[agent]` lines. A usage or budget limit means rerun after the reset time it prints. A leftover worktree means `git -C ../spiral-wt/<id> stash push -u`, then rerun. Anything else goes to the owner. |
 
@@ -65,7 +65,7 @@ in the current code. Fix the spec in a glue PR first if not.
 | Step | Command | Notes |
 |---|---|---|
 | Dispatch | `bash scripts/agent.sh run <task> --agent auto` | Or name `claude`/`antigravity`/`opencode`. Auto never sends heavy runs to OpenCode. Tasks whose `owns:` overlap go in different waves. |
-| Review | `bash scripts/agent.sh review <pr> --agent <maker ≠ PR vendor label>` | Routing in `scripts/wave.sh`: Anthropic PRs get Ember 1.1 via OpenRouter first, then DeepSeek Flash, GLM 5.3 Flash, then Gemini via agy (Claude never reviews Anthropic PRs); DeepSeek PRs get Ember 1.1, then Codex (if available), agy, then Claude; Gemini PRs get Ember 1.1, then DeepSeek Flash, then Claude. No LongCat; GLM 5.3 Flash fallback only. No heavy-tier reviews (opencode has no separate heavy model; Ember is its normal tier model). |
+| Review | `bash scripts/agent.sh review <pr> --agent <maker ≠ PR vendor label>` | Or `scripts/wave.sh review <pr>`, which routes by tier and maker (`reviewers_for`). Critical PRs: Gemini via agy, then Claude, then the cheap OpenRouter models as a named fallback. Others: cheapest first. Claude never reviews Anthropic PRs, so for those Gemini is the only strong reviewer. No LongCat; GLM 5.3 Flash fallback only. No heavy-tier reviews (opencode has no separate heavy model; Ember is its normal tier model). |
 | Fix | `bash scripts/agent.sh fix <pr> --agent auto` | Goes to the PR's own maker. Input is the latest REQUEST CHANGES on the head, failed CI, or `../spiral-wt/_verify/<sha>.md`. |
 | Merge | `bash scripts/agent.sh ship <pr> [--wait]` | Refuses a draft, a conflicted PR, one without an approving review on the head or a task at `status: done`, or one without the owner's `owner:approved` label (removed automatically on every push). Merges directly once required checks are green; `--wait` waits. Never arm GitHub auto-merge: it bypasses the owner gate. A behind/conflicted PR is updated from main and needs a fresh review on the new head before shipping again. Full reviews are for changes to the PR's own content. |
 

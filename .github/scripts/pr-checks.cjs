@@ -82,9 +82,9 @@ const VISUAL_PATH = /^crates\/spiral-(browser|ui|theme|gyre|paint|render)\//;
 
 // Trust-boundary paths: a contributor diff here needs a maintainer's
 // explicit clearance (label removal), whatever the review automation
-// says. Mirrors the review_critical tier in agents/toolchain.toml.
+// says. Mirrors CRITICAL in scripts/agent/agent.mjs.
 const SECURITY_PATH =
-  /^crates\/spiral-(sandbox|ipc|crypto|network|net|context)\/|^(\.github\/|scripts\/|agents\/|Cargo\.(toml|lock)$|deny\.toml$|rust-toolchain\.toml$)/;
+  /^crates\/spiral-(sandbox|sandbox-winlaunch|socket-handoff|agent|ipc|crypto|network|net|context)\/|^crates\/spiral-browser\/src\/(agent|broker|local_network|mcp|renderer_host)\.rs$|^(\.github\/|\.agents\/|\.claude\/|\.opencode\/|scripts\/|agents\/|Cargo\.(toml|lock)$|deny\.toml$|rust-toolchain\.toml$)/;
 
 const isTestFile = (file) =>
   /(^|\/)tests?\//.test(file) || /\.(test|spec)\.[^/]+$/.test(file) || /\.snap$/.test(file) || file === "Cargo.lock";

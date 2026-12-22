@@ -1,0 +1,43 @@
+// Who reviews a pull request, and which required status the bot may post.
+// pr-review.yml runs this from the base checkout, never the PR head.
+// See ADR 0029 (amendment 2026-12-22).
+//
+// status_mode:
+//   full           post review/cross-vendor for any verdict
+//   blocking-only  post a failure, never a success: this bot only reads
+//                  files, so a critical-tier pass needs a review that can
+//                  run the tests (scripts/wave.sh review <pr>)
+//   none           labels only
+
+const DEEPSEEK = { review_model: "openrouter/deepseek/deepseek-v4.1-flash", review_maker: "deepseek" };
+const EMBER = { review_model: "openrouter/meta/muse-ember-1.1", review_maker: "meta" };
+
+function routeReview({ role, vendor, tier }) {
+  const maintainer = role === "admin" || role === "maintain";
+  const author_maker = vendor || (maintainer ? "unknown" : "contributor");
+  const reviewer = author_maker === "deepseek" ? EMBER : DEEPSEEK;
+
+  let status_mode = "full";
+  let reason = "";
+  if (!maintainer) {
+    status_mode = "none";
+    reason = "contributor PR: a maintainer posts the status";
+  } else if (!vendor) {
+    status_mode = "none";
+    reason = "no vendor: label, so a cross-vendor review cannot be proved; add the label, then comment /review";
+  } else if (reviewer.review_maker === author_maker) {
+    status_mode = "none";
+    reason = "the reviewer and the author have the same maker";
+  } else if (tier !== "review" && tier !== "review_docs") {
+    status_mode = "blocking-only";
+    reason = "critical tier: run scripts/wave.sh review <pr>";
+  }
+  return { author_maker, ...reviewer, status_mode, reason };
+}
+
+module.exports = { routeReview };
+
+if (require.main === module) {
+  const [role = "", vendor = "", tier = ""] = process.argv.slice(2);
+  for (const [key, value] of Object.entries(routeReview({ role, vendor, tier }))) console.log(`${key}=${value}`);
+}

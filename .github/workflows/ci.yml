@@ -135,7 +135,7 @@ jobs:
       - run: bash scripts/audit-doc-drift.sh
       - name: Script test suites (script tier)
         if: needs.changes.outputs.tier == 'script'
-        run: node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/audit-contributor-ratchet.test.mjs
+        run: node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/audit-contributor-ratchet.test.mjs scripts/wave.test.mjs .github/scripts/pr-checks.test.cjs .github/scripts/review-routing.test.cjs
 
   deny:
     name: deny
