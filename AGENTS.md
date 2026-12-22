@@ -175,7 +175,7 @@ Dormant bot-workflow model pins are not live routing.
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
 | `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit: default gate fails on dead `pub` surface (all module files, any case); `--strict` requires a consumer outside the home crate; `--self-test` runs the fixture self-test (default gate is part of `just check`) |
-| `bash scripts/audit-doc-drift.sh` | Checks the docs against the code, tasks and gates (part of `just check`); its header lists what it covers and what still needs a person |
+| `bash scripts/audit-doc-drift.sh` | Checks the docs against the code, tasks and gates (part of `just check`; most of it is in `scripts/doc_drift_facts.py`); its header lists what it covers and what still needs a person |
 | `node scripts/audit-contributor-ratchet.mjs` | Contributor anti-slop ratchet vs the base (ADR 0027; tests in `scripts/audit-contributor-ratchet.test.mjs`) |
 | `cargo test --workspace` | Full suite |
 | `bash scripts/agent.sh usage` | Dispatcher subscription headroom by harness |
