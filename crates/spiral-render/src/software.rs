@@ -546,7 +546,7 @@ impl SoftwareRenderer {
         x: f32,
         y: f32,
         scale: f32,
-        glyph: &[u8; font::GLYPH_HEIGHT as usize],
+        glyph: &font::Glyph,
         color: Rgba,
         clip: Option<(i32, i32, i32, i32)>,
     ) {
@@ -565,13 +565,12 @@ impl SoftwareRenderer {
             if src_y >= font::GLYPH_HEIGHT as usize {
                 continue;
             }
-            let row = glyph[src_y];
             for px in 0..gw {
                 let src_x = ((px as f32) / scale) as usize;
                 if src_x >= font::GLYPH_WIDTH as usize {
                     continue;
                 }
-                if (row >> src_x) & 1 == 0 {
+                if (glyph[src_x] >> src_y) & 1 == 0 {
                     continue;
                 }
                 let dx = base_x + px;
@@ -716,6 +715,51 @@ mod tests {
         r.draw(&list).unwrap();
         let drawn = r.pixels().iter().filter(|p| p[3] > 0).count();
         assert!(drawn > 0, "expected at least one drawn pixel, got 0");
+    }
+
+    /// Asymmetric letters come out upright, unmirrored and whole,
+    /// at 1x and enlarged.
+    #[test]
+    fn glyph_orientation() {
+        let f = [
+            "#####", "#....", "#....", "###..", "#....", "#....", "#....",
+        ];
+        let h = [
+            "#....", "#....", "#.##.", "##..#", "#...#", "#...#", "#...#",
+        ];
+        for scale in [1usize, 3] {
+            let mut r = SoftwareRenderer::new(40, 24, [0, 0, 0, 0]).unwrap();
+            r.draw(&DisplayList {
+                ops: vec![RenderOp::DrawText {
+                    x: 0.0,
+                    y: 0.0,
+                    text: "Fh".to_string(),
+                    font_size: (7 * scale) as f32,
+                    color: opaque(255, 255, 255),
+                }],
+            })
+            .unwrap();
+            for (letter, left) in [(f, 0), (h, 6 * scale)] {
+                let drawn: Vec<String> = (0..7 * scale)
+                    .map(|y| {
+                        (0..5 * scale)
+                            .map(|x| match r.pixels()[y * 40 + left + x][3] {
+                                0 => '.',
+                                _ => '#',
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let expected: Vec<String> = letter
+                    .iter()
+                    .flat_map(|row| {
+                        let wide = row.chars().flat_map(|c| [c].repeat(scale)).collect();
+                        vec![wide; scale]
+                    })
+                    .collect();
+                assert_eq!(drawn, expected, "scale {scale}");
+            }
+        }
     }
 
     #[test]
