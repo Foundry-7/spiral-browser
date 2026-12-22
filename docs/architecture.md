@@ -1,7 +1,8 @@
 # Architecture — what exists today
 
 _Accuracy over aspiration: this file describes the code as of
-2026-12-22 (after wave I-3 and the renderer socket broker). Planned
+2026-12-22 (after waves I-4/I-5: page scripts and agent
+sessions in the renderer, measurement harnesses). Planned
 components are labelled as such. Strategy lives in `PLAN.md`; live
 status in `STATE.md`._
 
@@ -37,7 +38,7 @@ without executing scripts.
 
 | Crate | Status |
 |---|---|
-| `spiral-fmt` | **Works, subset.** HTML tokeniser and tree builder over a subset of the WHATWG insertion modes, including `<template>`; CSS Syntax 3 parser with selectors, custom properties, `var()` and `calc()` values; encoding detection. WPT parser harness: 654/1513 (43.2%). Some malformed markup crashes it (M3-43). |
+| `spiral-fmt` | **Works, subset.** HTML tokeniser and tree builder over a subset of the WHATWG insertion modes, including `<template>`; CSS Syntax 3 parser with selectors, custom properties, `var()` and `calc()` values; encoding detection. WPT parser harness: 693/1513 (45.8%). Malformed-markup crashes fixed (M3-43). |
 | `spiral-vortex` | **Partial.** JavaScript lexer, parser, tree-walking interpreter and bytecode VM (whole-unit fallback), Promise/async, classes, Proxy/Reflect. Garbage-collector types are not on the execution path. Test262 smoke: 148/326 (45.4%). Renderer pages run classic scripts through it (M3-24; subset limits in M3-45). |
 | `spiral-gyre` | **Partial.** Block, inline, flex, grid (with subgrid), float and positioned layout; cascade with origins, layers, inheritance, `var()` and `calc()`; Unicode line breaking. Layout reftest harness: authored subset 25/25 (M3-06); upstream WPT import M3-46. |
 | `spiral-dom` | **Works, basic.** Arena tree, fragments, document types, `NodeList`, `HTMLCollection`, attributes, `classList`, `dataset`. |
