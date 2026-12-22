@@ -2,6 +2,8 @@
 
 Spiral is an independent browser engine in safe Rust, covering parsers, layout, JavaScript, storage and networking. It is written from scratch against the specifications. If you want to implement part of the web platform properly, cite the spec section, check it against the standard test suites and land the result, this is a good place to do it.
 
+Spiral is in its foundation phase. One maintainer directs the work, with agent assistance, and it all happens in the open. Issues, bug reports backed by a harness or a test case, and design discussion are welcome now. Code contributions run through the contributor gate below and are reviewed in the order work is already queued, at maintainer pace. A pull request outside the scoped tasks in `tasks/` may wait, or close without a deep review, while the M3 integration waves run. This stance gets revisited when Gate M3 passes: a windowed alpha rendering a named corpus of real sites with a published pass rate (`gates/M3.md`).
+
 **Where the interesting work is right now:**
 
 - **Parsers vs. the Web Platform Tests.** Fmt's measured baseline is 43.2% on the WPT parser harness, and tree construction is the main remaining gap. Pick a failing cluster, fix the spec divergence, and watch the number move.
@@ -64,4 +66,4 @@ Maintenance work, CI/tooling fixes, documentation, dependency bumps, follows the
 
 ## Security reports
 
-Please don't open public issues for vulnerabilities, use the private process in [`SECURITY.md`](SECURITY.md). Everything else (bugs, spec divergences, harness results that contradict our baselines) is a welcome public issue or PR.
+Please don't open public issues for vulnerabilities, use the private process in [`SECURITY.md`](SECURITY.md). Everything else (bugs, spec divergences, harness results that contradict our baselines) is a welcome public issue. Pull requests follow the gate above.
