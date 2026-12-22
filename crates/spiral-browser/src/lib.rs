@@ -10,6 +10,7 @@ pub mod display_list;
 pub mod downloads;
 pub mod event_loop;
 pub mod find;
+pub mod local_network;
 pub mod mcp;
 pub mod renderer_host;
 pub mod settings;

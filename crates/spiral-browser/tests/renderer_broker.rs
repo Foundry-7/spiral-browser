@@ -20,8 +20,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spiral_browser::broker::{
-    new_token, serve_broker, BrokerClient, BrokeredConnector, NavigationGrants,
+    new_token, serve_broker, BrokerClient, BrokerPolicy, BrokeredConnector, NavigationGrants,
     NAVIGATION_CONNECT_BUDGET,
+};
+use spiral_browser::local_network::{
+    Initiator, LocalNetworkAccess, NetworkPermission, PromptAnswer,
 };
 use spiral_browser::RendererHost;
 use spiral_core::{IPCMessage, RendererToBrowser, TabId};
@@ -36,7 +39,10 @@ use spiral_socket_handoff::HandoffChannel;
 struct Loopback;
 
 impl spiral_net::Resolver for Loopback {
-    async fn resolve(&self, _domain: &str) -> spiral_core::Result<Vec<IpAddr>> {
+    async fn resolve(&self, domain: &str) -> spiral_core::Result<Vec<IpAddr>> {
+        if domain == "slow.test" {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         Ok(vec![IpAddr::from([127, 0, 0, 1])])
     }
 }
@@ -75,24 +81,31 @@ fn greeter() -> (u16, Arc<AtomicUsize>) {
 }
 
 struct Harness {
+    policy: BrokerPolicy,
     grants: NavigationGrants,
     client: Arc<BrokerClient>,
     served: tokio::task::JoinHandle<spiral_core::Result<()>>,
 }
 
 async fn harness(egress: Option<EgressPolicy>, present: Option<&str>) -> Harness {
+    let policy = BrokerPolicy {
+        grants: NavigationGrants::default(),
+        initiator: Initiator::new("https://app.example:443"),
+        local_network: LocalNetworkAccess::interactive(None),
+    };
     let token = new_token().unwrap();
     let (browser, renderer) = channel_pair();
-    let grants = NavigationGrants::default();
+    let grants = policy.grants.clone();
     let direct = DirectConnector::new(Loopback).with_egress_policy(egress);
     let served = {
-        let (grants, token) = (grants.clone(), token.clone());
-        tokio::spawn(async move { serve_broker(browser, &token, grants, direct).await })
+        let (policy, token) = (policy.clone(), token.clone());
+        tokio::spawn(async move { serve_broker(browser, &token, policy, direct).await })
     };
     let client = BrokerClient::hello(renderer, present.unwrap_or(&token))
         .await
         .unwrap();
     Harness {
+        policy,
         grants,
         client,
         served,
@@ -182,23 +195,140 @@ async fn a_navigation_cannot_exceed_its_connect_budget() {
     );
 }
 
+const DOCUMENT_PURPOSES: [ConnectPurpose; 2] = [
+    ConnectPurpose::WebSocket,
+    ConnectPurpose::Fetch { top_level: false },
+];
+
+/// Every destination in this suite is loopback, so a page the
+/// browser dialled at a public address needs the user's permission.
 #[tokio::test]
-async fn document_purposes_are_refused_until_local_network_access() {
-    let (port, accepted) = greeter();
-    let h = harness(None, None).await;
-    h.grants.open(TabId(1));
-    let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
-    for purpose in [
-        ConnectPurpose::WebSocket,
-        ConnectPurpose::Fetch { top_level: false },
+async fn a_public_page_reaches_loopback_only_with_permission() {
+    for (purpose, answer) in [
+        (DOCUMENT_PURPOSES[0], PromptAnswer::Allow),
+        (DOCUMENT_PURPOSES[1], PromptAnswer::Allow),
+        (DOCUMENT_PURPOSES[0], PromptAnswer::Block),
+        (DOCUMENT_PURPOSES[1], PromptAnswer::Dismiss),
     ] {
+        let (port, accepted) = greeter();
+        let h = harness(None, None).await;
+        h.grants.open(TabId(1));
+        let public = "93.184.216.34".parse().unwrap();
+        h.policy
+            .initiator
+            .record_navigation("app.example", 443, public);
+        h.grants.complete(TabId(1));
+
+        let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
+        let asking = tokio::spawn(async move { connector.connect(&request(port, purpose)).await });
+        let prompt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(prompt) = h.policy.local_network.current_prompt() {
+                    return prompt;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the user is asked");
+        assert_eq!(prompt.origin, "https://app.example:443");
+        assert_eq!(prompt.permission, NetworkPermission::LoopbackNetwork);
+
+        // The waiting question does not hold up the channel.
+        let other = BrokeredConnector::new(Arc::clone(&h.client), TabId(2));
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            other.connect(&request(port, purpose)),
+        )
+        .await
+        .expect("channel is free")
+        .unwrap_err();
+        assert_eq!(err.kind, ConnectErrorKind::Denied, "no such tab");
+        assert!(!asking.is_finished());
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing dialled yet");
+
+        h.policy.local_network.answer(&prompt, answer);
+        let result = asking.await.unwrap();
+        if answer == PromptAnswer::Allow {
+            result.expect("allowed");
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind, ConnectErrorKind::LocalNetworkAccess);
+            assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_loopback_page_reaches_loopback_and_a_closed_tab_nothing() {
+    let (port, _) = greeter();
+    let h = harness(None, None).await;
+    let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
+    for purpose in DOCUMENT_PURPOSES {
         let err = connector
             .connect(&request(port, purpose))
             .await
             .unwrap_err();
-        assert_eq!(err.kind, ConnectErrorKind::Denied, "{purpose:?}");
+        assert_eq!(err.kind, ConnectErrorKind::Denied, "no document yet");
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    h.grants.open(TabId(1));
+    connector.connect(&request(port, NAV)).await.unwrap();
+    h.grants.complete(TabId(1));
+    for purpose in DOCUMENT_PURPOSES {
+        connector.connect(&request(port, purpose)).await.unwrap();
+    }
+    h.grants.revoke(TabId(1));
+    for purpose in DOCUMENT_PURPOSES {
+        assert!(connector.connect(&request(port, purpose)).await.is_err());
+    }
+}
+
+/// A tab that leaves while its request is resolving must not raise a
+/// question for the page it left.
+#[tokio::test]
+async fn a_tab_that_left_raises_no_question() {
+    let (port, _) = greeter();
+    let h = harness(None, None).await;
+    h.grants.open(TabId(1));
+    let public = "93.184.216.34".parse().unwrap();
+    h.policy
+        .initiator
+        .record_navigation("app.example", 443, public);
+    let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
+    let slow = ConnectRequest {
+        host: "slow.test".to_string(),
+        port,
+        purpose: ConnectPurpose::WebSocket,
+    };
+    let (result, ()) = tokio::join!(connector.connect(&slow), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        h.grants.revoke(TabId(1));
+    });
+    assert_eq!(result.unwrap_err().kind, ConnectErrorKind::Denied);
+    assert_eq!(h.policy.local_network.current_prompt(), None);
+}
+
+/// The client's own deadline can drop a connect mid-exchange; the
+/// late reply must not be taken for the next request's.
+#[tokio::test]
+async fn an_abandoned_connect_does_not_disturb_the_next() {
+    let (port, _) = greeter();
+    let h = harness(None, None).await;
+    h.grants.open(TabId(1));
+    let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
+    let slow = ConnectRequest {
+        host: "slow.test".to_string(),
+        port,
+        purpose: NAV,
+    };
+    tokio::time::timeout(Duration::from_millis(50), connector.connect(&slow))
+        .await
+        .expect_err("abandoned while the browser resolves");
+    let mut stream = connector.connect(&request(port, NAV)).await.unwrap();
+    let mut greeting = [0u8; 1];
+    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut greeting)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

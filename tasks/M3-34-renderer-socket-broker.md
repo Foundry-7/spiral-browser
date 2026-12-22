@@ -1,8 +1,8 @@
 ---
 id: M3-34
 title: Renderer networking through a browser socket broker
-status: claimed
-branch: task/M3-34-deny
+status: done
+branch: task/M3-34-lna
 agent: claude-code/claude-opus-5.5
 depends_on:
   - M3-08
@@ -19,6 +19,8 @@ owns:
   - crates/spiral-browser/src/renderer_host.rs
   - crates/spiral-browser/src/broker.rs
   - crates/spiral-browser/src/lib.rs
+  - crates/spiral-browser/src/local_network.rs
+  - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/bin/spiral-confined-probe.rs
   - crates/spiral-browser/tests/renderer_host_confined.rs
@@ -36,6 +38,7 @@ accept:
   - "cargo test -p spiral-socket-handoff"
   - "cargo test -p spiral-browser --test renderer_broker"
   - "cargo test -p spiral-browser --test renderer_host_confined"
+  - "cargo test -p spiral-browser --lib local_network"
   - "cargo test -p spiral-sandbox --test confined_renderer"
   - "just check"
 ---
@@ -389,3 +392,51 @@ lib suite pass with network denied.
   20 s settle deadline (first AppContainer spawns are slow,
   ADR 0028). The next 3 parallel runs and the CI run passed. The
   test is outside this task's `owns:`; owned by M3-35.
+
+### Slice 4 — `task/M3-34-lna`
+
+`owns:` gained `window.rs` (the planned shell prompt lives there)
+and the new `local_network.rs`. PR #110 (parked) also edits
+`window.rs`.
+
+- **Policy (`spiral-browser::local_network`).** Public, local and
+  loopback address spaces; a document needs `local-network` or
+  `loopback-network` for a space more private than its own.
+  Multicast, unspecified and documentation addresses are refused.
+  A mixed DNS answer needs the permission for every space in it.
+- **Browser data only.** Permissions belong to the site the browser
+  spawned the renderer for, not to a URL the renderer reports. The
+  document's space is the least private address dialled for that
+  renderer's navigations, so rebinding cannot promote a page. A
+  renderer that followed a cross-origin redirect can neither use nor
+  request a permission, and only `https` sites can hold one.
+- **Broker.** WebSocket and subresource connects now run through the
+  policy. While the user decides, the renderer is told to ask again,
+  so a waiting prompt never blocks other connects.
+- **Prompt.** A strip across the top of the page: Y allows, N
+  blocks (both remembered), Esc refuses until restart. Keys count
+  only after it has been visible for 750 ms, never from a held key,
+  and never while typing in the URL bar or find. Navigating away
+  withdraws the question.
+- **Storage.** `local-network.txt` in the profile; memory only for
+  ephemeral profiles. A malformed file is ignored whole.
+- **Found and fixed: renderers could read and write the whole
+  profile directory**, history included, and could have forged
+  permissions there. The shell now gives them `<profile>/renderer/`
+  and moves an existing `hsts.txt` into it.
+- **Found and fixed (slice 2): one timed-out connect broke every
+  later one.** The client's 10 s deadline could drop a broker request
+  half way, and each following request then read the previous reply.
+  Exchanges now run to completion in their own task. The new test
+  `an_abandoned_connect_does_not_disturb_the_next` failed with "reply
+  out of step" before the fix.
+- **Deviation:** one request in flight per renderer, not the planned
+  64. Connects are short and prompts do not hold the channel.
+- **Reachability:** the prompt, storage and navigation tracking run
+  in the shell today. The WebSocket and subresource purposes stay
+  unreachable from a page until M3-24.
+
+Leftovers: permission management and fetches that outlive a prompt
+(M3-36); permissions after a cross-origin redirect (M3-37). Seen on
+the way, not part of this task: all page text is drawn from a
+transposed font table (M3-38).

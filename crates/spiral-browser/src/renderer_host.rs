@@ -78,7 +78,8 @@ use spiral_sandbox::confinement::spawn::spawn_confined_child;
 use spiral_socket_handoff::HandoffChannel;
 
 #[cfg(any(unix, windows))]
-use crate::broker::{new_token, serve_broker, NavigationGrants};
+use crate::broker::{new_token, serve_broker, BrokerPolicy, NavigationGrants};
+use crate::local_network::{Initiator, LocalNetworkAccess};
 #[cfg(any(unix, windows))]
 use spiral_sandbox::{ConfinementProfile, NetworkAccess};
 
@@ -326,6 +327,9 @@ pub struct RendererHost {
     /// address set (M3-34). `None` (the default) matches the
     /// renderer's previous unrestricted client.
     broker_egress: Option<EgressPolicy>,
+    /// Local Network Access permissions every renderer's broker
+    /// consults. The default has no user to ask and refuses.
+    local_network: LocalNetworkAccess,
     #[cfg(any(unix, windows))]
     state: HostState,
 }
@@ -362,6 +366,7 @@ impl RendererHost {
             runtime_dir: runtime_dir.as_ref().to_path_buf(),
             trusted_hosts,
             broker_egress: None,
+            local_network: LocalNetworkAccess::default(),
             #[cfg(any(unix, windows))]
             state,
         })
@@ -371,6 +376,12 @@ impl RendererHost {
     /// renderers spawned from now on (M3-34).
     pub fn set_broker_egress_policy(&mut self, policy: Option<EgressPolicy>) {
         self.broker_egress = policy;
+    }
+
+    /// Use the shell's Local Network Access permissions for renderers
+    /// spawned from now on.
+    pub fn set_local_network_access(&mut self, permissions: LocalNetworkAccess) {
+        self.local_network = permissions;
     }
 
     /// The isolation class this host assigns to `url`.
@@ -433,6 +444,8 @@ impl RendererHost {
             return Ok(EnsureOutcome::SharedTrusted { tab_id });
         }
         let site = site_key(url).unwrap_or_else(|| format!("tab:{tab_id}"));
+        // The document that asked is on its way out.
+        self.local_network.withdraw(tab_id);
         if let Some(handle) = self.state.renderers.get_mut(&site) {
             handle.grants.open(tab_id);
             handle
@@ -444,10 +457,24 @@ impl RendererHost {
                     },
                 ))
                 .await?;
-            self.state.tab_sites.insert(tab_id, site.clone());
+            self.attach_tab(tab_id, &site);
             return Ok(EnsureOutcome::Reused { site, tab_id });
         }
         self.spawn_renderer(site, tab_id, url, viewport).await
+    }
+
+    /// `tab_id` is now served by `site`'s renderer; the one it left
+    /// may no longer connect for it.
+    fn attach_tab(&mut self, tab_id: TabId, site: &str) {
+        let left = self.state.tab_sites.insert(tab_id, site.to_string());
+        if let Some(handle) = left
+            .filter(|left| left != site)
+            .and_then(|left| self.state.renderers.get(&left))
+        {
+            handle.grants.revoke(tab_id);
+            // It could still ask while the new renderer spawned.
+            self.local_network.withdraw(tab_id);
+        }
     }
 
     /// Spawn the renderer program, accept its connection, and
@@ -629,7 +656,11 @@ impl RendererHost {
         let mut child = confined.child;
         let grants = NavigationGrants::default();
         let broker = {
-            let grants = grants.clone();
+            let policy = BrokerPolicy {
+                grants: grants.clone(),
+                initiator: Initiator::new(&site),
+                local_network: self.local_network.clone(),
+            };
             let pid = confined.pid;
             tokio::spawn(async move {
                 let channel =
@@ -648,7 +679,7 @@ impl RendererHost {
                             return;
                         }
                     };
-                if let Err(err) = serve_broker(channel, &token, grants, direct).await {
+                if let Err(err) = serve_broker(channel, &token, policy, direct).await {
                     warn!("renderer broker closed: {err}");
                 }
             })
@@ -665,7 +696,7 @@ impl RendererHost {
                 return Err(err);
             }
         };
-        self.state.tab_sites.insert(tab_id, site.clone());
+        self.attach_tab(tab_id, &site);
         self.state.renderers.insert(
             site.clone(),
             RendererHandle {
@@ -873,6 +904,17 @@ impl RendererHost {
         Ok(sent)
     }
 
+    /// `tab_id` now shows a page the shell draws itself. Its last
+    /// document's renderer stays for reuse, but may not connect or
+    /// ask for permission until the tab navigates there again.
+    pub fn leave_page(&mut self, tab_id: TabId) {
+        let site = self.state.tab_sites.get(&tab_id);
+        if let Some(handle) = site.and_then(|site| self.state.renderers.get(site)) {
+            handle.grants.revoke(tab_id);
+        }
+        self.local_network.withdraw(tab_id);
+    }
+
     /// Detach `tab_id` from its renderer. The process is killed
     /// only when the tab was the site's last; other tabs on the
     /// same site keep their renderer.
@@ -880,6 +922,7 @@ impl RendererHost {
         let Some(site) = self.state.tab_sites.remove(&tab_id) else {
             return Ok(false);
         };
+        self.local_network.withdraw(tab_id);
         if let Some(handle) = self.state.renderers.get(&site) {
             handle.grants.revoke(tab_id);
         }
@@ -1046,6 +1089,9 @@ impl RendererHost {
             "no renderer for site {site:?} (unsupported platform)"
         )))
     }
+
+    /// Off Unix/Windows there is no renderer to cut off.
+    pub fn leave_page(&mut self, _tab_id: TabId) {}
 
     /// Off Unix/Windows no tab is ever attached.
     pub async fn close_tab(&mut self, _tab_id: TabId) -> Result<bool> {

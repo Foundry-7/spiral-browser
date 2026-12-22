@@ -200,10 +200,11 @@ pub enum BrokerPurpose {
     /// A hop of the tab's in-flight top-level navigation
     /// (including its redirects).
     Navigation,
-    /// A WebSocket opened by the tab's committed document.
+    /// A WebSocket opened by the tab's committed document; subject
+    /// to Local Network Access.
     WebSocket,
-    /// Any other fetch by the tab's committed document. Never
-    /// covered by a navigation grant.
+    /// Any other fetch by the tab's committed document; subject to
+    /// Local Network Access, never covered by a navigation grant.
     Subresource,
 }
 
@@ -241,6 +242,11 @@ pub enum BrokerFailure {
     /// Browser policy refused it (egress policy, no navigation in
     /// flight for the tab, budget spent, purpose not permitted).
     Denied,
+    /// Local Network Access refused it.
+    LocalNetworkAccess,
+    /// The user is being asked for a Local Network Access
+    /// permission; ask again shortly.
+    PermissionPending,
     /// The peer refused the connection.
     Refused,
     /// The connect timed out.

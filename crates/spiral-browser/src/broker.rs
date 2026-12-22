@@ -24,9 +24,12 @@
 //!   and completes one on each `NavigateComplete`; queued
 //!   navigations each carry their own budget, and closing the tab
 //!   revokes them all.
-//! - **WebSockets and subresource fetches** are refused until
-//!   Local Network Access lands
-//!   (slice 4): no page script can open one yet (M3-24).
+//! - **WebSockets and subresource fetches** need an open tab and
+//!   pass Local Network Access ([`crate::local_network`]): a page
+//!   reaches a more private network only with the user's
+//!   permission. While the user is being asked the renderer is told
+//!   to ask again, so a waiting prompt never blocks the channel.
+//!   No page script can open either yet (M3-24).
 //! - **DNS and egress** run in the browser: the address checked is
 //!   the address dialled (no rebinding window), and the resolved
 //!   set is egress-checked as a whole (`DirectConnector`).
@@ -39,9 +42,10 @@
 //! Every decision is logged (tab, host, port, verdict, peer) —
 //! never payload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use log::{info, warn};
 use spiral_core::{BrokerFailure, BrokerPurpose, BrokerReply, BrokerRequest, Error, Result, TabId};
@@ -53,12 +57,18 @@ use spiral_network::{
 };
 use spiral_socket_handoff::HandoffChannel;
 
+use crate::local_network::{Access, Initiator, LocalNetworkAccess};
+
 /// Connects one navigation may make through the broker: the
 /// first request, every redirect the client follows
 /// ([`DEFAULT_MAX_REDIRECTS`]), an HSTS upgrade hop, and one retry
 /// of a stale pooled connection. Pooled reuse makes the usual
 /// count lower.
 pub const NAVIGATION_CONNECT_BUDGET: u32 = 1 + DEFAULT_MAX_REDIRECTS as u32 + 2;
+
+/// How long a renderer waits before asking again while the user
+/// considers a permission prompt.
+const PERMISSION_RETRY: Duration = Duration::from_millis(250);
 
 /// Length in bytes of the per-spawn broker token (hex on argv).
 const TOKEN_BYTES: usize = 32;
@@ -75,12 +85,19 @@ struct Grant {
 /// navigation it sends and completes one per completion it
 /// receives) and the renderer's broker task.
 #[derive(Debug, Clone, Default)]
-pub struct NavigationGrants(Arc<Mutex<HashMap<TabId, Grant>>>);
+pub struct NavigationGrants(Arc<Mutex<GrantState>>);
+
+#[derive(Debug, Default)]
+struct GrantState {
+    in_flight: HashMap<TabId, Grant>,
+    /// Tabs this renderer serves: navigated here and not revoked.
+    tabs: HashSet<TabId>,
+}
 
 impl NavigationGrants {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<TabId, Grant>> {
-        // A poisoned map only means another thread panicked while
-        // holding it; the data is a plain counter map.
+    fn state(&self) -> std::sync::MutexGuard<'_, GrantState> {
+        // Poisoning only means another thread panicked while
+        // holding it; the data is plain counters.
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -89,8 +106,9 @@ impl NavigationGrants {
     /// The host sent a navigation for `tab_id`: one more in flight,
     /// with its own [`NAVIGATION_CONNECT_BUDGET`].
     pub fn open(&self, tab_id: TabId) {
-        let mut map = self.map();
-        let grant = map.entry(tab_id).or_insert(Grant {
+        let mut state = self.state();
+        state.tabs.insert(tab_id);
+        let grant = state.in_flight.entry(tab_id).or_insert(Grant {
             pending: 0,
             left: 0,
         });
@@ -101,7 +119,7 @@ impl NavigationGrants {
     /// One of `tab_id`'s navigations completed. The budget left
     /// never exceeds what the remaining navigations were granted.
     pub fn complete(&self, tab_id: TabId) {
-        let mut map = self.map();
+        let map = &mut self.state().in_flight;
         if let Some(grant) = map.get_mut(&tab_id) {
             grant.pending = grant.pending.saturating_sub(1);
             if grant.pending == 0 {
@@ -112,21 +130,29 @@ impl NavigationGrants {
         }
     }
 
-    /// The tab closed: revoke every grant it holds.
+    /// The tab closed or left for another renderer: it may no longer
+    /// connect through this one.
     pub fn revoke(&self, tab_id: TabId) {
-        self.map().remove(&tab_id);
+        let mut state = self.state();
+        state.in_flight.remove(&tab_id);
+        state.tabs.remove(&tab_id);
+    }
+
+    /// Whether this renderer serves `tab_id`.
+    fn serves(&self, tab_id: TabId) -> bool {
+        self.state().tabs.contains(&tab_id)
     }
 
     /// Connects left for `tab_id`, if a navigation is in flight.
     #[must_use]
     pub fn remaining(&self, tab_id: TabId) -> Option<u32> {
-        self.map().get(&tab_id).map(|grant| grant.left)
+        self.state().in_flight.get(&tab_id).map(|grant| grant.left)
     }
 
     /// Spend one connect for `tab_id`. `false` when no navigation
     /// is in flight or the budget is spent.
     fn spend(&self, tab_id: TabId) -> bool {
-        match self.map().get_mut(&tab_id) {
+        match self.state().in_flight.get_mut(&tab_id) {
             Some(grant) if grant.left > 0 => {
                 grant.left -= 1;
                 true
@@ -156,6 +182,7 @@ fn failure_kind(kind: ConnectErrorKind) -> BrokerFailure {
     match kind {
         ConnectErrorKind::Dns => BrokerFailure::Dns,
         ConnectErrorKind::Denied => BrokerFailure::Denied,
+        ConnectErrorKind::LocalNetworkAccess => BrokerFailure::LocalNetworkAccess,
         ConnectErrorKind::Refused => BrokerFailure::Refused,
         ConnectErrorKind::TimedOut => BrokerFailure::TimedOut,
         ConnectErrorKind::Unreachable => BrokerFailure::Unreachable,
@@ -170,12 +197,83 @@ fn connect_kind(kind: BrokerFailure) -> ConnectErrorKind {
         BrokerFailure::Refused => ConnectErrorKind::Refused,
         BrokerFailure::TimedOut => ConnectErrorKind::TimedOut,
         BrokerFailure::Unreachable => ConnectErrorKind::Unreachable,
+        BrokerFailure::LocalNetworkAccess | BrokerFailure::PermissionPending => {
+            ConnectErrorKind::LocalNetworkAccess
+        }
         BrokerFailure::Other => ConnectErrorKind::Other,
     }
 }
 
 fn ipc(context: &str, err: impl std::fmt::Display) -> Error {
     Error::Ipc(format!("broker {context}: {err}"))
+}
+
+/// What one renderer's connects are decided on.
+#[derive(Clone)]
+pub struct BrokerPolicy {
+    /// Navigations it may dial for.
+    pub grants: NavigationGrants,
+    /// What the browser knows about its documents.
+    pub initiator: Initiator,
+    /// The profile's Local Network Access permissions.
+    pub local_network: LocalNetworkAccess,
+}
+
+impl BrokerPolicy {
+    /// Decide and, if allowed, dial one connect.
+    async fn connect<R: Resolver>(
+        &self,
+        direct: &DirectConnector<R>,
+        tab_id: TabId,
+        host: &str,
+        port: u16,
+        purpose: BrokerPurpose,
+    ) -> std::result::Result<tokio::net::TcpStream, (BrokerFailure, String)> {
+        let failed = |err: ConnectError| (failure_kind(err.kind), err.to_string());
+        let no_document = || {
+            let message = format!("tab {tab_id} has no document in this renderer");
+            (BrokerFailure::Denied, message)
+        };
+        if purpose == BrokerPurpose::Navigation {
+            if !self.grants.spend(tab_id) {
+                return Err((
+                    BrokerFailure::Denied,
+                    format!("no navigation in flight for tab {tab_id} (or its {NAVIGATION_CONNECT_BUDGET}-connect budget is spent)"),
+                ));
+            }
+        } else if !self.grants.serves(tab_id) {
+            return Err(no_document());
+        }
+        let addresses = direct.resolve(host).await.map_err(failed)?;
+        if purpose != BrokerPurpose::Navigation {
+            // The tab may have left while the name resolved; a
+            // question raised now would outlive its page.
+            if !self.grants.serves(tab_id) {
+                return Err(no_document());
+            }
+            match self
+                .local_network
+                .check(&self.initiator, tab_id, &addresses)
+            {
+                Access::Allowed => {}
+                Access::Denied(why) => return Err((BrokerFailure::LocalNetworkAccess, why)),
+                Access::Pending => {
+                    return Err((
+                        BrokerFailure::PermissionPending,
+                        "waiting for the user's permission".to_string(),
+                    ))
+                }
+            }
+        }
+        let stream = direct.dial_first(&addresses, port).await.map_err(failed)?;
+        if purpose == BrokerPurpose::Navigation {
+            let peer = stream
+                .peer_addr()
+                .map_err(|e| (BrokerFailure::Other, format!("peer address: {e}")))?;
+            self.initiator.record_navigation(host, port, peer.ip());
+        }
+        Ok(stream)
+    }
 }
 
 /// Serve one renderer's broker channel until it closes: check the
@@ -190,7 +288,7 @@ fn ipc(context: &str, err: impl std::fmt::Display) -> Error {
 pub async fn serve_broker<R: Resolver>(
     mut channel: HandoffChannel,
     token: &str,
-    grants: NavigationGrants,
+    policy: BrokerPolicy,
     direct: DirectConnector<R>,
 ) -> Result<()> {
     let first = channel
@@ -216,62 +314,39 @@ pub async fn serve_broker<R: Resolver>(
         else {
             return Err(ipc("recv", "second hello"));
         };
-        let refusal = match purpose {
-            BrokerPurpose::Navigation if grants.spend(tab_id) => None,
-            BrokerPurpose::Navigation => Some(format!(
-                "no navigation in flight for tab {tab_id} (or its {NAVIGATION_CONNECT_BUDGET}-connect budget is spent)"
-            )),
-            BrokerPurpose::WebSocket | BrokerPurpose::Subresource => Some(format!(
-                "{purpose:?} connections await Local Network Access policy (M3-34 slice 4)"
-            )),
-        };
-        let reply = if let Some(message) = refusal {
-            warn!("broker: tab {tab_id} {host}:{port} {purpose:?} denied: {message}");
-            channel
-                .send(
-                    &encode_reply(&BrokerReply::Failed {
-                        id,
-                        kind: BrokerFailure::Denied,
-                        message,
-                    })?,
-                    None,
-                )
-                .await
-        } else {
-            let request = ConnectRequest {
-                host: host.clone(),
-                port,
-                purpose: ConnectPurpose::Fetch { top_level: true },
-            };
-            match direct.connect(&request).await {
-                Ok(stream) => {
-                    let peer = stream
-                        .peer_addr()
-                        .map_or_else(|_| "?".to_string(), |a| a.to_string());
-                    info!("broker: tab {tab_id} {host}:{port} {purpose:?} connected to {peer}");
-                    let socket = stream.into_std().map_err(|e| ipc("socket", e))?;
-                    // The channel keeps its own duplicate until the
-                    // renderer acknowledges; ours closes here.
-                    channel
-                        .send(
-                            &encode_reply(&BrokerReply::Connected { id })?,
-                            Some(&socket),
-                        )
-                        .await
+        let connected = policy
+            .connect(&direct, tab_id, &host, port, purpose)
+            .await
+            .and_then(|stream| {
+                let peer = stream.peer_addr();
+                let socket = stream
+                    .into_std()
+                    .map_err(|e| (BrokerFailure::Other, format!("socket: {e}")))?;
+                Ok((socket, peer))
+            });
+        // The channel keeps its own duplicate of a sent socket until
+        // the renderer acknowledges; ours closes here.
+        let reply = match connected {
+            Ok((socket, peer)) => {
+                let peer = peer.map_or_else(|_| "?".to_string(), |a| a.to_string());
+                info!("broker: tab {tab_id} {host}:{port} {purpose:?} connected to {peer}");
+                channel
+                    .send(
+                        &encode_reply(&BrokerReply::Connected { id })?,
+                        Some(&socket),
+                    )
+                    .await
+            }
+            Err((kind, message)) => {
+                if kind != BrokerFailure::PermissionPending {
+                    warn!("broker: tab {tab_id} {host}:{port} {purpose:?} {kind:?}: {message}");
                 }
-                Err(err) => {
-                    warn!("broker: tab {tab_id} {host}:{port} {purpose:?} failed: {err}");
-                    channel
-                        .send(
-                            &encode_reply(&BrokerReply::Failed {
-                                id,
-                                kind: failure_kind(err.kind),
-                                message: err.to_string(),
-                            })?,
-                            None,
-                        )
-                        .await
-                }
+                channel
+                    .send(
+                        &encode_reply(&BrokerReply::Failed { id, kind, message })?,
+                        None,
+                    )
+                    .await
             }
         };
         reply.map_err(|e| ipc("send", e))?;
@@ -306,41 +381,70 @@ impl BrokerClient {
         }))
     }
 
+    /// Ask until the browser decides; a permission prompt can take
+    /// as long as the user does.
     async fn connect(
-        &self,
+        self: &Arc<Self>,
         tab_id: TabId,
         request: &ConnectRequest,
     ) -> std::result::Result<tokio::net::TcpStream, ConnectError> {
-        let other =
-            |e: &dyn std::fmt::Display| ConnectError::new(ConnectErrorKind::Other, e.to_string());
         let purpose = match request.purpose {
             ConnectPurpose::Fetch { top_level: true } => BrokerPurpose::Navigation,
             ConnectPurpose::Fetch { top_level: false } => BrokerPurpose::Subresource,
             ConnectPurpose::WebSocket => BrokerPurpose::WebSocket,
         };
+        let other = |e: Error| ConnectError::new(ConnectErrorKind::Other, e.to_string());
+        loop {
+            let (client, host, port) = (Arc::clone(self), request.host.clone(), request.port);
+            // Its own task: a caller that gives up mid-exchange must
+            // not leave a half-read reply for the next request.
+            let exchange =
+                tokio::spawn(async move { client.exchange(tab_id, host, port, purpose).await });
+            match exchange
+                .await
+                .map_err(|e| other(ipc("exchange", e)))?
+                .map_err(other)?
+            {
+                Ok(stream) => return Ok(stream),
+                Err((BrokerFailure::PermissionPending, _)) => {
+                    tokio::time::sleep(PERMISSION_RETRY).await;
+                }
+                Err((kind, message)) => return Err(ConnectError::new(connect_kind(kind), message)),
+            }
+        }
+    }
+
+    /// One request and its reply. The outer error is a broken
+    /// channel, the inner one the browser's answer.
+    async fn exchange(
+        &self,
+        tab_id: TabId,
+        host: String,
+        port: u16,
+        purpose: BrokerPurpose,
+    ) -> Result<std::result::Result<tokio::net::TcpStream, (BrokerFailure, String)>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = encode_request(&BrokerRequest::Connect {
             id,
             tab_id,
-            host: request.host.clone(),
-            port: request.port,
+            host,
+            port,
             purpose,
-        })
-        .map_err(|e| other(&e))?;
+        })?;
         let mut channel = self.channel.lock().await;
-        channel.send(&payload, None).await.map_err(|e| other(&e))?;
+        channel
+            .send(&payload, None)
+            .await
+            .map_err(|e| ipc("send", e))?;
         let frame = channel
             .recv()
             .await
-            .map_err(|e| other(&e))?
-            .ok_or_else(|| other(&"broker channel closed"))?;
-        match (
-            decode_reply(&frame.payload).map_err(|e| other(&e))?,
-            frame.socket,
-        ) {
+            .map_err(|e| ipc("recv", e))?
+            .ok_or_else(|| ipc("recv", "channel closed"))?;
+        match (decode_reply(&frame.payload)?, frame.socket) {
             (BrokerReply::Connected { id: got }, Some(socket)) if got == id => {
-                socket.set_nonblocking(true).map_err(|e| other(&e))?;
-                tokio::net::TcpStream::from_std(socket).map_err(|e| other(&e))
+                socket.set_nonblocking(true)?;
+                Ok(Ok(tokio::net::TcpStream::from_std(socket)?))
             }
             (
                 BrokerReply::Failed {
@@ -349,8 +453,8 @@ impl BrokerClient {
                     message,
                 },
                 None,
-            ) if got == id => Err(ConnectError::new(connect_kind(kind), message)),
-            _ => Err(other(&"broker reply out of step with the request")),
+            ) if got == id => Ok(Err((kind, message))),
+            _ => Err(ipc("reply", "out of step with the request")),
         }
     }
 }
