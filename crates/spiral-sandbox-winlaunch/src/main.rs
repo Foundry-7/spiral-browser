@@ -57,18 +57,21 @@ mod win {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
         GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetNamedSecurityInfoW,
-        SetSecurityInfo, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT,
-        SE_KERNEL_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
         DeriveAppContainerSidFromAppContainerName,
     };
     use windows::Win32::Security::{
-        CreateRestrictedToken, CreateWellKnownSid, LookupPrivilegeValueW,
-        WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACE_FLAGS, ACL,
-        DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+        CreateRestrictedToken, CreateWellKnownSid, GetSecurityDescriptorControl,
+        InitializeSecurityDescriptor, LookupPrivilegeValueW, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, WinCapabilityInternetClientSid,
+        WinCapabilityPrivateNetworkClientServerSid, ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION,
+        DISABLE_MAX_PRIVILEGE, LUA_TOKEN, LUID_AND_ATTRIBUTES, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL,
+        SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
         TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
     };
 
@@ -108,7 +111,9 @@ mod win {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::DuplicateHandle;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_TRAVERSE,
+        CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -302,7 +307,14 @@ mod win {
 
     fn trace(message: &str) {
         if std::env::var_os("SPIRAL_WINLAUNCH_DEBUG").is_some() {
-            eprintln!("spiral-sandbox-winlaunch[trace]: {message}");
+            // Elapsed time is stamped here because the parent
+            // forwards this pipe only once the child is running.
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+            eprintln!(
+                "spiral-sandbox-winlaunch[trace] +{}ms: {message}",
+                elapsed.as_millis()
+            );
         }
     }
 
@@ -455,13 +467,6 @@ mod win {
         }
     }
 
-    /// Add one ALLOW ACE for `sid` to `dir`'s DACL (native ACL APIs).
-    ///
-    /// `icacls.exe` was tried first and abandoned on evidence: a
-    /// grant on `%TEMP%` took 67s (it churns over Temp's contents)
-    /// and an earlier grant hung outright. Get/SetNamedSecurityInfo
-    /// plus SetEntriesInAcl operate on the directory's security
-    /// descriptor only — O(1) regardless of directory contents.
     /// True when `acl` already carries an ALLOW ACE for `sid`
     /// whose mask covers `rights` and whose inherit flags cover
     /// `inheritance` — the grant is then already in effect and the
@@ -517,6 +522,14 @@ mod win {
         false
     }
 
+    /// Add one inheriting ALLOW ACE for `sid` to `dir` and to
+    /// everything already below it.
+    ///
+    /// `SetNamedSecurityInfoW` walks the whole subtree to refresh
+    /// inherited entries, so its cost grows with the contents (even
+    /// for an ACE that does not inherit). Use it only on the scratch
+    /// and profile roots; ancestors and the program go through
+    /// [`grant_object_only`].
     unsafe fn grant_acl(dir: &Path, sid: PSID, rights: u32, inheritance: u32) -> WinResult<()> {
         trace(&format!("grant_acl start {}", dir.display()));
         use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -612,9 +625,11 @@ mod win {
             Some(&mut sd as *mut _),
         );
         if err != ERROR_SUCCESS {
-            return Err(format!("GetSecurityInfo(pipe): WIN32_ERROR({})", err.0));
+            return Err(format!("GetSecurityInfo(handle): WIN32_ERROR({})", err.0));
         }
-        if acl_already_grants(dacl, sid, rights, 0) {
+        // A null DACL already allows everyone; adding an entry would
+        // replace it with one that allows only `sid`.
+        if dacl.is_null() || acl_already_grants(dacl, sid, rights, 0) {
             local_free(sd.0);
             return Ok(());
         }
@@ -634,25 +649,71 @@ mod win {
         let mut new_dacl: *mut ACL = std::ptr::null_mut();
         let err = SetEntriesInAclW(Some(&[ea]), Some(dacl), &mut new_dacl);
         let result = if err != ERROR_SUCCESS {
-            Err(format!("SetEntriesInAclW(pipe): WIN32_ERROR({})", err.0))
+            Err(format!("SetEntriesInAclW(handle): WIN32_ERROR({})", err.0))
         } else {
-            let err2 = SetSecurityInfo(
-                handle,
-                SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(new_dacl),
-                None,
-            );
-            if err2 == ERROR_SUCCESS {
-                Ok(())
-            } else {
-                Err(format!("SetSecurityInfo(pipe): WIN32_ERROR({})", err2.0))
-            }
+            set_dacl_keeping_control(handle, sd, new_dacl)
         };
         local_free(new_dacl as *mut std::ffi::c_void);
         local_free(sd.0);
+        result
+    }
+
+    /// Install `dacl` on the object behind `handle` alone, keeping
+    /// the inheritance flags of `old` (the descriptor it came from).
+    ///
+    /// `SetKernelObjectSecurity` never visits children. It also
+    /// takes the flags from the new descriptor, so without the copy
+    /// a folder that blocks inheritance (a user's home) would start
+    /// inheriting from its parent again.
+    unsafe fn set_dacl_keeping_control(
+        handle: HANDLE,
+        old: PSECURITY_DESCRIPTOR,
+        dacl: *const ACL,
+    ) -> WinResult<()> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        GetSecurityDescriptorControl(old, &mut control, &mut revision)
+            .map_err(|e| format!("GetSecurityDescriptorControl: {e}"))?;
+        let mut keep = SECURITY_DESCRIPTOR_CONTROL(control & SE_DACL_PROTECTED.0);
+        if control & SE_DACL_AUTO_INHERITED.0 != 0 {
+            // The kernel keeps AUTO_INHERITED only when asked to.
+            keep |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+        }
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let new = PSECURITY_DESCRIPTOR(std::ptr::from_mut(&mut descriptor).cast());
+        InitializeSecurityDescriptor(new, 1)
+            .map_err(|e| format!("InitializeSecurityDescriptor: {e}"))?;
+        SetSecurityDescriptorDacl(new, true, Some(dacl), false)
+            .map_err(|e| format!("SetSecurityDescriptorDacl: {e}"))?;
+        SetSecurityDescriptorControl(
+            new,
+            SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+            keep,
+        )
+        .map_err(|e| format!("SetSecurityDescriptorControl: {e}"))?;
+        SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, new)
+            .map_err(|e| format!("SetKernelObjectSecurity: {e}"))
+    }
+
+    /// Add one non-inheriting ALLOW ACE for `sid` to `path` itself.
+    /// Constant cost: nothing below `path` is visited (M3-35).
+    unsafe fn grant_object_only(path: &Path, sid: PSID, rights: u32) -> WinResult<()> {
+        trace(&format!("grant_object_only {}", path.display()));
+        let wide_name = wide(path.as_os_str());
+        let handle = CreateFileW(
+            PCWSTR(wide_name.as_ptr()),
+            READ_CONTROL.0 | WRITE_DAC.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            // Required to open a directory.
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map_err(|e| format!("CreateFileW({}): {e}", path.display()))?;
+        let result = grant_dacl_on_handle(handle, sid, rights)
+            .map_err(|e| format!("{}: {e}", path.display()));
+        let _ = CloseHandle(handle);
         result
     }
 
@@ -702,7 +763,7 @@ mod win {
     /// beyond defaults, and the child-process probes verify the
     /// net effect. The writable-root grant itself stays fatal.
     unsafe fn grant_traverse_best_effort(dir: &Path, sid: PSID) {
-        if let Err(e) = grant_acl(dir, sid, FILE_TRAVERSE.0, 0) {
+        if let Err(e) = grant_object_only(dir, sid, FILE_TRAVERSE.0) {
             eprintln!(
                 "spiral-sandbox-winlaunch: traverse grant skipped for {}: {e}",
                 dir.display()
@@ -889,11 +950,10 @@ mod win {
         // default ALL APPLICATION PACKAGES / Everyone RX grant, so
         // CreateProcessAsUserW would fail access-denied. Best-effort
         // for the same System32 reason as the traverse grants.
-        if let Err(e) = grant_acl(
+        if let Err(e) = grant_object_only(
             &program_path,
             profile_sid,
             FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
-            0,
         ) {
             trace(&format!("program RX grant skipped: {e}"));
         }

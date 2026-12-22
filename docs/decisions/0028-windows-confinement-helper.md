@@ -54,7 +54,8 @@ dynamically. ACL grants via `icacls.exe` were also measured and
 abandoned: a grant on `%TEMP%` took 67s (19,444 entries; reads
 take 13ms) and one grant hung outright. Native
 `SetEntriesInAclW` DACL edits are O(1) and are what ships, with
-an already-granted fast path that skips the rewrite.
+an already-granted fast path that skips the rewrite. (**Wrong**: the
+write is not O(1). See the 2026-12-23 amendment.)
 
 ## Decision
 
@@ -148,3 +149,23 @@ protocol and FFI in `crates/spiral-sandbox-winlaunch/`,
 `crates/spiral-sandbox/src/confinement/spawn.rs`, named-pipe
 renderer spawn in `crates/spiral-browser/src/renderer_host.rs`
 and `src/bin/spiral-renderer.rs`.
+
+## Amendment 2026-12-23 (M3-35): grants that do not walk the tree
+
+`SetNamedSecurityInfoW` refreshes inherited entries on everything
+below the folder it changes, even for an entry that does not
+inherit. Each launch has a new SID, so the already-granted path
+never helped across launches: every one walked Temp, `AppData`, the
+user's home and the program's folders. On `windows-latest` that took
+7.6 to 12.7 s per launch (14 launches). It also explains the
+drive-root stall recorded in M3-15.
+
+Traverse grants on ancestors and the grant on the program now open
+the object and call `SetKernelObjectSecurity`, which changes that
+object only. The entries granted are the same. The inheritance flags
+are copied across, because this call otherwise clears them and a
+folder that blocks inheritance would start inheriting again.
+Writable and readable roots keep the by-name call: their entry must
+reach files already inside. Setup now takes 14 to 47 ms.
+
+Entries still outlive the child; M3-48 owns removing them.

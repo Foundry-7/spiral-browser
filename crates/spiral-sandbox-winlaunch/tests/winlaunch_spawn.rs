@@ -13,7 +13,7 @@
 #![cfg(windows)]
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
@@ -192,4 +192,82 @@ fn confined_child_is_really_an_appcontainer() {
         !control.success(),
         "unsandboxed control unexpectedly an AppContainer"
     );
+}
+
+/// Run `icacls <path> <args>`, panicking on failure.
+fn icacls(path: &Path, args: &[&str]) {
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "icacls {args:?}: {output:?}");
+}
+
+/// The access list of `path` in SDDL form, via `icacls /save`
+/// (UTF-16: a name line, then the SDDL line).
+fn sddl(path: &Path, scratch: &Scratch) -> String {
+    let out = scratch.outside.join("acl.txt");
+    icacls(path, &["/save", out.to_string_lossy().as_ref()]);
+    let units: Vec<u16> = std::fs::read(&out)
+        .unwrap()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let text = String::from_utf16(&units).unwrap();
+    text.lines().nth(1).expect("SDDL line").to_string()
+}
+
+/// Granting traverse on an ancestor must touch that folder alone
+/// (M3-35). The by-name ACL API re-derives inherited entries for the
+/// whole subtree, which made every launch walk Temp, the user's home
+/// and the build folder. A file moved in from another folder keeps
+/// that folder's inherited entries until such a walk replaces them,
+/// so it shows whether one happened.
+#[test]
+fn ancestor_grants_do_not_walk_the_subtree() {
+    let scratch = Scratch::new("no-walk");
+    let donor = scratch.outside.join("donor");
+    let tree = scratch.outside.join("tree");
+    let writable = tree.join("writable");
+    std::fs::create_dir_all(&donor).unwrap();
+    std::fs::create_dir_all(&writable).unwrap();
+    // BUILTIN\Guests ("BG" in SDDL), inherited by new files.
+    icacls(&donor, &["/grant", "*S-1-5-32-546:(OI)(CI)(RX)"]);
+    // Block inheritance on the ancestor, as a user's home does.
+    icacls(&tree, &["/inheritance:d"]);
+    // Moved in last: changing `tree` with icacls could refresh it.
+    std::fs::write(donor.join("moved.txt"), "x").unwrap();
+    let moved = tree.join("moved.txt");
+    std::fs::rename(donor.join("moved.txt"), &moved).unwrap();
+    let moved_before = sddl(&moved, &scratch);
+    assert!(moved_before.contains(";;;BG)"), "setup: {moved_before}");
+    let tree_before = sddl(&tree, &scratch);
+    assert!(tree_before.starts_with("D:P"), "setup: {tree_before}");
+
+    let profile = ConfinementProfile::new()
+        .with_readable_dir(&writable)
+        .with_writable_dir(&writable)
+        .with_program(probe_path())
+        .with_child_processes_allowed(true);
+    let ok_file = writable.join("ok.txt");
+    let status = run_probe(&profile, &["write", ok_file.to_string_lossy().as_ref()]);
+    assert!(status.success(), "confined write failed: {status:?}");
+
+    assert_eq!(
+        sddl(&moved, &scratch),
+        moved_before,
+        "a sibling was rewritten"
+    );
+    // The ancestor gained the grant and kept everything else,
+    // including its inheritance flags.
+    let tree_after = sddl(&tree, &scratch);
+    assert_ne!(tree_after, tree_before, "no traverse grant was written");
+    let flags = |sddl: &str| sddl.split('(').next().unwrap().to_string();
+    assert_eq!(flags(&tree_after), flags(&tree_before));
+    for ace in tree_before.split('(').skip(1) {
+        assert!(tree_after.contains(ace), "lost ({ace} from {tree_after}");
+    }
 }
