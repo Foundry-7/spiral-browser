@@ -321,6 +321,118 @@ async fn credentialed_with_allow_credentials_proceeds() {
 }
 
 #[tokio::test]
+async fn form_context_never_preflights() {
+    // Critical-review round 1: a form submission (fetch_kind
+    // Form, the renderer's agent_submit_post shape) is a
+    // navigation in this client model and must never draw a
+    // preflight, even cross-origin with the octet-stream
+    // content type `post` sends. Ordinary form endpoints do
+    // not answer OPTIONS with CORS grants.
+    let server = start(|req: &RecordedRequest| {
+        let _ = req;
+        raw_response("200 OK", &[], "posted")
+    });
+    let client = loopback_client();
+    let mut context = doc_context("http://example.com/page");
+    context.fetch_kind = CspFetchKind::Form;
+    client.set_security_context(Some(context));
+
+    let url = format!("{}/submit", server.base());
+    let response = client
+        .post(&url, b"a=1&b=2")
+        .await
+        .expect("form POST proceeds without preflight");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"posted");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1, "no OPTIONS may be sent: {recorded:?}");
+    assert_eq!(recorded[0].method, "POST");
+}
+
+#[tokio::test]
+async fn opaque_origin_context_preflights_with_null_origin() {
+    // Bot round-2 non-blocker: an opaque (`data:`) document
+    // origin serialises as `null` and must preflight as
+    // `Origin: null`, refused without a matching grant —
+    // never skip the gate.
+    let server = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response("204 No Content", &[], "")
+        } else {
+            raw_response("200 OK", &[], "actual-ok")
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("data:text/html,<p>hi</p>")));
+
+    let url = format!("{}/resource", server.base());
+    let err = match client.request("PUT", &url, b"payload").await {
+        Ok(_) => panic!("opaque-origin preflight without grant must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS preflight refused"),
+        "got: {err}"
+    );
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "only the preflight arrived: {recorded:?}"
+    );
+    assert_eq!(recorded[0].method, "OPTIONS");
+    assert_eq!(recorded[0].header("origin"), Some("null"));
+}
+
+#[tokio::test]
+async fn redirect_dropping_body_also_drops_content_type() {
+    // Critical-review round 1: a 302 POST→GET redirect drops
+    // the body; the follow-up GET must not carry the old
+    // request's octet-stream Content-Type into a cross-origin
+    // hop, where it would read as non-simple and draw a
+    // preflight the target never answers.
+    let target = start(|_req: &RecordedRequest| raw_response("200 OK", &[], "final-ok"));
+    let target_base = target.base();
+    let origin_server = start(move |req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "POST"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "302 Found",
+                &[("Location", &format!("{target_base}/final"))],
+                "",
+            )
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/submit", origin_server.base());
+    let response = client
+        .post(&url, b"payload")
+        .await
+        .expect("redirected GET proceeds without a second preflight");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"final-ok");
+
+    // The second origin saw exactly one request: a GET with no
+    // Content-Type (hence simple, hence no OPTIONS before it).
+    let target_requests = target.requests();
+    assert_eq!(target_requests.len(), 1, "{target_requests:?}");
+    assert_eq!(target_requests[0].method, "GET");
+    assert_eq!(target_requests[0].header("content-type"), None);
+}
+
+#[tokio::test]
 async fn navigation_context_never_preflights() {
     let server = authorising_server();
     let client = loopback_client();

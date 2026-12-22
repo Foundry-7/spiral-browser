@@ -1008,8 +1008,22 @@ impl<R: Resolver> Client<R> {
                     // partitioned cookies/storage no longer
                     // depend on a caller pre-reducing (or even
                     // supplying) the embedding origin.
-                    let derived_top_site = Origin::parse(&context.document_url.to_string())
-                        .map(|document_origin| psl::site_for_origin(&document_origin));
+                    //
+                    // Form submissions are exempt: in this
+                    // client model a form POST adopts the
+                    // response as the new top-level document
+                    // (the renderer's `agent_submit_post`
+                    // swaps fetch_kind to Form for exactly
+                    // this), so the target is first-party —
+                    // its cookies are navigation cookies, not
+                    // third-party ones to partition away
+                    // (critical-review round 1).
+                    let derived_top_site = if context.fetch_kind == policy::CspFetchKind::Form {
+                        None
+                    } else {
+                        Origin::parse(&context.document_url.to_string())
+                            .map(|document_origin| psl::site_for_origin(&document_origin))
+                    };
                     (blocked, referer, derived_top_site)
                 }
                 _ => (false, None, None),
@@ -1248,8 +1262,10 @@ impl<R: Resolver> Client<R> {
     /// usual; no cookies, per spec) and
     /// [`policy::check_preflight`] decides whether the actual
     /// request may proceed. Simple and same-origin requests,
-    /// navigations, and fetches with no context installed are
-    /// untouched. Credentials are modelled as "the jar would
+    /// navigations, form submissions (`fetch_kind == Form`:
+    /// navigations in this client model, never preflighted),
+    /// and fetches with no context installed are untouched.
+    /// Credentials are modelled as "the jar would
     /// send at least one cookie on this hop", the only
     /// credentialed signal this layer has.
     async fn maybe_cors_preflight(
@@ -1268,6 +1284,14 @@ impl<R: Resolver> Client<R> {
                 return Ok(());
             };
             if context.is_navigation {
+                return Ok(());
+            }
+            // Form submissions are navigations (no-cors): they
+            // are never preflighted, whatever the underlying
+            // method/content-type this client sends (the
+            // renderer's `agent_submit_post` marks them via
+            // fetch_kind; critical-review round 1).
+            if context.fetch_kind == policy::CspFetchKind::Form {
                 return Ok(());
             }
             context.document_url.clone()
@@ -1507,6 +1531,7 @@ impl<R: Resolver> Client<R> {
     ) -> Result<HttpResponse> {
         let mut method = method.clone();
         let mut chunks = chunks;
+        let mut content_type = content_type;
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
         loop {
@@ -1580,6 +1605,16 @@ impl<R: Resolver> Client<R> {
                 }
                 let (next_method, next_chunks) = redirect_rewrite(status, &method, &chunks);
                 method = next_method;
+                // A redirect that drops the body (303, or
+                // 301/302 POST→GET) drops its Content-Type too:
+                // a bodyless GET/HEAD must not carry the old
+                // request's non-safelisted type into the next
+                // hop, where it would (wrongly) read as a
+                // non-simple CORS request and draw a preflight
+                // (critical-review round 1).
+                if next_chunks.is_empty() {
+                    content_type = None;
+                }
                 chunks = next_chunks;
                 redirects_done += 1;
                 current = parsed_url_from_url(&next_url, &next_url.to_string())?;

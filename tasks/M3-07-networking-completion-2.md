@@ -80,9 +80,22 @@ Implemented 2026-12-22 (ADR 0043). Per backlog item:
 - **Automatic CORS preflight**: per hop in both request
   engines when a non-navigation security context is
   installed, the hop is cross-origin and non-simple; judged
-  by the existing `check_preflight`. Evidence:
-  `tests/cors_preflight.rs` (authorised, refused-blocks-actual,
-  simple/same-origin/navigation skips).
+  by the existing `check_preflight`. Non-2xx preflight
+  statuses refuse, `Content-Type` coverage is demanded when
+  listed, and credentialed fetches require
+  `Access-Control-Allow-Credentials: true` (review round 1).
+  Form submissions (`fetch_kind == Form`) are navigations in
+  this client model: never preflighted, and their target is
+  first-party for cookies (critical-review round 1 — the
+  renderer's `agent_submit_post` path). A redirect that
+  drops the body also drops `Content-Type`, so a follow-up
+  cross-origin GET is not misread as non-simple. Evidence:
+  `tests/cors_preflight.rs` (12 passed: authorised,
+  refused-blocks-actual, error-status, missing-ACAH,
+  credentialed with/without ACAC, opaque-origin `null`,
+  form skip, redirect content-type drop,
+  simple/same-origin/navigation skips) and the form-context
+  cookie test in `tests/cookies_client.rs`.
 - **HSTS persistence beside the cookie jar**: already landed
   by M3-22 (per-profile `hsts.txt`, merged/restored by
   renderers); verified, no change needed.
@@ -98,7 +111,7 @@ gained the `psl` dependency (lockfile always allowed).
 Commands run (all green): `cargo test -p spiral-network
 --test http2` (3 passed); `cargo test -p spiral-network
 psl::` (9 passed); `cargo test -p spiral-network` (all suites,
-incl. new `cors_preflight` 5 passed); `cargo test -p
+incl. new `cors_preflight` 12 passed); `cargo test -p
 spiral-net tls` + `egress_policy`; `cargo test -p
 spiral-filter` (67 passed); `just check` (fmt, clippy `-D
 warnings`, workspace tests, build, orphan-exports + tool

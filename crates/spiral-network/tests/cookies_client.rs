@@ -150,11 +150,15 @@ async fn partitioned_context_isolates_cookies_by_top_site() {
 }
 
 fn document_context(document: &str) -> SecurityContext {
+    document_context_with_kind(document, CspFetchKind::Img)
+}
+
+fn document_context_with_kind(document: &str, fetch_kind: CspFetchKind) -> SecurityContext {
     SecurityContext {
         document_url: Url::parse(document).expect("document url"),
         document_headers: ResponseSecurityHeaders::default(),
         is_navigation: false,
-        fetch_kind: CspFetchKind::Img,
+        fetch_kind,
     }
 }
 
@@ -213,4 +217,43 @@ async fn top_site_is_derived_from_document_context_via_psl() {
         echoed.body, b"none",
         "sibling suffix tenant is another site"
     );
+}
+
+#[tokio::test]
+async fn form_context_treats_target_as_first_party() {
+    // Critical-review round 1: a form submission adopts the
+    // response as the new top-level document, so the target
+    // origin is first-party — its ordinary (unpartitioned)
+    // cookies are stored and sent, not rejected as third-party
+    // under the submitting document's derived site.
+    let server = start(|req| match req.path.as_str() {
+        "/set-plain" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    });
+    let base = server.base();
+    let client = loopback_client();
+    client.set_security_context(Some(document_context_with_kind(
+        "http://news.example.com/page",
+        CspFetchKind::Form,
+    )));
+
+    client
+        .post(&format!("{base}/set-plain"), b"user=x")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.cookie_count(),
+        1,
+        "form target cookie must be stored first-party"
+    );
+
+    // Sent again under the same form context (the follow-up
+    // submission/navigation), and recorded on the wire.
+    let echoed = client.post(&format!("{base}/echo"), b"ping").await.unwrap();
+    assert_eq!(echoed.body, b"sid=abc");
+    assert_eq!(server.requests()[1].header("cookie"), Some("sid=abc"));
 }
