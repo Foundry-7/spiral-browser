@@ -1,4 +1,7 @@
-# ADR 0037 — Provider support is three adapter shapes; the catalogue is metadata, not a support promise
+# ADR 0040 — Provider support is three adapter shapes; the catalogue is metadata, not a support promise
+
+_Renumbered from 0037 on 2026-12-22: two decisions merged under that
+number the same day. 0037 is the Linux sandbox applicator._
 
 - **Date:** 2026-12-21
 - **Status:** Proposed (owner review)

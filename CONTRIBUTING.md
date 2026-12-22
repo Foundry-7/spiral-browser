@@ -7,7 +7,7 @@ Spiral is an independent browser engine in safe Rust, covering parsers, layout, 
 - **Parsers vs. the Web Platform Tests.** Fmt's measured baseline is 43.2% on the WPT parser harness, and tree construction is the main remaining gap. Pick a failing cluster, fix the spec divergence, and watch the number move.
 - **JavaScript vs. Test262.** Vortex sits at 45.4% on the smoke subset and climbing by failure cluster: language completion, builtins, the bytecode VM's next tier.
 - **Layout.** Flex, grid, floats, positioning and the cascade are in behind a green test suite. The WPT layout harness is still to do, and layout fixes are wanted along with it.
-- **Networking.** HTTP/1.1 dialling works. TLS, real DNS, cookies, redirects, pooling and WebSockets are the active work.
+- **Networking.** HTTP/1.1, TLS, DNS, cookies, redirects, pooling and WebSockets work. HTTP/2 and the Public Suffix List are next (M3-07).
 - **Storage, text, and measurement.** Hardening the partitioned storage suite, internationalisation, and the memory/performance harnesses that gate our architectural bets.
 
 (Scoped work items live in [`tasks/`](tasks/); [`PLAN.md`](PLAN.md) explains the ethos and the three technical pillars behind them, and [`docs/architecture.md`](docs/architecture.md) is the honest current map, stubs included.)

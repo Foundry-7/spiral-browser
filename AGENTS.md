@@ -35,13 +35,12 @@ in safe Rust** — not a faster Chrome, not a leaner Firefox. The values:
 independent and principled (own the engine; mature upstreams are test
 *oracles*, not runtime deps); private by default (no telemetry, no
 phone-home); minimum memory *and* maximum speed; web-compliant and
-useful. Honest status: Spiral is a pre-alpha research engine. The parsers
-are real but subset; the M1-03 vertical slice forms an end-to-end
-fetch → parse → layout → paint path (loopback-proven), though
-networking is HTTP-only so far and Vortex is not yet invoked by
-the binary. See `STATE.md` and
-`docs/architecture.md` for what is actually true today. Full strategy in
-`PLAN.md`.
+useful. Honest status: Spiral is a pre-alpha research engine. In a
+window it loads HTTPS pages and draws each site in its own sandboxed
+process, with the browser making every connection. The parsers are
+real but subset, and no page JavaScript runs yet (M3-24). See
+`STATE.md` and `docs/architecture.md` for what is actually true
+today. Full strategy in `PLAN.md`.
 
 The three pillars (detail in `PLAN.md`, decision rationale in
 `docs/decisions/0008-bets-and-pillars.md`): agent-safe browsing with
@@ -54,19 +53,21 @@ checkpoint is a spike, deferred until a basic vertical slice exists.
 
 ## 3. Stack and layout
 
-| Path | What | Reality today |
-|---|---|---|
-| `crates/spiral-fmt` | From-spec HTML/CSS parsers (Fmt) | Substantial subset; measured WPT baseline 43.2% (M1-01) |
-| `crates/spiral-vortex` | JavaScript engine (Vortex) | Tree-walking interpreter + bytecode VM (M2-06 subset with fallback); measured Test262 smoke baseline 45.4% (148/326, refreshed at M2-05) |
-| `crates/spiral-gyre` | Layout (Gyre) | Block, inline, flex, grid, float and positioning layout (M2-07); no WPT layout-harness number yet |
-| `crates/spiral-filter` | Parse-time content policy (Filter) | Real rule engine; default policy wired into the M1-03 slice fetch path |
-| `crates/spiral-context` | Capability-typed context (Context) | Types only; nothing enforces them at runtime |
-| `crates/spiral-dom` | Arena DOM | Working basics |
-| `crates/spiral-network`, `spiral-net` | HTTP client; DNS resolver | Real hyper HTTP/1.1 dialling (M1-03); `Resolver`/`HttpResponse` contracts in `spiral-core` (ADR 0010); https/DNS wiring pending (M2-10) |
-| `crates/spiral-render`, `spiral-paint` | Rendering | Software PNG renderer + 5×7 bitmap font; Vello/wgpu declared, not yet used (`spiral-gpu` stub retired, ADR 0010) |
-| `crates/spiral-browser` | Shell + binary | Slice binary (fetch→PNG by default; `--hello` retained); no window yet |
-| `crates/spiral-core`, `spiral-ipc`, `spiral-crypto`, `spiral-imagedecoder`, `spiral-theme`, `spiral-ui`, `spiral-sandbox` | Plumbing | Small crates; sandbox currently applies nothing; `spiral-ui` frozen `pub(crate)` with no public surface until the windowed shell (M2-14; ADR 0010) |
-| `crates/spiral-css` | Frozen CSS shim | Dev-dependency of the Gyre tests only; production code uses `spiral-fmt::css` directly (ADR 0010) |
+| Path | What |
+|---|---|
+| `crates/spiral-fmt`, `spiral-dom` | HTML/CSS parsers (Fmt); arena DOM |
+| `crates/spiral-vortex` | JavaScript engine (Vortex); not yet run by the browser (M3-24) |
+| `crates/spiral-gyre` | Layout and cascade (Gyre) |
+| `crates/spiral-filter`, `spiral-context` | Content policy (Filter); origins and capability types (Context, not enforced at runtime) |
+| `crates/spiral-paint`, `spiral-render`, `spiral-imagedecoder` | Display list; software rasteriser; PNG decoding |
+| `crates/spiral-network`, `spiral-net` | HTTP client and security policy; DNS, TLS and egress policy |
+| `crates/spiral-browser` | Window, renderer host, socket broker, MCP server, and the `spiral-renderer` binary |
+| `crates/spiral-sandbox`, `spiral-sandbox-winlaunch`, `spiral-socket-handoff`, `spiral-ipc` | Process isolation: sandboxes, socket handoff, messages |
+| `crates/spiral-agent`, `spiral-storage` | Agent gate, ledger and providers; partitioned storage and history |
+| `crates/spiral-core`, `spiral-crypto`, `spiral-theme`, `spiral-ui` | Shared types and URL parser; plumbing |
+| `crates/spiral-css` | Frozen shim for the Gyre tests (ADR 0010) |
+
+What each crate can and can't do today is in `docs/architecture.md`.
 
 CI runs on GitHub-hosted standard runners (free for public
 repositories; migrated from the self-hosted `spiral-macos` runner
@@ -74,7 +75,7 @@ repositories; migrated from the self-hosted `spiral-macos` runner
 Linux, `test-windows` on Windows. A weekly scheduled workflow
 (`.github/workflows/scheduled.yml`) runs the compliance harnesses
 and `cargo deny` informationally. Required checks on `main`:
-`check`, `deny`, `review/cross-vendor`. CodeQL code scanning, secret
+`check`, `deny`, `review/cross-vendor`, `contributor-intake`. CodeQL code scanning, secret
 scanning and push protection are enabled (free public-repo tier).
 
 ## 4. Task loop (one task = one branch = one worktree = one agent)
@@ -88,12 +89,14 @@ scanning and push protection are enabled (free public-repo tier).
    `gh pr list`; if the branch or a PR exists, someone holds it. Otherwise
    set `status: claimed`, `agent: <harness/model>`, `branch: task/<id>`,
    commit on a new `task/<id>` branch, push it and open a draft PR. `main`
-   is protected (required checks `check`, `deny`,
-   `review/cross-vendor`; no direct pushes), so claims travel with the
+   is protected (required checks in §3; no direct pushes), so claims travel with the
    task PR, and the first branch pushed wins.
 3. **Work** in a worktree: `git worktree add ../spiral-wt/<id> -b task/<id>`.
    - Touch only paths listed in the task's `owns:`, plus `Cargo.lock`
-     and `CHANGELOG.md` (always allowed).
+     and `CHANGELOG.md` (always allowed), and any line in
+     `gates/`, `docs/` or a root document that
+     `scripts/audit-doc-drift.sh` names: finishing a task can make a
+     sentence elsewhere untrue, and the same PR corrects it.
    - If you must change something outside `owns:`, stop and record why in
      the task file. Never ship a security behaviour as data, stubs or
      "leftover" prose to stay inside `owns:`: set `status: blocked` and
@@ -172,7 +175,7 @@ Dormant bot-workflow model pins are not live routing.
 | `just test-fast <crate> [pattern]` | One crate's tests mid-task |
 | `just deny` | `cargo deny check` (licences/advisories) |
 | `bash scripts/audit-orphan-exports.sh` | Pub-symbol consumer audit: default gate fails on dead `pub` surface (all module files, any case); `--strict` requires a consumer outside the home crate; `--self-test` runs the fixture self-test (default gate is part of `just check`) |
-| `bash scripts/audit-doc-drift.sh` | Live-SSOT invariant audit (part of `just check`) |
+| `bash scripts/audit-doc-drift.sh` | Checks the docs against the code, tasks and gates (part of `just check`); its header lists what it covers and what still needs a person |
 | `node scripts/audit-contributor-ratchet.mjs` | Contributor anti-slop ratchet vs the base (ADR 0027; tests in `scripts/audit-contributor-ratchet.test.mjs`) |
 | `cargo test --workspace` | Full suite |
 | `bash scripts/agent.sh usage` | Dispatcher subscription headroom by harness |
@@ -205,7 +208,8 @@ Dormant bot-workflow model pins are not live routing.
 - AU English in docs, comments, and commit messages (`initialise`,
   `behaviour`, `organisation`). `snake_case` functions, `PascalCase`
   types. Prefer `?` over `.unwrap()` in library code (tests exempt).
-- No `unsafe` in engine crates (currently zero — keep it that way). Never
+- No `unsafe` outside `spiral-sandbox-winlaunch` and
+  `spiral-socket-handoff` (ADRs 0028, 0039); the drift audit enforces it. Never
   hand-roll cryptographic primitives; wrap vetted crates only.
 - A `pub` symbol is not done when it compiles. The default
   orphan-exports gate fails when a `pub` item — lowercase `pub fn`s
