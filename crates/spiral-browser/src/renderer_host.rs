@@ -308,10 +308,6 @@ impl PlatformListener {
 /// closed: classification still works, spawning returns an error
 /// and starts nothing.
 pub struct RendererHost {
-    // Only the Unix spawn path reads `runtime_dir` (socket files
-    // live under it; Windows endpoints are named pipes), so off
-    // Unix it would be dead there. `program` is read on both
-    // spawn platforms.
     #[cfg(any(unix, windows))]
     program: PathBuf,
     /// Per-profile directory handed to spawned renderers as
@@ -320,7 +316,10 @@ pub struct RendererHost {
     /// security state in-memory only.
     #[cfg(any(unix, windows))]
     profile_dir: Option<PathBuf>,
-    #[cfg(unix)]
+    /// Per-host runtime directory: socket files (Unix) and every
+    /// renderer's scratch directory (all platforms) live under it,
+    /// so two hosts in one process never share a path.
+    #[cfg(any(unix, windows))]
     runtime_dir: PathBuf,
     trusted_hosts: Vec<String>,
     /// Egress policy the socket broker applies to every resolved
@@ -359,7 +358,7 @@ impl RendererHost {
             program: program.as_ref().to_path_buf(),
             #[cfg(any(unix, windows))]
             profile_dir,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             runtime_dir: runtime_dir.as_ref().to_path_buf(),
             trusted_hosts,
             broker_egress: None,
@@ -540,13 +539,13 @@ impl RendererHost {
         // stdio is inherited, as it is for every
         // `spawn_confined` caller (the renderer is silent on
         // stdout in normal operation).
-        #[cfg(unix)]
+        // Under the per-host runtime directory on every platform:
+        // the counter restarts per host, so a process-wide name
+        // (as Windows used before M3-34) let one host's teardown
+        // delete another's live scratch directory — measured as
+        // `CreateProcessAsUserW: The directory name is invalid`
+        // when shells spawned in parallel on `test-windows`.
         let scratch_dir = self.runtime_dir.join(format!("renderer-scratch-{counter}"));
-        #[cfg(windows)]
-        let scratch_dir = std::env::temp_dir().join(format!(
-            "spiral-renderer-scratch-{}-{counter}",
-            std::process::id()
-        ));
         std::fs::create_dir_all(&scratch_dir).map_err(|e| {
             Error::Ipc(format!(
                 "failed to create renderer scratch directory {}: {e}",
