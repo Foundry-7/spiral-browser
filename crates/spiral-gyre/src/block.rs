@@ -127,6 +127,10 @@ impl Placed {
 pub(crate) fn shift_subtree(node: &mut crate::LayoutNode, dx: f32, dy: f32) {
     node.box_model.content.x += dx;
     node.box_model.content.y += dy;
+    for line in &mut node.lines {
+        line.x += dx;
+        line.y += dy;
+    }
     for child in &mut node.children {
         shift_subtree(child, dx, dy);
     }
@@ -1116,32 +1120,37 @@ pub(crate) fn layout_text_box(
             node_id,
             box_model,
             children: Vec::new(),
+            lines: Vec::new(),
         }));
     }
     // Greedy word wrap against the available width.
     let wrap_width = box_width.unwrap_or(available_width);
-    let mut lines = 1usize;
-    let mut line_w = 0.0_f32;
-    let mut widest = 0.0_f32;
-    for word in &words {
-        let word_w = crate::measure::word_width(word, metrics);
-        if line_w == 0.0 {
-            line_w = word_w;
-        } else if line_w + metrics.char_width + word_w <= wrap_width {
-            line_w += metrics.char_width + word_w;
-        } else {
-            lines += 1;
-            widest = widest.max(line_w);
-            line_w = word_w;
+    let mut lines: Vec<(String, f32)> = Vec::new();
+    for word in words {
+        let word_w = crate::measure::word_width(&word.text, metrics);
+        let space = if word.space_before { " " } else { "" };
+        let advance = space.len() as f32 * metrics.char_width + word_w;
+        match lines.last_mut() {
+            Some((line, line_w)) if *line_w + advance <= wrap_width => {
+                line.push_str(space);
+                line.push_str(&word.text);
+                *line_w += advance;
+            }
+            _ => lines.push((word.text, word_w)),
         }
     }
-    widest = widest.max(line_w);
+    let widest = lines.iter().map(|(_, w)| *w).fold(0.0, f32::max);
     box_model.content.width = box_width.unwrap_or(widest);
-    box_model.content.height = lines as f32 * metrics.line_height;
+    box_model.content.height = lines.len() as f32 * metrics.line_height;
     Ok(Placed::new(crate::LayoutNode {
         node_id,
         box_model,
         children: Vec::new(),
+        lines: lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, (line, _))| metrics.line(x, y + i as f32 * metrics.line_height, line))
+            .collect(),
     }))
 }
 
@@ -1181,6 +1190,7 @@ pub(crate) fn layout_box(
             node_id,
             box_model: BoxModel::default(),
             children: Vec::new(),
+            lines: Vec::new(),
         })),
         Node::Element(_) => layout_element(
             ctx,
@@ -1212,6 +1222,7 @@ fn layout_element(
             node_id,
             box_model: BoxModel::default(),
             children: Vec::new(),
+            lines: Vec::new(),
         }));
     }
     let display = effective_display(&style, hint);
@@ -1374,6 +1385,7 @@ fn layout_element(
             },
         },
         children,
+        lines: Vec::new(),
     };
 
     // Resolve out-of-flow descendants whose containing block is
@@ -1434,6 +1446,7 @@ fn layout_document(
             node_id: dom.root,
             box_model,
             children: result.nodes,
+            lines: Vec::new(),
         },
         pending: result.pending,
     })
@@ -1486,6 +1499,7 @@ pub(crate) fn layout_root(
             node_id,
             box_model: BoxModel::default(),
             children: Vec::new(),
+            lines: Vec::new(),
         })),
     }
 }

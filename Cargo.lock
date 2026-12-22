@@ -4215,6 +4215,7 @@ dependencies = [
  "log",
  "png",
  "spiral-core",
+ "spiral-gyre",
  "spiral-paint",
  "thiserror 2.0.21",
  "vello",

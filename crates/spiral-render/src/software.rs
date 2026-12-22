@@ -9,6 +9,8 @@
 
 use thiserror::Error;
 
+use spiral_gyre::measure::CHAR_WIDTH_EM;
+use spiral_gyre::text::east_asian_width_units;
 use spiral_paint::{Color, DisplayList, RenderOp};
 
 use crate::font;
@@ -377,13 +379,16 @@ impl SoftwareRenderer {
         }
         let rgba = color_to_rgba(color);
         let (tx, ty) = xform.apply(x, y);
-        // font_size scales the 5x7 base glyph uniformly.
-        let scale = (font_size / font::GLYPH_HEIGHT as f32).max(0.1);
-        let mut cx = tx;
-        for raw in text.bytes() {
-            let g = font::glyph(raw).unwrap_or_else(font::space_glyph);
-            self.blit_glyph(cx, ty, scale, &g, rgba, clip);
-            cx += font::GLYPH_ADVANCE as f32 * scale;
+        // One cell is as wide as layout measures a column; the glyph
+        // keeps its proportions and is centred in the font size.
+        let column = font_size * CHAR_WIDTH_EM;
+        let scale = (column / font::GLYPH_ADVANCE as f32).max(0.1);
+        let top = ty + (font_size - font::GLYPH_HEIGHT as f32 * scale) / 2.0;
+        let mut columns = 0;
+        for ch in text.chars() {
+            let cx = tx + columns as f32 * column;
+            self.blit_glyph(cx, top, scale, &font::glyph_for_char(ch), rgba, clip);
+            columns += east_asian_width_units(ch);
         }
     }
 
@@ -718,7 +723,7 @@ mod tests {
     }
 
     /// Asymmetric letters come out upright, unmirrored and whole,
-    /// at 1x and enlarged.
+    /// at 1x (a 12px font) and enlarged.
     #[test]
     fn glyph_orientation() {
         let f = [
@@ -728,22 +733,24 @@ mod tests {
             "#....", "#....", "#.##.", "##..#", "#...#", "#...#", "#...#",
         ];
         for scale in [1usize, 3] {
-            let mut r = SoftwareRenderer::new(40, 24, [0, 0, 0, 0]).unwrap();
+            let mut r = SoftwareRenderer::new(40, 36, [0, 0, 0, 0]).unwrap();
             r.draw(&DisplayList {
                 ops: vec![RenderOp::DrawText {
                     x: 0.0,
                     y: 0.0,
                     text: "Fh".to_string(),
-                    font_size: (7 * scale) as f32,
+                    font_size: (12 * scale) as f32,
                     color: opaque(255, 255, 255),
                 }],
             })
             .unwrap();
+            // The 7-pixel glyph is centred in the 12-pixel font size.
+            let top = (2.5 * scale as f32) as usize;
             for (letter, left) in [(f, 0), (h, 6 * scale)] {
                 let drawn: Vec<String> = (0..7 * scale)
                     .map(|y| {
                         (0..5 * scale)
-                            .map(|x| match r.pixels()[y * 40 + left + x][3] {
+                            .map(|x| match r.pixels()[(top + y) * 40 + left + x][3] {
                                 0 => '.',
                                 _ => '#',
                             })
@@ -759,6 +766,28 @@ mod tests {
                     .collect();
                 assert_eq!(drawn, expected, "scale {scale}");
             }
+        }
+    }
+
+    /// A letter after others starts at the column layout gives it: two
+    /// columns for a wide character, one for any other.
+    #[test]
+    fn letters_advance_by_layout_columns() {
+        for text in ["  I", "\u{e9} I", "\u{6f22}I"] {
+            let mut r = SoftwareRenderer::new(40, 16, [0, 0, 0, 0]).unwrap();
+            r.draw(&DisplayList {
+                ops: vec![RenderOp::DrawText {
+                    x: 0.0,
+                    y: 0.0,
+                    text: text.to_string(),
+                    font_size: 12.0,
+                    color: opaque(255, 255, 255),
+                }],
+            })
+            .unwrap();
+            let drawn = (0..40).find(|x| (0..16).any(|y| r.pixels()[y * 40 + x][3] > 0));
+            // Two 6px columns, then the blank left edge of "I".
+            assert_eq!(drawn, Some(13), "{text:?}");
         }
     }
 

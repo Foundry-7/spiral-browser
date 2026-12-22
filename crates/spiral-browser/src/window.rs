@@ -1696,8 +1696,8 @@ mod tests {
     /// Screenshot gate (M3-01): every corpus fixture renders
     /// byte-identical PNG to the committed fixture, so a
     /// rendering regression fails here instead of shipping
-    /// silently. The committed PNGs were last regenerated at M3-38,
-    /// which fixed the glyph orientation. A deliberate rendering
+    /// silently. The committed PNGs were last regenerated at M3-39,
+    /// which drew text at its laid-out width. A deliberate rendering
     /// change must regenerate them deliberately.
     #[test]
     fn screenshot_gate_matches_committed_fixtures() {

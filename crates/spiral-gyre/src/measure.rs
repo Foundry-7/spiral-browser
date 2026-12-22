@@ -16,6 +16,10 @@ use crate::style::ResolvedStyle;
 use spiral_dom::{Dom, Node, NodeId};
 use spiral_fmt::{Stylesheet, Value};
 
+/// Width of one text column as a fraction of the font size. The
+/// software renderer advances by the same amount.
+pub const CHAR_WIDTH_EM: f32 = 0.5;
+
 /// Fixed text metrics for a node: character advance and line height.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextMetrics {
@@ -25,6 +29,18 @@ pub struct TextMetrics {
     pub line_height: f32,
     /// Resolved font size in pixels.
     pub font_size: f32,
+}
+
+impl TextMetrics {
+    /// `text` on a line of this height whose top is `line_top`.
+    pub(crate) fn line(&self, x: f32, line_top: f32, text: String) -> crate::TextLine {
+        crate::TextLine {
+            x,
+            y: line_top + (self.line_height - self.font_size) / 2.0,
+            font_size: self.font_size,
+            text,
+        }
+    }
 }
 
 impl Default for TextMetrics {
@@ -87,10 +103,21 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
     }
 
     TextMetrics {
-        char_width: font_size * 0.5,
+        char_width: font_size * CHAR_WIDTH_EM,
         line_height: line_height.unwrap_or(font_size * 1.25),
         font_size,
     }
+}
+
+/// An unbreakable piece of a text run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Word {
+    /// Its characters, without surrounding whitespace.
+    pub text: String,
+    /// Whether whitespace separates it from the word before. False
+    /// for the first word and at breaks inside unspaced text, such
+    /// as after a hyphen or between ideographs.
+    pub space_before: bool,
 }
 
 /// Whitespace-collapsed words of a text run (`white-space: normal`
@@ -100,15 +127,25 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
 /// rather than a whitespace split, so CJK text with no spaces
 /// still breaks between ideographs. Whitespace-only segments are
 /// dropped (collapsing), and remaining segments are trimmed of
-/// surrounding whitespace; joining the result with single spaces
-/// gives the collapsed text, as before.
+/// surrounding whitespace; [`Word::space_before`] says where the
+/// collapsed text has a space.
 #[must_use]
-pub fn collapsed_words(content: &str) -> Vec<String> {
-    crate::text::break_segments(content)
-        .into_iter()
-        .map(|segment| segment.trim().to_string())
-        .filter(|word| !word.is_empty())
-        .collect()
+pub fn collapsed_words(content: &str) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    let mut space = false;
+    for segment in crate::text::break_segments(content) {
+        space |= segment.starts_with(char::is_whitespace);
+        let text = segment.trim();
+        if !text.is_empty() {
+            words.push(Word {
+                text: text.to_string(),
+                space_before: space && !words.is_empty(),
+            });
+            space = false;
+        }
+        space |= segment.ends_with(char::is_whitespace);
+    }
+    words
 }
 
 /// Width of one word under `metrics`: East Asian Width columns
@@ -434,11 +471,12 @@ fn intrinsic_width_inner(
             if min_mode {
                 return words
                     .iter()
-                    .map(|w| word_width(w, metrics))
+                    .map(|w| word_width(&w.text, metrics))
                     .fold(0.0, f32::max);
             }
-            let text_width: f32 = words.iter().map(|w| word_width(w, metrics)).sum();
-            text_width + metrics.char_width * (words.len() - 1) as f32
+            let text_width: f32 = words.iter().map(|w| word_width(&w.text, metrics)).sum();
+            let spaces = words.iter().filter(|w| w.space_before).count();
+            text_width + metrics.char_width * spaces as f32
         }
         Node::Comment(_) => 0.0,
         Node::Document(doc) => doc
@@ -724,6 +762,16 @@ mod tests {
         assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 128.0);
         // Longest word "alpha"/"gamma" = 5 * 8px.
         assert_eq!(min_content_width(&dom, &sheet, text, 800.0), 40.0);
+    }
+
+    #[test]
+    fn breaks_inside_unspaced_text_add_no_space() {
+        let sheet = Stylesheet { rules: Vec::new() };
+        let (dom, text) = text_dom("well-known");
+        assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 80.0);
+        assert_eq!(min_content_width(&dom, &sheet, text, 800.0), 40.0);
+        let (dom, text) = text_dom("\u{6f22}\u{5b57}");
+        assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 32.0);
     }
 
     #[test]

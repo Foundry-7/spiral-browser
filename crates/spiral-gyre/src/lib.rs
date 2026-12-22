@@ -36,6 +36,22 @@ pub struct LayoutNode {
     pub node_id: NodeId,
     pub box_model: BoxModel,
     pub children: Vec<LayoutNode>,
+    /// A text node's lines, in order; empty for every other node.
+    pub lines: Vec<TextLine>,
+}
+
+/// Text to draw in one go: one line of a text node, or part of one
+/// where justification spreads its words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    /// Left edge of the first character.
+    pub x: f32,
+    /// Top of the font-size-high band centred in the line.
+    pub y: f32,
+    /// Font size the text was measured at, in pixels.
+    pub font_size: f32,
+    /// The text, with its whitespace collapsed.
+    pub text: String,
 }
 
 /// Layout engine.
