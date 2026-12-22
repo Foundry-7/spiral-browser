@@ -31,6 +31,11 @@ const PAGE_HTML: &str = "<html><head><title>Agent Fixture</title></head>\
 const SUBMITTED_HTML: &str = "<html><head><title>Submitted</title></head>\
     <body><p>FormSubmittedOk</p></body></html>";
 
+const CSP_POST_HTML: &str = "<html><head><title>CSP Post</title></head>\
+    <body><div id=\"app\">BeforePost</div>\
+    <form id=\"f\" action=\"/submit\" method=\"post\">\
+    <input name=\"q\" value=\"x\"></form></body></html>";
+
 /// Loopback server recording requested paths.
 struct FixtureServer {
     port: u16,
@@ -38,11 +43,12 @@ struct FixtureServer {
 }
 
 impl FixtureServer {
-    fn start() -> Self {
+    fn start(marker: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server");
         let port = listener.local_addr().expect("fixture addr").port();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&paths);
+        let marker = marker.to_string();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -62,15 +68,30 @@ impl FixtureServer {
                 let request = String::from_utf8_lossy(&received).into_owned();
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 recorded.lock().expect("paths lock").push(path.clone());
-                let body = if path.starts_with("/submit") {
-                    SUBMITTED_HTML
+                let (status, body, extra) = if path == "/bad" {
+                    (
+                        "500 Internal Server Error",
+                        "boom".to_string(),
+                        String::new(),
+                    )
+                } else if path == "/csp-post-page" {
+                    (
+                        "200 OK",
+                        CSP_POST_HTML.to_string(),
+                        "content-security-policy: script-src 'none'\r\n".to_string(),
+                    )
+                } else if path.starts_with("/submit") {
+                    ("200 OK", SUBMITTED_HTML.to_string(), String::new())
                 } else {
-                    PAGE_HTML
+                    (
+                        "200 OK",
+                        PAGE_HTML.replace("AgentProofContent", &marker),
+                        String::new(),
+                    )
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}",
+                    body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
             }
@@ -91,18 +112,20 @@ impl FixtureServer {
     }
 }
 
-fn loopback_session(port: u16) -> AgentPageSession {
+fn loopback_session(ports: &[u16]) -> AgentPageSession {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     AgentPageSession::with_config(AgentRendererConfig {
         program: located_renderer_program(),
         runtime_dir: std::env::temp_dir().join(format!(
-            "spiral-agent-isolation-{}-{port}",
+            "spiral-agent-isolation-{}-{seq}",
             std::process::id()
         )),
         profile_dir: None,
         broker_egress: Some(
             EgressPolicy::confined()
                 .with_allowed_hosts(["127.0.0.1"])
-                .with_allowed_ports([port])
+                .with_allowed_ports(ports.iter().copied())
                 .with_loopback_allowed(true),
         ),
     })
@@ -111,8 +134,8 @@ fn loopback_session(port: u16) -> AgentPageSession {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_navigate_spawns_renderer_and_actions_run_there() {
-    let server = FixtureServer::start();
-    let mut session = loopback_session(server.port);
+    let server = FixtureServer::start("AgentProofContent");
+    let mut session = loopback_session(&[server.port]);
 
     assert_eq!(
         session.renderer_count().await,
@@ -178,5 +201,93 @@ async fn agent_navigate_spawns_renderer_and_actions_run_there() {
     assert!(
         after.contains("FormSubmittedOk"),
         "post-submit DOM is the renderer's new page: {after}"
+    );
+}
+
+/// Review round 1 regression: a failed cross-site
+/// navigation must never leave the browser's trusted
+/// facts describing page A while actions land on page
+/// B's stale renderer DOM. The worker rolls back to
+/// the last committed page (or clears to no-page).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_cross_site_navigation_rolls_back_to_committed_page() {
+    let server_b = FixtureServer::start("SITE_B_CONTENT");
+    let server_a = FixtureServer::start("SITE_A_CONTENT");
+    let mut session = loopback_session(&[server_a.port, server_b.port]);
+
+    session
+        .navigate(&server_b.url("/page"))
+        .await
+        .expect("navigate B");
+    // Same-site failure: previous page stays current.
+    let err = session
+        .navigate(&server_b.url("/bad"))
+        .await
+        .expect_err("500 must fail the navigation");
+    assert!(
+        matches!(err, spiral_browser::McpSessionError::BadStatus(500, _)),
+        "typed navigation failure survives the trip: {err:?}"
+    );
+    let snap = session
+        .snapshot(None)
+        .await
+        .expect("snapshot after same-site failure");
+    assert!(snap.contains("SITE_B_CONTENT"), "still on B: {snap}");
+
+    session
+        .navigate(&server_a.url("/page"))
+        .await
+        .expect("navigate A");
+    // Cross-site failure: rollback must restore A, and
+    // actions must target A — never B's stale DOM.
+    let err = session
+        .navigate(&server_b.url("/bad"))
+        .await
+        .expect_err("cross-site 500 must fail");
+    assert!(
+        matches!(err, spiral_browser::McpSessionError::BadStatus(500, _)),
+        "typed failure after rollback too: {err:?}"
+    );
+    assert_eq!(
+        session.current_final_url(),
+        Some(server_a.url("/page").as_str()),
+        "browser facts still describe A after the failed B navigation"
+    );
+    let snap = session
+        .snapshot(None)
+        .await
+        .expect("snapshot after rollback");
+    assert!(snap.contains("SITE_A_CONTENT"), "actions land on A: {snap}");
+    session.click("#go").await.expect("click still works on A");
+    assert_eq!(
+        session
+            .attribute("#go", "data-spiral-clicked")
+            .await
+            .expect("attribute"),
+        Some("true".to_string())
+    );
+}
+
+/// Review round 1 regression: a POST form submission is
+/// governed by `form-action`, not the submitting page's
+/// `script-src` subresource context, and the response
+/// page becomes current with its own policies/scripts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn csp_script_src_none_page_can_still_post_its_form() {
+    let server = FixtureServer::start("AgentProofContent");
+    let mut session = loopback_session(&[server.port]);
+    session
+        .navigate(&server.url("/csp-post-page"))
+        .await
+        .expect("navigate CSP page");
+    let submitted = session
+        .submit_form("#f")
+        .await
+        .expect("POST submits despite script-src 'none'");
+    assert!(submitted.contains("submitted"), "{submitted}");
+    let snap = session.snapshot(None).await.expect("snapshot after POST");
+    assert!(
+        snap.contains("FormSubmittedOk"),
+        "POST response page is current: {snap}"
     );
 }

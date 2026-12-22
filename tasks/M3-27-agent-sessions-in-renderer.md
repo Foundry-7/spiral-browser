@@ -46,6 +46,15 @@ otherwise compile against, and
 its bridge-session construction needs. Neither changes
 behaviour beyond receiving the new session type.
 
+Deviation (review round 1, recorded before coding):
+`crates/spiral-network/src/policy.rs` gains a
+`CspFetchKind::Form` variant (form-action chain) so a
+renderer POST submission is judged by `form-action`
+under a subresource purpose instead of the previous
+document's `script-src` context or a grant-less
+navigation purpose. Outside `owns:`; the alternative
+(renderer-side policy workarounds) misjudges the fetch.
+
 ## Integration sketch
 
 MCP client → `McpBridge::call_tool_inner` → gate decides in the
@@ -57,9 +66,13 @@ browser ↔ renderer, and agent ↔ browser (unchanged).
 ## Reachability
 
 As the integration sketch (MCP handler path; the transports stay
-off by default). `agent_session_isolation.rs`: an MCP `navigate`
-spawns a renderer for the site, `snapshot` returns text produced in
-that process, and the browser process never parses the page bytes.
+off by default). `agent_session_isolation.rs` drives an
+`AgentPageSession` directly: navigate spawns a renderer for the
+site, snapshot/click/type/submit return facts produced in that
+process, and the browser process never parses the page bytes.
+Bridge-level flows (gate, approvals, trust, ledger) over the
+same session type are covered by `mcp_stdio.rs`, `mcp_http.rs`
+and `agent_trust_from_origin.rs`.
 
 ## Result
 
@@ -101,13 +114,31 @@ Done 2026-12-22 (wave I-4; ADR 0042).
   renderer-backed sessions unchanged in behaviour.
 - Commands (exact): `cargo test -p spiral-browser
   --test agent_session_isolation --test mcp_stdio
-  --test mcp_http --test agent_trust_from_origin` — 7
-  passed across the four suites. `just check` — ALL
-  GREEN (see PR for the final run on this head).
+  --test mcp_http --test agent_trust_from_origin` — 9
+  passed across the four suites (3 isolation incl. the
+  review regressions below). `just check` — ALL GREEN
+  (see PR for the final run on this head).
   `bash scripts/doctor.sh` healthy at claim time.
+- Review round 1 (cross-vendor REQUEST CHANGES; two
+  blockers, both fixed with regression tests): a failed
+  cross-site navigation now rolls the tab binding back
+  to the last committed page (or clears to no-page) so
+  browser trust facts and the acting renderer always
+  agree, with typed navigation errors recalled after
+  the bare completion; POST form submission runs under
+  a `form-action` fetch kind (new `CspFetchKind::Form`,
+  deviation recorded above) instead of the previous
+  document's `script-src` context, restores that
+  context on failure, and installs the response's own
+  document context and scripts on success. The
+  `loaded {url}` message drops the old byte count
+  (the worker does not retain the body); HSTS recorded
+  by a POST persists on the tab session's next shell
+  navigation.
 - Deviations (recorded under Goal before coding):
   one `event_loop.rs` match arm for the new variant;
-  `agent_trust_from_origin.rs` constructor/async updates.
+  `agent_trust_from_origin.rs` constructor/async updates;
+  `CspFetchKind::Form` in `spiral-network` (round 1).
   `lib.rs` untouched (tests use the `pub mod mcp` path).
 - Left over → **M3-45**: broker-attested session origin
   for trust (renderer-reported final URL today);

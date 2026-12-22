@@ -62,7 +62,7 @@ use thiserror::Error;
 
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
-use crate::renderer_host::{EnsureOutcome, RendererHost};
+use crate::renderer_host::{site_key, EnsureOutcome, RendererHost};
 
 /// Gate/ledger grant id presented for MCP-originated calls.
 const MCP_GRANT_ID: &str = "mcp";
@@ -85,7 +85,7 @@ fn unix_now() -> u64 {
 }
 
 /// Page-session failures surfaced to MCP callers as tool errors.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum McpSessionError {
     #[error("network: {0}")]
     Network(String),
@@ -596,7 +596,7 @@ pub struct AgentRendererConfig {
 enum AgentCommand {
     Navigate {
         url: String,
-        reply: tokio::sync::oneshot::Sender<Result<AgentNavReport, McpSessionError>>,
+        reply: tokio::sync::oneshot::Sender<AgentNavReply>,
     },
     Request {
         request_id: u64,
@@ -609,9 +609,25 @@ enum AgentCommand {
 }
 
 /// What a completed agent navigation reports back.
+#[derive(Clone)]
 struct AgentNavReport {
+    requested_url: String,
     final_url: String,
     title: String,
+    site: String,
+}
+
+/// The outcome of one worker navigation drive (review
+/// round 1): on success `report` is the new committed
+/// page; on failure it is the restored previous page
+/// when rollback succeeded, `clear` tells the browser
+/// session to drop its page facts when neither a page
+/// nor a restore survives, and `error` is the original
+/// navigation failure either way.
+struct AgentNavReply {
+    report: Option<AgentNavReport>,
+    clear: bool,
+    error: Option<McpSessionError>,
 }
 
 /// The MCP/agent page session (M3-27): every tool effect
@@ -757,7 +773,12 @@ impl AgentPageSession {
     }
 
     /// Fetch and parse `url` in the site's renderer,
-    /// replacing the current page.
+    /// replacing the current page. On failure the
+    /// previous committed page stays current (the worker
+    /// rolls the tab binding back; review round 1), or
+    /// the session clears to no-page when no restore is
+    /// possible — browser facts and the renderer that
+    /// will receive actions always agree.
     pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.commands
@@ -766,15 +787,26 @@ impl AgentPageSession {
                 reply: tx,
             })
             .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?;
-        let report = rx
+        let reply = rx
             .await
-            .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))??;
-        self.redirect_observed = report.final_url != url;
-        self.url = Some(url.to_string());
-        self.final_url = Some(report.final_url);
-        self.title = (!report.title.trim().is_empty()).then_some(report.title);
-        self.has_page = true;
-        Ok(format!("loaded {url}"))
+            .map_err(|_| McpSessionError::Network("agent renderer worker unavailable".into()))?;
+        if let Some(report) = &reply.report {
+            self.redirect_observed = report.final_url != report.requested_url;
+            self.url = Some(report.requested_url.clone());
+            self.final_url = Some(report.final_url.clone());
+            self.title = (!report.title.trim().is_empty()).then(|| report.title.clone());
+            self.has_page = true;
+        } else if reply.clear {
+            self.url = None;
+            self.final_url = None;
+            self.title = None;
+            self.redirect_observed = false;
+            self.has_page = false;
+        }
+        match reply.error {
+            Some(err) => Err(err),
+            None => Ok(format!("loaded {url}")),
+        }
     }
 
     /// Text outline of the current page, produced in the
@@ -947,11 +979,14 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
     };
     runtime.block_on(async move {
         let mut last_site: Option<String> = None;
+        let mut committed: Option<AgentNavReport> = None;
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 AgentCommand::Navigate { url, reply } => {
-                    let _ =
-                        reply.send(drive_agent_navigation(&mut host, &url, &mut last_site).await);
+                    let _ = reply.send(
+                        drive_agent_navigation(&mut host, &url, &mut last_site, &mut committed)
+                            .await,
+                    );
                 }
                 AgentCommand::Request {
                     request_id,
@@ -971,14 +1006,85 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
     });
 }
 
-/// Drive one agent navigation: ensure the site's renderer,
-/// await its frame (a bare completion is the renderer's
-/// failure answer), and drain the trailing completion.
+/// Drive one agent navigation with commit/rollback
+/// (review round 1): `ensure_renderer` re-attaches the tab
+/// to the new site before the outcome is known, so a
+/// failed cross-site navigation must either restore the
+/// previous committed page (re-driving its URL in its
+/// renderer) or clear the session — browser facts and
+/// the renderer receiving actions must always agree on
+/// which page is current. A same-site failure needs no
+/// rollback: the renderer kept its previous DOM.
 async fn drive_agent_navigation(
     host: &mut RendererHost,
     url: &str,
     last_site: &mut Option<String>,
-) -> Result<AgentNavReport, McpSessionError> {
+    committed: &mut Option<AgentNavReport>,
+) -> AgentNavReply {
+    let previous = committed.clone();
+    match drive_to_report(host, url).await {
+        Ok((site, report)) => {
+            *last_site = Some(site);
+            *committed = Some(report.clone());
+            AgentNavReply {
+                report: Some(report),
+                clear: false,
+                error: None,
+            }
+        }
+        Err(err) => match previous {
+            None => {
+                *last_site = None;
+                AgentNavReply {
+                    report: None,
+                    clear: true,
+                    error: Some(err),
+                }
+            }
+            Some(prev) => {
+                let attempted_site = site_key(url).unwrap_or_else(|| format!("tab:{AGENT_TAB_ID}"));
+                if prev.site == attempted_site {
+                    *last_site = Some(prev.site.clone());
+                    AgentNavReply {
+                        report: None,
+                        clear: false,
+                        error: Some(err),
+                    }
+                } else {
+                    match drive_to_report(host, &prev.requested_url).await {
+                        Ok((site, restored)) => {
+                            *last_site = Some(site);
+                            *committed = Some(restored.clone());
+                            AgentNavReply {
+                                report: Some(restored),
+                                clear: false,
+                                error: Some(err),
+                            }
+                        }
+                        Err(_) => {
+                            *last_site = None;
+                            *committed = None;
+                            AgentNavReply {
+                                report: None,
+                                clear: true,
+                                error: Some(err),
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// One navigation drive: ensure the site's renderer,
+/// await its frame (a bare completion is the renderer's
+/// failure answer; the typed failure is then asked for
+/// explicitly), and drain the trailing completion.
+async fn drive_to_report(
+    host: &mut RendererHost,
+    url: &str,
+) -> Result<(String, AgentNavReport), McpSessionError> {
     let outcome = host
         .ensure_renderer(AGENT_TAB_ID, url, AGENT_VIEWPORT)
         .await
@@ -991,7 +1097,6 @@ async fn drive_agent_navigation(
             )));
         }
     };
-    *last_site = Some(site.clone());
     let wait = async {
         loop {
             let msg = host
@@ -1011,33 +1116,44 @@ async fn drive_agent_navigation(
                         .map_err(|err| McpSessionError::Network(err.to_string()))?;
                     let _ = tokio::time::timeout(Duration::from_secs(1), host.next_message(&site))
                         .await;
-                    return Ok(AgentNavReport { final_url, title });
+                    return Ok(AgentNavReport {
+                        requested_url: url.to_string(),
+                        final_url,
+                        title,
+                        site: site.clone(),
+                    });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(McpSessionError::Network(format!(
-                        "renderer failed to load {url}"
-                    )));
+                    // Typed failure recall (review round 1):
+                    // the bare completion carries no detail.
+                    let typed =
+                        exchange_agent_action_raw(host, &site, 0, AgentAction::LastNavigationError)
+                            .await?;
+                    return Err(match typed.error {
+                        Some(wire) => session_error_from_wire(wire),
+                        None => McpSessionError::Network(format!("renderer failed to load {url}")),
+                    });
                 }
                 _ => continue,
             }
         }
     };
-    tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
+    let report = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
         .await
-        .map_err(|_| McpSessionError::Network("renderer navigation timed out".into()))?
+        .map_err(|_| McpSessionError::Network("renderer navigation timed out".into()))??;
+    Ok((site, report))
 }
 
 /// One agent-action exchange: queue+flush the request,
-/// then await the matching `AgentResult`.
-async fn exchange_agent_action(
+/// then await the matching `AgentResult`. Raw form: the
+/// outcome's typed error travels intact for callers that
+/// interpret it themselves (navigation failure recall).
+async fn exchange_agent_action_raw(
     host: &mut RendererHost,
-    last_site: &Option<String>,
+    site: &str,
     request_id: u64,
     action: AgentAction,
 ) -> Result<AgentOutcome, McpSessionError> {
-    let Some(site) = last_site else {
-        return Err(McpSessionError::NoPage);
-    };
     host.queue_message(
         AGENT_TAB_ID,
         IPCMessage::BrowserToRenderer(BrowserToRenderer::AgentRequest {
@@ -1071,6 +1187,21 @@ async fn exchange_agent_action(
     let outcome = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
         .await
         .map_err(|_| McpSessionError::Network("renderer action timed out".into()))??;
+    Ok(outcome)
+}
+
+/// Agent-action exchange with typed-error reconstruction
+/// into browser session errors.
+async fn exchange_agent_action(
+    host: &mut RendererHost,
+    last_site: &Option<String>,
+    request_id: u64,
+    action: AgentAction,
+) -> Result<AgentOutcome, McpSessionError> {
+    let Some(site) = last_site else {
+        return Err(McpSessionError::NoPage);
+    };
+    let outcome = exchange_agent_action_raw(host, site, request_id, action).await?;
     match outcome.error {
         Some(wire) => Err(session_error_from_wire(wire)),
         None => Ok(outcome),

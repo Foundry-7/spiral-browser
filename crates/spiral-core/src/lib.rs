@@ -601,6 +601,11 @@ pub enum AgentAction {
         /// Form-encoded body.
         body: String,
     },
+    /// Report the last failed navigation's typed error
+    /// (M3-27 review round 1), if any: a bare
+    /// `NavigateComplete` carries no failure detail, so the
+    /// browser asks after an unsuccessful navigation drive.
+    LastNavigationError,
 }
 
 /// The outcome of one [`AgentAction`] (M3-27). Exactly the
