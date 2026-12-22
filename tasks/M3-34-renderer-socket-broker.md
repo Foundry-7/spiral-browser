@@ -299,7 +299,8 @@ by tests only; the binary path is wired by slice 2 of this task
   `NavigationGrants` window — one grant per `Navigate`/`Reload`
   sent, each with `NAVIGATION_CONNECT_BUDGET` = 8 connects,
   completed per `NavigateComplete`, revoked on tab close;
-  `WebSocket` refused until slice 4; DNS + egress via
+  `WebSocket` and `Subresource`
+  refused until slice 4; DNS + egress via
   `DirectConnector` in the browser; one request in flight; every
   verdict logged), `BrokerClient`/`BrokeredConnector` for the
   renderer, `BrokerOnlyResolver`.

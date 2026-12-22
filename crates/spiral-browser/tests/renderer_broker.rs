@@ -183,16 +183,21 @@ async fn a_navigation_cannot_exceed_its_connect_budget() {
 }
 
 #[tokio::test]
-async fn websocket_purpose_is_refused_until_local_network_access() {
+async fn document_purposes_are_refused_until_local_network_access() {
     let (port, accepted) = greeter();
     let h = harness(None, None).await;
     h.grants.open(TabId(1));
     let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
-    let err = connector
-        .connect(&request(port, ConnectPurpose::WebSocket))
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, ConnectErrorKind::Denied);
+    for purpose in [
+        ConnectPurpose::WebSocket,
+        ConnectPurpose::Fetch { top_level: false },
+    ] {
+        let err = connector
+            .connect(&request(port, purpose))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ConnectErrorKind::Denied, "{purpose:?}");
+    }
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 

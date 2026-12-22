@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use spiral_socket_handoff::{HandoffChannel, Received, MAX_PAYLOAD};
+use spiral_socket_handoff::{HandoffChannel, Received, MAX_PAYLOAD, MAX_UNACKED};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A connected channel pair: (browser side, renderer side).
@@ -126,6 +126,27 @@ async fn frames_with_and_without_sockets_stay_in_order() {
 
     assert_eq!(read_some(&mut s1).await, "conn:1\n");
     assert_eq!(read_some(&mut s2).await, "conn:2\n");
+}
+
+/// Every socket the protocol allows outstanding may be sent before
+/// the receiver reads at all; none may be lost to truncation.
+#[tokio::test]
+async fn a_full_burst_of_unread_sockets_all_arrive() {
+    let addr = echo_server("127.0.0.1:0").expect("echo server");
+    let (mut browser, mut renderer) = channel_pair();
+    for i in 0..MAX_UNACKED {
+        let socket = TcpStream::connect(addr).expect("connect");
+        browser
+            .send(&[i as u8], Some(&socket))
+            .await
+            .expect("send within the unacknowledged limit");
+    }
+    for i in 0..MAX_UNACKED {
+        let received = renderer.recv().await.expect("recv").expect("frame");
+        assert_eq!(received.payload, [i as u8]);
+        let mut stream = adopt(received);
+        assert!(read_some(&mut stream).await.starts_with("conn:"));
+    }
 }
 
 #[tokio::test]
