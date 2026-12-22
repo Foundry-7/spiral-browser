@@ -111,6 +111,17 @@ preflight response caching, actual-request `Origin` header,
 and recording HSTS from `wss` handshake responses. Cleartext
 h2c is a recorded non-goal (ADR 0043), not a leftover.
 
+Size note (review round 1): the counted diff exceeds the
+§4.3 split threshold (~1,900 lines excluding tests, fixtures
+and lockfile). The task is owner-scoped as one backlog item
+with two headline gates (`http2`, `psl::`) plus six recorded
+leftovers against the same client surface; splitting it
+would strand half-wired gates (e.g. PSL reduction landed
+without its client consumers, or racing without the broker
+path) and multiply the `just check` cycles. The independent
+polish pieces found along the way were split out instead
+(M3-47) rather than the ticketed items.
+
 Status note: implementation is complete and every `accept:`
 item passes, but `status:` stays `claimed` here because
 flipping it to `done` trips the doc-drift STATE lag check

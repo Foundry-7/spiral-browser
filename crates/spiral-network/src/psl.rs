@@ -123,6 +123,15 @@ pub fn site_for_origin(origin: &Origin) -> Origin {
     if host.is_empty() {
         return origin.clone();
     }
+    // `Origin::host()` serialises IPv6 bracketed, but
+    // `site_host` strips the brackets; re-bracket a host
+    // containing `:` so the rebuilt URL parses and the port
+    // really is dropped for IPv6 sites too (review round 1).
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
     Origin::parse(&format!("{}://{}", origin.scheme(), host)).unwrap_or_else(|| origin.clone())
 }
 
@@ -281,5 +290,13 @@ mod tests {
         let ip_site = site_for_origin(&ip);
         assert_eq!(ip_site.host(), "127.0.0.1");
         assert_eq!(ip_site.port(), None);
+
+        // IPv6 origins: the host is rebuilt bracketed so the
+        // reduction parses and the port is dropped too.
+        let v6 = Origin::parse("https://[2001:db8::1]:8443/").unwrap();
+        let v6_site = site_for_origin(&v6);
+        assert_eq!(v6_site.host(), "[2001:db8::1]");
+        assert_eq!(v6_site.port(), None);
+        assert_eq!(v6_site.serialise(), "https://[2001:db8::1]");
     }
 }

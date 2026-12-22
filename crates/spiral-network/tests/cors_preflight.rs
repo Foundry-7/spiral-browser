@@ -159,6 +159,168 @@ async fn same_origin_non_simple_fetch_skips_preflight() {
 }
 
 #[tokio::test]
+async fn preflight_error_status_blocks_actual_request() {
+    // M3-07 review round 1: a 500 preflight response carrying
+    // allow headers must not authorise the actual request.
+    let server = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "500 Internal Server Error",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response("200 OK", &[], "actual-ok")
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    let err = match client.request("PUT", &url, b"payload").await {
+        Ok(_) => panic!("500 preflight must fail the fetch"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS preflight refused"),
+        "got: {err}"
+    );
+    assert!(err.to_string().contains("status 500"), "got: {err}");
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "only the preflight arrived: {recorded:?}"
+    );
+    assert_eq!(recorded[0].method, "OPTIONS");
+}
+
+#[tokio::test]
+async fn missing_allow_headers_blocks_actual_request() {
+    // M3-07 review round 1: `request()` sends a non-safelisted
+    // Content-Type, so a preflight answer without
+    // Access-Control-Allow-Headers must refuse.
+    let server = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                ],
+                "",
+            )
+        } else {
+            raw_response("200 OK", &[], "actual-ok")
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    let err = match client.request("PUT", &url, b"payload").await {
+        Ok(_) => panic!("uncovered content-type must fail the fetch"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS preflight refused"),
+        "got: {err}"
+    );
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "only the preflight arrived: {recorded:?}"
+    );
+    assert_eq!(recorded[0].method, "OPTIONS");
+}
+
+/// Server for the credentialed cases: sets a CHIPS cookie the
+/// client will send on the PUT (making the fetch credentialed),
+/// and answers preflights with `allow_credentials` controlling
+/// the `Access-Control-Allow-Credentials` grant.
+fn credentialed_server(allow_credentials: bool) -> common::TestServer {
+    start(move |req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            let mut headers = vec![
+                ("Access-Control-Allow-Origin", "http://example.com"),
+                ("Access-Control-Allow-Methods", "PUT"),
+                ("Access-Control-Allow-Headers", "content-type"),
+            ];
+            if allow_credentials {
+                headers.push(("Access-Control-Allow-Credentials", "true"));
+            }
+            raw_response("204 No Content", &headers, "")
+        } else if req.path == "/set-chip" {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        } else {
+            raw_response("200 OK", &[], "actual-ok")
+        }
+    })
+}
+
+#[tokio::test]
+async fn credentialed_without_allow_credentials_blocks_actual() {
+    // M3-07 review round 1: with a cookie to send, a preflight
+    // lacking Access-Control-Allow-Credentials: true refuses.
+    let server = credentialed_server(false);
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    client
+        .get(&format!("{}/set-chip", server.base()))
+        .await
+        .expect("chip cookie stored");
+    assert_eq!(client.cookie_count(), 1);
+
+    let url = format!("{}/resource", server.base());
+    let err = match client.request("PUT", &url, b"payload").await {
+        Ok(_) => panic!("credentialed preflight without grant must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS preflight refused"),
+        "got: {err}"
+    );
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "PUT").count(),
+        0,
+        "actual PUT must never arrive: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn credentialed_with_allow_credentials_proceeds() {
+    let server = credentialed_server(true);
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    client
+        .get(&format!("{}/set-chip", server.base()))
+        .await
+        .expect("chip cookie stored");
+    assert_eq!(client.cookie_count(), 1);
+
+    let url = format!("{}/resource", server.base());
+    let response = client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("grant authorises the credentialed PUT");
+    assert_eq!(response.status, 200);
+    let recorded = server.requests();
+    assert_eq!(recorded[1].method, "OPTIONS");
+    assert_eq!(recorded[2].method, "PUT");
+    // The actual request carries the cookie (credentialed).
+    assert_eq!(recorded[2].header("cookie"), Some("chip=1"));
+}
+
+#[tokio::test]
 async fn navigation_context_never_preflights() {
     let server = authorising_server();
     let client = loopback_client();

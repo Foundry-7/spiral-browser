@@ -1275,10 +1275,11 @@ impl<R: Resolver> Client<R> {
         if policy::is_same_origin(&document_url, &prepared.parsed.url) {
             return Ok(());
         }
+        // Opaque document origins serialise as the literal
+        // `null` and preflight like any other origin (`Origin:
+        // null`, ACAO must echo it): skipping them would send
+        // the actual request ungated (M3-07 review round 1).
         let origin = document_url.serialised_origin();
-        if origin == "null" {
-            return Ok(());
-        }
         // The headers the actual request would carry that count
         // for CORS simplicity. Forbidden headers (Host, Cookie,
         // Referer, User-Agent) never do.
@@ -1326,6 +1327,7 @@ impl<R: Resolver> Client<R> {
             )
             .await?;
         let headers = hop.headers.clone();
+        let status = hop.status;
         hop.body.collect().await.map_err(|e| {
             Error::Network(format!(
                 "reading CORS preflight body from {} failed: {e}",
@@ -1334,6 +1336,15 @@ impl<R: Resolver> Client<R> {
         })?;
         if !self.pool.checkin(hop.key.clone(), hop.sender) {
             log::debug!("preflight connection not pooled for {}", hop.key.host());
+        }
+        // Fetch §3.2.5: a non-2xx preflight response refuses
+        // outright, whatever allow headers it happens to carry
+        // (M3-07 review round 1).
+        if !(200..300).contains(&status) {
+            return Err(Error::Network(format!(
+                "CORS preflight refused for {}: preflight status {status}",
+                prepared.parsed.canonical
+            )));
         }
         match policy::check_preflight(
             &headers,

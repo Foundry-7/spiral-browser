@@ -1259,9 +1259,17 @@ pub enum CorsPreflightVerdict {
 /// Rules (Fetch §3.2.5): `Access-Control-Allow-Origin` must be
 /// the exact origin or `*` (with credentials, `*` is refused —
 /// the wildcard never satisfies a credentialed request);
-/// the method must appear in `Access-Control-Allow-Methods`;
-/// every request header must appear in
-/// `Access-Control-Allow-Headers` (or be safelisted).
+/// credentialed requests additionally require
+/// `Access-Control-Allow-Credentials: true`; the method must
+/// appear in `Access-Control-Allow-Methods`; every request
+/// header the caller lists must appear in
+/// `Access-Control-Allow-Headers` unless it is safelisted by
+/// name regardless of value (`Accept`, `Accept-Language`,
+/// `Content-Language`). `Content-Type` is deliberately not
+/// exempted here: safelisting depends on its value, and
+/// callers list the name only when the value is
+/// non-safelisted, so coverage must be demanded (M3-07 review
+/// round 1).
 #[must_use]
 pub fn check_preflight(
     response_headers: &[(String, String)],
@@ -1279,6 +1287,20 @@ pub fn check_preflight(
         return CorsPreflightVerdict::Refused(format!(
             "Access-Control-Allow-Origin {acao:?} does not authorise origin {origin:?}"
         ));
+    }
+    // Fetch §3.2.5: a credentialed request needs the explicit
+    // credentials grant, not merely a matching origin.
+    if credentials {
+        let acac = header_value(response_headers, "access-control-allow-credentials")
+            .unwrap_or("")
+            .trim();
+        if !acac.eq_ignore_ascii_case("true") {
+            return CorsPreflightVerdict::Refused(
+                "credentialed preflight without \
+                 Access-Control-Allow-Credentials: true"
+                    .to_string(),
+            );
+        }
     }
     let allow_methods: Vec<String> = allow_methods_of(response_headers);
     if !method_allowed(&allow_methods, method, credentials) {
@@ -1334,12 +1356,16 @@ fn method_allowed(allow_methods: &[String], method: &str, credentials: bool) -> 
 }
 
 /// Whether `name` (already lowercased) is a CORS-safelisted
-/// request header (Fetch §2.2.2.1: `Accept`, `Accept-Language`,
-/// `Content-Language`, `Content-Type`).
+/// request header regardless of value (Fetch §2.2.2.1:
+/// `Accept`, `Accept-Language`, `Content-Language`).
+/// `Content-Type` is excluded on purpose: its safelist status
+/// depends on the value, which this predicate does not see —
+/// callers that listed it in `header_names` have a
+/// non-safelisted value and must demand coverage.
 fn is_safelisted_request_header(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "accept" | "accept-language" | "content-language" | "content-type"
+        "accept" | "accept-language" | "content-language"
     )
 }
 
@@ -3013,6 +3039,93 @@ mod tests {
             check_preflight(&star, "https://example.com", "GET", &[], false),
             CorsPreflightVerdict::Allowed
         );
+    }
+
+    #[test]
+    fn cors_preflight_content_type_coverage_and_credentials() {
+        // M3-07 review round 1: `Content-Type` listed in
+        // header_names carries a non-safelisted value (the
+        // caller only lists it then), so missing ACAH coverage
+        // must refuse — the name-only safelist exemption used
+        // to wave it through.
+        let uncovered = vec![
+            (
+                "access-control-allow-origin".to_string(),
+                "https://example.com".to_string(),
+            ),
+            (
+                "access-control-allow-methods".to_string(),
+                "PUT".to_string(),
+            ),
+        ];
+        assert!(matches!(
+            check_preflight(
+                &uncovered,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
+        // Covered content-type is allowed.
+        let mut covered = uncovered.clone();
+        covered.push((
+            "access-control-allow-headers".to_string(),
+            "content-type".to_string(),
+        ));
+        assert_eq!(
+            check_preflight(
+                &covered,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                false
+            ),
+            CorsPreflightVerdict::Allowed
+        );
+        // Credentialed requests require the explicit grant.
+        assert!(matches!(
+            check_preflight(
+                &covered,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                true
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
+        let mut credentialed = covered.clone();
+        credentialed.push((
+            "access-control-allow-credentials".to_string(),
+            "true".to_string(),
+        ));
+        assert_eq!(
+            check_preflight(
+                &credentialed,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                true
+            ),
+            CorsPreflightVerdict::Allowed
+        );
+        // A non-"true" ACAC value does not count.
+        let mut false_acac = covered.clone();
+        false_acac.push((
+            "access-control-allow-credentials".to_string(),
+            "false".to_string(),
+        ));
+        assert!(matches!(
+            check_preflight(
+                &false_acac,
+                "https://example.com",
+                "PUT",
+                &["content-type".into()],
+                true
+            ),
+            CorsPreflightVerdict::Refused(_)
+        ));
     }
 
     #[test]
