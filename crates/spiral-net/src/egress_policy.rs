@@ -58,6 +58,13 @@ pub enum AddressClass {
     /// never a real peer, and a classic marker of a hostile or
     /// misconfigured resolver answer.
     Documentation,
+    /// An IANA reserved special-purpose range (M3-07):
+    /// `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`,
+    /// `240.0.0.0/4`, and the deprecated site-local
+    /// `fec0::/10`. Never a legitimate peer either; routing
+    /// bugs and hostile resolver answers land here, so the
+    /// class is unreachable under every policy.
+    Reserved,
 }
 
 /// Classify an IP address for egress decisions.
@@ -92,6 +99,8 @@ fn classify_ipv4(v4: Ipv4Addr) -> AddressClass {
         AddressClass::Multicast
     } else if is_documentation_v4(octets) {
         AddressClass::Documentation
+    } else if is_reserved_v4(octets) {
+        AddressClass::Reserved
     } else if v4.is_private() || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40) {
         AddressClass::Private
     } else if v4.is_link_local() {
@@ -111,6 +120,11 @@ fn classify_ipv6(v6: Ipv6Addr) -> AddressClass {
         AddressClass::Multicast
     } else if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         AddressClass::Documentation
+    } else if (segments[0] & 0xffc0) == 0xfec0 {
+        // Deprecated site-local `fec0::/10` (M3-07 reserved-range
+        // hardening): the pre-unique-local site prefix, reserved
+        // and never a legitimate egress peer.
+        AddressClass::Reserved
     } else if (segments[0] & 0xfe00) == 0xfc00 {
         // `fc00::/7` unique-local.
         AddressClass::Private
@@ -170,6 +184,20 @@ fn unbracket(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|stripped| stripped.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+/// True for the M3-07 reserved IPv4 special-purpose ranges:
+/// `0.0.0.0/8` ("this network", RFC 1122 §3.2.1.3 — the
+/// unspecified address itself is classified earlier),
+/// `192.0.0.0/24` (IETF protocol assignments, RFC 6890),
+/// `198.18.0.0/15` (benchmarking, RFC 2544) and `240.0.0.0/4`
+/// (future use including the limited broadcast address,
+/// RFC 1112 §4).
+fn is_reserved_v4(octets: [u8; 4]) -> bool {
+    octets[0] == 0
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || octets[0] >= 240
 }
 
 /// True for the RFC 5737 documentation ranges.
@@ -299,7 +327,7 @@ impl EgressPolicy {
     /// The maximally permissive baseline over the schemes the
     /// network layer can actually dial (`http`, `https`, `ws`,
     /// `wss`): any host, any port, and every address class except
-    /// multicast/unspecified/documentation reachable.
+    /// multicast/unspecified/documentation/reserved reachable.
     ///
     /// This is behaviourally the pre-M2-10 client for dialable
     /// URLs, named explicitly so callers state the choice.
@@ -420,9 +448,10 @@ impl EgressPolicy {
             AddressClass::Loopback => self.allow_loopback,
             AddressClass::Private => self.allow_private,
             AddressClass::LinkLocal => self.allow_link_local,
-            AddressClass::Multicast | AddressClass::Unspecified | AddressClass::Documentation => {
-                false
-            }
+            AddressClass::Multicast
+            | AddressClass::Unspecified
+            | AddressClass::Documentation
+            | AddressClass::Reserved => false,
         }
     }
 
@@ -644,6 +673,92 @@ mod tests {
         // Multicast/documentation stay unreachable even permissively.
         assert!(!permissive.is_address_allowed(v4(224, 0, 0, 1)));
         assert!(!permissive.is_address_allowed(v4(192, 0, 2, 1)));
+    }
+
+    #[test]
+    fn classify_reserved_ranges() {
+        // `0.0.0.0/8` ("this network") beyond the unspecified
+        // address itself.
+        assert_eq!(classify_address(v4(0, 0, 0, 1)), AddressClass::Reserved);
+        assert_eq!(
+            classify_address(v4(0, 255, 255, 254)),
+            AddressClass::Reserved
+        );
+        // `192.0.0.0/24` IETF protocol assignments (the
+        // neighbouring documentation `192.0.2.0/24` stays
+        // Documentation, and `192.0.1.0/24` is public).
+        assert_eq!(classify_address(v4(192, 0, 0, 9)), AddressClass::Reserved);
+        assert_eq!(classify_address(v4(192, 0, 0, 255)), AddressClass::Reserved);
+        assert_eq!(classify_address(v4(192, 0, 1, 1)), AddressClass::Public);
+        // `198.18.0.0/15` benchmarking (both halves).
+        assert_eq!(classify_address(v4(198, 18, 0, 1)), AddressClass::Reserved);
+        assert_eq!(
+            classify_address(v4(198, 19, 255, 255)),
+            AddressClass::Reserved
+        );
+        assert_eq!(classify_address(v4(198, 20, 0, 1)), AddressClass::Public);
+        assert_eq!(
+            classify_address(v4(198, 51, 100, 1)),
+            AddressClass::Documentation
+        );
+        // `240.0.0.0/4` future use, including the limited
+        // broadcast address.
+        assert_eq!(classify_address(v4(240, 0, 0, 1)), AddressClass::Reserved);
+        assert_eq!(
+            classify_address(v4(255, 255, 255, 255)),
+            AddressClass::Reserved
+        );
+        // Deprecated site-local `fec0::/10` across its width.
+        assert_eq!(
+            classify_address("fec0::1".parse().unwrap()),
+            AddressClass::Reserved
+        );
+        assert_eq!(
+            classify_address("feff:ffff::1".parse().unwrap()),
+            AddressClass::Reserved
+        );
+        // IPv4-mapped forms classify by the embedded address.
+        assert_eq!(
+            classify_address("::ffff:198.18.0.1".parse().unwrap()),
+            AddressClass::Reserved
+        );
+        assert_eq!(
+            classify_address("::ffff:0.1.2.3".parse().unwrap()),
+            AddressClass::Reserved
+        );
+    }
+
+    #[test]
+    fn reserved_ranges_unreachable_under_every_policy() {
+        for policy in [
+            EgressPolicy::permissive(),
+            EgressPolicy::confined(),
+            EgressPolicy::confined()
+                .with_loopback_allowed(true)
+                .with_private_allowed(true)
+                .with_link_local_allowed(true),
+        ] {
+            for ip in [
+                v4(0, 1, 2, 3),
+                v4(192, 0, 0, 1),
+                v4(198, 18, 0, 1),
+                v4(240, 0, 0, 1),
+                "fec0::1".parse().unwrap(),
+            ] {
+                assert!(!policy.is_address_allowed(ip), "{ip} must be refused");
+            }
+        }
+        // Even a literal reserved-range URL host is refused at
+        // the URL check under the permissive baseline.
+        let permissive = EgressPolicy::permissive();
+        let url = Url::parse("http://198.18.0.1/").unwrap();
+        assert!(matches!(
+            permissive.check_url(&url),
+            Err(EgressDeny::AddressDenied {
+                class: AddressClass::Reserved,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -147,14 +147,13 @@ fn secure_class(scheme: &str) -> bool {
 /// either host is an IP literal, in which case only exact
 /// equality counts. Ports are ignored (site ignores ports).
 ///
-/// This is the same test the cookie jar already applies to the
-/// *site-for-cookies* input; it lives here so the security
-/// suite has one spelling, and the cookie jar keeps its own
-/// helper for the already-reduced site input. Host suffix
-/// matching is an approximation of eTLD+1: the registrable
-/// domain computation (public suffix list) is the navigation
-/// layer's input, per `StorageKey`'s contract, and this helper
-/// deliberately does not invent one.
+/// Hosts are reduced to registrable domains (eTLD+1) under
+/// the public suffix list (M3-07, [`crate::psl`]): two hosts
+/// are same-site iff their registrable domains are equal, so
+/// `a.github.io` / `b.github.io` are cross-site while
+/// `news.example.com` / `blog.example.com` are same-site. This
+/// is the same test the cookie jar applies; it lives here so
+/// the security suite has one spelling.
 #[must_use]
 pub fn is_same_site(a: &Url, b: &Url) -> bool {
     if secure_class(a.scheme()) != secure_class(b.scheme()) {
@@ -168,10 +167,7 @@ pub fn is_same_site(a: &Url, b: &Url) -> bool {
     if ah.is_empty() || bh.is_empty() {
         return false;
     }
-    if is_ip_host(&ah) || is_ip_host(&bh) {
-        return ah == bh;
-    }
-    ah == bh || ah.ends_with(&format!(".{bh}")) || bh.ends_with(&format!(".{ah}"))
+    crate::psl::hosts_same_site(&ah, &bh)
 }
 
 // ---------------------------------------------------------------------------
@@ -580,17 +576,21 @@ fn valid_snapshot_host(host: &str) -> bool {
         })
 }
 
-/// Rewrite an `http://` URL to `https://` under HSTS. Returns
-/// the rewritten URL when [`HstsStore::should_upgrade`] holds
-/// for its host and the scheme is `http`; otherwise returns the
-/// input unchanged. Default port (`80` elided) becomes the
-/// https default (`443` elided) — an explicit non-default port
-/// is preserved, per RFC 6797 §6.2.1.
+/// Rewrite a plain-scheme URL to its secure counterpart under
+/// HSTS: `http://` → `https://` and (M3-07) `ws://` → `wss://`.
+/// Returns the rewritten URL when [`HstsStore::should_upgrade`]
+/// holds for its host; otherwise returns the input unchanged.
+/// Default ports (`80`/`443` elided for http/ws) become the
+/// secure defaults — an explicit non-default port is preserved,
+/// per RFC 6797 §6.2.1, and re-elided by the parser when it
+/// becomes the secure scheme's default.
 #[must_use]
 pub fn hsts_rewrite(url: &Url, store: &HstsStore, now: Duration) -> Url {
-    if url.scheme() != "http" {
-        return url.clone();
-    }
+    let secure_scheme = match url.scheme() {
+        "http" => "https",
+        "ws" => "wss",
+        _ => return url.clone(),
+    };
     let Some(host) = url.host_str() else {
         return url.clone();
     };
@@ -598,8 +598,9 @@ pub fn hsts_rewrite(url: &Url, store: &HstsStore, now: Duration) -> Url {
         return url.clone();
     }
     let mut text = url.to_string();
-    // Scheme is exactly "http" (the parser normalises case).
-    text.replace_range(..4, "https");
+    // The scheme is exactly the matched token (the parser
+    // normalises case), so a prefix-range replace is exact.
+    text.replace_range(..url.scheme().len(), secure_scheme);
     Url::parse(&text).unwrap_or_else(|_| url.clone())
 }
 
@@ -2326,6 +2327,21 @@ mod tests {
             &url("http://127.0.0.1:8080/"),
             &url("http://127.0.0.1/")
         ));
+        // M3-07 PSL cases: private-section public suffixes make
+        // each sub-domain its own site (the old suffix
+        // approximation called these same-site).
+        assert!(!is_same_site(
+            &url("https://a.github.io/"),
+            &url("https://b.github.io/")
+        ));
+        assert!(is_same_site(
+            &url("https://a.github.io/"),
+            &url("https://www.a.github.io/")
+        ));
+        assert!(is_same_site(
+            &url("https://x.example.co.uk/"),
+            &url("https://y.example.co.uk/")
+        ));
     }
 
     #[test]
@@ -2505,6 +2521,44 @@ mod tests {
         assert_eq!(
             hsts_rewrite(&other, &store, Duration::from_secs(1)).to_string(),
             "http://other.org/x"
+        );
+    }
+
+    #[test]
+    fn hsts_rewrite_upgrades_ws_to_wss() {
+        // M3-07: `ws:` dials upgrade under the same stored
+        // policy the https dial recorded.
+        let mut store = HstsStore::new();
+        store.store(
+            "example.com",
+            parse_hsts("max-age=100; includeSubDomains").unwrap(),
+            Duration::ZERO,
+        );
+        let ws = url("ws://example.com/chat?room=1");
+        let upgraded = hsts_rewrite(&ws, &store, Duration::from_secs(1));
+        assert_eq!(upgraded.scheme(), "wss");
+        assert_eq!(upgraded.to_string(), "wss://example.com/chat?room=1");
+        assert_eq!(upgraded.port_or_known_default(), Some(443));
+        // Sub-domain coverage applies; explicit non-default
+        // port preserved.
+        let sub = url("ws://api.example.com:9000/socket");
+        assert_eq!(
+            hsts_rewrite(&sub, &store, Duration::from_secs(1)).to_string(),
+            "wss://api.example.com:9000/socket"
+        );
+        // wss input and unknown hosts are unchanged.
+        assert_eq!(
+            hsts_rewrite(
+                &url("wss://example.com/chat"),
+                &store,
+                Duration::from_secs(1)
+            )
+            .to_string(),
+            "wss://example.com/chat"
+        );
+        assert_eq!(
+            hsts_rewrite(&url("ws://other.org/chat"), &store, Duration::from_secs(1)).to_string(),
+            "ws://other.org/chat"
         );
     }
 

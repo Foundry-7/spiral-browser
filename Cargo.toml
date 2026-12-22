@@ -112,6 +112,13 @@ hickory-proto = "0.26"
 idna = { version = "=1.1.0", default-features = false, features = ["std", "compiled_data"] }
 idna_adapter = { version = "=1.2.2", default-features = false, features = ["compiled_data"] }
 
+# Public suffix list (M3-07): the `psl` crate bundles Mozilla's
+# Public Suffix List in compiled form (no build-time download) and
+# answers registrable-domain (eTLD+1) queries for the cookie jar,
+# same-site computation and storage partitioning in
+# `spiral-network`. See ADR 0043.
+psl = "2"
+
 # Agent providers (M2-18): reqwest on rustls+ring (never
 # aws-lc/native-tls — the M2-10 feature-unification lesson),
 # eventsource-stream for SSE, keyring 4 meta-crate (v1 Entry API)

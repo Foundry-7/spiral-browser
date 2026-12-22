@@ -6,7 +6,9 @@ mod common;
 
 use common::{loopback_client, ok, start};
 use spiral_context::Origin;
-use spiral_network::Client;
+use spiral_core::Url;
+use spiral_network::policy::{CspFetchKind, ResponseSecurityHeaders};
+use spiral_network::{Client, SecurityContext};
 
 fn cookie_echo(req: &common::RecordedRequest) -> String {
     match req.header("cookie") {
@@ -145,4 +147,70 @@ async fn partitioned_context_isolates_cookies_by_top_site() {
     let first_party = loopback_client();
     let echoed = first_party.get(&format!("{base}/echo")).await.unwrap();
     assert_eq!(echoed.body, b"none");
+}
+
+fn document_context(document: &str) -> SecurityContext {
+    SecurityContext {
+        document_url: Url::parse(document).expect("document url"),
+        document_headers: ResponseSecurityHeaders::default(),
+        is_navigation: false,
+        fetch_kind: CspFetchKind::Img,
+    }
+}
+
+#[tokio::test]
+async fn top_site_is_derived_from_document_context_via_psl() {
+    // M3-07: with no caller-supplied top site, the client
+    // derives it from the embedding document's security
+    // context, PSL-reduced: sub-domains of one registrable
+    // domain share a partition; a different registrable domain
+    // (or a sibling tenant of a public suffix) does not.
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set-chip" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+    let client = loopback_client();
+
+    // Embedded under news.example.com: the CHIPS cookie is
+    // stored partitioned by site example.com.
+    client.set_security_context(Some(document_context("http://news.example.com/page")));
+    client.get(&format!("{base}/set-chip")).await.unwrap();
+    assert_eq!(client.cookie_count(), 1);
+
+    // Same registrable domain (different sub-domain) shares
+    // the partition.
+    client.set_security_context(Some(document_context("http://blog.example.com/other")));
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(
+        echoed.body, b"chip=1",
+        "same-site document shares the partition"
+    );
+
+    // A different registrable domain does not.
+    client.set_security_context(Some(document_context("http://other.example.org/page")));
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(
+        echoed.body, b"none",
+        "cross-site document is partitioned away"
+    );
+
+    // Tenant of a private public suffix: a.github.io is its
+    // own site, distinct from b.github.io.
+    client.set_security_context(Some(document_context("http://a.github.io/page")));
+    client.get(&format!("{base}/set-chip")).await.unwrap();
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(echoed.body, b"chip=1");
+    client.set_security_context(Some(document_context("http://b.github.io/page")));
+    let echoed = client.get(&format!("{base}/echo")).await.unwrap();
+    assert_eq!(
+        echoed.body, b"none",
+        "sibling suffix tenant is another site"
+    );
 }

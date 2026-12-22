@@ -108,7 +108,12 @@ inline/fetch/eval verdicts before execution; M3-24),
 0042 agent sessions in renderer processes (MCP/agent tool
 effects as renderer IPC on a dedicated host worker, gate
 and ledger stay in the browser, two-phase form submission,
-protocol v5; M3-27).
+protocol v5; M3-27),
+0043 networking completion 2 (PSL registrable domains via
+the vetted `psl` crate, HTTP/2 by ALPN through hyper,
+address-family racing, reserved-range egress classes,
+canonical filter hosts, `ws:` HSTS upgrade and automatic
+CORS preflight; M3-07).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

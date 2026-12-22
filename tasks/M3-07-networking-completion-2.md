@@ -35,8 +35,86 @@ This unblocks the corpus live-fetch variant in M3-46.
 
 ## Reachability
 
-Shell navigate → renderer client (M3-19) → `Client` (HTTP/2 negotiated by ALPN; PSL used by the cookie jar and `StorageKey`). The `SecurityContext` wiring moved to M3-22 (ADR 0033). `http2.rs` fetches a loopback h2 fixture through the client the renderer uses.
+Shell navigate → renderer client (M3-19) → `Client` (HTTP/2 negotiated by ALPN; PSL used by the cookie jar, `policy::is_same_site` and the derived `StorageKey` top site; CORS preflight in the buffered/streaming request engines; address racing in the client's direct route and in `DirectConnector`, the broker's dial path). The `SecurityContext` wiring moved to M3-22 (ADR 0033). `http2.rs` fetches a loopback h2 fixture through the client the renderer uses.
 
 ## Result
 
-_Not started._
+Implemented 2026-12-22 (ADR 0043). Per backlog item:
+
+- **HTTP/2**: `spiral-net` advertises `h2` then `http/1.1`;
+  the client keys the hyper sender off the negotiated ALPN
+  (`negotiated_alpn`), pooled as a two-variant `pool::Sender`;
+  absolute-form URIs for h2 requests. WebSocket TLS uses an
+  HTTP/1.1-only connector variant. Evidence:
+  `crates/spiral-network/tests/http2.rs` (GET, POST echo, pool
+  reuse against a hyper h2 server over TLS, server-side
+  version asserted).
+- **PSL/eTLD+1**: new `spiral_network::psl` over the vetted
+  `psl` crate (bundled list, ICANN + PRIVATE). Wired into
+  `policy::is_same_site`, `cookies::is_same_site`, cookie
+  `Domain=` validation (new `CookieReject::PublicSuffixDomain`),
+  `set_top_level_site` (reduced on install) and per-hop
+  top-site derivation from the security context's document
+  URL when no site was supplied. Evidence: `psl::` unit tests
+  (incl. `github.io` tenants, `*.ck` wildcard + `!www.ck`
+  exception, `city.kawasaki.jp` exception), cookie-client
+  derivation test.
+- **`spiral-filter` `extract_host`**: now parses with
+  `spiral_core::Url` (M2-02 follow-up closed); canonical-host
+  regression tests (`@`-in-path, `%2E`, integer IP, IDNA,
+  excess slashes — `https:///foo` now yields `foo`, the
+  dialled host).
+- **Egress reserved ranges**: new `AddressClass::Reserved`
+  (`0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4`,
+  `fec0::/10`; embedded-IPv4 forms follow the embedded
+  address), unreachable under every policy.
+- **Address-family racing**: `connector::race_tcp_connect`
+  (250 ms stagger, fast-fail acceleration) backs
+  `DirectConnector::dial_first` (broker path),
+  `Client::dial_any` and WebSocket dials. Race tests pin the
+  unreachable-first-address case (5 s timeout budget, wins in
+  ~50 ms).
+- **`ws:`→`wss:` HSTS**: `hsts_rewrite` upgrades both plain
+  schemes; `connect_websocket` rewrites before security
+  checks. Unit-tested in `policy`.
+- **Automatic CORS preflight**: per hop in both request
+  engines when a non-navigation security context is
+  installed, the hop is cross-origin and non-simple; judged
+  by the existing `check_preflight`. Evidence:
+  `tests/cors_preflight.rs` (authorised, refused-blocks-actual,
+  simple/same-origin/navigation skips).
+- **HSTS persistence beside the cookie jar**: already landed
+  by M3-22 (per-profile `hsts.txt`, merged/restored by
+  renderers); verified, no change needed.
+
+Deviation (recorded per §4.3): `AddressClass::Reserved`
+required one new match arm in
+`crates/spiral-browser/src/local_network.rs` (outside `owns:`)
+so the exhaustive Local Network Access classifier keeps
+compiling; reserved ranges are unreachable there, like
+documentation ranges. Workspace `Cargo.toml`/`Cargo.lock`
+gained the `psl` dependency (lockfile always allowed).
+
+Commands run (all green): `cargo test -p spiral-network
+--test http2` (3 passed); `cargo test -p spiral-network
+psl::` (9 passed); `cargo test -p spiral-network` (all suites,
+incl. new `cors_preflight` 5 passed); `cargo test -p
+spiral-net tls` + `egress_policy`; `cargo test -p
+spiral-filter` (67 passed); `just check` (fmt, clippy `-D
+warnings`, workspace tests, build, orphan-exports + tool
+coverage audits, doc-drift: ALL GREEN); `cargo deny check`
+(advisories/bans/licenses/sources ok — `psl`/`psl-types` are
+MIT/Apache-2.0).
+
+Leftovers, owned by `tasks/M3-47-cors-wire-polish.md`:
+preflight response caching, actual-request `Origin` header,
+and recording HSTS from `wss` handshake responses. Cleartext
+h2c is a recorded non-goal (ADR 0043), not a leftover.
+
+Status note: implementation is complete and every `accept:`
+item passes, but `status:` stays `claimed` here because
+flipping it to `done` trips the doc-drift STATE lag check
+(`STATE_LAG_LIMIT = 4`; M3-06/M3-24/M3-27/M3-43 are done but
+not yet recorded in `STATE.md`, which task PRs must not edit
+per AGENTS.md §4.5). The orchestrator flips this to `done`
+when recording the wave in `STATE.md`.

@@ -1,13 +1,20 @@
-//! HTTP/1.1 connection pooling and the unified request body.
+//! Connection pooling and the unified request body.
 //!
-//! hyper's `http1::SendRequest` is connection-shaped: one pooled
-//! sender serves sequential requests on the same origin. The
-//! pool here is deliberately small — a map from origin to a
-//! bounded stack of idle senders — because the client drives
-//! checkout/checkin explicitly around each exchange, including
-//! the stale-connection retry. Senders whose connection the
-//! server has already closed are discarded on checkout *and*
-//! checkin (`is_closed`), never handed out twice.
+//! hyper's `SendRequest` is connection-shaped: one pooled sender
+//! serves sequential requests on the same origin. The pool here
+//! is deliberately small — a map from origin to a bounded stack
+//! of idle senders — because the client drives checkout/checkin
+//! explicitly around each exchange, including the
+//! stale-connection retry. Senders whose connection the server
+//! has already closed are discarded on checkout *and* checkin
+//! (`is_closed`), never handed out twice.
+//!
+//! M3-07: a pooled sender is either HTTP/1.1 or HTTP/2
+//! ([`Sender`]), chosen at dial time by TLS ALPN negotiation.
+//! Both hyper senders return `Response<Incoming>`, so the
+//! exchange path above the sender is version-agnostic; an
+//! HTTP/2 sender additionally multiplexes, but the pool only
+//! needs clone-free reuse semantics it already has.
 //!
 //! [`RequestBody`] is the one body type every pooled sender is
 //! specialised over: a queue of byte chunks with an exact size
@@ -21,8 +28,9 @@ use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use hyper::body::{Body, Bytes, Frame, SizeHint};
-use hyper::client::conn::http1;
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::client::conn::{http1, http2};
+use hyper::{Request, Response};
 
 /// Default idle senders kept per origin.
 pub const DEFAULT_MAX_IDLE_PER_ORIGIN: usize = 4;
@@ -92,8 +100,54 @@ impl Body for RequestBody {
     }
 }
 
-/// A pooled HTTP/1.1 sender specialised over [`RequestBody`].
-pub type Sender = http1::SendRequest<RequestBody>;
+/// A pooled connection sender specialised over [`RequestBody`]:
+/// HTTP/1.1 or HTTP/2, as negotiated when the connection was
+/// dialled (M3-07). Both variants send the same request type
+/// and yield `Response<Incoming>`.
+pub enum Sender {
+    /// An HTTP/1.1 connection.
+    Http1(http1::SendRequest<RequestBody>),
+    /// An HTTP/2 connection (multiplexing).
+    Http2(http2::SendRequest<RequestBody>),
+}
+
+impl Sender {
+    /// Whether this sender is an HTTP/2 connection. The request
+    /// builder keys the request `Version` off this: hyper's
+    /// HTTP/2 dispatch serialises `:method`/`:path` pseudo-
+    /// headers from a version-2 request.
+    #[must_use]
+    pub fn is_http2(&self) -> bool {
+        matches!(self, Self::Http2(_))
+    }
+
+    /// Whether the connection side has closed (a pooled sender
+    /// in this state is discarded, never handed out).
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::Http1(sender) => sender.is_closed(),
+            Self::Http2(sender) => sender.is_closed(),
+        }
+    }
+
+    /// Send one request over this connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns hyper's error when the connection is not ready
+    /// or the exchange fails; the caller applies its stale-
+    /// connection retry policy.
+    pub async fn send_request(
+        &mut self,
+        request: Request<RequestBody>,
+    ) -> hyper::Result<Response<Incoming>> {
+        match self {
+            Self::Http1(sender) => sender.send_request(request).await,
+            Self::Http2(sender) => sender.send_request(request).await,
+        }
+    }
+}
 
 /// The origin a pooled connection belongs to: scheme + host +
 /// effective port. Hosts are normalised (lowercased, brackets
@@ -140,7 +194,8 @@ impl PoolKey {
     }
 }
 
-/// A bounded per-origin pool of idle HTTP/1.1 senders.
+/// A bounded per-origin pool of idle senders (HTTP/1.1 or
+/// HTTP/2, as dialled).
 ///
 /// All methods are synchronous and lock-free of awaits (the
 /// lock is never held across a network operation); poisoned

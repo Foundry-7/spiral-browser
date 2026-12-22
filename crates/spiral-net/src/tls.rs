@@ -7,9 +7,13 @@
 //! lives in one place. There is no plaintext fallback: a failed
 //! handshake is an error, never a downgrade.
 //!
-//! The connector advertises `http/1.1` in ALPN. HTTP/2 over ALPN
-//! is not negotiated (see the M2-10 PR spike note); when it lands,
-//! `h2` joins this list and the caller negotiates per-connection.
+//! The connector advertises `h2` then `http/1.1` in ALPN
+//! (M3-07): HTTP/2 is negotiated when the server selects it and
+//! the caller drives the connection with the matching HTTP
+//! version (see [`negotiated_alpn`]). WebSocket dials use
+//! [`TlsConnector::http11_only`], because the RFC 6455 upgrade
+//! is an HTTP/1.1 exchange a server selecting `h2` would not
+//! answer.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -55,7 +59,10 @@ fn client_config_from_store(store: RootCertStore) -> Result<Arc<ClientConfig>> {
         .map_err(|e| Error::Network(format!("TLS: protocol versions unavailable: {e}")))?
         .with_root_certificates(store)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // M3-07: prefer HTTP/2, fall back to HTTP/1.1 by server
+    // selection (ALPN rules: the server picks; the caller reads
+    // the negotiated protocol off the finished stream).
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -153,6 +160,18 @@ impl TlsConnector {
         &self.config
     }
 
+    /// A variant of this connector advertising only `http/1.1`
+    /// in ALPN (M3-07). Used for WebSocket dials, whose RFC 6455
+    /// upgrade handshake must not be negotiated as HTTP/2.
+    /// Trust roots and protocol versions are the same as this
+    /// connector's; only the ALPN list differs.
+    #[must_use]
+    pub fn http11_only(&self) -> Self {
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self::with_client_config(Arc::new(config))
+    }
+
     /// Upgrade `stream` to TLS for `host` (SNI + verification).
     ///
     /// # Errors
@@ -167,6 +186,15 @@ impl TlsConnector {
             .await
             .map_err(|e| Error::Network(format!("TLS handshake with {host} failed: {e}")))
     }
+}
+
+/// The ALPN protocol negotiated on a finished client TLS
+/// stream (`Some(b"h2")`, `Some(b"http/1.1")`, or `None` when
+/// the server selected none). The HTTP client keys its
+/// per-connection HTTP version off this (M3-07).
+#[must_use]
+pub fn negotiated_alpn(stream: &TlsStream<TcpStream>) -> Option<&[u8]> {
+    stream.get_ref().1.alpn_protocol()
 }
 
 #[cfg(test)]
@@ -193,12 +221,13 @@ mod tests {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certs = vec![CertificateDer::from(cert_der.clone())];
         let key = PrivateKeyDer::try_from(key_der).expect("key der parses");
-        let server = rustls::ServerConfig::builder_with_provider(provider)
+        let mut server = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("server protocol versions")
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .expect("server cert installs");
+        server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let client =
             TlsConnector::with_root_certificates([cert_der.clone()]).expect("client connector");
         TestRig {
@@ -272,12 +301,54 @@ mod tests {
     #[test]
     fn webpki_config_installs_roots() {
         let config = webpki_client_config().expect("webpki roots install");
-        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
         let connector = TlsConnector::with_client_config(config);
         assert_eq!(
             connector.client_config().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        // The HTTP/1.1-only variant keeps the roots, drops `h2`.
+        let http11 = connector.http11_only();
+        assert_eq!(
+            http11.client_config().alpn_protocols,
             vec![b"http/1.1".to_vec()]
         );
+    }
+
+    #[tokio::test]
+    async fn negotiated_alpn_reflects_server_selection() {
+        let rig = rig();
+        // Default connector offers `h2` first; the test server
+        // selects it.
+        let port = spawn_tls_echo(rig.server.clone()).await;
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let tls = tokio::time::timeout(
+            Duration::from_secs(5),
+            rig.client.connect(stream, "localhost"),
+        )
+        .await
+        .expect("handshake within deadline")
+        .expect("TLS handshake verifies");
+        assert_eq!(negotiated_alpn(&tls), Some(b"h2".as_slice()));
+
+        // The HTTP/1.1-only variant negotiates `http/1.1`.
+        let port = spawn_tls_echo(rig.server.clone()).await;
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let tls = tokio::time::timeout(
+            Duration::from_secs(5),
+            rig.client.http11_only().connect(stream, "localhost"),
+        )
+        .await
+        .expect("handshake within deadline")
+        .expect("TLS handshake verifies");
+        assert_eq!(negotiated_alpn(&tls), Some(b"http/1.1".as_slice()));
     }
 
     #[test]
