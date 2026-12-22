@@ -327,6 +327,15 @@ struct Prepared {
     request_info: cookies::RequestInfo,
     same_site: bool,
     top_level: bool,
+    /// Connector-facing top-level flag (M3-24 review round
+    /// 3): true only for real navigations (no context, or a
+    /// navigation context). Subresource fetches under a
+    /// document context are `false` even when first-party
+    /// for cookies (`top_level` above is unchanged), so the
+    /// broker applies Local Network Access to them and
+    /// their redirect hops instead of treating them as
+    /// navigations.
+    purpose_top_level: bool,
     referer: Option<String>,
 }
 
@@ -997,12 +1006,24 @@ impl<R: Resolver> Client<R> {
             ),
             _ => (StorageKey::first_party(origin), true, true),
         };
+        let purpose_top_level = {
+            let state = self
+                .security
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            top_level
+                && state
+                    .context
+                    .as_ref()
+                    .is_none_or(|context| context.is_navigation)
+        };
         Ok(Prepared {
             request_info: cookies::RequestInfo::from_url(&effective.url),
             parsed: effective,
             storage_key,
             same_site,
             top_level,
+            purpose_top_level,
             referer,
         })
     }
@@ -1192,7 +1213,7 @@ impl<R: Resolver> Client<R> {
                             host: parsed.host.clone(),
                             port: parsed.port,
                             purpose: ConnectPurpose::Fetch {
-                                top_level: prepared.top_level,
+                                top_level: prepared.purpose_top_level,
                             },
                         };
                         let stream = connector
@@ -1553,6 +1574,7 @@ impl<R: Resolver> Client<R> {
             request_info: cookies::RequestInfo::from_url(&parsed.url),
             same_site: true,
             top_level: true,
+            purpose_top_level: false,
             referer: None,
         };
         let host_header = host_header(&parsed.host, parsed.port, parsed.secure);

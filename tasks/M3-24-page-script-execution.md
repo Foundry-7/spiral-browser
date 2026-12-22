@@ -41,6 +41,18 @@ across rather than rewriting it). Mutations re-run style and layout
 and the new frame goes back to the shell. CSP inline/eval checks
 (deferred from M3-22) apply here.
 
+Deviation (review round 3, recorded before coding):
+`crates/spiral-network/src/lib.rs` (connector-purpose
+derivation in `prepare`) and
+`crates/spiral-network/tests/connector_client.rs` are
+outside `owns:`. Cross-vendor review found script fetches
+reached the broker as top-level navigations, skipping
+Local Network Access; the fix belongs where the purpose
+is derived — a renderer-side `set_top_level_site` would
+still class same-origin script fetches as navigations
+and miss DNS-rebinding to private addresses. Security
+behaviour is not shipped as a workaround to stay in scope.
+
 ## Integration sketch
 
 Shell navigate → renderer `Navigate` → fetch → parse (script
@@ -149,15 +161,28 @@ Done 2026-12-22 (wave I-4; ADR 0041).
   falls past the budget. Recorded in M3-45: runaway
   script execution budget, deep-tree stack safety,
   `<body onload>` handler attributes.
+- Review round 3 (cross-vendor REQUEST CHANGES; one
+  security blocker): script fetches reached the broker
+  as top-level navigations, skipping Local Network
+  Access. Fixed at the seam in `spiral-network`
+  `prepare` (deviation recorded under Goal): connector
+  purpose is top-level only for real navigations,
+  cookie semantics unchanged, with a recording-connector
+  regression test covering the redirect hop
+  (`connector_client.rs`). Per-hop same-origin redirect
+  pinning for script fetches is recorded in M3-45
+  under cross-origin scripts.
 - Size: ~1.4k counted lines (tests/lockfile excluded) —
   over the 800 aim, under the 1,500 split line; timers,
   bindings and renderer wiring are one reachable path,
   and splitting would strand unreachable halves.
 - Deviations: `tasks/M3-45-*.md` filed in this PR for
   the leftovers below (ADR 0033 leftover rule; outside
-  this task's `owns:` by necessity). No other deviation:
-  `spiral-fmt` and `spiral-dom` untouched (queued
-  post-parse model per the integration sketch).
+  this task's `owns:` by necessity). The round-3
+  `spiral-network` deviation is recorded under Goal
+  above. `spiral-fmt` untouched (queued post-parse model
+  per the integration sketch); `spiral-dom` gained only
+  the document-insertion guard (round 2).
 - Left over → **M3-45**: module scripts; cross-origin
   external scripts CSP allows; `async`/`defer`,
   dynamically inserted scripts, parser-timed execution
