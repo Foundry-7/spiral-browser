@@ -370,3 +370,22 @@ Commands run (macOS): `renderer_host_confined`,
 `renderer_host_spawn`, `renderer_broker` and the `spiral-browser`
 lib suite pass with network denied.
 
+- **Pre-existing Windows bug found and fixed (M3-08):** renderer
+  scratch directories on Windows were named process-wide
+  (`spiral-renderer-scratch-<pid>-<counter>`, with a counter that
+  restarts per host). Parallel shells in one process shared a
+  directory, and one host's teardown deleted another's live
+  scratch: `CreateProcessAsUserW: The directory name is invalid`,
+  measured with a temporary diagnosis workflow (runs 50939049590
+  and 50939863813, since removed). Scratch now lives under the
+  per-host runtime directory on every platform, as it already did
+  on Unix. It had never surfaced because `test-windows` stopped at
+  #131's lib failure before reaching the shell suites.
+- **CI on PR #134 (run 50941115345): every job green, including
+  `test-windows`.** That covers the whole workspace on Windows
+  with the renderer under AppContainer and no network capability.
+- Residual: the diagnosis workflow's first parallel run of
+  `shell_security_policy` on a fresh runner hit that test's own
+  20 s settle deadline (first AppContainer spawns are slow,
+  ADR 0028). The next 3 parallel runs and the CI run passed. The
+  test is outside this task's `owns:`.
