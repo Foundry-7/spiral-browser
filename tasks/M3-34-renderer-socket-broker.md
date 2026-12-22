@@ -388,4 +388,4 @@ lib suite pass with network denied.
   `shell_security_policy` on a fresh runner hit that test's own
   20 s settle deadline (first AppContainer spawns are slow,
   ADR 0028). The next 3 parallel runs and the CI run passed. The
-  test is outside this task's `owns:`.
+  test is outside this task's `owns:`; owned by M3-35.
