@@ -343,6 +343,9 @@ enum HostCommand {
         url: String,
         viewport: (f32, f32),
     },
+    /// The shell now shows a trusted page of its own: the remote
+    /// page it left may no longer connect or ask (fire-and-forget).
+    LeavePage,
     /// One find round-trip; the reply channel yields the
     /// renderer-reported `(current, total)` status.
     Find {
@@ -468,6 +471,7 @@ async fn host_command_loop(
                 let result = drive_navigation(&mut host, &url, viewport, &mut last_site).await;
                 let _ = frame_tx.send((generation, result));
             }
+            HostCommand::LeavePage => host.leave_page(SHELL_TAB_ID),
             HostCommand::Find {
                 msg,
                 request_id,
@@ -906,6 +910,7 @@ impl ShellApp {
         // remote navigation: its frame must not overwrite this.
         self.nav_generation += 1;
         self.pending_generation = None;
+        self.leave_remote_page();
         self.fixture = fixture;
         self.kind = PageKind::Fixture;
         self.remote_url = None;
@@ -918,6 +923,16 @@ impl ShellApp {
         self.mode = ChromeMode::Normal;
         self.chrome_text.clear();
         Ok(())
+    }
+
+    /// Cut off the remote page a trusted one is replacing. The host
+    /// does it, in order after any navigation still in flight.
+    fn leave_remote_page(&self) {
+        if let Some(cmd) = &self.host_cmd {
+            if cmd.send(HostCommand::LeavePage).is_err() {
+                log::error!("renderer host unavailable to leave the page");
+            }
+        }
     }
 
     /// Navigate to `url`.
@@ -945,6 +960,7 @@ impl ShellApp {
             self.session_page_loads += 1;
             self.nav_generation += 1;
             self.pending_generation = None;
+            self.leave_remote_page();
             self.kind = PageKind::Fixture;
             self.remote_url = None;
             self.remote_title = None;
@@ -1376,16 +1392,21 @@ impl ShellApp {
 
     /// Answer the prompt on screen if `code` is one of its keys.
     /// Returns whether the key was the prompt's (too early counts:
-    /// Esc must not close the window instead).
-    fn prompt_key(&mut self, code: KeyCode, now: Instant) -> bool {
-        let Some(shown) = &self.shown_prompt else {
-            return false;
-        };
+    /// Esc must not close the window instead). A held key never
+    /// answers, nor carries on to close the window once the press
+    /// that began it has.
+    fn prompt_key(&mut self, code: KeyCode, repeat: bool, now: Instant) -> bool {
         let answer = match code {
             KeyCode::KeyY => PromptAnswer::Allow,
             KeyCode::KeyN => PromptAnswer::Block,
             KeyCode::Escape => PromptAnswer::Dismiss,
             _ => return false,
+        };
+        if repeat {
+            return true;
+        }
+        let Some(shown) = &self.shown_prompt else {
+            return false;
         };
         if now.duration_since(shown.since) >= PROMPT_ARM_DELAY {
             self.permissions.answer(&shown.prompt, answer);
@@ -1403,13 +1424,21 @@ impl ShellApp {
     /// chords (Cmd on macOS, Ctrl elsewhere — winit reports
     /// both bits, either satisfies) work in every mode;
     /// character entry only in UrlBar/Find modes.
-    fn on_key_press(&mut self, event_loop: &ActiveEventLoop, physical_key: &PhysicalKey) {
+    fn on_key_press(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        physical_key: &PhysicalKey,
+        repeat: bool,
+    ) {
         let PhysicalKey::Code(code) = physical_key else {
             return;
         };
         let command = self.modifiers.super_key() || self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
-        if self.mode == ChromeMode::Normal && !command && self.prompt_key(*code, Instant::now()) {
+        if self.mode == ChromeMode::Normal
+            && !command
+            && self.prompt_key(*code, repeat, Instant::now())
+        {
             return;
         }
         match code {
@@ -1570,12 +1599,8 @@ impl ApplicationHandler for ShellApp {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event: key, .. }
-                if key.state == ElementState::Pressed
-                    // A held key never answers a prompt.
-                    && !(key.repeat && self.shown_prompt.is_some()) =>
-            {
-                self.on_key_press(event_loop, &key.physical_key);
+            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+                self.on_key_press(event_loop, &key.physical_key, key.repeat);
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
                 let _ = self.poll_inflight();
@@ -1803,6 +1828,27 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_trusted_page_drops_the_question() {
+        use crate::local_network::{Access, Initiator};
+        let page = Initiator::new("https://app.example:443");
+        page.record_navigation("app.example", 443, "8.8.8.8".parse().unwrap());
+        let router = ["192.168.1.1".parse().unwrap()];
+        for url in ["about:blank", "spiral-fixture://beta/"] {
+            let config = WindowConfig::default();
+            let mut app =
+                ShellApp::new(config, fixture_by_name("alpha").expect("alpha")).expect("open");
+            assert_eq!(
+                app.permissions.check(&page, SHELL_TAB_ID, &router),
+                Access::Pending
+            );
+            app.navigate_to(url).expect("navigate");
+            // The host answers in order, so it has left the page.
+            assert_eq!(app.renderer_count(), 0);
+            assert_eq!(app.permissions.current_prompt(), None, "{url}");
+        }
+    }
+
+    #[test]
     fn permission_prompt_takes_deliberate_answers_only() {
         use crate::local_network::{Access, Initiator};
         let dir = std::env::temp_dir().join(format!("spiral-m334-prompt-{}", std::process::id()));
@@ -1820,7 +1866,10 @@ mod tests {
 
         let mut app = open();
         let start = Instant::now();
-        assert!(!app.prompt_key(KeyCode::KeyY, start), "nothing to answer");
+        assert!(
+            !app.prompt_key(KeyCode::KeyY, false, start),
+            "nothing to answer"
+        );
         let ask = |app: &ShellApp| app.permissions.check(&page, SHELL_TAB_ID, &router);
         assert_eq!(ask(&app), Access::Pending);
         app.sync_prompt(start);
@@ -1829,14 +1878,19 @@ mod tests {
         app.sync_prompt(start);
         assert!(app.shown_prompt.is_some());
         // Too soon after it appeared: swallowed, not an answer.
-        assert!(app.prompt_key(KeyCode::KeyY, start + PROMPT_ARM_DELAY / 2));
+        assert!(app.prompt_key(KeyCode::KeyY, false, start + PROMPT_ARM_DELAY / 2));
         assert_eq!(ask(&app), Access::Pending);
         let armed = start + PROMPT_ARM_DELAY;
-        assert!(!app.prompt_key(KeyCode::KeyA, armed), "not its key");
-        assert!(app.prompt_key(KeyCode::KeyY, armed));
+        assert!(!app.prompt_key(KeyCode::KeyA, false, armed), "not its key");
+        assert!(app.prompt_key(KeyCode::KeyY, true, armed), "held key");
+        assert_eq!(ask(&app), Access::Pending);
+        assert!(app.prompt_key(KeyCode::KeyY, false, armed));
         assert_eq!(ask(&app), Access::Allowed);
         app.sync_prompt(armed);
         assert!(app.shown_prompt.is_none());
+        // Still held once the prompt has gone.
+        assert!(app.prompt_key(KeyCode::Escape, true, armed));
+        assert!(!app.prompt_key(KeyCode::Escape, false, armed));
 
         // Remembered across a restart, outside the directory
         // renderers can write.
