@@ -412,10 +412,9 @@ impl RendererHost {
         #[cfg(windows)]
         let (endpoint, listener) = {
             // No filesystem endpoint on Windows: the pipe instance
-            // is created when `accept` is polled (in finish_spawn,
-            // after the child spawns); the renderer retries its
-            // connect until the instance exists, mirroring the
-            // named-pipe echo test in spiral-ipc.
+            // is created by `bind`, before the child spawns, so
+            // winlaunch can grant the AppContainer on its handle;
+            // `accept` (in finish_spawn) only waits for the client.
             let pipe_seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pipe_name = format!(
                 r"\\.\pipe\spiral-renderer-{}-{pipe_seq}",
