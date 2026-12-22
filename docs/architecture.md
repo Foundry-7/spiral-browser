@@ -39,7 +39,7 @@ without executing scripts.
 |---|---|
 | `spiral-fmt` | **Works, subset.** HTML tokeniser and tree builder over a subset of the WHATWG insertion modes, including `<template>`; CSS Syntax 3 parser with selectors, custom properties, `var()` and `calc()` values; encoding detection. WPT parser harness: 654/1513 (43.2%). Some malformed markup crashes it (M3-43). |
 | `spiral-vortex` | **Partial.** JavaScript lexer, parser, tree-walking interpreter and bytecode VM (whole-unit fallback), Promise/async, classes, Proxy/Reflect. Garbage-collector types are not on the execution path. Test262 smoke: 148/326 (45.4%). Renderer pages run classic scripts through it (M3-24; subset limits in M3-45). |
-| `spiral-gyre` | **Partial.** Block, inline, flex, grid (with subgrid), float and positioned layout; cascade with origins, layers, inheritance, `var()` and `calc()`; Unicode line breaking. No WPT layout number yet (M3-06). |
+| `spiral-gyre` | **Partial.** Block, inline, flex, grid (with subgrid), float and positioned layout; cascade with origins, layers, inheritance, `var()` and `calc()`; Unicode line breaking. Layout reftest harness: authored subset 25/25 (M3-06); upstream WPT import M3-46. |
 | `spiral-dom` | **Works, basic.** Arena tree, fragments, document types, `NodeList`, `HTMLCollection`, attributes, `classList`, `dataset`. |
 | `spiral-paint` | **Works.** Builds the retained display list from layout, DOM and styles. No stacking contexts. |
 | `spiral-render` | **Works, software only.** Tiled rasteriser to RGBA8 and PNG, with a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are declared but unused (M3-12). |

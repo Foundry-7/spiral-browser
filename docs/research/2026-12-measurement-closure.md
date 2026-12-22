@@ -72,10 +72,9 @@ scale is M3-46 work. Baseline:
 ADR 0011 recorded Speedometer as NOT MEASURED. It stays
 not measured, deliberately: Speedometer 3.x needs ES
 modules, a retained event loop with timers/rAF across
-frames, live DOM query/selector APIs, and a WebDriver-class
-driving harness — respectively M3-45 (modules, retained
-loop, selectors), M3-45 (input dispatch), and M3-05
-(WebDriver BiDi). Building a partial runner now would
+frames, and live DOM query/selector APIs (all M3-45),
+plus a WebDriver-class driving harness (M3-05).
+Building a partial runner now would
 measure the harness's absence, not the engine. M3-46 owns
 the real run once its prerequisites land; until then no
 Speedometer number is claimed anywhere.

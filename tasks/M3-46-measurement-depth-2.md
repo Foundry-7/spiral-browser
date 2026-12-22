@@ -47,6 +47,12 @@ This task owns the remainder, in roughly this order:
 - **Scheduled wiring**: run the corpus and layout
   harnesses in `.github/workflows/scheduled.yml`
   alongside parser-wpt/Test262 (informational tier).
+- **Title text loss observed by the corpus** (M3-06
+  review): the neverssl snapshot's `<title>` bytes are
+  intact (`NeverSSL — Getting you online`), but the
+  renderer-reported title drops the `G` after the em
+  dash (`NeverSSL —etting…`). Parser/tokeniser title
+  extraction around multi-byte characters needs a look.
 
 ## Reachability
 

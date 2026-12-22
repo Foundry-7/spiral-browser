@@ -46,7 +46,10 @@ user-agent, redirects followed, capped at 3 MB:
 `python.org`, `rust-lang.org`, `debian.org`,
 `neverssl.com`. (`w3.org` refused the fetch with a bot
 challenge and was replaced by `debian.org`.) Pages are
-served verbatim; subresources they reference are not
+served as recorded, with one sanitising edit: a CodeQL
+autofix (2026-12-22) rewrote `debian.html`'s inline
+`onchange` handler to validate its navigation target
+before use. Subresources they reference are not
 loaded by Spiral yet (stylesheets/images) or resolve
 against the loopback origin (same-origin scripts), which
 404 harmlessly.
@@ -56,9 +59,8 @@ against the loopback origin (same-origin scripts), which
 The harness locates the workspace-built `spiral-renderer`
 (its own standalone `target/` has none): it honours
 `SPIRAL_RENDERER_PATH`, else searches the workspace
-`target/{debug,release}` (same profile first). If every
-entry fails with a spawn/connect error, build it once:
-
-```
-cargo build -p spiral-browser --bin spiral-renderer
-```
+`target/{debug,release}` (same profile first), else builds
+it (`cargo build -p spiral-browser --bin spiral-renderer`,
+in the harness's profile) — so the accept command works
+from a clean tree. Building takes a minute or two the
+first time.

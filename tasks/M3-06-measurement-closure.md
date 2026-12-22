@@ -67,11 +67,21 @@ evidence: `docs/research/2026-12-measurement-closure.md`.
   --manifest-path tests/layout-wpt/Cargo.toml` — TOTAL
   25/25, exit 0. `cargo run --release --manifest-path
   tests/real-site-corpus/Cargo.toml` — TOTAL 8/8, exit 0
-  (release renderer built via `cargo build --release
-  -p spiral-browser --bin spiral-renderer`; the harness
-  also falls back to the debug binary). `just check` —
+  (the harness builds the renderer itself when none is
+  found; see review bullet below). `just check` —
   ALL GREEN on the final tree. `bash scripts/doctor.sh`
   healthy at claim time.
+- Review round 1 (cross-vendor REQUEST CHANGES; one
+  blocker): the corpus harness now builds
+  `spiral-renderer` itself when none is found, so the
+  accept command works from a clean tree (verified:
+  both profile binaries deleted, exact accept command
+  auto-builds and exits 0 at 8/8). Also corrected: the
+  stale layout-number line in `docs/architecture.md`,
+  the debian snapshot's CodeQL-autofix edit now noted
+  in the corpus README, and the Speedometer
+  prerequisite mapping in the research doc. The
+  neverssl title `G`-loss is filed in M3-46.
 - Deviations: `tasks/M3-46-*.md` filed in this PR for
   the leftovers below (ADR 0033 leftover rule; outside
   this task's `owns:` by necessity). `gates/M3.md` rows

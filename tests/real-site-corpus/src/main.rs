@@ -79,7 +79,14 @@ fn main() -> ExitCode {
         }
     };
 
-    ensure_renderer_path_env();
+    if !ensure_renderer_path_env() {
+        eprintln!(
+            "real-site-corpus: no built spiral-renderer found and auto-build failed; \
+             build it first with: cargo build{} -p spiral-browser --bin spiral-renderer",
+            if cfg!(debug_assertions) { "" } else { " --release" }
+        );
+        return ExitCode::from(2);
+    }
     let alpha = match fixture_by_name("alpha") {
         Some(fixture) => fixture,
         None => {
@@ -159,13 +166,13 @@ fn main() -> ExitCode {
 /// (which finds the binary beside workspace-built test
 /// executables) does not reach the workspace `target/` from
 /// here. Same-profile first, then the other profile: the
-/// renderer is the same code either way. If no built
-/// renderer exists yet, build one first:
-/// `cargo build -p spiral-browser --bin spiral-renderer`
-/// (add `--release` for the release profile).
-fn ensure_renderer_path_env() {
+/// renderer is the same code either way. When no built
+/// renderer exists at all, build it (the accept command must
+/// work from a clean tree — review round 2); returns whether
+/// a usable binary was found or built.
+fn ensure_renderer_path_env() -> bool {
     if std::env::var_os("SPIRAL_RENDERER_PATH").is_some_and(|v| !v.is_empty()) {
-        return;
+        return true;
     }
     let exe_name = if cfg!(windows) {
         "spiral-renderer.exe"
@@ -189,14 +196,40 @@ fn ensure_renderer_path_env() {
     if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
         roots.push(PathBuf::from(target_dir));
     }
-    for root in &roots {
-        for prof in [profile.as_str(), other] {
-            let candidate = root.join(prof).join(exe_name);
-            if candidate.is_file() {
-                std::env::set_var("SPIRAL_RENDERER_PATH", &candidate);
-                return;
+    let mut find_candidate = |roots: &Vec<PathBuf>| {
+        for root in roots {
+            for prof in [profile.as_str(), other] {
+                let candidate = root.join(prof).join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
+        None
+    };
+    if let Some(candidate) = find_candidate(&roots) {
+        std::env::set_var("SPIRAL_RENDERER_PATH", &candidate);
+        return true;
+    }
+    // Clean tree: build the renderer in this harness's own
+    // profile rather than failing every entry on timeouts.
+    eprintln!("real-site-corpus: building spiral-renderer ({profile})…");
+    let mut command = std::process::Command::new("cargo");
+    command
+        .args(["build", "-p", "spiral-browser", "--bin", "spiral-renderer"])
+        .current_dir(workspace_root);
+    if profile == "release" {
+        command.arg("--release");
+    }
+    match command.status() {
+        Ok(status) if status.success() => match find_candidate(&roots) {
+            Some(candidate) => {
+                std::env::set_var("SPIRAL_RENDERER_PATH", &candidate);
+                true
+            }
+            None => false,
+        },
+        _ => false,
     }
 }
 
