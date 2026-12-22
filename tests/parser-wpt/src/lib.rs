@@ -37,24 +37,17 @@
 //! not abort the whole run. Each case runs under
 //! `std::panic::catch_unwind`; a caught panic is recorded as a failed
 //! case with the panic message (substrate defects become visible
-//! failure clusters, not a crashed harness). The current measured
-//! instance is the tokeniser's `pending_attributes.len() - 1` underflow
-//! on inputs like `<z =>` (`crates/spiral-fmt/src/html/tokeniser.rs`,
-//! `state_attribute_name`), which is outside this task's `owns:` and
-//! is left for the M2 parser work ordered by these clusters.
+//! failure clusters, not a crashed harness). No vendored input panics
+//! since M3-43.
 //!
-//! Stack-overflow handling: three tree-construction inputs drive
-//! `spiral_fmt::parse_html` into unbounded recursion and abort the
-//! process outright (stack-overflow abort cannot be caught in-process).
-//! Tree subsets therefore run in a child process of this harness
+//! Stack-overflow handling: unbounded recursion in
+//! `spiral_fmt::parse_html` aborts the process outright (a
+//! stack-overflow abort cannot be caught in-process). Tree subsets therefore run in a child process of this harness
 //! binary: the child prints `START <index>` before each case and
 //! `RESULT <index> pass|fail` after it; when the child dies by
 //! signal, the parent records the in-flight case as failed with the
-//! signal name and respawns the child after that case. Measured
-//! aborting inputs (2026-12-17): tests1.dat case with
-//! `<table><tr><tr><td><td><span><th><span>X</table>`, the matching
-//! tests7.dat nested-table case, and the tests19.dat
-//! `<!doctype html><table><td><table><i>a<div>b<b>c</i>d...` case.
+//! signal name and respawns the child after that case. The three
+//! nested-table inputs that aborted in M1-01 parse since M3-43.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write as IoWrite};

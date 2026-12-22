@@ -62,6 +62,10 @@ pub(crate) enum InsertionMode {
     /// open elements has a `table` in it and the current node is
     /// that `table` or one of its table descendants.
     InTable,
+    /// Inside a `caption`, whose content parses as in a body.
+    InCaption,
+    /// Inside a `colgroup`, which holds only `col` elements.
+    InColumnGroup,
     /// Packet 2.8.3 — active when the current node is a `tbody`,
     /// `thead`, or `tfoot`.
     InTableBody,
@@ -136,6 +140,9 @@ pub(crate) struct TreeBuilder {
     /// is the context and the fragment lives as direct
     /// children of body).
     fragment_context_id: Option<spiral_dom::NodeId>,
+    /// Foster parenting (WHATWG HTML §13.2.6.1): while set, a node
+    /// aimed at a table, section or row goes before the table.
+    foster: bool,
 }
 
 impl TreeBuilder {
@@ -153,6 +160,7 @@ impl TreeBuilder {
             rawtext_depth: 0,
             doctype_mode: DoctypeMode::Quirks,
             fragment_context_id: None,
+            foster: false,
         }
     }
 
@@ -185,6 +193,7 @@ impl TreeBuilder {
             rawtext_depth: 0,
             doctype_mode: DoctypeMode::Quirks,
             fragment_context_id: None,
+            foster: false,
         };
 
         // Step 4-6 of §12.4: create <html>, push <head>, push <body>.
@@ -542,13 +551,12 @@ impl TreeBuilder {
                 // character tokens inside the table get
                 // foster-parented per WHATWG §12.2.6.1.
                 if lower == "table" {
-                    if self.stack_contains("p") {
-                        self.pop_until(|tag| tag == "p");
+                    if self.doctype_mode != DoctypeMode::Quirks {
+                        self.close_paragraph();
                     }
                     self.reconstruct_active_formatting_elements()?;
                     let _id = self.create_element("table")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    self.active_formatting_elements.push(ActiveElement::Marker);
                     self.mode = InsertionMode::InTable;
                     return Ok(());
                 }
@@ -574,11 +582,8 @@ impl TreeBuilder {
                 }
 
                 // Block-level elements: close any open `<p>` first.
-                if is_block_level(&lower) && self.stack_contains("p") {
-                    self.pop_until(|tag| tag == "p");
-                    if self.stack_contains("p") {
-                        self.stack.pop();
-                    }
+                if is_block_level(&lower) {
+                    self.close_paragraph();
                 }
 
                 // Self-closing void elements: don't push onto stack.
@@ -621,150 +626,141 @@ impl TreeBuilder {
                 Ok(())
             }
             // ---- Packet 2.8.3: foster parenting start-tags ----
-            InsertionMode::InTable => {
-                match lower.as_str() {
-                    "caption" => {
-                        let _id = self.create_element("caption")?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    }
-                    "colgroup" => {
-                        let _id = self.create_element("colgroup")?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    }
-                    "col" => {
-                        let _ = self.create_element("colgroup")?;
-                        let _id = self.create_element("col")?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.stack.pop(); // self-closing
-                    }
-                    "thead" | "tbody" | "tfoot" => {
-                        let _id = self.create_element(&lower)?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.mode = InsertionMode::InTableBody;
-                    }
-                    "tr" => {
-                        let _ = self.create_element("tbody")?;
-                        let _id = self.create_element("tr")?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.mode = InsertionMode::InRow;
-                    }
-                    "td" | "th" => {
-                        let _ = self.create_element("tbody")?;
-                        let _ = self.create_element("tr")?;
-                        let _id = self.create_element(&lower)?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.mode = InsertionMode::InCell;
-                    }
-                    "script" | "style" => {
-                        let _id = self.create_element(&lower)?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    }
-                    "template" => {
-                        self.create_template_element(attributes, position, tokeniser)?;
-                    }
-                    "table" => {
-                        // A second <table> while in InTable: close
-                        // the current and re-process in InBody.
-                        if self.stack_contains("table") {
-                            self.pop_until(|tag| tag == "table");
-                            self.mode = InsertionMode::InBody;
-                            return self.handle_start_tag(name, attributes, position, tokeniser);
-                        }
+            InsertionMode::InTable => match lower.as_str() {
+                "caption" => {
+                    self.clear_stack_to(&["table"]);
+                    self.active_formatting_elements.push(ActiveElement::Marker);
+                    self.create_element("caption")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.mode = InsertionMode::InCaption;
+                    Ok(())
+                }
+                "colgroup" => {
+                    self.clear_stack_to(&["table"]);
+                    self.create_element("colgroup")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.mode = InsertionMode::InColumnGroup;
+                    Ok(())
+                }
+                "col" => {
+                    self.clear_stack_to(&["table"]);
+                    self.create_element("colgroup")?;
+                    self.mode = InsertionMode::InColumnGroup;
+                    self.handle_start_tag(name, attributes, position, tokeniser)
+                }
+                "thead" | "tbody" | "tfoot" => {
+                    self.clear_stack_to(&["table"]);
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.mode = InsertionMode::InTableBody;
+                    Ok(())
+                }
+                "tr" | "td" | "th" => {
+                    self.clear_stack_to(&["table"]);
+                    self.create_element("tbody")?;
+                    self.mode = InsertionMode::InTableBody;
+                    self.handle_start_tag(name, attributes, position, tokeniser)
+                }
+                "script" | "style" => {
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)
+                }
+                "template" => self.create_template_element(attributes, position, tokeniser),
+                "table" => {
+                    // Closes the open table, then starts again.
+                    if !self.in_table_scope(&["table"]) {
                         return Ok(());
                     }
-                    _ => {
-                        // Anything else: foster parent.
-                        self.foster_parent(&lower, attributes, position, tokeniser)?;
-                    }
+                    self.pop_through(&["table"]);
+                    self.reset_insertion_mode();
+                    self.handle_start_tag(name, attributes, position, tokeniser)
                 }
-                Ok(())
-            }
-            InsertionMode::InTableBody => {
-                match lower.as_str() {
-                    "template" => {
-                        self.create_template_element(attributes, position, tokeniser)?;
-                    }
-                    "tr" => {
-                        let _id = self.create_element("tr")?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.mode = InsertionMode::InRow;
-                    }
-                    "thead" | "tbody" | "tfoot" => {
-                        // A second section before any <tr>: close
-                        // the open section and re-process.
-                        self.pop_until(|tag| tag == "tbody" || tag == "thead" || tag == "tfoot");
-                        let top_tag = self.stack.last().and_then(|&id| self.dom.get_tag(id));
-                        if matches!(top_tag, Some("table")) {
-                            return self.handle_start_tag(name, attributes, position, tokeniser);
-                        }
+                _ => self.with_body_rules(true, |builder| {
+                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                }),
+            },
+            InsertionMode::InCaption => match lower.as_str() {
+                "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead"
+                | "tr" => {
+                    if !self.close_caption() {
                         return Ok(());
                     }
-                    "td" | "th" => {
-                        let _ = self.create_element("tr")?;
-                        let _id = self.create_element(&lower)?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.mode = InsertionMode::InCell;
-                    }
-                    "table" => {
-                        self.pop_until(|tag| tag == "table");
-                        let top_tag = self.stack.last().and_then(|&id| self.dom.get_tag(id));
-                        if matches!(top_tag, Some("html")) {
-                            self.mode = InsertionMode::InBody;
-                            return self.handle_start_tag(name, attributes, position, tokeniser);
-                        }
+                    self.handle_start_tag(name, attributes, position, tokeniser)
+                }
+                _ => self.with_body_rules(false, |builder| {
+                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                }),
+            },
+            InsertionMode::InColumnGroup => match lower.as_str() {
+                "col" => {
+                    self.create_element("col")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.stack.pop();
+                    Ok(())
+                }
+                "template" => self.create_template_element(attributes, position, tokeniser),
+                _ => {
+                    if !self.close_column_group() {
                         return Ok(());
                     }
-                    _ => {
-                        self.foster_parent(&lower, attributes, position, tokeniser)?;
-                    }
+                    self.handle_start_tag(name, attributes, position, tokeniser)
                 }
-                Ok(())
-            }
-            InsertionMode::InRow => {
-                match lower.as_str() {
-                    "template" => {
-                        self.create_template_element(attributes, position, tokeniser)?;
-                    }
-                    "td" | "th" => {
-                        let _id = self.create_element(&lower)?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        self.mode = InsertionMode::InCell;
-                    }
-                    "tr" | "thead" | "tbody" | "tfoot" => {
-                        self.pop_until(|tag| tag == "tr");
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
-                    }
-                    "table" => {
-                        self.pop_until(|tag| tag == "table");
-                        let top_tag = self.stack.last().and_then(|&id| self.dom.get_tag(id));
-                        if matches!(top_tag, Some("html")) {
-                            self.mode = InsertionMode::InBody;
-                            return self.handle_start_tag(name, attributes, position, tokeniser);
-                        }
+            },
+            InsertionMode::InTableBody => match lower.as_str() {
+                "tr" => {
+                    self.clear_stack_to(&TABLE_SECTIONS);
+                    self.create_element("tr")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.mode = InsertionMode::InRow;
+                    Ok(())
+                }
+                "td" | "th" => {
+                    self.clear_stack_to(&TABLE_SECTIONS);
+                    self.create_element("tr")?;
+                    self.mode = InsertionMode::InRow;
+                    self.handle_start_tag(name, attributes, position, tokeniser)
+                }
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "table" => {
+                    if !self.close_table_section() {
                         return Ok(());
                     }
-                    _ => {
-                        self.foster_parent(&lower, attributes, position, tokeniser)?;
-                    }
+                    self.handle_start_tag(name, attributes, position, tokeniser)
                 }
-                Ok(())
-            }
-            InsertionMode::InCell => {
-                match lower.as_str() {
-                    "template" => {
-                        self.create_template_element(attributes, position, tokeniser)?;
-                    }
-                    "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup"
-                    | "col" | "table" => {
-                        self.pop_until(|tag| tag == "td" || tag == "th");
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
-                    }
-                    _ => {
-                        self.foster_parent(&lower, attributes, position, tokeniser)?;
-                    }
+                _ => self.with_table_rules(|builder| {
+                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                }),
+            },
+            InsertionMode::InRow => match lower.as_str() {
+                "td" | "th" => {
+                    self.clear_stack_to(&["tr"]);
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.active_formatting_elements.push(ActiveElement::Marker);
+                    self.mode = InsertionMode::InCell;
+                    Ok(())
                 }
-                Ok(())
-            }
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" | "table" => {
+                    if !self.close_row() {
+                        return Ok(());
+                    }
+                    self.handle_start_tag(name, attributes, position, tokeniser)
+                }
+                _ => self.with_table_rules(|builder| {
+                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                }),
+            },
+            InsertionMode::InCell => match lower.as_str() {
+                "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead"
+                | "tr" => {
+                    if !self.close_cell() {
+                        return Ok(());
+                    }
+                    self.handle_start_tag(name, attributes, position, tokeniser)
+                }
+                _ => self.with_body_rules(false, |builder| {
+                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                }),
+            },
             InsertionMode::InSelect => {
                 match lower.as_str() {
                     "template" => {
@@ -778,16 +774,8 @@ impl TreeBuilder {
                         // Anything else: pop the select and re-process
                         // in the parent context.
                         if self.stack_contains("select") {
-                            self.pop_until(|tag| tag == "select");
-                            if self
-                                .stack
-                                .last()
-                                .map(|&id| self.dom.get_tag(id) == Some("select"))
-                                .unwrap_or(false)
-                            {
-                                self.stack.pop();
-                            }
-                            self.mode = InsertionMode::InBody;
+                            self.pop_through(&["select"]);
+                            self.reset_insertion_mode();
                             return self.handle_start_tag(name, attributes, position, tokeniser);
                         }
                         self.mode = InsertionMode::InBody;
@@ -985,31 +973,21 @@ impl TreeBuilder {
                     return Ok(());
                 }
                 if lower == "button" {
-                    self.pop_until(|tag| tag == "button");
-                    if self
-                        .stack
-                        .last()
-                        .map(|&id| self.dom.get_tag(id) == Some("button"))
-                        .unwrap_or(false)
-                    {
-                        self.stack.pop();
+                    if self.in_scope("button", &[]) {
+                        self.pop_through(&["button"]);
+                        self.clear_up_to_last_marker();
                     }
-                    self.clear_up_to_last_marker();
                     return Ok(());
+                }
+                if lower == "br" {
+                    // The spec treats `</br>` as `<br>`.
+                    return self.handle_start_tag("br", &Vec::new(), _position, tokeniser);
                 }
                 if is_formatting_element(&lower) {
                     self.run_adoption_agency_algorithm(&lower)?;
                     return Ok(());
                 }
-                self.pop_until(|tag| tag == lower);
-                if self
-                    .stack
-                    .last()
-                    .map(|&id| self.dom.get_tag(id) == Some(&lower))
-                    .unwrap_or(false)
-                {
-                    self.stack.pop();
-                }
+                self.close_in_body(&lower);
                 Ok(())
             }
             InsertionMode::AfterBody => {
@@ -1025,81 +1003,105 @@ impl TreeBuilder {
                 Ok(())
             }
             // ---- Packet 2.8.3: foster parenting end-tags ----
-            InsertionMode::InTable => {
-                if lower == "table" {
-                    if self.stack_contains("table") {
-                        self.pop_until(|tag| tag == "table");
-                        self.reset_table_mode();
+            InsertionMode::InTable => match lower.as_str() {
+                "table" => {
+                    if self.in_table_scope(&["table"]) {
+                        self.pop_through(&["table"]);
+                        self.reset_insertion_mode();
                     }
-                } else if lower == "br" {
-                    self.reconstruct_active_formatting_elements()?;
-                    let _ = self.create_element("br")?;
-                    self.pop_until(|tag| tag == "table");
-                    self.reset_table_mode();
+                    Ok(())
                 }
-                Ok(())
-            }
-            InsertionMode::InTableBody => {
-                if lower == "tbody" || lower == "thead" || lower == "tfoot" {
-                    if self.stack_contains(&lower) {
-                        self.pop_until(|tag| tag == lower);
-                        self.mode = InsertionMode::InTable;
-                    }
-                } else if lower == "table"
-                    && (self.stack_contains("tbody")
-                        || self.stack_contains("thead")
-                        || self.stack_contains("tfoot"))
-                {
-                    self.pop_until(|tag| tag == "tbody" || tag == "thead" || tag == "tfoot");
-                    self.mode = InsertionMode::InTable;
-                    return self.handle_end_tag(name, _position, tokeniser);
+                "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot"
+                | "th" | "thead" | "tr" => Ok(()),
+                _ => self.with_body_rules(true, |builder| {
+                    builder.handle_end_tag(name, _position, tokeniser)
+                }),
+            },
+            InsertionMode::InCaption => match lower.as_str() {
+                "caption" => {
+                    self.close_caption();
+                    Ok(())
                 }
-                Ok(())
-            }
-            InsertionMode::InRow => {
-                if lower == "tr" {
-                    if self.stack_contains("tr") {
-                        self.pop_until(|tag| tag == "tr");
-                        self.mode = InsertionMode::InTableBody;
+                "table" => {
+                    if !self.close_caption() {
+                        return Ok(());
                     }
-                } else if lower == "table"
-                    || lower == "tbody"
-                    || lower == "thead"
-                    || lower == "tfoot"
-                {
-                    if self.stack_contains("tr") {
-                        self.pop_until(|tag| tag == "tr");
-                        self.mode = InsertionMode::InTableBody;
-                        return self.handle_end_tag(name, _position, tokeniser);
-                    }
+                    self.handle_end_tag(name, _position, tokeniser)
                 }
-                Ok(())
-            }
-            InsertionMode::InCell => {
-                if lower == "td" || lower == "th" {
-                    if self.stack_contains(&lower) {
-                        self.pop_until(|tag| tag == lower);
-                        self.mode = InsertionMode::InRow;
-                    }
-                } else if lower == "tr"
-                    || lower == "table"
-                    || lower == "tbody"
-                    || lower == "thead"
-                    || lower == "tfoot"
-                {
-                    if self.stack_contains("td") || self.stack_contains("th") {
-                        self.pop_until(|tag| tag == "td" || tag == "th");
-                        self.mode = InsertionMode::InRow;
-                        return self.handle_end_tag(name, _position, tokeniser);
-                    }
+                "body" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th"
+                | "thead" | "tr" => Ok(()),
+                _ => self.with_body_rules(false, |builder| {
+                    builder.handle_end_tag(name, _position, tokeniser)
+                }),
+            },
+            InsertionMode::InColumnGroup => match lower.as_str() {
+                "colgroup" => {
+                    self.close_column_group();
+                    Ok(())
                 }
-                Ok(())
-            }
+                "col" => Ok(()),
+                _ => {
+                    if !self.close_column_group() {
+                        return Ok(());
+                    }
+                    self.handle_end_tag(name, _position, tokeniser)
+                }
+            },
+            InsertionMode::InTableBody => match lower.as_str() {
+                "tbody" | "tfoot" | "thead" => {
+                    if self.in_table_scope(&[&lower]) {
+                        self.close_table_section();
+                    }
+                    Ok(())
+                }
+                "table" => {
+                    if !self.close_table_section() {
+                        return Ok(());
+                    }
+                    self.handle_end_tag(name, _position, tokeniser)
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => Ok(()),
+                _ => self
+                    .with_table_rules(|builder| builder.handle_end_tag(name, _position, tokeniser)),
+            },
+            InsertionMode::InRow => match lower.as_str() {
+                "tr" => {
+                    self.close_row();
+                    Ok(())
+                }
+                "table" | "tbody" | "tfoot" | "thead" => {
+                    if !self.in_table_scope(&[&lower]) || !self.close_row() {
+                        return Ok(());
+                    }
+                    self.handle_end_tag(name, _position, tokeniser)
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => Ok(()),
+                _ => self
+                    .with_table_rules(|builder| builder.handle_end_tag(name, _position, tokeniser)),
+            },
+            InsertionMode::InCell => match lower.as_str() {
+                "td" | "th" => {
+                    if self.in_table_scope(&[&lower]) {
+                        self.close_cell();
+                    }
+                    Ok(())
+                }
+                "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                    if !self.in_table_scope(&[&lower]) || !self.close_cell() {
+                        return Ok(());
+                    }
+                    self.handle_end_tag(name, _position, tokeniser)
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" => Ok(()),
+                _ => self.with_body_rules(false, |builder| {
+                    builder.handle_end_tag(name, _position, tokeniser)
+                }),
+            },
             InsertionMode::InSelect => {
                 if lower == "select" {
                     if self.stack_contains("select") {
-                        self.pop_until(|tag| tag == "select");
-                        self.mode = InsertionMode::InBody;
+                        self.pop_through(&["select"]);
+                        self.reset_insertion_mode();
                     }
                 } else if lower == "option" || lower == "optgroup" {
                     if self.stack_contains(&lower) {
@@ -1229,15 +1231,26 @@ impl TreeBuilder {
                 self.append_text_to_current(text, tokeniser)
             }
             // ---- Packet 2.8.3: foster parenting characters ----
-            InsertionMode::InTable => {
+            InsertionMode::InTable | InsertionMode::InTableBody | InsertionMode::InRow => {
+                // Whitespace between rows stays where it is; any
+                // other text in a table moves in front of it.
+                if self.current_is(&FOSTER_TARGETS) && text.chars().all(|c| c.is_ascii_whitespace())
+                {
+                    return self.append_text_to_current(text, tokeniser);
+                }
+                self.with_body_rules(true, |builder| builder.handle_character(text, tokeniser))
+            }
+            InsertionMode::InCaption | InsertionMode::InCell => {
+                self.with_body_rules(false, |builder| builder.handle_character(text, tokeniser))
+            }
+            InsertionMode::InColumnGroup => {
                 if text.chars().all(|c| c.is_ascii_whitespace()) {
+                    return self.append_text_to_current(text, tokeniser);
+                }
+                if !self.close_column_group() {
                     return Ok(());
                 }
-                self.foster_parent_text(text, tokeniser)?;
-                Ok(())
-            }
-            InsertionMode::InTableBody | InsertionMode::InRow | InsertionMode::InCell => {
-                self.append_text_to_current(text, tokeniser)
+                self.handle_character(text, tokeniser)
             }
             InsertionMode::InSelect => self.append_text_to_current(text, tokeniser),
             InsertionMode::InTemplate => {
@@ -1273,6 +1286,8 @@ impl TreeBuilder {
                     | InsertionMode::AfterBody
                     | InsertionMode::AfterAfterBody
                     | InsertionMode::InTable
+                    | InsertionMode::InCaption
+                    | InsertionMode::InColumnGroup
                     | InsertionMode::InTableBody
                     | InsertionMode::InRow
                     | InsertionMode::InCell
@@ -1390,7 +1405,19 @@ impl TreeBuilder {
     /// `<template>` restoring `InTemplate`.
     fn reset_insertion_mode(&mut self) {
         for &id in self.stack.iter().rev() {
+            if self.fragment_context_id == Some(id) {
+                self.mode = context_to_mode(self.dom.get_tag(id).unwrap_or_default());
+                return;
+            }
             match self.dom.get_tag(id) {
+                Some("caption") => {
+                    self.mode = InsertionMode::InCaption;
+                    return;
+                }
+                Some("colgroup") => {
+                    self.mode = InsertionMode::InColumnGroup;
+                    return;
+                }
                 Some("select") => {
                     self.mode = InsertionMode::InSelect;
                     return;
@@ -1431,11 +1458,8 @@ impl TreeBuilder {
 
     fn create_element(&mut self, tag: &str) -> Result<spiral_dom::NodeId, FormatError> {
         self.flush_implicit()?;
-        let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
         let id = self.dom.create_element(tag);
-        self.dom
-            .append_child(parent, id)
-            .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
+        self.insert_node(self.current(), id)?;
         self.stack.push(id);
         Ok(id)
     }
@@ -1468,10 +1492,7 @@ impl TreeBuilder {
         _tokeniser: &super::tokeniser::Tokeniser<'_>,
     ) -> Result<(), FormatError> {
         self.flush_implicit()?;
-        let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
-        self.dom
-            .append_child(parent, child)
-            .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))
+        self.insert_node(self.current(), child)
     }
 
     fn append_text_to_current(
@@ -1480,19 +1501,266 @@ impl TreeBuilder {
         _tokeniser: &super::tokeniser::Tokeniser<'_>,
     ) -> Result<(), FormatError> {
         self.flush_implicit()?;
-        let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
+        let (parent, before) = self.insertion_location(self.current());
         if let Some(children) = self.dom.get_children(parent) {
-            if let Some(&last) = children.last() {
-                if let Some(existing) = self.dom.get_text_mut(last) {
+            let end = before.unwrap_or(children.len());
+            if let Some(&previous) = children[..end].last() {
+                if let Some(existing) = self.dom.get_text_mut(previous) {
                     existing.content.push_str(text);
                     return Ok(());
                 }
             }
         }
         let id = self.dom.create_text(text);
+        self.insert_node(self.current(), id)
+    }
+
+    /// The current node: the last open element, or the document.
+    fn current(&self) -> spiral_dom::NodeId {
+        *self.stack.last().unwrap_or(&self.dom.root)
+    }
+
+    fn current_is(&self, tags: &[&str]) -> bool {
         self.dom
-            .append_child(parent, id)
-            .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))
+            .get_tag(self.current())
+            .is_some_and(|tag| tags.contains(&tag))
+    }
+
+    /// The appropriate place for inserting a node (WHATWG HTML
+    /// §13.2.6.1): a parent, and the child index to insert at when
+    /// the node goes before a table rather than at the end.
+    fn insertion_location(
+        &self,
+        target: spiral_dom::NodeId,
+    ) -> (spiral_dom::NodeId, Option<usize>) {
+        let misplaced = self.foster
+            && self
+                .dom
+                .get_tag(target)
+                .is_some_and(|tag| FOSTER_TARGETS.contains(&tag));
+        if !misplaced {
+            return (self.adjusted_parent(target), None);
+        }
+        for (index, &id) in self.stack.iter().enumerate().rev() {
+            if self.fragment_context_id == Some(id) {
+                // The real table is outside the fragment.
+                return (id, None);
+            }
+            match self.dom.get_tag(id) {
+                Some("template") => return (self.adjusted_parent(id), None),
+                Some("table") => {
+                    if let Some(parent) = self.dom.get_parent(id) {
+                        let children = self.dom.get_children(parent).unwrap_or_default();
+                        return (parent, children.iter().position(|&child| child == id));
+                    }
+                    let above = index.checked_sub(1).map(|i| self.stack[i]);
+                    return (self.adjusted_parent(above.unwrap_or(self.dom.root)), None);
+                }
+                _ => {}
+            }
+        }
+        (*self.stack.first().unwrap_or(&self.dom.root), None)
+    }
+
+    fn insert_node(
+        &mut self,
+        target: spiral_dom::NodeId,
+        node: spiral_dom::NodeId,
+    ) -> Result<(), FormatError> {
+        let (parent, before) = self.insertion_location(target);
+        match before {
+            Some(index) => self.dom.insert_child(parent, index, node),
+            None => self.dom.append_child(parent, node),
+        }
+        .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))
+    }
+
+    // ------------------------------------------------------------
+    // Open-element scopes and table structure
+    // ------------------------------------------------------------
+
+    /// Handle a token by the "in body" rules without leaving the
+    /// current mode, unless the token itself moves to another one
+    /// (a nested `<table>`, `<select>` or `<template>`). `foster`
+    /// is set where the token is misplaced inside a table.
+    fn with_body_rules(
+        &mut self,
+        foster: bool,
+        handle: impl FnOnce(&mut Self) -> Result<(), FormatError>,
+    ) -> Result<(), FormatError> {
+        let mode = std::mem::replace(&mut self.mode, InsertionMode::InBody);
+        self.foster = foster;
+        let result = handle(self);
+        self.foster = false;
+        if self.mode == InsertionMode::InBody {
+            self.mode = mode;
+        }
+        result
+    }
+
+    /// Handle a token by the "in table" rules, for the modes that
+    /// defer to them, without leaving the current mode.
+    fn with_table_rules(
+        &mut self,
+        handle: impl FnOnce(&mut Self) -> Result<(), FormatError>,
+    ) -> Result<(), FormatError> {
+        let mode = std::mem::replace(&mut self.mode, InsertionMode::InTable);
+        let result = handle(self);
+        if self.mode == InsertionMode::InTable {
+            self.mode = mode;
+        }
+        result
+    }
+
+    /// Whether an open element with this tag is in scope: nothing
+    /// that starts a new scope is nested inside it (WHATWG HTML
+    /// §13.2.4.2). `extra` adds tags that also start a scope.
+    fn in_scope(&self, tag: &str, extra: &[&str]) -> bool {
+        for &id in self.stack.iter().rev() {
+            let Some(open) = self.dom.get_tag(id) else {
+                continue;
+            };
+            if open == tag {
+                return true;
+            }
+            if matches!(
+                open,
+                "applet"
+                    | "caption"
+                    | "html"
+                    | "marquee"
+                    | "object"
+                    | "table"
+                    | "td"
+                    | "template"
+                    | "th"
+            ) || extra.contains(&open)
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether one of `tags` is open inside the innermost table. The
+    /// context element of a fragment is outside it: the fragment
+    /// can't close it.
+    fn in_table_scope(&self, tags: &[&str]) -> bool {
+        for &id in self.stack.iter().rev() {
+            if self.fragment_context_id == Some(id) {
+                return false;
+            }
+            match self.dom.get_tag(id) {
+                Some(open) if tags.contains(&open) => return true,
+                Some("html" | "table" | "template") => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Pop open elements up to and including the innermost with one
+    /// of `tags`. Callers check that there is one.
+    fn pop_through(&mut self, tags: &[&str]) {
+        while let Some(id) = self.stack.pop() {
+            if self.dom.get_tag(id).is_some_and(|tag| tags.contains(&tag)) {
+                return;
+            }
+        }
+    }
+
+    /// Clear the stack back to a table, section or row context: pop
+    /// until the current node is one of `tags` or a boundary.
+    fn clear_stack_to(&mut self, tags: &[&str]) {
+        while let Some(&id) = self.stack.last() {
+            if self.fragment_context_id == Some(id)
+                || self.current_is(tags)
+                || self.current_is(&["html", "template"])
+            {
+                return;
+            }
+            self.stack.pop();
+        }
+    }
+
+    // Each `close_*` returns false, changing nothing, when there is no
+    // such element to close. The caller then drops the token: trying
+    // it again in the same mode would never end.
+
+    fn close_cell(&mut self) -> bool {
+        if !self.in_table_scope(&["td", "th"]) {
+            return false;
+        }
+        self.pop_through(&["td", "th"]);
+        self.clear_up_to_last_marker();
+        self.mode = InsertionMode::InRow;
+        true
+    }
+
+    fn close_row(&mut self) -> bool {
+        if !self.in_table_scope(&["tr"]) {
+            return false;
+        }
+        self.pop_through(&["tr"]);
+        self.mode = InsertionMode::InTableBody;
+        true
+    }
+
+    fn close_table_section(&mut self) -> bool {
+        if !self.in_table_scope(&TABLE_SECTIONS) {
+            return false;
+        }
+        self.pop_through(&TABLE_SECTIONS);
+        self.mode = InsertionMode::InTable;
+        true
+    }
+
+    fn close_caption(&mut self) -> bool {
+        if !self.in_table_scope(&["caption"]) {
+            return false;
+        }
+        self.pop_through(&["caption"]);
+        self.clear_up_to_last_marker();
+        self.mode = InsertionMode::InTable;
+        true
+    }
+
+    fn close_column_group(&mut self) -> bool {
+        if !self.current_is(&["colgroup"]) || self.fragment_context_id == Some(self.current()) {
+            return false;
+        }
+        self.stack.pop();
+        self.mode = InsertionMode::InTable;
+        true
+    }
+
+    /// Close an open `<p>`, unless a button or a scope such as a
+    /// table cell separates it from the current node.
+    fn close_paragraph(&mut self) {
+        if self.in_scope("p", &["button"]) {
+            self.pop_through(&["p"]);
+        }
+    }
+
+    /// The "in body" rules for an ordinary end tag. One with nothing
+    /// to close is ignored.
+    fn close_in_body(&mut self, tag: &str) {
+        if is_special(tag) {
+            if self.in_scope(tag, &[]) {
+                self.pop_through(&[tag]);
+            }
+            return;
+        }
+        for &id in self.stack.iter().rev() {
+            match self.dom.get_tag(id) {
+                Some(open) if open == tag => {
+                    self.pop_through(&[tag]);
+                    return;
+                }
+                Some(open) if is_special(open) => return,
+                _ => {}
+            }
+        }
     }
 
     fn stack_contains(&self, tag: &str) -> bool {
@@ -1501,10 +1769,20 @@ impl TreeBuilder {
             .any(|&id| self.dom.get_tag(id) == Some(tag))
     }
 
+    /// Pop open elements until the innermost match is the current
+    /// node. Changes nothing when no open element matches: a stray
+    /// end tag must not close the whole document.
     fn pop_until<F>(&mut self, pred: F)
     where
         F: Fn(&str) -> bool,
     {
+        if !self
+            .stack
+            .iter()
+            .any(|&id| self.dom.get_tag(id).is_some_and(&pred))
+        {
+            return;
+        }
         while let Some(&id) = self.stack.last() {
             if let Some(tag) = self.dom.get_tag(id) {
                 if pred(tag) {
@@ -1649,10 +1927,7 @@ impl TreeBuilder {
                         .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
                 }
 
-                let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
-                self.dom
-                    .append_child(parent, clone_id)
-                    .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
+                self.insert_node(self.current(), clone_id)?;
 
                 self.active_formatting_elements[i] = ActiveElement::Element(clone_id);
                 self.stack.push(clone_id);
@@ -1683,7 +1958,7 @@ impl TreeBuilder {
 
             let formatting_element_idx = match formatting_element_idx {
                 None => {
-                    self.pop_until(|tag| tag == subject);
+                    self.close_in_body(subject);
                     return Ok(());
                 }
                 Some(idx) => idx,
@@ -1738,7 +2013,10 @@ impl TreeBuilder {
                 Some(fb) => fb,
             };
 
-            let common_ancestor = self.stack[afe_stack_idx - 1];
+            let common_ancestor = match afe_stack_idx.checked_sub(1) {
+                Some(above) => self.stack[above],
+                None => self.dom.root,
+            };
 
             let mut bookmark = self
                 .active_formatting_elements
@@ -1811,10 +2089,7 @@ impl TreeBuilder {
                     .remove_child(parent, last_node)
                     .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
             }
-            let adjusted_ancestor = self.adjusted_parent(common_ancestor);
-            self.dom
-                .append_child(adjusted_ancestor, last_node)
-                .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
+            self.insert_node(common_ancestor, last_node)?;
 
             let clone_id = {
                 let tag = self.dom.get_tag(formatting_element).unwrap().to_string();
@@ -1873,195 +2148,13 @@ impl TreeBuilder {
 
         Ok(())
     }
-
-    // ------------------------------------------------------------
-    // Packet 2.8.3 — foster parenting
-    // ------------------------------------------------------------
-    //
-    // The "foster parent" of an element is the parent of the
-    // most-recent `table` in the stack of open elements. Per
-    // WHATWG §12.2.6.1, when an inline tag or non-whitespace text
-    // arrives inside a table context, we:
-    //   1. Find the most recent `table` ancestor.
-    //   2. Insert the orphan as a SIBLING of that table — i.e.
-    //      append it to the table's parent, just before the table.
-    //   3. The orphan is NOT pushed onto the open-elements stack;
-    //      its end-tag is a parse error per spec.
-
-    /// Foster parent an element. Called by the `InTable`,
-    /// `InTableBody`, `InRow`, `InCell`, and `InSelect` mode arms
-    /// for any tag that is not a valid table child.
-    fn foster_parent(
-        &mut self,
-        tag: &str,
-        attributes: &[crate::token::Attribute],
-        position: Position,
-        tokeniser: &super::tokeniser::Tokeniser<'_>,
-    ) -> Result<(), FormatError> {
-        self.flush_implicit()?;
-
-        let id = self.dom.create_element(tag);
-
-        // The foster target is the parent of the most-recent
-        // table on the open-elements stack. If there is no table
-        // (e.g. in InSelect, or InTable with no table on the
-        // stack — a spec edge case), fall back to the top of
-        // stack.
-        let table_idx = self
-            .stack
-            .iter()
-            .rposition(|&sid| self.dom.get_tag(sid) == Some("table"));
-
-        if let Some(idx) = table_idx {
-            let foster_target = if idx == 0 {
-                self.dom.root
-            } else {
-                self.stack[idx - 1]
-            };
-            // A table inside a template fosters into the
-            // template's contents fragment, not the element.
-            let foster_target = self.adjusted_parent(foster_target);
-            // Insert just BEFORE the table in the foster target's
-            // children list, if the table is actually a child of
-            // the foster target. Otherwise, fall back to plain
-            // append.
-            let table_id = self.stack[idx];
-            if let Some(children) = self.dom.get_children(foster_target) {
-                if let Some(pos) = children.iter().position(|&c| c == table_id) {
-                    self.dom
-                        .insert_child(foster_target, pos, id)
-                        .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-                } else {
-                    self.dom
-                        .append_child(foster_target, id)
-                        .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-                }
-            } else {
-                self.dom
-                    .append_child(foster_target, id)
-                    .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-            }
-        } else {
-            // No table in stack (e.g. in InSelect). Foster to
-            // current top of stack.
-            let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
-            self.dom
-                .append_child(parent, id)
-                .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-        }
-
-        // If the new element is a formatting element, push it on
-        // the AFE list.
-        if is_formatting_element(tag) {
-            self.push_active_formatting_element(id);
-        }
-
-        // Apply attributes directly to the new element (it is not
-        // on the open-elements stack, so we cannot use
-        // `apply_attributes_to_current`).
-        for attr in attributes {
-            if attr.name.is_empty() {
-                continue;
-            }
-            self.dom
-                .set_attribute(id, &attr.name, &attr.value)
-                .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-        }
-        let _ = position;
-        let _ = tokeniser;
-
-        // Per spec, the foster-parented element IS pushed onto
-        // the open-elements stack so that further content (text,
-        // nested inline) goes inside it. The spec then continues
-        // processing tokens in InBody mode (because the foster
-        // parent placed the orphan outside the table).
-        self.stack.push(id);
-        self.mode = InsertionMode::InBody;
-
-        Ok(())
-    }
-
-    /// Foster parent a text node. Same algorithm as the element
-    /// case but creates a text node.
-    fn foster_parent_text(
-        &mut self,
-        text: &str,
-        _tokeniser: &super::tokeniser::Tokeniser<'_>,
-    ) -> Result<(), FormatError> {
-        self.flush_implicit()?;
-
-        let id = self.dom.create_text(text);
-
-        let table_idx = self
-            .stack
-            .iter()
-            .rposition(|&sid| self.dom.get_tag(sid) == Some("table"));
-
-        if let Some(idx) = table_idx {
-            let foster_target = if idx == 0 {
-                self.dom.root
-            } else {
-                self.stack[idx - 1]
-            };
-            let foster_target = self.adjusted_parent(foster_target);
-            let table_id = self.stack[idx];
-            if let Some(children) = self.dom.get_children(foster_target) {
-                if let Some(pos) = children.iter().position(|&c| c == table_id) {
-                    self.dom
-                        .insert_child(foster_target, pos, id)
-                        .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-                } else {
-                    self.dom
-                        .append_child(foster_target, id)
-                        .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-                }
-            } else {
-                self.dom
-                    .append_child(foster_target, id)
-                    .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-            }
-        } else {
-            let parent = self.adjusted_parent(*self.stack.last().unwrap_or(&self.dom.root));
-            self.dom
-                .append_child(parent, id)
-                .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// After `</table>` (or a parse-error pop that crosses a
-    /// table boundary), reset the insertion mode to whatever is
-    /// appropriate given the current state of the open-elements
-    /// stack. Per WHATWG §12.2.4.1.
-    fn reset_table_mode(&mut self) {
-        for &id in self.stack.iter().rev() {
-            match self.dom.get_tag(id) {
-                Some("select") => {
-                    self.mode = InsertionMode::InSelect;
-                    return;
-                }
-                Some("td") | Some("th") => {
-                    self.mode = InsertionMode::InCell;
-                    return;
-                }
-                Some("tr") => {
-                    self.mode = InsertionMode::InRow;
-                    return;
-                }
-                Some("tbody") | Some("thead") | Some("tfoot") => {
-                    self.mode = InsertionMode::InTableBody;
-                    return;
-                }
-                Some("table") => {
-                    self.mode = InsertionMode::InTable;
-                    return;
-                }
-                _ => continue,
-            }
-        }
-        self.mode = InsertionMode::InBody;
-    }
 }
+
+/// Elements that can't hold text or ordinary content directly.
+const FOSTER_TARGETS: [&str; 5] = ["table", "tbody", "tfoot", "thead", "tr"];
+
+/// The three kinds of row group.
+const TABLE_SECTIONS: [&str; 3] = ["tbody", "tfoot", "thead"];
 
 /// Whether a tag name is one of the raw-text / script-data
 /// elements (`<script>`, `<style>`, `<title>`, `<textarea>` and
@@ -2093,8 +2186,12 @@ fn is_rawtext_element(tag: &str) -> bool {
 fn context_to_mode(tag: &str) -> InsertionMode {
     match tag {
         "select" => InsertionMode::InSelect,
-        "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" | "caption" | "col"
-        | "colgroup" => InsertionMode::InTable,
+        "template" => InsertionMode::InTemplate,
+        "table" => InsertionMode::InTable,
+        "tbody" | "tfoot" | "thead" => InsertionMode::InTableBody,
+        "tr" => InsertionMode::InRow,
+        "caption" => InsertionMode::InCaption,
+        "colgroup" => InsertionMode::InColumnGroup,
         _ => InsertionMode::InBody,
     }
 }
