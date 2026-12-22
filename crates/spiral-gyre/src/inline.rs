@@ -7,8 +7,9 @@
 //! remembering its inline-element ancestors so the layout tree
 //! can be rebuilt with the original hierarchy. Every text node
 //! and inline element gets exactly one layout node: its bounding
-//! box over all of its line fragments. Per-fragment boxes would
-//! need paint support this tree shape does not have yet.
+//! box over all of its line fragments. Text nodes also carry each
+//! line's text and position; an inline element's own background and
+//! borders still cover the one bounding box.
 //!
 //! Line boxes avoid floats already placed in the same container
 //! and honour `text-align` (`left`/`right`/`center`/`justify`,
@@ -90,7 +91,7 @@ impl Rect {
 }
 
 enum LeafKind {
-    Word,
+    Word(String),
     Atomic(Option<Placed>),
 }
 
@@ -171,8 +172,8 @@ impl<'a> Collector<'a> {
                     }
                     return Ok(());
                 }
-                for (index, word) in words.iter().enumerate() {
-                    // Internal word separators always count; a
+                for (index, word) in words.into_iter().enumerate() {
+                    // Spaces inside the text always count; a
                     // leading space counts when something precedes
                     // this text node in the run — including a
                     // whitespace-only text node just before it,
@@ -180,12 +181,12 @@ impl<'a> Collector<'a> {
                     // of a line trims its space either way.
                     let entry_space = self.pending_space || leading_ws;
                     let space_before =
-                        index > 0 || (index == 0 && entry_space && !self.leaves.is_empty());
+                        word.space_before || (index == 0 && entry_space && !self.leaves.is_empty());
                     self.leaves.push(Leaf {
                         owner: node_id,
-                        kind: LeafKind::Word,
+                        border_box_width: word_width(&word.text, metrics),
+                        kind: LeafKind::Word(word.text),
                         ancestors: ancestors.to_vec(),
-                        border_box_width: word_width(word, metrics),
                         height: metrics.line_height,
                         margin_left: 0.0,
                         margin_right: 0.0,
@@ -443,7 +444,7 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
                 _ => line_y + (actual_h - leaf.height) + leaf.margin_top,
             };
             let rect = match &leaf.kind {
-                LeafKind::Word => Rect::from_xywh(
+                LeafKind::Word(_) => Rect::from_xywh(
                     border_x,
                     line_y + (actual_h - leaf.height),
                     leaf.border_box_width,
@@ -536,16 +537,37 @@ fn build_inline_node(
     let node = dom.get_node(node_id)?.clone();
     match node {
         Node::Text(_) => {
-            let rects: Vec<Rect> = leaves
-                .iter()
-                .enumerate()
-                .filter(|(_, leaf)| leaf.owner == node_id)
-                .filter_map(|(i, _)| placements[i])
-                .collect();
-            let bbox = rects
-                .into_iter()
-                .reduce(|a, b| a.union(b))
-                .unwrap_or_else(|| Rect::from_xywh(fallback_x, fallback_y, 0.0, 0.0));
+            let metrics = text_metrics_for(dom, node_id, ctx.stylesheet);
+            let mut lines: Vec<crate::TextLine> = Vec::new();
+            let mut bbox: Option<Rect> = None;
+            let mut previous: Option<Rect> = None;
+            for (leaf, rect) in leaves.iter().zip(placements) {
+                let (LeafKind::Word(word), Some(rect)) = (&leaf.kind, *rect) else {
+                    continue;
+                };
+                if leaf.owner != node_id {
+                    continue;
+                }
+                let (space, gap) = if leaf.space_before {
+                    (" ", leaf.space_width)
+                } else {
+                    ("", 0.0)
+                };
+                // Justified words sit further apart than the text's
+                // own spacing, so each is drawn by itself.
+                let follows = previous
+                    .is_some_and(|p| p.y == rect.y && (rect.x - p.right - gap).abs() < 0.01);
+                match lines.last_mut() {
+                    Some(line) if follows => {
+                        line.text.push_str(space);
+                        line.text.push_str(word);
+                    }
+                    _ => lines.push(metrics.line(rect.x, rect.y, word.clone())),
+                }
+                previous = Some(rect);
+                bbox = Some(bbox.map_or(rect, |b| b.union(rect)));
+            }
+            let bbox = bbox.unwrap_or_else(|| Rect::from_xywh(fallback_x, fallback_y, 0.0, 0.0));
             let box_model = BoxModel {
                 content: LayoutDimensions {
                     x: bbox.x,
@@ -559,6 +581,7 @@ fn build_inline_node(
                 node_id,
                 box_model,
                 children: Vec::new(),
+                lines,
             })
         }
         Node::Element(_) => {
@@ -626,6 +649,7 @@ fn build_inline_node(
                     },
                 },
                 children,
+                lines: Vec::new(),
             };
             if style.position == "relative" {
                 let mut placed = Placed::new(std::mem::replace(
@@ -661,6 +685,7 @@ fn zero_inline_node(node_id: NodeId, x: f32, y: f32) -> crate::LayoutNode {
         node_id,
         box_model,
         children: Vec::new(),
+        lines: Vec::new(),
     }
 }
 

@@ -8,6 +8,8 @@ description = "2D GPU renderer for Spiral Browser"
 
 [dependencies]
 spiral-core.workspace = true
+# Text column widths, so drawing advances as layout measured.
+spiral-gyre.workspace = true
 spiral-paint.workspace = true
 # ADR 0010 (M2-01): the consumerless `spiral-gpu` stub crate is
 # retired; a future GPU backend designs its device types here

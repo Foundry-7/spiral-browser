@@ -12,10 +12,8 @@
 //! font remains the ASCII software fallback: [`glyph_for_char`]
 //! maps any non-ASCII character to the space glyph so callers
 //! never need byte-level surgery, and wide (CJK) characters
-//! render as a single space-width cell here — their double
-//! advance is Gyre's measurement concern ([`display_columns`]
-//! equivalent in `spiral-gyre::text`), recorded rather than
-//! silently wrong.
+//! are blank too. The renderer still advances two columns for
+//! them, as Gyre measures (`spiral_gyre::text`).
 
 /// Width of every glyph bitmap in pixels.
 pub const GLYPH_WIDTH: u32 = 5;

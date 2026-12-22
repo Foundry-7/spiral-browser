@@ -5,7 +5,7 @@
 //! text ops in a retained display list.
 
 use spiral_dom::Dom;
-use spiral_gyre::{BoxModel, LayoutDimensions, LayoutNode, Stylesheet};
+use spiral_gyre::{BoxModel, LayoutDimensions, LayoutNode, Stylesheet, TextLine};
 use spiral_paint::{DisplayList, PaintEngine, PaintRect, RenderOp};
 
 #[test]
@@ -38,8 +38,16 @@ fn paint_surface_wiring() {
                 node_id: text,
                 box_model: box_model(0.0, 0.0, 60.0, 16.0),
                 children: Vec::new(),
+                lines: vec![TextLine {
+                    x: 0.0,
+                    y: 0.0,
+                    font_size: 16.0,
+                    text: "Painted".to_string(),
+                }],
             }],
+            lines: Vec::new(),
         }],
+        lines: Vec::new(),
     };
 
     let stylesheet = Stylesheet { rules: Vec::new() };

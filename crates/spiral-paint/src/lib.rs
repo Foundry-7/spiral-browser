@@ -558,20 +558,11 @@ impl DirtyRegion {
 
 /// Inherited text style threaded down the paint walk:
 /// text nodes carry no style of their own, so colour
-/// and font size come from the nearest styled ancestor.
-#[derive(Debug, Clone, Copy)]
+/// comes from the nearest styled ancestor. Layout records
+/// the font size with each line.
+#[derive(Debug, Clone, Copy, Default)]
 struct TextStyle {
     color: Option<Color>,
-    font_size_px: f32,
-}
-
-impl Default for TextStyle {
-    fn default() -> Self {
-        Self {
-            color: None,
-            font_size_px: 16.0,
-        }
-    }
 }
 
 /// Paint engine that builds display lists from layout trees.
@@ -612,22 +603,18 @@ impl PaintEngine {
         ops: &mut Vec<RenderOp>,
     ) {
         match dom.get_node(node.node_id) {
-            Some(Node::Text(text)) => {
-                let content = text.content.trim();
-                if content.is_empty() {
-                    return;
-                }
+            Some(Node::Text(_)) => {
                 let color = inherited.color.unwrap_or(Color::BLACK);
                 if color.a <= 0.0 {
                     return;
                 }
-                ops.push(RenderOp::DrawText {
-                    x: node.box_model.content.x,
-                    y: node.box_model.content.y,
-                    text: content.to_string(),
-                    font_size: inherited.font_size_px,
+                ops.extend(node.lines.iter().map(|line| RenderOp::DrawText {
+                    x: line.x,
+                    y: line.y,
+                    text: line.text.clone(),
+                    font_size: line.font_size,
                     color,
-                });
+                }));
             }
             Some(Node::Element(_)) => {
                 let style = ResolvedStyle::resolve(dom, node.node_id, stylesheet);
@@ -645,10 +632,7 @@ impl PaintEngine {
                 }
                 self.paint_background(&node.box_model, &style, ops);
                 self.paint_borders(&node.box_model, &style, effective, ops);
-                let child_style = TextStyle {
-                    color: text_color,
-                    font_size_px: style.font_size_px(),
-                };
+                let child_style = TextStyle { color: text_color };
                 for child in &node.children {
                     self.paint_node(dom, child, stylesheet, child_style, ops);
                 }
@@ -776,7 +760,7 @@ impl Default for PaintEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spiral_gyre::{BoxModel, EdgeSizes, LayoutDimensions};
+    use spiral_gyre::{BoxModel, EdgeSizes, LayoutDimensions, LayoutEngine, TextLine};
 
     fn dims(x: f32, y: f32, width: f32, height: f32) -> LayoutDimensions {
         LayoutDimensions {
@@ -822,10 +806,21 @@ mod tests {
                 box_model: div_box,
                 children: vec![LayoutNode {
                     node_id: text_id,
+                    lines: (!text.is_empty())
+                        .then(|| TextLine {
+                            x: text_box.content.x,
+                            y: text_box.content.y,
+                            font_size: 16.0,
+                            text: text.to_string(),
+                        })
+                        .into_iter()
+                        .collect(),
                     box_model: text_box,
                     children: Vec::new(),
                 }],
+                lines: Vec::new(),
             }],
+            lines: Vec::new(),
         };
         (dom, layout, Stylesheet { rules: Vec::new() })
     }
@@ -837,6 +832,7 @@ mod tests {
             node_id: dom.root,
             box_model: BoxModel::default(),
             children: Vec::new(),
+            lines: Vec::new(),
         };
         let list = PaintEngine::new()
             .paint(&dom, &layout, &Stylesheet { rules: Vec::new() })
@@ -886,14 +882,14 @@ mod tests {
             .filter(|op| matches!(op, RenderOp::FillRect { color, .. } if color.b == 255))
             .count();
         assert_eq!(blue_strips, 4);
-        // Text inherits the div's colour and font size.
+        // Text inherits the div's colour; its font size is layout's.
         assert_eq!(
             list.ops.last(),
             Some(&RenderOp::DrawText {
                 x: 8.0,
                 y: 9.0,
                 text: "Hi".to_string(),
-                font_size: 20.0,
+                font_size: 16.0,
                 color: Color {
                     r: 0,
                     g: 0,
@@ -995,18 +991,10 @@ mod tests {
 
     #[test]
     fn whitespace_only_text_is_skipped() {
-        let (dom, layout, sheet) = styled_tree(
-            "",
-            "   ",
-            BoxModel {
-                content: dims(0.0, 0.0, 50.0, 20.0),
-                ..BoxModel::default()
-            },
-            BoxModel {
-                content: dims(0.0, 0.0, 50.0, 16.0),
-                ..BoxModel::default()
-            },
-        );
+        let (dom, _, sheet) = styled_tree("", "   ", BoxModel::default(), BoxModel::default());
+        let layout = LayoutEngine::new(100.0, 100.0)
+            .layout(&dom, &sheet)
+            .unwrap();
         let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
         assert!(list.ops.is_empty(), "got {:?}", list.ops);
     }
@@ -1030,30 +1018,24 @@ mod tests {
     }
 
     #[test]
-    fn text_is_trimmed_like_the_slice_bridge() {
-        let (dom, layout, sheet) = styled_tree(
-            "",
-            "  Hello paint  ",
-            BoxModel {
-                content: dims(0.0, 0.0, 100.0, 20.0),
-                ..BoxModel::default()
-            },
-            BoxModel {
-                content: dims(3.0, 4.0, 90.0, 16.0),
-                ..BoxModel::default()
-            },
+    fn text_is_painted_line_by_line_as_laid_out() {
+        let (dom, _, sheet) = styled_tree(
+            "font-size: 20px",
+            "  Hello\n  paint  ",
+            BoxModel::default(),
+            BoxModel::default(),
         );
+        // 80px holds eight 10px columns, so each word has a line.
+        let layout = LayoutEngine::new(80.0, 100.0).layout(&dom, &sheet).unwrap();
         let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
-        assert_eq!(
-            list.ops.last(),
-            Some(&RenderOp::DrawText {
-                x: 3.0,
-                y: 4.0,
-                text: "Hello paint".to_string(),
-                font_size: 16.0,
-                color: Color::BLACK,
-            })
-        );
+        let line = |y: f32, text: &str| RenderOp::DrawText {
+            x: 0.0,
+            y,
+            text: text.to_string(),
+            font_size: 20.0,
+            color: Color::BLACK,
+        };
+        assert_eq!(list.ops, [line(2.5, "Hello"), line(27.5, "paint")]);
     }
 
     #[test]
