@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 229.63 64">
+  <!-- Spiral lockup: mark + wordmark as rendered on spiralbrowser.com
+       (TopBar.astro + global.css .t-letter, verified against live CSS:
+       the t-letter voice wins the cascade over the font-[800] /
+       tracking-[0.12em] utilities, so the wordmark is Archivo 640,
+       stretched 125%, uppercase, 0.08em tracking, 17px against the 28px
+       mark with a 10px gap — all scaled here by 48/28. Ink #111111.) -->
+  <title>Spiral Browser</title>
+  <g transform="translate(8 8)" fill="none" stroke="#111111" stroke-width="3.2" stroke-linecap="round">
+    <path d="M24 5a19 19 0 1 1-19 19"/>
+    <path d="M24 12a12 12 0 1 1-12 12"/>
+    <path d="M24 19a5 5 0 1 1-5 5"/>
+  </g>
+  <text x="73.14" y="41.73" font-family="Archivo, 'Helvetica Neue', Arial, sans-serif" font-size="29.14" font-weight="640" font-stretch="125%" letter-spacing="2.33" fill="#111111">SPIRAL</text>
+</svg>

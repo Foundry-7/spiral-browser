@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="#FBFBF8" stroke-width="3.2" stroke-linecap="round">
+  <!-- Spiral mark: flat redraw of the spiral glyph, as on spiralbrowser.com
+       (src/components/SpiralMark.astro; owner sign-off 2026-12-19).
+       Drawing-sheet #FBFBF8 for dark backgrounds (DESIGN.md). -->
+  <title>Spiral mark</title>
+  <path d="M24 5a19 19 0 1 1-19 19"/>
+  <path d="M24 12a12 12 0 1 1-12 12"/>
+  <path d="M24 19a5 5 0 1 1-5 5"/>
+</svg>
