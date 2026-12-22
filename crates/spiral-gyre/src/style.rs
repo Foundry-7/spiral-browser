@@ -391,31 +391,45 @@ impl<'a> CascadeStylesheets<'a> {
     }
 }
 
-/// The built-in UA stylesheet: only what the engine has
-/// always assumed by tag name (block-level containers are
-/// `block`, everything else `inline`), expressed as rules
-/// so author and user sheets override it through the
-/// ordinary cascade. No other UA defaults are applied, to
-/// preserve existing layout behaviour.
-const USER_AGENT_CSS: &str = "* { display: inline; }\n\
-    div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, section, header, footer, \
-    nav, article, aside, hr { display: block; }";
+/// Tags that are `display: block` by default.
+const BLOCK_TAGS: &[&str] = &[
+    "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "section",
+    "header", "footer", "nav", "article", "aside", "hr",
+];
 
+/// Tags HTML never displays: `display: none` by default.
+const HIDDEN_TAGS: &[&str] = &[
+    "area", "base", "basefont", "datalist", "head", "link", "meta", "noembed", "noframes", "param",
+    "rp", "script", "style", "template", "title",
+];
+
+/// The built-in UA stylesheet: the default `display` of each
+/// tag, expressed as rules so author and user sheets override
+/// it through the ordinary cascade. No other UA defaults are
+/// applied.
 fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
     UA.get_or_init(|| {
-        spiral_fmt::parse_css(USER_AGENT_CSS).expect("built-in UA stylesheet must parse")
+        let css = format!(
+            "* {{ display: inline; }}\n{} {{ display: block; }}\n{} {{ display: none; }}",
+            BLOCK_TAGS.join(", "),
+            HIDDEN_TAGS.join(", "),
+        );
+        spiral_fmt::parse_css(&css).expect("built-in UA stylesheet must parse")
     })
 }
 
-/// Inline-block-level tag fallback, used only when a
+/// Default `display` by tag, used only when a
 /// `display` value is present but is not a keyword this
 /// engine recognises.
-fn tag_default_display(tag: &str) -> &str {
-    match tag.to_ascii_lowercase().as_str() {
-        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "section"
-        | "header" | "footer" | "nav" | "article" | "aside" | "hr" => "block",
-        _ => "inline",
+fn tag_default_display(tag: &str) -> &'static str {
+    let is_tag = |known: &&str| known.eq_ignore_ascii_case(tag);
+    if BLOCK_TAGS.iter().any(is_tag) {
+        "block"
+    } else if HIDDEN_TAGS.iter().any(is_tag) {
+        "none"
+    } else {
+        "inline"
     }
 }
 
@@ -3488,5 +3502,53 @@ mod tests {
         assert_eq!(style.font_size_px(), 16.0);
         let (_, _, style) = styled("div { font-size: 20px; }");
         assert_eq!(style.font_size_px(), 20.0);
+    }
+
+    #[test]
+    fn html_defaults() {
+        fn boxed(node: &crate::LayoutNode, id: NodeId) -> Option<&crate::LayoutNode> {
+            if node.node_id == id {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| boxed(child, id))
+        }
+
+        let dom = spiral_fmt::parse_html(
+            "<html><head><title>Title</title><style>p { color: red }</style>\
+             <script>let a;</script></head>\
+             <body><h1>Heading</h1><p>Paragraph</p></body></html>",
+        )
+        .expect("html parse");
+        let sheet = spiral_fmt::parse_css("").expect("css parse");
+        let layout = crate::LayoutEngine::new(800.0, 600.0)
+            .layout(&dom, &sheet)
+            .expect("layout");
+        let by_tag = |tag: &str| {
+            let found = dom.descendants_by_tag(dom.root, tag);
+            *found.first().unwrap_or_else(|| panic!("no <{tag}>"))
+        };
+
+        let heading = &boxed(&layout, by_tag("h1")).expect("h1 box").box_model;
+        let paragraph = &boxed(&layout, by_tag("p")).expect("p box").box_model;
+        assert_eq!(heading.content.x, paragraph.content.x);
+        assert!(paragraph.content.y >= heading.content.y + heading.content.height);
+        for tag in ["head", "title", "style", "script"] {
+            assert!(boxed(&layout, by_tag(tag)).is_none(), "<{tag}> laid out");
+        }
+
+        // The stylesheet and the fallback for a non-keyword
+        // `display` value agree.
+        let invalid = spiral_fmt::parse_css("* { display: 1px; }").expect("css parse");
+        let blocks = BLOCK_TAGS.iter().map(|tag| (*tag, "block"));
+        let hidden = HIDDEN_TAGS.iter().map(|tag| (*tag, "none"));
+        for (tag, display) in blocks.chain(hidden).chain([("span", "inline")]) {
+            let mut dom = Dom::new();
+            let node = dom.create_element(tag);
+            dom.append_child(dom.root, node).unwrap();
+            for sheet in [&sheet, &invalid] {
+                let style = ResolvedStyle::resolve(&dom, node, sheet);
+                assert_eq!(style.display, display, "<{tag}>");
+            }
+        }
     }
 }
