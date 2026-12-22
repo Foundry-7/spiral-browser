@@ -922,9 +922,8 @@ mod tests {
     // -- Named pipe transport integration test (Windows) -------------------
     //
     // Mirror of `unix_echo_round_trip` for the Windows backend. The client
-    // connect is retried briefly because `PipeListener::accept` creates the
-    // pipe instance inside the spawned task, so an immediate single open
-    // can race ahead of the server.
+    // `PipeListener::bind` creates the pipe instance, so the first open
+    // should succeed; the brief retry only tolerates a slow CI runner.
 
     #[cfg(windows)]
     #[tokio::test]
