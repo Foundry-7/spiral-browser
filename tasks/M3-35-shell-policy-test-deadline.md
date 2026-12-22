@@ -1,21 +1,30 @@
 ---
 id: M3-35
-title: Shell security-policy tests must tolerate a cold Windows runner
-status: todo
-branch:
-agent:
+title: Confined renderer launches on Windows must not take seconds
+status: claimed
+branch: task/M3-35
+agent: claude-code/claude-opus-5-6
 depends_on:
   - M3-34
 owns:
   - crates/spiral-browser/tests/shell_security_policy.rs
+  - crates/spiral-sandbox-winlaunch/
+  - docs/decisions/0028-windows-applicator-winlaunch.md
   - tasks/M3-35-shell-policy-test-deadline.md
   - CHANGELOG.md
 accept:
-  - "cargo test -p spiral-browser --test shell_security_policy"
+  - "cargo test -p spiral-browser --test shell_security_policy --test agent_trust_from_origin"
+  - "cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn"
   - "just check"
 ---
 
-# M3-35 — Shell security-policy tests must tolerate a cold Windows runner
+# M3-35 — Confined renderer launches on Windows must not take seconds
+
+**Scope widened 2026-12-23 (owner approved).** Filed as a test
+deadline problem. Since M3-27, `agent_trust_from_origin` launches
+confined renderers too and fails its 15 s call limit on
+`windows-latest` on several branches and on `main` (run
+51002562056), so the launch itself is now in scope.
 
 Found during M3-34 slice 3 (PR #134). In four parallel runs of
 `shell_security_policy` on a fresh `windows-latest` runner (run
@@ -39,9 +48,17 @@ run.
    (`window.rs::drive_navigation`) must still fail a stuck
    navigation with a useful error, not the test's bare panic.
 
+## Integration sketch
+
+`RendererHost` → `spawn_confined` → `spiral-sandbox-winlaunch`
+(`setup_appcontainer`): the helper adds access entries for the
+per-launch AppContainer SID, then creates the child. The boundary is
+the child's file access. This task may change how an entry is
+written, never which entries are granted or to whom.
+
 ## Reachability
 
-Test-only. The tests drive `ShellApp::navigate_to` → `RendererHost`
+Every confined launch on Windows. The tests drive `ShellApp::navigate_to` → `RendererHost`
 → `spiral-renderer`, the path `main.rs --window` uses.
 
 ## Verification
