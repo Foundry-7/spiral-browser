@@ -1,0 +1,14 @@
+# Real-site corpus (task M3-06): one recorded snapshot per row,
+# served over loopback by the harness (see README.md).
+# Columns: name<TAB>source_url<TAB>expected_title_substring<TAB>expected_text_marker
+# Source URLs record where each snapshot in pages/ was taken
+# from (2026-12-22); title matching is case-insensitive and the
+# marker must be found by in-page find at least once.
+example	https://example.com	Example Domain	Example Domain
+wikipedia	https://www.wikipedia.org	Wikipedia	Wikipedia
+gnu	https://www.gnu.org	GNU	Free Software
+kernel	https://www.kernel.org	Linux Kernel Archives	Linux Kernel
+python	https://www.python.org	Python	Python
+rust	https://www.rust-lang.org	Rust Programming Language	Rust
+debian	https://www.debian.org	Debian	Debian
+neverssl	http://neverssl.com	NeverSSL	NeverSSL

@@ -1,0 +1,18 @@
+[package]
+name = "real-site-corpus"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only real-site corpus harness for the windowed shell path (task M3-06); never shipped"
+
+# Standalone dev-only crate: deliberately excluded from the root
+# workspace (run via --manifest-path, like parser-wpt).
+[workspace]
+
+[[bin]]
+name = "real-site-corpus"
+path = "src/main.rs"
+
+[dependencies]
+spiral-browser = { path = "../../crates/spiral-browser" }

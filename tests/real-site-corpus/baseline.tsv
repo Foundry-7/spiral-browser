@@ -1,0 +1,12 @@
+# Committed real-site corpus baseline (task M3-06). Columns:
+# name<TAB>passed<TAB>total. Snapshots are re-recorded by
+# hand (see README); regenerate with --write-baseline when
+# recording a new measured run.
+example	1	1
+wikipedia	1	1
+gnu	1	1
+kernel	1	1
+python	1	1
+rust	1	1
+debian	1	1
+neverssl	1	1

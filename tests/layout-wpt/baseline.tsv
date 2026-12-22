@@ -1,0 +1,28 @@
+# Committed spiral-gyre layout reftest baseline (task M3-06). Columns:
+# case<TAB>passed<TAB>total. The harness exits non-zero when a case
+# drops below its row or case set changes. Regenerate: --write-baseline
+absolute-in-relative	1	1
+block-margins-collapse	1	1
+block-padding	1	1
+block-percent-width	1	1
+block-stack	1	1
+clear-both	1	1
+display-none	1	1
+fixed-position	1	1
+flex-column-align-center	1	1
+flex-grow	1	1
+flex-justify-center	1	1
+flex-justify-space-between	1	1
+flex-row	1	1
+flex-wrap	1	1
+float-left	1	1
+grid-fr	1	1
+grid-gap	1	1
+grid-two-col	1	1
+inline-block-row	1	1
+inline-wrap	1	1
+nested-padding	1	1
+percent-height	1	1
+relative-offset	1	1
+sticky-in-flow	1	1
+text-align-center	1	1
