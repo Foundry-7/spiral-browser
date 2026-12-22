@@ -51,6 +51,9 @@ spiral-filter.workspace = true
 # beside the profiles it partitions by.
 spiral-storage.workspace = true
 spiral-fmt.workspace = true
+# M3-24: the renderer process executes page scripts in Vortex
+# against its DOM (the browser binary never runs page JS).
+spiral-vortex.workspace = true
 spiral-gyre.workspace = true
 tokio.workspace = true
 log.workspace = true

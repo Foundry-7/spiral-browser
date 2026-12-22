@@ -28,8 +28,9 @@ use crate::value::object::{
 };
 use crate::value::JsValue;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// One binding in an environment record.
 #[derive(Debug, Clone)]
@@ -256,6 +257,12 @@ pub(crate) fn type_error_pub(message: String) -> FlowError {
     type_error(message)
 }
 
+/// SyntaxError counterpart of [`type_error_pub`] for crate
+/// modules outside this one (the live DOM bindings, M3-24).
+pub(crate) fn syntax_error_pub(message: String) -> FlowError {
+    syntax_error(message)
+}
+
 fn reference_error(message: impl Into<String>) -> FlowError {
     FlowError::Engine(VortexError::ReferenceError(message.into()))
 }
@@ -298,6 +305,21 @@ pub(crate) struct AsyncState {
     /// promise can store the outcome at the right slot.
     pub await_index: usize,
     pub started: bool,
+}
+
+/// One scheduled timer: `setTimeout`/`setInterval` state
+/// owned by the interpreter and fired by `pump_events`.
+/// Brought across from PR #110 (M3-03) for page scripts
+/// (M3-24); the worker host that first used it stays with
+/// M3-03.
+#[derive(Debug)]
+pub(crate) struct ScheduledTimer {
+    pub id: u64,
+    pub deadline: Instant,
+    pub callback: JsValue,
+    pub args: Vec<JsValue>,
+    /// `Some(period_ms)` for intervals; `None` for one-shots.
+    pub interval_ms: Option<u64>,
 }
 
 /// One queued microtask.
@@ -349,6 +371,24 @@ pub struct Interpreter {
     function_prototype: JsValue,
     native_fns: Vec<NativeFn>,
     microtasks: VecDeque<Job>,
+    /// Scheduled timers, fired by `pump_events` (M3-24,
+    /// from PR #110).
+    timers: Vec<ScheduledTimer>,
+    next_timer_id: u64,
+    /// Interval ids cleared while firing (a callback clearing
+    /// its own interval must not resurrect on reinsert).
+    cancelled_timer_ids: HashSet<u64>,
+    /// Host deadline for timer pumping (review round 1):
+    /// `pump_events` stops between firings once past it, so
+    /// a self-rescheduling timer cannot hold `run()` far
+    /// beyond the host's budget. `None` means unbounded
+    /// (the pre-host behaviour for embedders/tests).
+    pump_deadline: Option<Instant>,
+    /// CSP `'unsafe-eval'` verdict for this realm (M3-24):
+    /// when false, the `Function` constructor refuses to
+    /// build code. Hosts running untrusted pages set it from
+    /// the document's CSP; the default allows (no policy).
+    eval_allowed: bool,
     frames: Vec<EvalFrame>,
     await_ctx: Option<Rc<RefCell<AwaitCtx>>>,
     call_depth: usize,
@@ -384,6 +424,11 @@ impl Interpreter {
             function_prototype: JsValue::Undefined,
             native_fns: Vec::new(),
             microtasks: VecDeque::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
+            cancelled_timer_ids: HashSet::new(),
+            pump_deadline: None,
+            eval_allowed: true,
             frames: Vec::new(),
             await_ctx: None,
             call_depth: 0,
@@ -468,6 +513,179 @@ impl Interpreter {
                 Ok(JsValue::Undefined)
             });
         self.define_global("queueMicrotask", queue_microtask);
+        self.install_timers();
+    }
+
+    /// Register `setTimeout`/`setInterval`/`clearTimeout`/
+    /// `clearInterval` — brought across from PR #110 (M3-03)
+    /// for page scripts (M3-24). Previously the whole timer
+    /// surface was absent and the `event_loop` module's
+    /// queues were unwired stubs.
+    ///
+    /// Subset, documented: callbacks must be functions
+    /// (string callbacks are a TypeError, not an eval);
+    /// timer ids are numbers; negative/NaN delays clamp to 0
+    /// and intervals clamp to a 1ms minimum period.
+    fn install_timers(&mut self) {
+        let set_timeout = self.make_native("setTimeout", 2, |interp, _this, args, _is_new| {
+            interp.schedule_timer(&args, None)
+        });
+        self.define_global("setTimeout", set_timeout);
+        let set_interval = self.make_native("setInterval", 2, |interp, _this, args, _is_new| {
+            interp.schedule_timer(&args, Some(()))
+        });
+        self.define_global("setInterval", set_interval);
+        let clear_timeout = self.make_native("clearTimeout", 1, |interp, _this, args, _is_new| {
+            interp.clear_timer(&args);
+            Ok(JsValue::Undefined)
+        });
+        self.define_global("clearTimeout", clear_timeout);
+        let clear_interval =
+            self.make_native("clearInterval", 1, |interp, _this, args, _is_new| {
+                interp.clear_timer(&args);
+                Ok(JsValue::Undefined)
+            });
+        self.define_global("clearInterval", clear_interval);
+    }
+
+    fn schedule_timer(&mut self, args: &[JsValue], interval: Option<()>) -> FlowResult<JsValue> {
+        let callback = first_arg(args);
+        if !self.is_callable(&callback) {
+            return Err(type_error(
+                "timer callback is not a function (string callbacks are not supported)",
+            ));
+        }
+        let delay_number = match args.get(1) {
+            Some(value) => self.to_number_value(value)?,
+            None => 0.0,
+        };
+        let delay_ms = if delay_number.is_nan() || delay_number < 0.0 {
+            0
+        } else {
+            delay_number as u64
+        };
+        let delay_ms = match interval {
+            Some(()) => delay_ms.max(1),
+            None => delay_ms,
+        };
+        let id = self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+        self.timers.push(ScheduledTimer {
+            id,
+            deadline: Instant::now() + Duration::from_millis(delay_ms),
+            callback,
+            args: args.iter().skip(2).cloned().collect(),
+            interval_ms: interval.map(|()| delay_ms),
+        });
+        Ok(JsValue::Number(id as f64))
+    }
+
+    fn clear_timer(&mut self, args: &[JsValue]) {
+        let id = self.to_number_value(&first_arg(args)).unwrap_or(f64::NAN) as u64;
+        self.timers.retain(|timer| timer.id != id);
+        // Record even when nothing was removed: an interval
+        // cleared from inside its own callback is reinserted
+        // by the pump afterwards and must stay cancelled.
+        self.cancelled_timer_ids.insert(id);
+    }
+
+    /// Time until the earliest timer deadline, if any.
+    pub(crate) fn next_timer_in(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.timers
+            .iter()
+            .map(|timer| timer.deadline)
+            .min()
+            .map(|earliest| earliest.saturating_duration_since(now))
+    }
+
+    /// Fire every due timer (each followed by a microtask
+    /// drain, per macrotask semantics), looping until no
+    /// timer is due. Returns how many timer callbacks ran.
+    /// Distant timers stay scheduled; a per-pump firing cap
+    /// bounds pathological 0ms-chains and intervals.
+    pub fn pump_events(&mut self) -> VortexResult<usize> {
+        const MAX_TIMER_FIRINGS_PER_PUMP: usize = 10_000;
+        if self.timers.is_empty() {
+            // Nothing can resurrect intervals into an empty
+            // set, so recorded cancellations are dead weight.
+            self.cancelled_timer_ids.clear();
+        }
+        let mut fired = 0usize;
+        // A throwing callback is recorded and pumping
+        // continues with the remaining due timers (review
+        // round 1); the first failure surfaces at the end.
+        let mut first_error: Option<VortexError> = None;
+        loop {
+            if let Err(error) = self.drain_microtasks() {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            if let Some(deadline) = self.pump_deadline {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            let now = Instant::now();
+            let due_index = self
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, timer)| timer.deadline <= now)
+                .min_by_key(|(_, timer)| timer.deadline)
+                .map(|(index, _)| index);
+            let Some(index) = due_index else {
+                break;
+            };
+            let timer = self.timers.remove(index);
+            self.enqueue_job(Job::Call {
+                func: timer.callback.clone(),
+                this: JsValue::Undefined,
+                args: timer.args.clone(),
+            });
+            fired += 1;
+            // Microtasks drain at the top of the next loop
+            // iteration, i.e. after this timer task — the
+            // macrotask boundary.
+            if let Some(period_ms) = timer.interval_ms {
+                if !self.cancelled_timer_ids.contains(&timer.id) {
+                    // Advance from the fired deadline, not from
+                    // now: periods that elapsed while the host
+                    // was busy are due immediately (catch-up,
+                    // still bounded by the per-pump firing cap).
+                    let next_deadline = timer.deadline + Duration::from_millis(period_ms);
+                    self.timers.push(ScheduledTimer {
+                        deadline: next_deadline,
+                        ..timer
+                    });
+                }
+            }
+            if fired >= MAX_TIMER_FIRINGS_PER_PUMP {
+                break;
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(fired),
+        }
+    }
+
+    /// Set the CSP `'unsafe-eval'` verdict for this realm
+    /// (M3-24). Hosts embedding untrusted pages pass the
+    /// document policies' answer; see the `eval_allowed`
+    /// field.
+    pub(crate) fn set_eval_allowed(&mut self, allowed: bool) {
+        self.eval_allowed = allowed;
+    }
+
+    /// Set (or clear, with `None`) the host deadline
+    /// `pump_events` checks between timer firings (review
+    /// round 1). Applies to the pump inside `run()` too, so
+    /// no single `execute` can spend unbounded time in
+    /// timer callbacks.
+    pub(crate) fn set_pump_deadline(&mut self, deadline: Option<Instant>) {
+        self.pump_deadline = deadline;
     }
 
     fn install_function_prototype_props(&mut self) {
@@ -529,6 +747,11 @@ impl Interpreter {
     }
 
     fn construct_function_ctor(&mut self, args: Vec<JsValue>) -> FlowResult<JsValue> {
+        if !self.eval_allowed {
+            return Err(type_error(
+                "eval blocked by Content Security Policy: 'unsafe-eval' is required",
+            ));
+        }
         let (params_text, body_text) = match args.split_last() {
             Some((body, params)) => {
                 let body = self.to_js_string(body)?;
@@ -5069,10 +5292,20 @@ impl Interpreter {
         }
     }
 
-    /// Execute a full program and drain microtasks afterwards.
+    /// Execute a full program, then drain microtasks and
+    /// fire due timers before returning.
     pub fn run(&mut self, program: &Program) -> VortexResult<JsValue> {
         let result = self.run_inner(program);
         let drain = self.drain_microtasks();
+        if result.is_ok() && drain.is_ok() {
+            // A throwing timer callback is reported, not a
+            // failure of the script that scheduled it
+            // (review round 1); `pump_events` still ran
+            // every other due callback.
+            if let Err(err) = self.pump_events() {
+                log::info!("timer callback failed: {err:?}");
+            }
+        }
         match (result, drain) {
             (Ok(value), Ok(())) => Ok(value),
             (Ok(_), Err(error)) => Err(error),

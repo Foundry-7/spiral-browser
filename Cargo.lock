@@ -4039,6 +4039,7 @@ dependencies = [
  "spiral-storage",
  "spiral-theme",
  "spiral-ui",
+ "spiral-vortex",
  "thiserror 2.0.21",
  "tokio",
  "winit",

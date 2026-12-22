@@ -45,8 +45,8 @@ Until `1.0.0` ships, security fixes land on `main` only; pre-1.0 tags are refere
 - **Separate processes.** Untrusted pages are fetched, parsed and drawn in per-site renderer processes, never in the browser process (M3-19).
 - **OS sandbox on every renderer.** Seatbelt with a deny-by-default profile on macOS, Landlock and seccomp on Linux (kernel 6.7 or later), and an AppContainer with a Job Object on Windows (M3-25, M3-08). If the sandbox can't be applied, the renderer does not start.
 - **No direct network access from a renderer.** The browser resolves names, checks its policy, connects, and hands over the connected socket (M3-34, ADR 0039).
-- **Local Network Access.** The browser requires the user's permission before a page connects to a more private network than its own. No page script can make such a connection until M3-24.
-- **HSTS on navigation,** remembered per profile. The mixed-content and CSP rules are installed for each document (M3-22), but there is little for them to act on yet: Spiral does not load subresources or run page scripts.
+- **Local Network Access.** The browser requires the user's permission before a page connects to a more private network than its own. Page script fetches and their redirect hops (M3-24) ride the broker as subresource connects, never as navigations, so the same check applies to them; page scripts have no other connect surface yet (M3-45).
+- **HSTS on navigation,** remembered per profile. The mixed-content and CSP rules are installed for each document (M3-22) and now act on page scripts (M3-24): inline, same-origin external and eval verdicts. Other subresources are not loaded yet.
 - **Agent tools** are judged by the page they act on, failing closed on unknown origins, and the loopback MCP transport needs a per-launch token (M3-20). The binary does not start the MCP server yet.
 
 **Not enforced yet.**

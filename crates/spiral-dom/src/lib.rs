@@ -532,6 +532,14 @@ impl Dom {
         if parent >= self.nodes.len() || child >= self.nodes.len() {
             return Err(Error::Dom("Invalid node ID".to_string()));
         }
+        // Review round 2: the document node itself can never
+        // be a child — inserting it would build a cyclic tree
+        // (its parent pointer cannot be set to break the loop).
+        if matches!(self.nodes[child], Some(NodeRecord::Node(Node::Document(_)))) {
+            return Err(Error::Dom(
+                "Document node cannot be inserted as a child".to_string(),
+            ));
+        }
         if matches!(self.nodes[child], Some(NodeRecord::DocumentFragment(_))) {
             self.require_child_bearing(parent)?;
             let children = match &mut self.nodes[child] {

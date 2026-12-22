@@ -12,11 +12,12 @@ mod common;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use common::{ok, spawn_ws_server, start, FixedResolver};
+use common::{ok, redirect, spawn_ws_server, start, FixedResolver};
 use spiral_net::EgressPolicy;
 use spiral_network::{
-    Client, ConnectErrorKind, ConnectFuture, ConnectPurpose, ConnectRequest, Connector,
-    DirectConnector, WebSocketMessage,
+    document_security_context, navigation_security_context, Client, ConnectErrorKind,
+    ConnectFuture, ConnectPurpose, ConnectRequest, Connector, DirectConnector,
+    ResponseSecurityHeaders, WebSocketMessage,
 };
 use spiral_socket_handoff::HandoffChannel;
 
@@ -235,5 +236,55 @@ async fn direct_connector_classifies_failures() {
     assert_eq!(
         direct.connect(&request(port)).await.unwrap_err().kind,
         ConnectErrorKind::Refused
+    );
+}
+
+/// Review round 3 on M3-24: a subresource fetch under a
+/// document security context (a page script fetch) must
+/// reach the broker as `Fetch { top_level: false }` on
+/// the initial dial AND on redirect hops, so Local
+/// Network Access applies; only a real navigation context
+/// stays top-level. Cookie first-party-ness is unchanged.
+#[tokio::test]
+async fn document_context_fetches_are_not_top_level_to_the_broker() {
+    let target = start(|_| ok("script"));
+    let target_base = target.base();
+    let source = start(move |_| redirect(&format!("{target_base}/final.js")));
+    let (client, seen) = brokered_client(DirectConnector::new(loopback()));
+    let document = spiral_core::Url::parse(&source.base()).expect("document url");
+    client.set_security_context(Some(document_security_context(
+        &document,
+        &ResponseSecurityHeaders::default(),
+        &[],
+        None,
+    )));
+    let response = client
+        .get(&format!("{}/app.js", source.base()))
+        .await
+        .expect("script fetch follows redirect");
+    assert_eq!(response.body, b"script");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "redirect hop to another origin must re-dial: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|line| line.ends_with("|fetch:false")),
+        "every hop must be a subresource connect: {seen:?}"
+    );
+
+    // Control: a navigation context stays top-level.
+    let (nav_client, nav_seen) = brokered_client(DirectConnector::new(loopback()));
+    let nav_document = spiral_core::Url::parse(&target.base()).expect("navigation url");
+    nav_client.set_security_context(Some(navigation_security_context(&nav_document)));
+    nav_client
+        .get(&format!("{}/final.js", target.base()))
+        .await
+        .expect("navigation fetch");
+    let nav_seen = nav_seen.lock().unwrap().clone();
+    assert!(
+        nav_seen.iter().all(|line| line.ends_with("|fetch:true")),
+        "navigation must stay top-level: {nav_seen:?}"
     );
 }
