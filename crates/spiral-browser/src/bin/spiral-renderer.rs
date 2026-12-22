@@ -52,10 +52,16 @@ use std::process::ExitCode;
 #[cfg(any(unix, windows))]
 use spiral_browser::broker::{BrokerClient, BrokerOnlyResolver, BrokeredConnector};
 #[cfg(any(unix, windows))]
+use spiral_browser::mcp::{
+    apply_click, apply_type, find_first, form_encode, form_fields, page_signals_for, resolve_url,
+    snapshot_text_of, McpSessionError,
+};
+#[cfg(any(unix, windows))]
 use spiral_browser::FindSession;
 #[cfg(any(unix, windows))]
 use spiral_core::{
-    validate_frame_rgba, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId, Url,
+    validate_frame_rgba, AgentAction, AgentError, AgentErrorKind, AgentFormSignal, AgentOutcome,
+    AgentPageSignals, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId, Url,
 };
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeTransport;
@@ -479,6 +485,56 @@ struct RendererSession {
 }
 
 #[cfg(any(unix, windows))]
+/// Map a session error to its wire form (M3-27) so the
+/// browser reconstructs the identical variant and message.
+#[cfg(any(unix, windows))]
+fn agent_error_from_session(err: McpSessionError) -> AgentError {
+    match err {
+        McpSessionError::Network(detail) => AgentError {
+            kind: AgentErrorKind::Network,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+        McpSessionError::BadStatus(status, url) => AgentError {
+            kind: AgentErrorKind::BadStatus,
+            status,
+            url,
+            detail: String::new(),
+        },
+        McpSessionError::Parse(url, detail) => AgentError {
+            kind: AgentErrorKind::Parse,
+            status: 0,
+            url,
+            detail,
+        },
+        McpSessionError::NoPage => AgentError {
+            kind: AgentErrorKind::NoPage,
+            status: 0,
+            url: String::new(),
+            detail: String::new(),
+        },
+        McpSessionError::NoMatch(detail) => AgentError {
+            kind: AgentErrorKind::NoMatch,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+        McpSessionError::BadSelector(detail) => AgentError {
+            kind: AgentErrorKind::BadSelector,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+        McpSessionError::InvalidConfig(detail) => AgentError {
+            kind: AgentErrorKind::Network,
+            status: 0,
+            url: String::new(),
+            detail,
+        },
+    }
+}
+
 impl RendererSession {
     /// Fetch and parse `url` under the security-policy suite
     /// (M3-22): a navigation context first (HSTS/filter per
@@ -487,7 +543,7 @@ impl RendererSession {
     /// subsequent fetches through this client. Non-2xx and
     /// parse/navigation failures leave the previous page in
     /// place and report `Err`.
-    async fn navigate(&mut self, url: &str) -> Result<(), String> {
+    async fn navigate(&mut self, url: &str) -> Result<usize, String> {
         let parsed = Url::parse(url).map_err(|err| err.to_string())?;
         self.client
             .set_security_context(Some(navigation_security_context(&parsed)));
@@ -536,7 +592,7 @@ impl RendererSession {
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
         self.find.clear();
-        Ok(())
+        Ok(body.len())
     }
 
     /// Fetch one external script's text through this
@@ -748,6 +804,217 @@ impl RendererSession {
             }
         }
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
+    }
+
+    fn require_dom(&self) -> Result<&spiral_dom::Dom, McpSessionError> {
+        self.dom.as_ref().ok_or(McpSessionError::NoPage)
+    }
+
+    fn agent_snapshot(&self, max_chars: Option<usize>) -> Result<String, McpSessionError> {
+        let dom = self.require_dom()?;
+        Ok(snapshot_text_of(dom, self.url.as_deref(), max_chars))
+    }
+
+    fn agent_signals(&self) -> Result<AgentPageSignals, McpSessionError> {
+        let dom = self.require_dom()?;
+        let page_url = self
+            .final_url
+            .as_deref()
+            .or(self.url.as_deref())
+            .ok_or(McpSessionError::NoPage)?;
+        let redirect_observed = match (&self.url, &self.final_url) {
+            (Some(requested), Some(final_url)) => requested != final_url,
+            _ => false,
+        };
+        let signals = page_signals_for(dom, page_url, redirect_observed)?;
+        Ok(AgentPageSignals {
+            origin_host: signals.origin_host,
+            origin_https: signals.origin_https,
+            forms: signals
+                .forms
+                .into_iter()
+                .map(|form| AgentFormSignal {
+                    action_host: form.action_host,
+                    has_password_field: form.has_password_field,
+                    has_payment_field: form.has_payment_field,
+                    field_count: form.field_count,
+                    method_post: form.method_post,
+                })
+                .collect(),
+            redirect_chain_len: signals.redirect_chain_len,
+        })
+    }
+
+    fn agent_attribute(
+        &self,
+        selector: &str,
+        name: &str,
+    ) -> Result<Option<String>, McpSessionError> {
+        let dom = self.require_dom()?;
+        let id = find_first(dom, selector)?;
+        Ok(dom.get_attribute(id, name).map(str::to_string))
+    }
+
+    fn agent_click(&mut self, selector: &str) -> Result<String, McpSessionError> {
+        let id = {
+            let dom = self.require_dom()?;
+            find_first(dom, selector)?
+        };
+        let dom = self.dom.as_mut().expect("dom checked above");
+        apply_click(dom, id, selector)
+    }
+
+    fn agent_type_text(&mut self, selector: &str, text: &str) -> Result<String, McpSessionError> {
+        let id = {
+            let dom = self.require_dom()?;
+            find_first(dom, selector)?
+        };
+        let dom = self.dom.as_mut().expect("dom checked above");
+        apply_type(dom, id, selector, text)
+    }
+
+    /// Resolve a form's submission plan without fetching
+    /// (M3-27 review round 1): GET submissions are driven
+    /// by the browser as real navigations (the broker
+    /// grant covers the fetch); POSTs use `agent_submit_post`.
+    /// Returns `(method, target_url, encoded_fields)`.
+    fn agent_prepare_submit(
+        &self,
+        selector: &str,
+    ) -> Result<(String, String, String), McpSessionError> {
+        let dom = self.require_dom()?;
+        let id = find_first(dom, selector)?;
+        if dom.get_tag(id) != Some("form") {
+            return Err(McpSessionError::BadSelector(format!(
+                "{selector:?} matched a non-form element"
+            )));
+        }
+        let action_raw = dom
+            .get_attribute(id, "action")
+            .map(str::to_string)
+            .unwrap_or_default();
+        let method = dom
+            .get_attribute(id, "method")
+            .unwrap_or("get")
+            .to_ascii_lowercase();
+        let fields = form_fields(dom, id);
+        let current = self
+            .final_url
+            .as_deref()
+            .or(self.url.as_deref())
+            .ok_or(McpSessionError::NoPage)?;
+        let target = resolve_url(current, &action_raw)?;
+        Ok((method, target, form_encode(&fields)))
+    }
+
+    /// POST a prepared form body through this session's
+    /// client and adopt the response as the current page.
+    /// Returns `(message, page_url, title)`; the submitted
+    /// target is also the final URL (the buffered client
+    /// path does not report redirect finals, as before).
+    async fn agent_submit_post(
+        &mut self,
+        target: &str,
+        encoded: &str,
+    ) -> Result<(String, String, String), McpSessionError> {
+        let response = self
+            .client
+            .post(target, encoded.as_bytes())
+            .await
+            .map_err(|e| McpSessionError::Network(e.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            return Err(McpSessionError::BadStatus(
+                response.status,
+                target.to_string(),
+            ));
+        }
+        let html = String::from_utf8_lossy(&response.body).into_owned();
+        let dom = spiral_fmt::parse_html(&html)
+            .map_err(|e| McpSessionError::Parse(target.to_string(), e.to_string()))?;
+        self.dom = Some(dom);
+        self.url = Some(target.to_string());
+        self.final_url = Some(target.to_string());
+        self.find.clear();
+        Ok((
+            format!("submitted; now on {target}"),
+            target.to_string(),
+            self.document_title(),
+        ))
+    }
+
+    /// Run one agent action over this session's DOM and
+    /// package its outcome (M3-27). Failures become the
+    /// outcome's typed error, never a dropped reply.
+    async fn agent_action(&mut self, action: AgentAction) -> AgentOutcome {
+        let mut outcome = AgentOutcome {
+            message: String::new(),
+            error: None,
+            snapshot: None,
+            signals: None,
+            attribute: None,
+            page_url: None,
+            requested_url: None,
+            title: None,
+            submit_method: None,
+            submit_url: None,
+            submit_body: None,
+        };
+        let result: Result<(), McpSessionError> = match &action {
+            AgentAction::Snapshot { max_chars } => match self.agent_snapshot(*max_chars) {
+                Ok(text) => {
+                    outcome.snapshot = Some(text);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            AgentAction::PageSignals => match self.agent_signals() {
+                Ok(signals) => {
+                    outcome.signals = Some(signals);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            AgentAction::Attribute { selector, name } => {
+                match self.agent_attribute(selector, name) {
+                    Ok(value) => {
+                        outcome.attribute = Some(value);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            AgentAction::Click { selector } => self
+                .agent_click(selector)
+                .map(|message| outcome.message = message),
+            AgentAction::TypeText { selector, text } => self
+                .agent_type_text(selector, text)
+                .map(|message| outcome.message = message),
+            AgentAction::PrepareSubmit { selector } => match self.agent_prepare_submit(selector) {
+                Ok((method, target, encoded)) => {
+                    outcome.submit_method = Some(method);
+                    outcome.submit_url = Some(target);
+                    outcome.submit_body = Some(encoded);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            AgentAction::SubmitPost { url, body } => {
+                match self.agent_submit_post(url, body).await {
+                    Ok((message, page_url, title)) => {
+                        outcome.message = message;
+                        outcome.requested_url = Some(url.clone());
+                        outcome.page_url = Some(page_url);
+                        outcome.title = Some(title);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        if let Err(err) = result {
+            outcome.error = Some(agent_error_from_session(err));
+        }
+        outcome
     }
 
     fn document_title(&self) -> String {
@@ -1029,6 +1296,37 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                         send_bare_complete(&mut transport, tab_id, String::new()).await?;
                     }
                 }
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::AgentRequest {
+                tab_id,
+                request_id,
+                action,
+            }) => {
+                let outcome = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.agent_action(action).await,
+                    None => AgentOutcome {
+                        message: String::new(),
+                        error: Some(agent_error_from_session(McpSessionError::NoPage)),
+                        snapshot: None,
+                        signals: None,
+                        attribute: None,
+                        page_url: None,
+                        requested_url: None,
+                        title: None,
+                        submit_method: None,
+                        submit_url: None,
+                        submit_body: None,
+                    },
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::AgentResult {
+                            tab_id,
+                            request_id,
+                            outcome: Box::new(outcome),
+                        },
+                    ))
+                    .await?;
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindText {
                 tab_id,

@@ -52,7 +52,7 @@ Until `1.0.0` ships, security fixes land on `main` only; pre-1.0 tags are refere
 **Not enforced yet.**
 
 - **The default command-line mode has none of this isolation.** Without `--window`, the binary fetches, parses and draws the page in its own unsandboxed process and writes a PNG. Use it only on pages you trust.
-- Agent and MCP page sessions fetch and parse in the browser process (M3-27).
+- Agent trust classification consumes the renderer-reported final URL; broker-attested origin hardening is M3-45.
 - On Windows the sandbox does not hide world-readable files from a renderer (ADR 0028).
 - After a redirect to another site, the page stays in the first site's renderer (M3-37).
 - Some malformed HTML crashes the parser, which ends that site's renderer process (M3-43).

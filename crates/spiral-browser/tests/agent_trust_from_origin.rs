@@ -16,9 +16,9 @@ use std::time::Duration;
 use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock};
 use serde_json::{json, Map, Value};
 use spiral_agent::AgentMode;
-use spiral_browser::{AgentRuntime, McpBridge, PageSession};
-use spiral_net::{DnsResolver, EgressPolicy};
-use spiral_network::Client;
+use spiral_browser::mcp::{located_renderer_program, AgentPageSession, AgentRendererConfig};
+use spiral_browser::{AgentRuntime, McpBridge};
+use spiral_net::EgressPolicy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PAGE_HTML: &str = "<html><head><title>Fixture</title></head><body><h1>Hello MCP</h1>\
@@ -69,17 +69,22 @@ async fn spawn_fixture_server(redirect_to: Option<u16>) -> (u16, tokio::task::Jo
     (port, server)
 }
 
-fn loopback_session(ports: &[u16]) -> PageSession {
-    let mut resolver = DnsResolver::new();
-    let _ = resolver.init();
-    let mut client = Client::new(resolver);
-    client.set_egress_policy(Some(
-        EgressPolicy::confined()
-            .with_allowed_hosts(["127.0.0.1"])
-            .with_allowed_ports(ports.iter().copied())
-            .with_loopback_allowed(true),
-    ));
-    PageSession::with_client(client)
+fn loopback_session(ports: &[u16]) -> AgentPageSession {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    AgentPageSession::with_config(AgentRendererConfig {
+        program: located_renderer_program(),
+        runtime_dir: std::env::temp_dir()
+            .join(format!("spiral-agent-trust-{}-{seq}", std::process::id())),
+        profile_dir: None,
+        broker_egress: Some(
+            EgressPolicy::confined()
+                .with_allowed_hosts(["127.0.0.1"])
+                .with_allowed_ports(ports.iter().copied())
+                .with_loopback_allowed(true),
+        ),
+    })
+    .expect("agent session")
 }
 
 fn temp_runtime(name: &str) -> (Arc<AgentRuntime>, PathBuf) {
@@ -183,10 +188,11 @@ async fn trust_follows_the_page_across_navigations() {
         result_text(&click)
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             None,
             "nothing executed before grant"
@@ -215,11 +221,12 @@ async fn trust_follows_the_page_across_navigations() {
         "denied, not asked, on B: {denied_text}"
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(session.current_origin().as_deref(), Some(origin_b.as_str()));
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             None,
             "denied click executed nothing"
@@ -255,10 +262,11 @@ async fn trust_follows_the_page_across_navigations() {
         result_text(&executed)
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             Some("true".to_string())
         );
@@ -419,10 +427,11 @@ async fn held_approval_cannot_spend_on_an_untrusted_page() {
         result_text(&retry)
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             None,
             "held approval executed nothing on B"
@@ -450,10 +459,11 @@ async fn held_approval_cannot_spend_on_an_untrusted_page() {
         result_text(&retry)
     );
     {
-        let session = bridge.session().lock().await;
+        let mut session = bridge.session().lock().await;
         assert_eq!(
             session
                 .attribute("#go", "data-spiral-clicked")
+                .await
                 .expect("attr"),
             Some("true".to_string())
         );

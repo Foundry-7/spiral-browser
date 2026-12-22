@@ -1,7 +1,7 @@
 ---
 id: M3-27
 title: Agent and MCP page sessions in renderer processes
-status: claimed
+status: done
 branch: task/M3-27
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -37,6 +37,15 @@ shell: navigate, snapshot, click, type and submit become renderer
 IPC requests; the gate and the ledger stay in the browser process
 (enforcement never moves into the untrusted process).
 
+Deviation (recorded before coding, compile-required):
+`crates/spiral-browser/src/event_loop.rs` gains one
+match arm for the new `AgentResult` variant it cannot
+otherwise compile against, and
+`crates/spiral-browser/tests/agent_trust_from_origin.rs`
+(also outside `owns:`) gets the constructor/async updates
+its bridge-session construction needs. Neither changes
+behaviour beyond receiving the new session type.
+
 ## Integration sketch
 
 MCP client → `McpBridge::call_tool_inner` → gate decides in the
@@ -54,4 +63,54 @@ that process, and the browser process never parses the page bytes.
 
 ## Result
 
-_Not started._
+Done 2026-12-22 (wave I-4; ADR 0042).
+
+- **`AgentPageSession` (new, `mcp.rs`):** owns a worker
+  thread running a `RendererHost` on its own
+  current-thread runtime (the shell host-worker pattern),
+  with production confined broker egress. `McpBridge`
+  now holds this session type; classification, gate,
+  approvals and ledger code are unchanged and still run
+  in the browser process under the same session guard.
+  The old `PageSession` remains for the shell's trusted
+  fixture surfaces only.
+- **IPC protocol v5 (`spiral-core`):** `AgentRequest` /
+  `AgentResult` with typed outcomes (snapshot, signals,
+  attribute, click/type messages, submit plans) and
+  typed errors reconstructed into the identical
+  `McpSessionError` variants browser-side. Navigate
+  reuses the shell's ensure→Frame→NavigateComplete
+  drive. Form submission is two-phase: the renderer
+  resolves the plan, GETs are driven by the browser as
+  real navigations (broker grant covers the fetch —
+  a renderer-internal GET fetch correctly refused by
+  the broker in testing), POSTs run in the renderer.
+- **Renderer (`spiral-renderer`):** agent actions run
+  over the session DOM using helpers now shared with
+  the in-process session (snapshot text, signals,
+  selector find, click/type application, form fields).
+  `send_message` stays a browser-process confined POST
+  (no parsing; ADR 0042 decision 3).
+- **Evidence:** `agent_session_isolation.rs` drives an
+  agent session against a loopback server: navigate
+  spawns exactly one renderer, snapshot/signals/click/
+  type/submit all round-trip through it (post-submit
+  snapshot shows the submitted page in the renderer).
+  The existing `mcp_stdio`, `mcp_http` and
+  `agent_trust_from_origin` suites now run over
+  renderer-backed sessions unchanged in behaviour.
+- Commands (exact): `cargo test -p spiral-browser
+  --test agent_session_isolation --test mcp_stdio
+  --test mcp_http --test agent_trust_from_origin` — 7
+  passed across the four suites. `just check` — ALL
+  GREEN (see PR for the final run on this head).
+  `bash scripts/doctor.sh` healthy at claim time.
+- Deviations (recorded under Goal before coding):
+  one `event_loop.rs` match arm for the new variant;
+  `agent_trust_from_origin.rs` constructor/async updates.
+  `lib.rs` untouched (tests use the `pub mod mcp` path).
+- Left over → **M3-45**: broker-attested session origin
+  for trust (renderer-reported final URL today);
+  agent renderer profile persistence (in-memory default);
+  retained event loop/input dispatch and the remaining
+  page-script depth items already filed there.

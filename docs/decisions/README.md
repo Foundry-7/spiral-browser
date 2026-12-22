@@ -104,7 +104,11 @@ promise; claim language; renumbered from a duplicate 0037),
 0041 page script execution in the renderer (classic parser
 scripts queued after parse, live DOM bindings over the
 shared arena, interpreter timers adopted from PR #110, CSP
-inline/fetch/eval verdicts before execution; M3-24).
+inline/fetch/eval verdicts before execution; M3-24),
+0042 agent sessions in renderer processes (MCP/agent tool
+effects as renderer IPC on a dedicated host worker, gate
+and ledger stay in the browser, two-phase form submission,
+protocol v5; M3-27).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
