@@ -1,7 +1,7 @@
 # ADR 0039 — Renderer networking through a browser socket broker
 
 - **Date:** 2026-12-22
-- **Status:** Proposed
+- **Status:** Accepted (owner, 2026-12-22)
 - **Task:** M3-34
 - **Builds on:** ADR 0008 (hybrid isolation), ADR 0028 (Windows
   AppContainer supervisor), ADR 0034 (macOS deny-default
