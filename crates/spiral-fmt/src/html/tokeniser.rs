@@ -420,11 +420,13 @@ impl<'a> Tokeniser<'a> {
                 Ok(Some(self.take_start_tag()))
             }
             Some(b'=') => {
-                // `<tag =`: parse error. Per HTML5, start an
-                // attribute with an empty name. We treat this as
-                // "no attribute"; the lenient recovery is to skip
-                // the `=` and return to AttributeName.
+                // `<tag =`: a parse error; the `=` starts the
+                // attribute's name (WHATWG HTML §13.2.5.32).
                 self.cursor.advance();
+                self.pending_attributes.push(Attribute {
+                    name: "=".to_string(),
+                    value: String::new(),
+                });
                 self.state = State::AttributeName;
                 Ok(None)
             }
@@ -563,7 +565,7 @@ impl<'a> Tokeniser<'a> {
                 }
                 Some(b'"') => {
                     self.cursor.advance();
-                    self.state = State::AfterAttributeName;
+                    self.state = State::BeforeAttributeName;
                     return Ok(None);
                 }
                 Some(b'&') => {
@@ -598,7 +600,7 @@ impl<'a> Tokeniser<'a> {
                 }
                 Some(b'\'') => {
                     self.cursor.advance();
-                    self.state = State::AfterAttributeName;
+                    self.state = State::BeforeAttributeName;
                     return Ok(None);
                 }
                 Some(b'&') => {
@@ -676,9 +678,9 @@ impl<'a> Tokeniser<'a> {
                 Ok(Some(self.take_start_tag()))
             }
             Some(_) => {
-                // Unexpected character after `/`. Recover by
-                // returning to AfterAttributeName.
-                self.state = State::AfterAttributeName;
+                // Unexpected character after `/`: it starts the
+                // next attribute (WHATWG HTML §13.2.5.40).
+                self.state = State::BeforeAttributeName;
                 Ok(None)
             }
         }

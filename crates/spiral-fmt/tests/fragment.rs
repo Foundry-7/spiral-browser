@@ -15,7 +15,8 @@
 //!   RAWTEXT (no end-tag recognition other than the element's)
 //! - `select`: `InSelect` mode (option/optgroup only; anything
 //!   else is foster-parented out)
-//! - `table`, `tbody`, `tfoot`, `thead`: `InTable` mode
+//! - `table`, `tbody`/`tfoot`/`thead`, `tr`, `caption`, `colgroup`:
+//!   the matching table mode
 //! - everything else: `InBody` mode
 //!
 //! The fragment's top-level nodes are returned to the caller as
@@ -161,24 +162,15 @@ fn parse_fragment_context_table_accepts_caption() {
     assert_eq!(frag.dom.get_tag(frag.nodes[0]), Some("caption"));
 }
 
-/// Context = tbody. Per §12.4, also InTable mode. The synthetic
-/// context element is `<tbody>` (because that's the context
-/// element we copied). `<tr>` arriving in InTable mode implies
-/// another `<tbody>` first (per the InTable `<tr>` arm), then
-/// the `<tr>` becomes a child of that implied tbody.
+/// Context = tbody. Per §12.4, parses in InTableBody mode, so
+/// `<tr>` is a direct child of the context element.
 #[test]
 fn parse_fragment_context_tbody_accepts_tr() {
     let (_ctx_dom, ctx_id) = ctx("tbody");
     let frag = parse_html_fragment(&_ctx_dom, ctx_id, "<tr><td>x</td></tr>").unwrap();
-    // tbody_synth → [tbody_implied]
     assert_eq!(frag.nodes.len(), 1);
-    assert_eq!(frag.dom.get_tag(frag.nodes[0]), Some("tbody"));
-    // tbody_implied → [tr]
-    let tr_kids = child_tags(&frag.dom, frag.nodes[0]);
-    assert_eq!(tr_kids, vec!["tr"]);
-    // tr → [td]
-    let tr_id = frag.dom.get_children(frag.nodes[0]).unwrap()[0];
-    let td_kids = child_tags(&frag.dom, tr_id);
+    assert_eq!(frag.dom.get_tag(frag.nodes[0]), Some("tr"));
+    let td_kids = child_tags(&frag.dom, frag.nodes[0]);
     assert_eq!(td_kids, vec!["td"]);
 }
 

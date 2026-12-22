@@ -114,24 +114,11 @@ fn parse_css_corpus_never_panics() {
     }
 }
 
-/// Known crashers, asserted as recorded defects: the tokeniser panics
-/// on `<z =>` (attribute-name state with an empty attribute list).
-/// When the M2 parser work fixes it, this test must be updated to
-/// assert the parse succeeds — do not delete the case silently.
+/// `<z =>` and family used to panic the tokeniser (fixed in M3-43).
+/// `malformed_attributes.rs` checks what they parse to.
 #[test]
-fn known_tokeniser_panic_is_recorded() {
-    // `<z =>` and family: BeforeAttributeName sees `=` and enters
-    // AttributeName with no pending attribute; state_attribute_name
-    // underflows on `pending_attributes.len() - 1`.
+fn equals_before_attribute_name_parses() {
     for input in ["<z =>", "<z ==>", "<z ===>", "<z ====>"] {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            spiral_fmt::parse_html(input)
-        }));
-        assert!(
-            result.is_err(),
-            "{input:?} no longer panics: update this test and remove \
-             the defect note from its doc comment (M1-01 WPT harness \
-             records this cluster)"
-        );
+        assert!(spiral_fmt::parse_html(input).is_ok(), "{input:?}");
     }
 }

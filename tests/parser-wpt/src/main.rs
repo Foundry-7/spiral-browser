@@ -18,15 +18,10 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // Run the harness on a thread with a generous stack: spiral-fmt's
-    // tree builder recurses on deeply nested input (a measured
-    // substrate defect visible in the tree-construction fixtures),
-    // and the main thread's default stack overflows and aborts
-    // before the harness can record the failure. The worker stack
-    // turns an abort into a (very deep) completion or a catchable
-    // failure for most inputs; truly unbounded recursion still
-    // aborts, which is itself the honest signal recorded in the
-    // task Result for M2.
+    // Run the harness on a thread with a generous stack, so a parser
+    // that recurses deeply on one input completes instead of aborting
+    // the harness. Unbounded recursion still aborts; the supervisor
+    // records it as that case's failure.
     let handle = std::thread::Builder::new()
         .name("parser-wpt".to_string())
         .stack_size(256 * 1024 * 1024)
@@ -46,9 +41,9 @@ fn run() -> ExitCode {
 
     // Child mode: run a single tree-construction file from a start
     // index, emitting the START/RESULT protocol the supervisor in
-    // the parent process parses. Tree cases run supervised because
-    // spiral-fmt aborts (stack overflow) on a few inputs; see the
-    // crate-level note in lib.rs.
+    // the parent process parses. Tree cases run supervised because a
+    // stack overflow aborts the process; see the crate-level note in
+    // lib.rs.
     if let Some(pos) = args.iter().position(|a| a == "--one-tree-file") {
         let path = args.get(pos + 1).cloned().unwrap_or_default();
         let start: usize = args
