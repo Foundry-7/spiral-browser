@@ -202,6 +202,9 @@ pub enum BrokerPurpose {
     Navigation,
     /// A WebSocket opened by the tab's committed document.
     WebSocket,
+    /// Any other fetch by the tab's committed document. Never
+    /// covered by a navigation grant.
+    Subresource,
 }
 
 /// Renderer → browser message on the socket broker channel

@@ -24,7 +24,8 @@
 //!   and completes one on each `NavigateComplete`; queued
 //!   navigations each carry their own budget, and closing the tab
 //!   revokes them all.
-//! - **WebSockets** are refused until Local Network Access lands
+//! - **WebSockets and subresource fetches** are refused until
+//!   Local Network Access lands
 //!   (slice 4): no page script can open one yet (M3-24).
 //! - **DNS and egress** run in the browser: the address checked is
 //!   the address dialled (no rebinding window), and the resolved
@@ -220,10 +221,9 @@ pub async fn serve_broker<R: Resolver>(
             BrokerPurpose::Navigation => Some(format!(
                 "no navigation in flight for tab {tab_id} (or its {NAVIGATION_CONNECT_BUDGET}-connect budget is spent)"
             )),
-            BrokerPurpose::WebSocket => Some(
-                "WebSocket connections await Local Network Access policy (M3-34 slice 4)"
-                    .to_string(),
-            ),
+            BrokerPurpose::WebSocket | BrokerPurpose::Subresource => Some(format!(
+                "{purpose:?} connections await Local Network Access policy (M3-34 slice 4)"
+            )),
         };
         let reply = if let Some(message) = refusal {
             warn!("broker: tab {tab_id} {host}:{port} {purpose:?} denied: {message}");
@@ -314,8 +314,9 @@ impl BrokerClient {
         let other =
             |e: &dyn std::fmt::Display| ConnectError::new(ConnectErrorKind::Other, e.to_string());
         let purpose = match request.purpose {
-            ConnectPurpose::Fetch { .. } => BrokerPurpose::Navigation,
-            _ => BrokerPurpose::WebSocket,
+            ConnectPurpose::Fetch { top_level: true } => BrokerPurpose::Navigation,
+            ConnectPurpose::Fetch { top_level: false } => BrokerPurpose::Subresource,
+            ConnectPurpose::WebSocket => BrokerPurpose::WebSocket,
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = encode_request(&BrokerRequest::Connect {
