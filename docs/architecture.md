@@ -29,15 +29,16 @@ show the frame, record history
 one unsandboxed process and write a PNG (`slice.rs`). `--hello` draws
 a built-in demo frame. Neither uses the renderer, broker or sandbox.
 
-Page JavaScript runs in neither: `spiral-browser` does not depend on
-`spiral-vortex` until M3-24.
+Page JavaScript runs in the windowed renderers (M3-24) but not in the
+one-shot slice above: that path still fetches, parses and draws
+without executing scripts.
 
 ## Crate status
 
 | Crate | Status |
 |---|---|
 | `spiral-fmt` | **Works, subset.** HTML tokeniser and tree builder over a subset of the WHATWG insertion modes, including `<template>`; CSS Syntax 3 parser with selectors, custom properties, `var()` and `calc()` values; encoding detection. WPT parser harness: 654/1513 (43.2%). Some malformed markup crashes it (M3-43). |
-| `spiral-vortex` | **Partial.** JavaScript lexer, parser, tree-walking interpreter and bytecode VM (whole-unit fallback), Promise/async, classes, Proxy/Reflect. Garbage-collector types are not on the execution path. Test262 smoke: 148/326 (45.4%). No page runs it until M3-24. |
+| `spiral-vortex` | **Partial.** JavaScript lexer, parser, tree-walking interpreter and bytecode VM (whole-unit fallback), Promise/async, classes, Proxy/Reflect. Garbage-collector types are not on the execution path. Test262 smoke: 148/326 (45.4%). Renderer pages run classic scripts through it (M3-24; subset limits in M3-45). |
 | `spiral-gyre` | **Partial.** Block, inline, flex, grid (with subgrid), float and positioned layout; cascade with origins, layers, inheritance, `var()` and `calc()`; Unicode line breaking. No WPT layout number yet (M3-06). |
 | `spiral-dom` | **Works, basic.** Arena tree, fragments, document types, `NodeList`, `HTMLCollection`, attributes, `classList`, `dataset`. |
 | `spiral-paint` | **Works.** Builds the retained display list from layout, DOM and styles. No stacking contexts. |

@@ -48,7 +48,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Security-policy suite on navigation | M3-22 | — |
 | Agent trust from origin, MCP token | M3-20 | M3-27 |
 | Readable page text | M3-38, M3-39 | M3-41 |
-| Page JavaScript execution | — | M3-24 |
+| Page JavaScript execution | M3-24 | M3-45 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | — | M3-05 |

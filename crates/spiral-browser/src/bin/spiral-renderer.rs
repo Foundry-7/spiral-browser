@@ -27,7 +27,15 @@
 //! (HSTS upgrades from the per-profile persisted store apply
 //! per hop), then a document context built from the response
 //! security headers plus `<meta>`-delivered policies installed
-//! for subsequent fetches through this client. The finished
+//! for subsequent fetches through this client. Classic
+//! `<script>` elements then run in this process (M3-24):
+//! parser scripts in document order (inline, and
+//! same-origin external fetched through the same client)
+//! execute in Vortex against the live DOM under the
+//! document CSP, followed by `DOMContentLoaded`/`load`
+//! dispatch and a bounded timer pump — all before
+//! layout/paint, so script mutations are what the shell
+//! presents. The finished
 //! RGBA pixels go back as `RendererToBrowser::Frame` followed
 //! by `NavigateComplete` carrying the final URL and document
 //! title. `Reload` re-runs the tab's current URL. Find runs
@@ -57,6 +65,8 @@ use spiral_ipc::unix::UnixTransport;
 use spiral_ipc::IpcTransport;
 #[cfg(any(unix, windows))]
 use spiral_network::merge_hsts_snapshots;
+#[cfg(any(unix, windows))]
+use spiral_network::policy::{csp_allows_eval, CspFetchKind};
 use spiral_network::policy::{
     decode_hsts_snapshot, encode_hsts_snapshot, HstsSnapshotEntry, HstsStore,
 };
@@ -66,6 +76,14 @@ use spiral_network::{
 };
 #[cfg(any(unix, windows))]
 use spiral_socket_handoff::HandoffChannel;
+#[cfg(any(unix, windows))]
+use spiral_vortex::dom_bindings::{dispatch_page_event, new_listener_registry, PageDom};
+#[cfg(any(unix, windows))]
+use spiral_vortex::Vortex;
+#[cfg(any(unix, windows))]
+use std::cell::RefCell;
+#[cfg(any(unix, windows))]
+use std::rc::Rc;
 
 #[cfg(not(any(unix, windows)))]
 fn main() -> ExitCode {
@@ -267,6 +285,144 @@ fn collect_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut Vec<Str
     }
 }
 
+/// One parser-inserted classic script queued from the
+/// parsed DOM (M3-24). External sources are resolved
+/// against the document URL at collection time; the
+/// same-origin and CSP verdicts are taken at run time.
+#[cfg(any(unix, windows))]
+enum PageScript {
+    Inline {
+        source: String,
+        nonce: Option<String>,
+    },
+    External {
+        resolved: String,
+    },
+}
+
+/// Total wall-clock budget for firing page timers during
+/// one navigation's lifecycle (M3-24). A page scheduling
+/// distant or endless timers delays its first frame by at
+/// most this much; the timers stay scheduled in the
+/// (discarded) runtime either way — a retained event loop
+/// across frames is later work.
+#[cfg(any(unix, windows))]
+const PAGE_TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Largest external script body fetched (M3-24 subset
+/// bound; larger scripts are skipped with a log line).
+#[cfg(any(unix, windows))]
+const MAX_SCRIPT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Raw text of a `<script>` element (its text children,
+/// untrimmed — unlike the title/find walker above).
+#[cfg(any(unix, windows))]
+fn collect_script_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut String) {
+    if dom.node_kind(id) == Some(spiral_dom::NodeKind::Text) {
+        if let Some(text) = dom.get_text(id) {
+            out.push_str(&text.content);
+        }
+        return;
+    }
+    for child in dom.get_children(id).unwrap_or_default() {
+        collect_script_text(dom, child, out);
+    }
+}
+
+/// Queue the document's parser-inserted classic scripts in
+/// document order (M3-24): inline bodies and `src`
+/// resolutions. Module scripts and non-JavaScript `type`s
+/// are skipped (documented subset); a script with `src`
+/// ignores its inline body, per spec.
+#[cfg(any(unix, windows))]
+fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
+    let mut scripts = Vec::new();
+    for id in dom.descendants_by_tag(dom.root, "script") {
+        let ty = dom
+            .get_attribute(id, "type")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match ty.as_str() {
+            ""
+            | "text/javascript"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript" => {}
+            "module" => {
+                eprintln!("spiral-renderer: module scripts are not supported yet; skipping one");
+                continue;
+            }
+            _ => continue,
+        }
+        let src = dom
+            .get_attribute(id, "src")
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match src {
+            Some(src) => match Url::parse_with_base(src, base) {
+                Ok(resolved) => scripts.push(PageScript::External {
+                    resolved: resolved.as_str(),
+                }),
+                Err(err) => {
+                    eprintln!("spiral-renderer: unresolvable script src {src:?}: {err}");
+                }
+            },
+            None => {
+                let mut source = String::new();
+                collect_script_text(dom, id, &mut source);
+                scripts.push(PageScript::Inline {
+                    source,
+                    nonce: dom.get_attribute(id, "nonce").map(str::to_string),
+                });
+            }
+        }
+    }
+    scripts
+}
+
+/// Same-origin test for the external-script subset
+/// (M3-24): scheme plus serialised origin must match (an
+/// opaque origin serialises empty/`null` and never matches
+/// a same-origin partner by accident here because the
+/// scheme of a real document is http/https).
+#[cfg(any(unix, windows))]
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && !a.serialised_origin().is_empty()
+        && a.serialised_origin() == b.serialised_origin()
+}
+
+/// Fire due page timers until none remain or `deadline`
+/// passes, sleeping between pumps for at most the next
+/// timer's wait (M3-24).
+#[cfg(any(unix, windows))]
+async fn pump_page_timers(vortex: &mut Vortex, deadline: std::time::Instant) {
+    loop {
+        match vortex.pump() {
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("spiral-renderer: page timer pump failed: {err:?}");
+                return;
+            }
+        }
+        let Some(wait) = vortex.next_timer_in() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let sleep_for = wait
+            .min(deadline - now)
+            .min(std::time::Duration::from_millis(50));
+        if sleep_for.is_zero() {
+            continue;
+        }
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
 /// One tab's page state in this process: the filtered client
 /// (with its security-suite state), the parsed DOM, and find
 /// state over that DOM.
@@ -323,11 +479,152 @@ impl RendererSession {
                 &meta.csp_policies,
                 meta.referrer_policy.as_deref(),
             )));
+        // Page scripts run here, in this process, against
+        // the parsed DOM (M3-24): the shared handle lets the
+        // Vortex live bindings mutate the arena that layout
+        // (in `serve_navigation`) then renders.
+        let dom_handle = Rc::new(RefCell::new(dom));
+        self.run_page_scripts(&dom_handle, &final_parsed).await;
+        let dom = {
+            let mut arena = dom_handle.borrow_mut();
+            std::mem::replace(&mut *arena, spiral_dom::Dom::new())
+        };
         self.dom = Some(dom);
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
         self.find.clear();
         Ok(())
+    }
+
+    /// Fetch one external script's text through this
+    /// session's client (brokered, filtered, and under the
+    /// document security context — M3-24). `None` (logged)
+    /// on any failure or oversize body: a failed script
+    /// fetch never fails the navigation.
+    async fn fetch_script_text(&self, url: &str) -> Option<String> {
+        let mut response = match self.client.get_streaming(url).await {
+            Ok(response) => response,
+            Err(err) => {
+                eprintln!("spiral-renderer: script fetch {url} failed: {err}");
+                return None;
+            }
+        };
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            eprintln!("spiral-renderer: script fetch {url} answered status {status}");
+            return None;
+        }
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            match response.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > MAX_SCRIPT_BYTES {
+                        eprintln!(
+                            "spiral-renderer: script {url} exceeds the {MAX_SCRIPT_BYTES}-byte cap; skipping"
+                        );
+                        return None;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    eprintln!("spiral-renderer: script fetch {url} failed mid-body: {err}");
+                    return None;
+                }
+            }
+        }
+        Some(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// Run the document's classic page scripts against its
+    /// DOM (M3-24), in document order, under the document
+    /// CSP installed by `navigate`: inline blocks need the
+    /// inline verdict, external scripts must be same-origin
+    /// (this slice's subset) and pass the fetch verdict,
+    /// and `Function` construction needs `'unsafe-eval'`.
+    /// A throwing or unparseable script is logged and
+    /// skipped — later scripts still run, exactly as a
+    /// browser isolates script elements. Then
+    /// `DOMContentLoaded` (document, then window) and
+    /// `load` (window) dispatch, with the bounded timer
+    /// pump between stages. Scriptless pages return at
+    /// once (no runtime is built).
+    async fn run_page_scripts(&mut self, dom: &PageDom, final_url: &Url) {
+        let scripts = {
+            let arena = dom.borrow();
+            collect_page_scripts(&arena, final_url)
+        };
+        if scripts.is_empty() {
+            return;
+        }
+        let Some(context) = self.client.security_context() else {
+            return;
+        };
+        let headers = &context.document_headers;
+        let mut vortex = Vortex::new();
+        if let Err(err) = vortex.init() {
+            eprintln!("spiral-renderer: script runtime init failed: {err:?}");
+            return;
+        }
+        let listeners = new_listener_registry();
+        let (document, window) = vortex.attach_page_dom(Rc::clone(dom), Rc::clone(&listeners));
+        let eval_allowed = headers.csp_policies().iter().all(csp_allows_eval);
+        vortex.set_eval_allowed(eval_allowed);
+        for script in &scripts {
+            let source = match script {
+                PageScript::Inline { source, nonce } => {
+                    let verdict = headers.csp_allows_inline(
+                        CspFetchKind::ScriptElem,
+                        source.as_bytes(),
+                        nonce.as_deref(),
+                    );
+                    if !verdict.is_allowed() {
+                        eprintln!("spiral-renderer: inline script blocked by CSP ({verdict:?})");
+                        continue;
+                    }
+                    source.clone()
+                }
+                PageScript::External { resolved } => {
+                    let Ok(target) = Url::parse(resolved) else {
+                        continue;
+                    };
+                    if !same_origin(&target, final_url) {
+                        eprintln!(
+                            "spiral-renderer: cross-origin script {resolved} skipped (same-origin subset)"
+                        );
+                        continue;
+                    }
+                    let verdict = headers.csp_allows(CspFetchKind::ScriptElem, final_url, &target);
+                    if !verdict.is_allowed() {
+                        eprintln!(
+                            "spiral-renderer: script {resolved} blocked by CSP ({verdict:?})"
+                        );
+                        continue;
+                    }
+                    match self.fetch_script_text(resolved).await {
+                        Some(text) => text,
+                        None => continue,
+                    }
+                }
+            };
+            if let Err(err) = vortex.execute(&source) {
+                eprintln!("spiral-renderer: page script failed: {err:?}");
+            }
+        }
+        let deadline = std::time::Instant::now() + PAGE_TIMER_BUDGET;
+        for (target, ty, value) in [
+            ("document", "DOMContentLoaded", &document),
+            ("window", "DOMContentLoaded", &window),
+        ] {
+            if let Err(err) = dispatch_page_event(&mut vortex, &listeners, target, ty, value) {
+                eprintln!("spiral-renderer: {ty} listener failed: {err:?}");
+            }
+        }
+        pump_page_timers(&mut vortex, deadline).await;
+        if let Err(err) = dispatch_page_event(&mut vortex, &listeners, "window", "load", &window) {
+            eprintln!("spiral-renderer: load listener failed: {err:?}");
+        }
+        pump_page_timers(&mut vortex, deadline).await;
     }
 
     fn document_title(&self) -> String {

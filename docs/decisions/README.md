@@ -100,7 +100,11 @@ sandboxes deny network; `spiral-socket-handoff` becomes the
 second FFI holder beside winlaunch, ADR 0028; M3-34),
 0040 provider support definition (supported = three adapter
 shapes; models.dev catalogue is metadata, never a support
-promise; claim language; renumbered from a duplicate 0037).
+promise; claim language; renumbered from a duplicate 0037),
+0041 page script execution in the renderer (classic parser
+scripts queued after parse, live DOM bindings over the
+shared arena, interpreter timers adopted from PR #110, CSP
+inline/fetch/eval verdicts before execution; M3-24).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

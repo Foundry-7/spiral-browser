@@ -1,7 +1,7 @@
 ---
 id: M3-24
 title: Page script execution in the renderer
-status: claimed
+status: done
 branch: task/M3-24
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -58,4 +58,80 @@ the original.
 
 ## Result
 
-_Not started._
+Done 2026-12-22 (wave I-4; ADR 0041).
+
+- **Timers (from PR #110, M3-03):** `setTimeout`/
+  `setInterval`/`clearTimeout`/`clearInterval` in the
+  Vortex interpreter (`ScheduledTimer`, `pump_events`,
+  due-timer firing at the end of `run()`), with
+  `Vortex::pump`/`next_timer_in` for hosts. The worker
+  fields/globals from that branch stayed behind for
+  M3-03. PR #110's runtime timer tests came across and
+  pass.
+- **CSP eval gate:** the `Function` constructor refuses
+  when the realm verdict forbids it
+  (`Vortex::set_eval_allowed`); tested both ways.
+- **Live DOM bindings** (`dom_bindings`, over the shared
+  `Rc<RefCell<Dom>>`): `getElementById`,
+  `getElementsByTagName` (live items), `createElement`,
+  `createTextNode`, `createDocumentFragment`,
+  `appendChild`/`removeChild` (with detach/move and
+  cycle check), attribute family, `textContent`
+  getter/setter, reflected `id`/`className` accessors,
+  `document.body`, `document.title` accessor,
+  `addEventListener`/`removeEventListener` registry
+  with host dispatch (`dispatch_page_event`). Unit
+  tests prove arena mutation, tag queries, and
+  DOMContentLoaded/load listener firing.
+- **Renderer wiring:** after parse + document-context
+  install, classic parser scripts run in document order
+  (queued model, ADR 0041): inline needs the CSP inline
+  verdict (nonce/hash honoured), external needs
+  same-origin (this slice) plus the CSP fetch verdict
+  and is fetched through the brokered client (10 MiB
+  cap); `Function` needs `'unsafe-eval'` on every
+  policy. Per-script failures log and skip. Then
+  DOMContentLoaded (document, window), a bounded timer
+  pump (1s shared deadline), load (window), pump again.
+  Scriptless pages take the old path unchanged.
+  Mutations flow into the existing layout/paint/title/
+  find paths. `spiral-browser` depends on
+  `spiral-vortex` now.
+- **Evidence:** `page_script.rs` drives the real shell
+  path against a loopback routing server — external
+  script fetched by the renderer, inline insertion +
+  mutation + DOMContentLoaded + 0ms timer all land in
+  the presented frame (pixel-equal to the statically
+  mutated page, pixel-different from the original), and
+  `script-src 'none'` presents the original pixels
+  (with a control render proving the script would have
+  changed them).
+- Commands (exact): `cargo test -p spiral-vortex --lib`
+  — 191 passed, 2 ignored. `cargo test -p
+  spiral-browser --test page_script` — 2 passed.
+  `just check` — ALL GREEN on the formatted tree (fmt,
+  clippy `-D warnings`, workspace tests + build,
+  orphan-exports audit 0 orphans, doc-drift 0 findings;
+  the first attempt failed clippy `redundant_closure`
+  and fmt drift, both fixed and re-run).
+  `bash scripts/doctor.sh` healthy at claim time.
+- Size: ~1.4k counted lines (tests/lockfile excluded) —
+  over the 800 aim, under the 1,500 split line; timers,
+  bindings and renderer wiring are one reachable path,
+  and splitting would strand unreachable halves.
+- Deviations: `tasks/M3-45-*.md` filed in this PR for
+  the leftovers below (ADR 0033 leftover rule; outside
+  this task's `owns:` by necessity). No other deviation:
+  `spiral-fmt` and `spiral-dom` untouched (queued
+  post-parse model per the integration sketch).
+- Left over → **M3-45**: module scripts; cross-origin
+  external scripts CSP allows; `async`/`defer`,
+  dynamically inserted scripts, parser-timed execution
+  and `document.write`; a retained event loop across
+  frames and input-event dispatch; `querySelector`,
+  `innerHTML`, `insertBefore`/`replaceChild`/
+  `cloneNode`, true internal node slots replacing
+  `__spiralNodeId`; script-error reporting over IPC
+  (renderer stderr today).
+- Note for M3-03 (#110, parked): its rebase should drop
+  the interpreter timer hunks — they land here.

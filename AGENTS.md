@@ -38,7 +38,7 @@ phone-home); minimum memory *and* maximum speed; web-compliant and
 useful. Honest status: Spiral is a pre-alpha research engine. In a
 window it loads HTTPS pages and draws each site in its own sandboxed
 process, with the browser making every connection. The parsers are
-real but subset, and no page JavaScript runs yet (M3-24). See
+real but subset, and page JavaScript runs in the renderer (M3-24; depth subset in M3-45). See
 `STATE.md` and `docs/architecture.md` for what is actually true
 today. Full strategy in `PLAN.md`.
 
@@ -56,7 +56,7 @@ checkpoint is a spike, deferred until a basic vertical slice exists.
 | Path | What |
 |---|---|
 | `crates/spiral-fmt`, `spiral-dom` | HTML/CSS parsers (Fmt); arena DOM |
-| `crates/spiral-vortex` | JavaScript engine (Vortex); not yet run by the browser (M3-24) |
+| `crates/spiral-vortex` | JavaScript engine (Vortex); runs page scripts in the renderer (M3-24) |
 | `crates/spiral-gyre` | Layout and cascade (Gyre) |
 | `crates/spiral-filter`, `spiral-context` | Content policy (Filter); origins and capability types (Context, not enforced at runtime) |
 | `crates/spiral-paint`, `spiral-render`, `spiral-imagedecoder` | Display list; software rasteriser; PNG decoding |
