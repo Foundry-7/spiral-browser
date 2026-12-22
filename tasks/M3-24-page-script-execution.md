@@ -1,9 +1,9 @@
 ---
 id: M3-24
 title: Page script execution in the renderer
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-24
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-19
 owns:
