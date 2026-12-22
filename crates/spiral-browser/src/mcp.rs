@@ -62,7 +62,7 @@ use thiserror::Error;
 
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
-use crate::renderer_host::{site_key, EnsureOutcome, RendererHost};
+use crate::renderer_host::{EnsureOutcome, RendererHost};
 
 /// Gate/ledger grant id presented for MCP-originated calls.
 const MCP_GRANT_ID: &str = "mcp";
@@ -614,7 +614,6 @@ struct AgentNavReport {
     requested_url: String,
     final_url: String,
     title: String,
-    site: String,
 }
 
 /// The outcome of one worker navigation drive (review
@@ -993,9 +992,28 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
                     action,
                     reply,
                 } => {
-                    let _ = reply.send(
-                        exchange_agent_action(&mut host, &last_site, request_id, action).await,
-                    );
+                    // A successful POST adopts a new page in
+                    // the renderer (review round 2): committed
+                    // must follow it, or a later rollback
+                    // would restore the pre-POST page.
+                    let is_submit_post = matches!(action, AgentAction::SubmitPost { .. });
+                    let result =
+                        exchange_agent_action(&mut host, &last_site, request_id, action).await;
+                    if is_submit_post {
+                        if let Ok(outcome) = &result {
+                            if let Some(page_url) = &outcome.page_url {
+                                committed = Some(AgentNavReport {
+                                    requested_url: outcome
+                                        .requested_url
+                                        .clone()
+                                        .unwrap_or_else(|| page_url.clone()),
+                                    final_url: page_url.clone(),
+                                    title: outcome.title.clone().unwrap_or_default(),
+                                });
+                            }
+                        }
+                    }
+                    let _ = reply.send(result);
                 }
                 AgentCommand::RendererCount { reply } => {
                     let _ = reply.send(host.renderer_count());
@@ -1042,33 +1060,32 @@ async fn drive_agent_navigation(
                 }
             }
             Some(prev) => {
-                let attempted_site = site_key(url).unwrap_or_else(|| format!("tab:{AGENT_TAB_ID}"));
-                if prev.site == attempted_site {
-                    *last_site = Some(prev.site.clone());
-                    AgentNavReply {
-                        report: None,
-                        clear: false,
-                        error: Some(err),
-                    }
-                } else {
-                    match drive_to_report(host, &prev.requested_url).await {
-                        Ok((site, restored)) => {
-                            *last_site = Some(site);
-                            *committed = Some(restored.clone());
-                            AgentNavReply {
-                                report: Some(restored),
-                                clear: false,
-                                error: Some(err),
-                            }
+                // Roll back by re-driving the committed page
+                // (review round 2): unconditional, including
+                // same-site failures — a failure after the
+                // renderer committed a new DOM (e.g. render
+                // failure) must not be assumed to have kept
+                // the previous one. The renderer also
+                // restores its own snapshot on render failure;
+                // the re-drive makes both sides agree either
+                // way, at the cost of one refetch.
+                match drive_to_report(host, &prev.requested_url).await {
+                    Ok((site, restored)) => {
+                        *last_site = Some(site);
+                        *committed = Some(restored.clone());
+                        AgentNavReply {
+                            report: Some(restored),
+                            clear: false,
+                            error: Some(err),
                         }
-                        Err(_) => {
-                            *last_site = None;
-                            *committed = None;
-                            AgentNavReply {
-                                report: None,
-                                clear: true,
-                                error: Some(err),
-                            }
+                    }
+                    Err(_) => {
+                        *last_site = None;
+                        *committed = None;
+                        AgentNavReply {
+                            report: None,
+                            clear: true,
+                            error: Some(err),
                         }
                     }
                 }
@@ -1120,7 +1137,6 @@ async fn drive_to_report(
                         requested_url: url.to_string(),
                         final_url,
                         title,
-                        site: site.clone(),
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {

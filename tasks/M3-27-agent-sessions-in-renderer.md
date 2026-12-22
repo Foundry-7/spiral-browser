@@ -114,8 +114,8 @@ Done 2026-12-22 (wave I-4; ADR 0042).
   renderer-backed sessions unchanged in behaviour.
 - Commands (exact): `cargo test -p spiral-browser
   --test agent_session_isolation --test mcp_stdio
-  --test mcp_http --test agent_trust_from_origin` — 9
-  passed across the four suites (3 isolation incl. the
+  --test mcp_http --test agent_trust_from_origin` — 13
+  passed across the four suites (7 isolation incl. the
   review regressions below). `just check` — ALL GREEN
   (see PR for the final run on this head).
   `bash scripts/doctor.sh` healthy at claim time.
@@ -135,6 +135,21 @@ Done 2026-12-22 (wave I-4; ADR 0042).
   (the worker does not retain the body); HSTS recorded
   by a POST persists on the tab session's next shell
   navigation.
+- Review round 2 (cross-vendor REQUEST CHANGES; three
+  blockers, fixed with regression tests): failed
+  navigations restore the retained page's document
+  security context (renderer-side snapshot/restore,
+  incl. render-failure rollback of DOM/URL/context);
+  the worker tracks POST-committed pages and rollback
+  now re-drives the committed page unconditionally
+  (same-site failures included); `form-action` is
+  judged for GET submissions before driving, and the
+  `Form` fetch-kind chain is `form-action` only (no
+  `default-src` fallback, matching
+  `csp_allows_form_action`). POST responses now also
+  run their page scripts and install their own
+  document context; the previous context is restored
+  on POST parse failure.
 - Deviations (recorded under Goal before coding):
   one `event_loop.rs` match arm for the new variant;
   `agent_trust_from_origin.rs` constructor/async updates;

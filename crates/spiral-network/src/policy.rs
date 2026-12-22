@@ -1635,7 +1635,10 @@ pub fn fallback_chain(kind: CspFetchKind) -> &'static [&'static str] {
         CspFetchKind::Object => &["object-src", "default-src"],
         CspFetchKind::Manifest => &["manifest-src", "default-src"],
         CspFetchKind::Frame => &["frame-src", "child-src", "default-src"],
-        CspFetchKind::Form => &["form-action", "default-src"],
+        // `form-action` does not fall back to `default-src`
+        // (absent directive ⇒ unrestricted, matching
+        // `csp_allows_form_action`).
+        CspFetchKind::Form => &["form-action"],
     }
 }
 

@@ -547,12 +547,21 @@ impl RendererSession {
     /// parse/navigation failures leave the previous page in
     /// place and report `Err`.
     async fn navigate(&mut self, url: &str) -> Result<usize, McpSessionError> {
+        // Snapshot the previous document context: the inner
+        // navigation installs a navigation context before
+        // fetching, and every failure path must restore the
+        // context that belongs to the DOM it leaves current
+        // (review round 2) — otherwise later subresource
+        // fetches inherit the failed URL's empty navigation
+        // context instead of the retained page's policies.
+        let previous_context = self.client.security_context();
         match self.navigate_inner(url).await {
             Ok(bytes) => {
                 self.last_navigation_error = None;
                 Ok(bytes)
             }
             Err(err) => {
+                self.client.set_security_context(previous_context);
                 self.last_navigation_error = Some(err.clone());
                 Err(err)
             }
@@ -925,6 +934,29 @@ impl RendererSession {
             .or(self.url.as_deref())
             .ok_or(McpSessionError::NoPage)?;
         let target = resolve_url(current, &action_raw)?;
+        // `form-action` verdict for BOTH methods (review
+        // round 2): GET plans are driven by the browser as
+        // navigations (which never check form-action), so
+        // the submitting document's policies — every header
+        // plus `<meta>` policy in the installed context —
+        // are judged here before any fetch. POSTs re-check
+        // identically through the client's Form fetch kind.
+        if let Some(context) = self.client.security_context() {
+            let target_url =
+                Url::parse(&target).map_err(|e| McpSessionError::Network(e.to_string()))?;
+            for policy in context.document_headers.csp_policies() {
+                let allowed = spiral_network::policy::csp_allows_form_action(
+                    &policy,
+                    &context.document_url,
+                    &target_url,
+                );
+                if !allowed {
+                    return Err(McpSessionError::Network(format!(
+                        "blocked by Content-Security-Policy (form-action): {target}"
+                    )));
+                }
+            }
+        }
         Ok((method, target, form_encode(&fields)))
     }
 
@@ -982,8 +1014,13 @@ impl RendererSession {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let html = String::from_utf8_lossy(&response.body).into_owned();
-        let dom = spiral_fmt::parse_html(&html)
-            .map_err(|e| McpSessionError::Parse(target.to_string(), e.to_string()))?;
+        let dom = match spiral_fmt::parse_html(&html) {
+            Ok(dom) => dom,
+            Err(err) => {
+                self.client.set_security_context(Some(previous_context));
+                return Err(McpSessionError::Parse(target.to_string(), err.to_string()));
+            }
+        };
         let bundle = ResponseSecurityHeaders::collect(&headers);
         let meta = spiral_fmt::extract_meta_policies(&dom);
         self.client
@@ -1237,6 +1274,14 @@ async fn serve_navigation(
         },
     };
     session.refresh_hsts(profile_dir);
+    // Snapshot the committed page so a render/validation
+    // failure after a successful fetch can roll the session
+    // back (review round 2): the bare completion must not
+    // leave the new DOM described by the old page's facts.
+    let previous_dom = session.dom.clone();
+    let previous_url = session.url.clone();
+    let previous_final = session.final_url.clone();
+    let previous_context = session.client.security_context();
     if let Err(err) = session.navigate(url).await {
         eprintln!("spiral-renderer: navigate {url} failed: {err}");
         // An https error response can still carry a valid HSTS
@@ -1248,14 +1293,24 @@ async fn serve_navigation(
     session.persist_hsts(profile_dir);
     let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
     let title = session.document_title();
-    let Some(dom) = session.dom.as_ref() else {
-        return send_bare_complete(transport, tab_id, url.to_string()).await;
+    let rendered = {
+        let Some(dom) = session.dom.as_ref() else {
+            return send_bare_complete(transport, tab_id, url.to_string()).await;
+        };
+        spiral_browser::render_dom_frame(dom)
     };
-    let frame = match spiral_browser::render_dom_frame(dom) {
+    let frame = match rendered {
         Ok(frame) => frame,
         Err(err) => {
             eprintln!("spiral-renderer: render {url} failed: {err}");
-            return send_bare_complete(transport, tab_id, final_url).await;
+            session.dom = previous_dom;
+            session.url = previous_url;
+            session.final_url = previous_final;
+            session.client.set_security_context(previous_context);
+            session.last_navigation_error = Some(McpSessionError::Network(format!(
+                "render failed for {url}: {err}"
+            )));
+            return send_bare_complete(transport, tab_id, url.to_string()).await;
         }
     };
     let (width, height) = (frame.width(), frame.height());
@@ -1265,7 +1320,14 @@ async fn serve_navigation(
     }
     if let Err(err) = validate_frame_rgba(width, height, &rgba) {
         eprintln!("spiral-renderer: refusing to send invalid frame for {url}: {err}");
-        return send_bare_complete(transport, tab_id, final_url).await;
+        session.dom = previous_dom;
+        session.url = previous_url;
+        session.final_url = previous_final;
+        session.client.set_security_context(previous_context);
+        session.last_navigation_error = Some(McpSessionError::Network(format!(
+            "invalid frame for {url}: {err}"
+        )));
+        return send_bare_complete(transport, tab_id, url.to_string()).await;
     }
     transport
         .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {

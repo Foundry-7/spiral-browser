@@ -31,6 +31,21 @@ const PAGE_HTML: &str = "<html><head><title>Agent Fixture</title></head>\
 const SUBMITTED_HTML: &str = "<html><head><title>Submitted</title></head>\
     <body><p>FormSubmittedOk</p></body></html>";
 
+const CSP_FORM_HTML: &str = "<html><head><title>CSP Form</title></head>\
+    <body><div id=\"app\">BeforePost</div>\
+    <form id=\"f\" action=\"/submit\" method=\"post\">\
+    <input name=\"q\" value=\"x\"></form></body></html>";
+
+const CSP_GET_FORM_HTML: &str = "<html><head><title>CSP Get Form</title></head>\
+    <body><div id=\"app\">BeforePost</div>\
+    <form id=\"f\" action=\"/submit\" method=\"get\">\
+    <input name=\"q\" value=\"x\"></form></body></html>";
+
+const POST_FORM_HTML: &str = "<html><head><title>Post Form</title></head>\
+    <body><div id=\"app\">PostFormContent</div>\
+    <form id=\"f\" action=\"/submitted\" method=\"post\">\
+    <input name=\"q\" value=\"x\"></form></body></html>";
+
 const CSP_POST_HTML: &str = "<html><head><title>CSP Post</title></head>\
     <body><div id=\"app\">BeforePost</div>\
     <form id=\"f\" action=\"/submit\" method=\"post\">\
@@ -74,6 +89,26 @@ impl FixtureServer {
                         "boom".to_string(),
                         String::new(),
                     )
+                } else if path == "/csp-form" {
+                    (
+                        "200 OK",
+                        CSP_FORM_HTML.to_string(),
+                        "content-security-policy: form-action 'none'\r\n".to_string(),
+                    )
+                } else if path == "/csp-get-form" {
+                    (
+                        "200 OK",
+                        CSP_GET_FORM_HTML.to_string(),
+                        "content-security-policy: form-action 'none'\r\n".to_string(),
+                    )
+                } else if path == "/csp-default-post" {
+                    (
+                        "200 OK",
+                        CSP_FORM_HTML.to_string(),
+                        "content-security-policy: default-src 'none'\r\n".to_string(),
+                    )
+                } else if path == "/post-form" {
+                    ("200 OK", POST_FORM_HTML.to_string(), String::new())
                 } else if path == "/csp-post-page" {
                     (
                         "200 OK",
@@ -290,4 +325,127 @@ async fn csp_script_src_none_page_can_still_post_its_form() {
         snap.contains("FormSubmittedOk"),
         "POST response page is current: {snap}"
     );
+}
+
+/// Review round 2 regression: a same-site failed
+/// navigation must restore the retained page's document
+/// security context, so a later POST is still judged by
+/// that page's `form-action` policy (not dropped into a
+/// grant-less navigation connect or empty policies).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_navigation_restores_context_for_later_post() {
+    let server = FixtureServer::start("AgentProofContent");
+    let mut session = loopback_session(&[server.port]);
+    session
+        .navigate(&server.url("/csp-form"))
+        .await
+        .expect("navigate CSP form page");
+    let first = session
+        .submit_form("#f")
+        .await
+        .expect_err("form-action 'none' blocks the POST");
+    assert!(first.to_string().contains("form-action"), "{first}");
+
+    let nav_err = session
+        .navigate(&server.url("/bad"))
+        .await
+        .expect_err("500 fails");
+    assert!(matches!(
+        nav_err,
+        spiral_browser::McpSessionError::BadStatus(500, _)
+    ));
+
+    let second = session
+        .submit_form("#f")
+        .await
+        .expect_err("retained page policy still blocks after failed nav");
+    let text = second.to_string();
+    assert!(text.contains("form-action"), "{text}");
+    assert!(
+        !text.contains("no navigation in flight"),
+        "context restored, not left as the failed navigation's: {text}"
+    );
+    let snap = session.snapshot(None).await.expect("snapshot");
+    assert!(snap.contains("BeforePost"), "retained page: {snap}");
+}
+
+/// Review round 2 regression: GET form submissions are
+/// judged by the submitting document's `form-action`
+/// before the browser drives the navigation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_form_respects_form_action_none() {
+    let server = FixtureServer::start("AgentProofContent");
+    let mut session = loopback_session(&[server.port]);
+    session
+        .navigate(&server.url("/csp-get-form"))
+        .await
+        .expect("navigate CSP GET form page");
+    let err = session
+        .submit_form("#f")
+        .await
+        .expect_err("form-action 'none' blocks the GET submission");
+    assert!(err.to_string().contains("form-action"), "{err}");
+    let snap = session.snapshot(None).await.expect("snapshot");
+    assert!(snap.contains("BeforePost"), "did not navigate away: {snap}");
+}
+
+/// Review round 2 regression: `form-action` does not fall
+/// back to `default-src` — a page with only
+/// `default-src 'none'` can still POST its form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_allowed_when_only_default_src_none() {
+    let server = FixtureServer::start("AgentProofContent");
+    let mut session = loopback_session(&[server.port]);
+    session
+        .navigate(&server.url("/csp-default-post"))
+        .await
+        .expect("navigate default-src page");
+    let submitted = session
+        .submit_form("#f")
+        .await
+        .expect("POST allowed: no form-action directive");
+    assert!(submitted.contains("submitted"), "{submitted}");
+    let snap = session.snapshot(None).await.expect("snapshot after POST");
+    assert!(snap.contains("FormSubmittedOk"), "{snap}");
+}
+
+/// Review round 2 regression: a successful POST commits
+/// the submitted page in the worker's rollback
+/// bookkeeping, so a later failed cross-site navigation
+/// rolls back to the submitted page, not the pre-POST one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_then_failed_cross_site_rolls_back_to_submitted_page() {
+    let server_a = FixtureServer::start("AgentProofContent");
+    let server_b = FixtureServer::start("AgentProofContent");
+    let mut session = loopback_session(&[server_a.port, server_b.port]);
+    session
+        .navigate(&server_a.url("/post-form"))
+        .await
+        .expect("navigate A post form");
+    let submitted = session.submit_form("#f").await.expect("POST submits");
+    assert!(submitted.contains("submitted"), "{submitted}");
+    assert_eq!(
+        session.current_final_url(),
+        Some(server_a.url("/submitted").as_str())
+    );
+
+    let err = session
+        .navigate(&server_b.url("/bad"))
+        .await
+        .expect_err("cross-site 500 fails");
+    assert!(matches!(
+        err,
+        spiral_browser::McpSessionError::BadStatus(500, _)
+    ));
+
+    assert_eq!(
+        session.current_final_url(),
+        Some(server_a.url("/submitted").as_str()),
+        "rollback target is the submitted page, not the pre-POST form"
+    );
+    let snap = session
+        .snapshot(None)
+        .await
+        .expect("snapshot after rollback");
+    assert!(snap.contains("FormSubmittedOk"), "{snap}");
 }
