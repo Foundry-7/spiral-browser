@@ -164,7 +164,8 @@ Rule 3 is narrowed again, for maintainer-authored PRs:
   the bot ignored the tier. DeepSeek V4.1 Flash, with read-only
   tools, passed the renderer socket broker (#132 to #136). The bot
   still reviews these PRs and posts a failure when it finds a
-  defect. A pass comes from `scripts/wave.sh review <pr>`, whose
+  defect. A pass comes from `scripts/wave.sh review <pr>`
+  (`sweep` runs it on every PR that lacks a verdict), whose
   reviewers can run the accept commands.
 - **No `vendor:` label, no pass.** An unlabelled maintainer PR was
   assumed to be Meta's work. #132 to #140 carried no label, and

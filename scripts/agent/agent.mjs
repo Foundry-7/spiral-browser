@@ -1338,6 +1338,36 @@ function ensureLabel(name) {
   ]);
 }
 
+/** Maker of the model that wrote a PR, from its commits' Co-Authored-By lines ("Claude Opus 5.6", "GPT-6 Luna").
+ * A name counts only with a version number, so a person called Claude does not. Every non-merge commit must
+ * credit a model and all of them one maker; anything else is undefined and a person names the maker. */
+export function makerFromCommits(commits, makers) {
+  const found = new Set();
+  for (const { message, parents } of commits) {
+    if (parents > 1) continue;
+    const names = [...message.matchAll(/^co-authored-by:\s*([^<\n]+)/gim)].map((m) => m[1].trim());
+    const own = names.filter((n) => /\d/.test(n)).map((n) => makerOf(n, makers) ?? 'unknown');
+    if (!own.length) return undefined;
+    own.forEach((m) => found.add(m));
+  }
+  const [maker] = found;
+  return found.size === 1 && maker !== 'unknown' ? maker : undefined;
+}
+
+/** Add the missing vendor: label when the commits settle the maker; never replaces one. */
+function labelVendor(pr) {
+  const labels = JSON.parse(sh('gh', ['pr', 'view', String(pr), '--json', 'labels'])).labels;
+  if (labels.some((l) => l.name.startsWith('vendor:'))) return log(`PR #${pr} already has a vendor label`);
+  const q = '.[] | {message: .commit.message, parents: (.parents | length)}';
+  const out = sh('gh', ['api', '--paginate', `repos/{owner}/{repo}/pulls/${pr}/commits?per_page=100`, '-q', q]);
+  const commits = out.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const maker = makerFromCommits(commits, loadToml().model_makers);
+  if (!maker) fail(`PR #${pr}: its commits do not settle one model maker; add the vendor:<maker> label by hand`);
+  ensureLabel(`vendor:${maker}`);
+  sh('gh', ['pr', 'edit', String(pr), '--add-label', `vendor:${maker}`]);
+  log(`PR #${pr} labelled vendor:${maker} (every commit credits it)`);
+}
+
 async function run(
   id,
   agent,
@@ -1947,9 +1977,13 @@ function main(argv) {
       fail(e.message),
     );
   }
+  if (cmd === 'label') {
+    if (!Number(target)) fail('usage: agent.mjs label <pr>');
+    return labelVendor(Number(target));
+  }
   if (!['run', 'fix', 'review'].includes(cmd) || !target || !agent) {
     fail(
-      'usage: agent.mjs run <task-id> --agent auto|claude|codex|opencode|antigravity [--ignore-budget] [--effort light|standard|heavy] [--reasoning <level>] [--model <id>] [--timeout 90] [--no-verify-run] [--dry-run [--ref <git-ref>]]\n       agent.mjs fix <pr> --agent auto|claude|codex|opencode|antigravity [--ignore-budget] [--effort light|standard|heavy] [--reasoning <level>] [--model <id>] [--timeout 90] [--no-verify-run] [--dry-run]\n       agent.mjs review <pr> --agent auto|claude|codex|opencode|antigravity [--ignore-budget] [--effort review_docs|review|review_critical (default: from the changed files)] [--reasoning <level>] [--model <id>] [--timeout 30] [--dry-run] [--allow-heavy-review]\n       agent.mjs ship <pr> [--wait] [--dry-run]\n       agent.mjs usage\n       agent.mjs spend',
+      'usage: agent.mjs run <task-id> --agent auto|claude|codex|opencode|antigravity [--ignore-budget] [--effort light|standard|heavy] [--reasoning <level>] [--model <id>] [--timeout 90] [--no-verify-run] [--dry-run [--ref <git-ref>]]\n       agent.mjs fix <pr> --agent auto|claude|codex|opencode|antigravity [--ignore-budget] [--effort light|standard|heavy] [--reasoning <level>] [--model <id>] [--timeout 90] [--no-verify-run] [--dry-run]\n       agent.mjs review <pr> --agent auto|claude|codex|opencode|antigravity [--ignore-budget] [--effort review_docs|review|review_critical (default: from the changed files)] [--reasoning <level>] [--model <id>] [--timeout 30] [--dry-run] [--allow-heavy-review]\n       agent.mjs ship <pr> [--wait] [--dry-run]\n       agent.mjs label <pr>\n       agent.mjs usage\n       agent.mjs spend',
     );
   }
   const timeout = (def) => {
