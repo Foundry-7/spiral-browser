@@ -121,8 +121,10 @@ names the task inheriting each unmet criterion. M2 is waived
   (M3-20, M3-27), page JavaScript runs (M3-24) and measurement closes
   (M3-06); then workers/service workers, media stack evaluation,
   WebDriver support.
-  _Exit: a windowed alpha rendering a named corpus of real sites
-  with a published pass rate; sandboxed, auto-updated._
+  _Exit: a windowed alpha rendering a named corpus of real sites,
+  with their own styles, images and fonts, with a published pass
+  rate; a person can scroll, resize, click links and go back;
+  sandboxed, auto-updated._
 
 ## Product feature map (M4+)
 

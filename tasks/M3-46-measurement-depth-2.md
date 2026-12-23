@@ -5,13 +5,19 @@ status: todo
 branch:
 agent:
 depends_on:
+  - M3-05
   - M3-06
+  - M3-09
+  - M3-45
+  - M3-52
+  - M3-57
 owns:
   - tests/
   - docs/research/
   - docs/decisions/
   - tasks/M3-46-measurement-depth-2.md
 accept:
+  - "cargo run --release --manifest-path tests/real-site-corpus/Cargo.toml"
   - "cargo run --release --manifest-path tests/speedometer/Cargo.toml"
   - "cargo run --release --manifest-path tests/test262-smoke/Cargo.toml"
   - "cargo run --release --manifest-path tests/layout-wpt/Cargo.toml"
@@ -42,8 +48,14 @@ This task owns the remainder, in roughly this order:
   `url/`, http-state/csp/security-policy, storage
   subsets; plus upstream layout reftest import into
   `tests/layout-wpt` at scale, and the live-fetch
-  variant of the real-site corpus once dialling is
-  robust to unreachable address families.
+  variant of the real-site corpus. Unreachable address
+  families no longer block it: M3-07 races addresses.
+- **A corpus check that sees the page.** A site passes today
+  when a frame arrives, its title matches and find-in-page
+  finds a word, so all 8 pass with no stylesheets or images.
+  Record the stylesheets and images (M3-51, M3-52) with
+  each snapshot and compare the drawn page with a reviewed
+  reference. Gate M3 requires this.
 - **Scheduled wiring**: run the corpus and layout
   harnesses in `.github/workflows/scheduled.yml`
   alongside parser-wpt/Test262 (informational tier).

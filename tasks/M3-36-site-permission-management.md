@@ -6,6 +6,7 @@ branch:
 agent:
 depends_on:
   - M3-34
+  - M3-51
 owns:
   - crates/spiral-browser/src/local_network.rs
   - crates/spiral-browser/src/window.rs
@@ -42,7 +43,7 @@ the file stays outside `<profile>/renderer/`.
 ## Reachability
 
 `main.rs --window` → `ShellApp` → the permissions view. Goal 2 is
-reachable once M3-24 loads subresources.
+reachable once pages load subresources (M3-51).
 
 ## Result
 

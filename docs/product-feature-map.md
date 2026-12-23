@@ -42,18 +42,24 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Area | Shipped | Open |
 |---|---|---|
 | History, downloads, find-in-page | M3-02, M3-21 | M3-42 |
-| Windowed shell, per-site renderers | M3-01, M3-19 | M3-37 |
+| Windowed shell, per-site renderers | M3-01, M3-19 | M3-37, M3-60 |
+| Page stylesheets, other page files, images | — | M3-50, M3-51, M3-52 |
+| Scrolling, links, back/forward, forms in the window | — | M3-53, M3-54, M3-55 |
+| Content types, encodings and error pages | — | M3-59 |
+| Cookies shared across a site and kept after a restart | — | M3-56 |
+| HTML parser conformance | M3-43 | M3-58 |
 | Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
 | Local Network Access permission | M3-34 | M3-36 |
 | Security-policy suite on navigation | M3-22 | — |
 | Agent trust from origin, MCP token | M3-20, M3-27 | M3-45 |
-| Readable page text | M3-38, M3-39 | M3-41 |
+| Readable page text | M3-38, M3-39 | M3-41, M3-57 |
+| Agent (MCP) server started from the browser | — | M3-61 |
 | Page JavaScript execution | M3-24 | M3-45 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | — | M3-05 |
 | Measurement closure (corpus, layout WPT, Speedometer) | M3-06 | M3-46 |
-| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07 | M3-10, M3-09, M3-13, M3-12 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07 | M3-47, M3-62, M3-10, M3-09, M3-13, M3-12 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | — | M3-31 |
 
@@ -75,11 +81,31 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   history or storage between them (test proves both directions).
 - **Bookmarks.** Add/edit/move/delete, folders, search, import
   (§3 import), stored per profile in `spiral-storage`.
-- **Tabs and sessions.** Pinned tabs, tab groups, tab search,
+- **Tabs and sessions.** Opening, switching and closing tabs (the
+  window has one today), pinned tabs, tab groups, tab search,
   session restore after restart, crash recovery (restore last
   session, mark unclean shutdown), tab discarding/freezing UI over
   the lifecycle work (Bet 4 stays spike-only, ADR 0011). _Exit:_
   kill -9 mid-session, relaunch restores the tab set.
+- **Tab handling.** With basic tabs: reopen a closed tab, duplicate
+  a tab, drag to reorder or into another window, and a vertical tab
+  list as well as the horizontal strip (design the strip for both
+  from the start). Later: hover previews, tabs side by side, and a
+  sidebar for bookmarks, history and downloads. Muting a tab and
+  media controls on it wait for sound, which needs the M3-04 media
+  decision first.
+- **Where a tab came from.** Each tab records whether the user, a
+  page or an agent opened it, and which page or agent. The browser
+  sets this, never the renderer. The December audit dropped the tab
+  view of this and kept only ledger data; the owner brought it back
+  on 2026-12-23. _Exit sketch:_ a tab opened by a page or an agent
+  never shows as opened by the user.
+- **Workspaces with separate sign-ins.** Named tab sets inside one
+  profile, each with its own cookies and site storage, so two
+  accounts on one site work side by side. History, bookmarks and
+  settings stay shared, unlike profiles. Builds on the browser-owned
+  cookie store (M3-56). _Exit sketch:_ two workspaces signed in to
+  one site never see each other's cookies or storage.
 - **Omnibox.** Local suggestions from history/bookmarks/open tabs
   only; user-selectable search engines (keyword triggers); invalid
   URL vs search disambiguation. No network suggestions, ever.
@@ -90,9 +116,9 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   suggestions in editable fields; dictionary downloads are
   user-initiated signed packs, never silent.
 - **Downloads completion.** UI surface (list, pause/resume where
-  the protocol allows, open/save prompts), Content-Disposition
-  naming (left open in M3-02), danger warnings for executable
-  types. Safety rules from M3-21 stay.
+  the protocol allows, open/save prompts), danger warnings for
+  executable types. Safety rules from M3-21 stay. _Moved to M3:_
+  Content-Disposition naming (M3-59).
 - **Find completion.** Unicode case folding and cross-node spans
   (left open in M3-02).
 - **Import/export.** One-shot import from Chrome/Firefox/Safari:
@@ -147,9 +173,11 @@ The policy engine exists (M2-11); the user surface does not.
   sets the grant. No prompt may be raised by an agent/extended
   surface without the same user decision.
 - **Certificate and error UX.** Certificate viewer (chain, expiry,
-  HSTS state), interstitials for TLS failure, mixed content and
-  CSP refusals with a per-site override path that is explicit and
-  recorded — never a silent downgrade.
+  HSTS state), and a per-site override path for TLS, mixed content
+  and CSP refusals that is explicit and recorded — never a silent
+  downgrade. _Moved to M3:_ the page shown when a connection or
+  certificate fails, with no override, saying what went wrong and
+  what the user can do about it (M3-59).
 - **Certificate Transparency enforcement** (candidate, sequenced
   after the viewer above): CT log inclusion checks in the policy
   layer (M2-11 family), measured before any claim; the viewer
@@ -162,6 +190,13 @@ The policy engine exists (M2-11); the user surface does not.
   per site; third-party cookie toggles over the partitioned jar
   (M2-10); storage usage view per origin (soft-budget data from
   Pillar 2, displayed honestly as accounting, ADR 0011).
+- **What a site has stored about you.** One page per site listing
+  its cookies, storage, cache, permissions and history entries, with
+  delete for each and for all. It covers what is on this device and
+  says so: it cannot show what the site keeps on its own servers.
+- **Forget a site on close.** A per-site choice, off by default, that
+  deletes the site's cookies, storage and cache when its last tab
+  closes. A crash must not skip it: the next start finishes the job.
 - **Filter UI.** Blocked-count per site, allowlist, list
   management (signed lists from user-configured sources) — shipped
   only through the M3-11 gate; default stays OFF until then.
@@ -172,6 +207,8 @@ The policy engine exists (M2-11); the user surface does not.
   measured from the M3-06 corpus): fullscreen, picture-in-picture,
   clipboard, notifications, wake lock, gamepad, MIDI — each behind
   §5 prompts where it needs one.
+- **Frames** (candidate): `<iframe>` is not drawn. A frame from
+  another site needs its own renderer process, so an ADR comes first.
 - **Canvas 2D, then WebGL/WebGPU** (candidate): sequenced *after*
   GPU rasterisation (M3-12) proves the tile seam; a spike measures
   the paint-op gap before any task is written.
@@ -186,8 +223,8 @@ The policy engine exists (M2-11); the user surface does not.
   order and visible focus, keyboard-only navigation of chrome,
   forced-colours and reduced-motion honouring, an accessibility
   tree for assistive tech, screen-reader labels on shell controls.
-  IME/text input (left open in M3-02) is a prerequisite, not a
-  follow-up.
+  IME/text input is a prerequisite, not a follow-up. _Moved to
+  M3:_ it lands with window forms (M3-55).
 - **DevTools** (candidate): minimal first — console output,
   view-source, element inspection over the stored DOM; full
   network/inspector panels only after the corpus renders and
@@ -286,9 +323,8 @@ with integration sketch required before any task is claimed.
   waves and sequenced tasks exactly as listed in `STATE.md` (§Next)
   and `PLAN.md` (M3) — those files own live sequencing, so this map
   deliberately does not enumerate task IDs here — plus M3-31
-  auto-update. _Exit: Gate M3 passes — windowed alpha, named
-  real-site corpus with published pass rate, sandboxed,
-  auto-updated._
+  auto-update. _Exit: Gate M3 passes (`gates/M3.md` holds the
+  criteria)._
 - **M4 — daily-driver desktop:** §3 spine, §4 vault (passkeys per
   its spike), §5 site controls, §6 accessibility/IME and minimal
   DevTools, §7 agent surfaces, §9 installers/default-browser.
