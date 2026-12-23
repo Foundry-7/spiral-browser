@@ -158,6 +158,7 @@ fn loopback_session(ports: &[u16]) -> AgentPageSession {
             std::process::id()
         )),
         profile_dir: None,
+        cookie_store: None,
         broker_egress: Some(
             EgressPolicy::confined()
                 .with_allowed_hosts(["127.0.0.1"])

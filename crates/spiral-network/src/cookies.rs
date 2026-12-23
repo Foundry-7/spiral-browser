@@ -40,6 +40,9 @@
 //! of 180 cookies (the RFC 6265bis recommendation) bounds
 //! growth, oldest first.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use spiral_context::{Origin, StorageKey};
@@ -327,10 +330,161 @@ impl SendContext {
     }
 }
 
+/// The jar-internal partition identity for a storage key
+/// (M3-56): first-party cookies are scoped by SITE
+/// (scheme + registrable domain), not by full origin, so a
+/// `Domain=` cookie set on one host/port of a site is sent
+/// across the site's hosts and ports as RFC 6265 requires
+/// (per-cookie domain/host-only rules still apply on top);
+/// partitioned (CHIPS) cookies reduce both components to
+/// sites the same way. Persisted snapshots already carry
+/// this normalised form in their partition field.
+fn cookie_partition(key: &StorageKey) -> String {
+    let origin_site = crate::psl::site_for_origin(key.origin());
+    match key.top_site() {
+        None => origin_site.serialise(),
+        Some(top_site) => format!("{}|{}", origin_site.serialise(), top_site.serialise()),
+    }
+}
+
 /// The cookie jar: every partition's cookies in insertion order.
 #[derive(Debug, Clone, Default)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
+}
+
+/// Where a [`Client`](crate::Client) gets its cookies from
+/// and puts `Set-Cookie` values (M3-56, ADR 0046). The
+/// default is a plain in-process [`CookieJar`]
+/// ([`LocalCookieStore`]); the browser process can share
+/// one jar across renderer processes by installing a
+/// store that mediates through the broker, so the jar
+/// itself never lives in a renderer. Methods are boxed
+/// futures because the production implementation talks to
+/// another process; local implementations complete
+/// immediately.
+///
+/// `now` is supplied by the caller (the client's clock
+/// reading for the hop) so implementations stay testable
+/// without a clock dependency.
+pub trait CookieStore: Send + Sync {
+    /// The `Cookie` header value for one request, or empty
+    /// when no cookie may be sent (also on any store-side
+    /// failure: sending no cookies is the fail-closed
+    /// outcome everywhere this is used).
+    fn cookie_header<'a>(
+        &'a self,
+        url: &'a str,
+        request: &'a RequestInfo,
+        key: &'a StorageKey,
+        context: SendContext,
+        now: SystemTime,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+
+    /// Store one response's `Set-Cookie` values, returning
+    /// the rejects for logging (mirrors
+    /// [`CookieJar::store_response_cookies`]).
+    fn store_response_cookies<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a [String],
+        request: &'a RequestInfo,
+        key: &'a StorageKey,
+        now: SystemTime,
+    ) -> Pin<Box<dyn Future<Output = Vec<CookieReject>> + Send + 'a>>;
+
+    /// Number of stored cookies, where the backend can
+    /// answer locally (the default local store). Remote
+    /// mediation may not know without a round-trip and
+    /// reports the default `0`.
+    fn len(&self) -> usize {
+        0
+    }
+
+    /// Whether the store holds no cookies (local backends
+    /// answer from [`CookieStore::len`]).
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drop every stored cookie, where the backend can do
+    /// so locally (default: no-op for remote mediation —
+    /// clearing is a browser-side act, never a renderer's).
+    fn clear(&self) {}
+}
+
+/// The default [`CookieStore`]: a [`CookieJar`] behind a
+/// mutex in this process (every pre-M3-56 client behaved
+/// exactly this way).
+#[derive(Debug, Clone)]
+pub struct LocalCookieStore {
+    jar: Arc<std::sync::Mutex<CookieJar>>,
+}
+
+impl LocalCookieStore {
+    /// A store wrapping `jar` (shared ownership: clones of
+    /// the `Arc` elsewhere see the same jar).
+    #[must_use]
+    pub fn new(jar: CookieJar) -> Self {
+        Self {
+            jar: Arc::new(std::sync::Mutex::new(jar)),
+        }
+    }
+
+    /// The shared jar handle, for callers that snapshot
+    /// or inspect the same jar this store serves from.
+    #[must_use]
+    pub fn jar(&self) -> Arc<std::sync::Mutex<CookieJar>> {
+        Arc::clone(&self.jar)
+    }
+}
+
+impl CookieStore for LocalCookieStore {
+    fn cookie_header<'a>(
+        &'a self,
+        _url: &'a str,
+        request: &'a RequestInfo,
+        key: &'a StorageKey,
+        context: SendContext,
+        now: SystemTime,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
+        let jar = Arc::clone(&self.jar);
+        Box::pin(async move {
+            jar.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cookie_header(request, key, context, now)
+        })
+    }
+
+    fn store_response_cookies<'a>(
+        &'a self,
+        _url: &'a str,
+        headers: &'a [String],
+        request: &'a RequestInfo,
+        key: &'a StorageKey,
+        now: SystemTime,
+    ) -> Pin<Box<dyn Future<Output = Vec<CookieReject>> + Send + 'a>> {
+        let jar = Arc::clone(&self.jar);
+        Box::pin(async move {
+            jar.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store_response_cookies(headers, request, key, now)
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    fn clear(&self) {
+        self.jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 impl CookieJar {
@@ -365,6 +519,192 @@ impl CookieJar {
         self.cookies.clear();
     }
 
+    /// Serialise the jar for persistence (M3-56, ADR 0046):
+    /// a small versioned binary format — magic, cookie
+    /// count, then per cookie length-prefixed UTF-8 fields
+    /// (name, value, domain, path, partition), a flags byte
+    /// (host-only/secure/HttpOnly/partitioned), a SameSite
+    /// discriminant byte, and expiry/creation as
+    /// (seconds since the Unix epoch, nanoseconds), with
+    /// expiry seconds `-1` for session cookies. The caller
+    /// decides where the bytes live (the browser profile's
+    /// `cookies.bin`, written atomically).
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        fn put_str(out: &mut Vec<u8>, value: &str) {
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        fn put_time(out: &mut Vec<u8>, time: SystemTime) {
+            let since_epoch = time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default();
+            out.extend_from_slice(&(since_epoch.as_secs() as i64).to_le_bytes());
+            out.extend_from_slice(&since_epoch.subsec_nanos().to_le_bytes());
+        }
+        let mut out = Vec::with_capacity(64 + self.cookies.len() * 64);
+        out.extend_from_slice(b"SPCK1");
+        out.extend_from_slice(&(self.cookies.len() as u32).to_le_bytes());
+        for cookie in &self.cookies {
+            put_str(&mut out, &cookie.name);
+            put_str(&mut out, &cookie.value);
+            put_str(&mut out, &cookie.domain);
+            put_str(&mut out, &cookie.path);
+            put_str(&mut out, &cookie.partition);
+            let mut flags = 0u8;
+            if cookie.host_only {
+                flags |= 1;
+            }
+            if cookie.secure {
+                flags |= 2;
+            }
+            if cookie.http_only {
+                flags |= 4;
+            }
+            if cookie.partitioned {
+                flags |= 8;
+            }
+            out.push(flags);
+            out.push(match cookie.same_site {
+                SameSite::Strict => 0,
+                SameSite::Lax => 1,
+                SameSite::None => 2,
+                SameSite::Default => 3,
+            });
+            match cookie.expires {
+                Some(expires) => put_time(&mut out, expires),
+                None => {
+                    out.extend_from_slice(&(-1i64).to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            put_time(&mut out, cookie.created);
+        }
+        out
+    }
+
+    /// Restore a jar from [`CookieJar::snapshot`] bytes.
+    /// Trailing bytes, truncated fields, absurd counts and
+    /// invalid UTF-8 are all errors (the caller discards
+    /// the snapshot and starts empty, as with history).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`spiral_core::Error::Parse`] on any malformed
+    /// input.
+    pub fn restore_snapshot(bytes: &[u8]) -> Result<Self, spiral_core::Error> {
+        fn bad(detail: &str) -> spiral_core::Error {
+            spiral_core::Error::Parse(format!("cookie snapshot: {detail}"))
+        }
+        struct Reader<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+        impl Reader<'_> {
+            fn take(&mut self, count: usize) -> Result<&[u8], spiral_core::Error> {
+                let end = self
+                    .pos
+                    .checked_add(count)
+                    .filter(|end| *end <= self.bytes.len())
+                    .ok_or_else(|| bad("truncated"))?;
+                let slice = &self.bytes[self.pos..end];
+                self.pos = end;
+                Ok(slice)
+            }
+            fn u32(&mut self) -> Result<u32, spiral_core::Error> {
+                Ok(u32::from_le_bytes(
+                    self.take(4)?.try_into().expect("4 bytes"),
+                ))
+            }
+            fn i64(&mut self) -> Result<i64, spiral_core::Error> {
+                Ok(i64::from_le_bytes(
+                    self.take(8)?.try_into().expect("8 bytes"),
+                ))
+            }
+            fn byte(&mut self) -> Result<u8, spiral_core::Error> {
+                Ok(self.take(1)?[0])
+            }
+            fn string(&mut self) -> Result<String, spiral_core::Error> {
+                let len = self.u32()? as usize;
+                if len > 1_000_000 {
+                    return Err(bad("field too long"));
+                }
+                let raw = self.take(len)?;
+                String::from_utf8(raw.to_vec()).map_err(|_| bad("invalid UTF-8"))
+            }
+            fn time(&mut self) -> Result<SystemTime, spiral_core::Error> {
+                let secs = self.i64()?;
+                let nanos = self.u32()?;
+                // Bound well inside every platform's SystemTime
+                // range (9999-12-31): a crafted snapshot must
+                // discard, never overflow the epoch addition
+                // (Windows FILETIME range is far narrower than
+                // i64 seconds).
+                const MAX_SNAPSHOT_SECS: i64 = 253_402_300_799;
+                if !(0..=MAX_SNAPSHOT_SECS).contains(&secs) || nanos >= 1_000_000_000 {
+                    return Err(bad("invalid timestamp"));
+                }
+                Ok(SystemTime::UNIX_EPOCH + Duration::new(secs as u64, nanos))
+            }
+        }
+        let mut reader = Reader { bytes, pos: 0 };
+        if reader.take(5)? != b"SPCK1" {
+            return Err(bad("bad magic"));
+        }
+        let count = reader.u32()?;
+        if count > 100_000 {
+            return Err(bad("cookie count too large"));
+        }
+        let mut cookies = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let name = reader.string()?;
+            let value = reader.string()?;
+            let domain = reader.string()?;
+            let path = reader.string()?;
+            let partition = reader.string()?;
+            let flags = reader.byte()?;
+            let same_site = match reader.byte()? {
+                0 => SameSite::Strict,
+                1 => SameSite::Lax,
+                2 => SameSite::None,
+                3 => SameSite::Default,
+                _ => return Err(bad("invalid SameSite discriminant")),
+            };
+            let expires_secs = reader.i64()?;
+            let expires = if expires_secs < 0 {
+                let _nanos = reader.u32()?;
+                None
+            } else if expires_secs > 253_402_300_799 {
+                return Err(bad("expiry timestamp out of range"));
+            } else {
+                let nanos = reader.u32()?;
+                if nanos >= 1_000_000_000 {
+                    return Err(bad("invalid expiry nanoseconds"));
+                }
+                Some(SystemTime::UNIX_EPOCH + Duration::new(expires_secs as u64, nanos))
+            };
+            let created = reader.time()?;
+            cookies.push(Cookie {
+                name,
+                value,
+                domain,
+                host_only: flags & 1 != 0,
+                path,
+                secure: flags & 2 != 0,
+                http_only: flags & 4 != 0,
+                partitioned: flags & 8 != 0,
+                same_site,
+                expires,
+                created,
+                partition,
+            });
+        }
+        if reader.pos != bytes.len() {
+            return Err(bad("trailing bytes"));
+        }
+        Ok(Self { cookies })
+    }
+
     /// Store one `Set-Cookie` header value received on `request`
     /// within partition `key`.
     ///
@@ -385,7 +725,7 @@ impl CookieJar {
         now: SystemTime,
     ) -> Result<(), CookieReject> {
         let parsed = parse_set_cookie(header, request, key, now)?;
-        let partition = key.serialise();
+        let partition = cookie_partition(key);
         // Replacement keeps the original creation time (RFC
         // 6265bis store step), which the Lax-Allow-Unsafe window
         // and send ordering depend on.
@@ -453,7 +793,7 @@ impl CookieJar {
         now: SystemTime,
     ) -> String {
         self.clear_expired(now);
-        let partition = key.serialise();
+        let partition = cookie_partition(key);
         let mut matched: Vec<&Cookie> = self
             .cookies
             .iter()
@@ -495,7 +835,7 @@ impl CookieJar {
         now: SystemTime,
     ) -> Vec<Cookie> {
         self.clear_expired(now);
-        let partition = key.serialise();
+        let partition = cookie_partition(key);
         self.cookies
             .iter()
             .filter(|c| {
@@ -1628,5 +1968,55 @@ mod tests {
             ),
             "a=2"
         );
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_rejects_garbage() {
+        let mut jar = CookieJar::new();
+        let key = first_party("https://example.com/");
+        jar.set_from_header(
+            "sid=abc; Path=/; HttpOnly; Secure; Max-Age=3600",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        jar.set_from_header(
+            "theme=dark; Path=/",
+            &req("https://example.com/"),
+            &key,
+            now(),
+        )
+        .unwrap();
+        let bytes = jar.snapshot();
+        let mut restored = CookieJar::restore_snapshot(&bytes).expect("snapshot restores");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(
+            restored.cookie_header(
+                &req("https://example.com/"),
+                &key,
+                SendContext::same_site(),
+                now()
+            ),
+            "sid=abc; theme=dark"
+        );
+        // HttpOnly survives the round trip as script-invisible.
+        let visible = restored.script_visible(&req("https://example.com/"), &key, now());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name(), "theme");
+        // Garbage and truncated snapshots are refused, not
+        // partially restored.
+        assert!(CookieJar::restore_snapshot(b"not a snapshot").is_err());
+        assert!(CookieJar::restore_snapshot(&bytes[..bytes.len() - 3]).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(CookieJar::restore_snapshot(&trailing).is_err());
+        // A crafted far-future `created` timestamp (the last
+        // 12 bytes: i64 seconds + u32 nanos) is refused, never
+        // overflowing the epoch addition on narrow platforms.
+        let mut crafted = bytes.clone();
+        let end = crafted.len();
+        crafted[end - 12..end - 4].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(CookieJar::restore_snapshot(&crafted).is_err());
     }
 }

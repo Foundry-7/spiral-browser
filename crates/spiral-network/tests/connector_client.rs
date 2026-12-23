@@ -115,6 +115,7 @@ fn spawn_broker(
             let request = ConnectRequest {
                 host,
                 port,
+                scheme: "ws".to_string(),
                 purpose: ConnectPurpose::WebSocket,
             };
             let sent = match direct.connect(&request).await {
@@ -212,6 +213,7 @@ async fn direct_connector_classifies_failures() {
     let request = |port| ConnectRequest {
         host: "localhost".to_string(),
         port,
+        scheme: "http".to_string(),
         purpose: ConnectPurpose::Fetch { top_level: false },
     };
     let confined =

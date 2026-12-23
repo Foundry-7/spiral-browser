@@ -206,7 +206,14 @@ impl HelloMessage {
     /// ([`AgentErrorKind::Load`], [`AgentErrorKind::Download`]) and
     /// [`AgentAction::PageStatus`] joins the protocol. A version-6
     /// peer decodes none of them, so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 7;
+    ///
+    /// Version 8 (M3-56 round 2): [`BrokerRequest::Connect`]
+    /// names the URL scheme, so the browser can record the
+    /// dialled origin (scheme + host + port) of every hop —
+    /// including redirects — for cookie mediation. A version-7
+    /// peer's dials would record no scheme and misjudge
+    /// first-party partitions, so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 8;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -246,8 +253,58 @@ pub enum BrokerRequest {
         host: String,
         /// Port.
         port: u16,
+        /// The URL scheme (`http`/`https`/`ws`/`wss`): lets the
+        /// browser record the dialled origin for cookie
+        /// mediation (M3-56 round 2).
+        scheme: String,
         /// What the connection is for.
         purpose: BrokerPurpose,
+    },
+    /// Ask for the `Cookie` header value for a request to
+    /// `url` (M3-56, ADR 0046): the browser-owned cookie
+    /// store answers from its own records (spawn site,
+    /// recorded initiator and target), never from
+    /// renderer claims alone.
+    CookieQuery {
+        /// Request id, echoed in the reply.
+        id: u64,
+        /// The tab the request serves.
+        tab_id: TabId,
+        /// The request URL the client is about to dial.
+        url: String,
+        /// The hop is a top-level navigation/fetch.
+        top_level: bool,
+        /// The request method is GET.
+        method_is_get: bool,
+        /// The client's own SameSite verdict for this
+        /// request (M3-56 round 4): it may only narrow —
+        /// the broker ANDs it with its own record-based
+        /// verdict, never the other way round.
+        client_same_site: bool,
+        /// The client computed a partitioned storage key
+        /// for this request (round 4): likewise narrowing
+        /// only — a partitioned claim vetoes first-party
+        /// treatment even where broker records would allow.
+        client_partitioned: bool,
+    },
+    /// Hand `Set-Cookie` header values from a response to
+    /// `url` to the browser-owned store (M3-56): accepted
+    /// only when the browser has dialled that origin for
+    /// this tab at any earlier point.
+    CookieStore {
+        /// Request id, echoed in the reply.
+        id: u64,
+        /// The tab the response serves.
+        tab_id: TabId,
+        /// The URL the response came from.
+        url: String,
+        /// Raw `Set-Cookie` header values.
+        headers: Vec<String>,
+        /// The client computed a partitioned storage key
+        /// for this response (M3-56 round 4): narrowing
+        /// only — a partitioned claim vetoes first-party
+        /// storage even where broker records would allow.
+        client_partitioned: bool,
     },
 }
 
@@ -292,6 +349,19 @@ pub enum BrokerReply {
         kind: BrokerFailure,
         /// Human-readable detail.
         message: String,
+    },
+    /// Answer to a `CookieQuery`: the `Cookie` header value
+    /// to send (empty when nothing may be sent).
+    Cookies {
+        /// The request id.
+        id: u64,
+        /// The header value (never logged by either side).
+        header: String,
+    },
+    /// Acknowledgement of a `CookieStore` hand-off.
+    CookieStored {
+        /// The request id.
+        id: u64,
     },
 }
 
@@ -1048,6 +1118,7 @@ mod tests {
             tab_id: TabId(3),
             host: "example.com".to_string(),
             port: 443,
+            scheme: "https".to_string(),
             purpose: BrokerPurpose::Navigation,
         };
         let bytes = postcard::to_allocvec(&request).unwrap();

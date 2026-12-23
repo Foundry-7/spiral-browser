@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod broker;
+pub mod cookies;
 pub mod display_list;
 pub mod downloads;
 mod error_page;

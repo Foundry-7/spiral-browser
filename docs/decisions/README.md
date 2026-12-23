@@ -120,7 +120,11 @@ limits, per-fetch CSP kind through the client, cross-origin
 stylesheets under CSP + broker purpose; M3-51),
 0045 image format coverage (browser parity plus JPEG XL:
 image crate raster, zenjxl-decoder, avif-rust, resvg SVG,
-one pre-allocation size gate; M3-52).
+one pre-allocation size gate; M3-52),
+0046 browser-owned cookies (one persisted store per
+profile in the browser process, broker mediation decided
+from browser records, HttpOnly transient-only in
+renderers; M3-56).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

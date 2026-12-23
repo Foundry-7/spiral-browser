@@ -58,7 +58,7 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
-use spiral_context::{Origin, StorageKey};
+pub use spiral_context::{Origin, StorageKey};
 use spiral_core::{Decision, Error, FilterHook, Host, LoadFailure, Party, Resolver, Result, Url};
 use spiral_net::egress_policy::EgressPolicy;
 use spiral_net::TlsConnector;
@@ -77,7 +77,7 @@ pub use connector::{
     ConnectError, ConnectErrorKind, ConnectFuture, ConnectPurpose, ConnectRequest, Connector,
     DirectConnector,
 };
-pub use cookies::{CookieJar, SendContext};
+pub use cookies::{CookieJar, CookieStore, LocalCookieStore, SendContext};
 pub use policy::{
     merge_hsts_snapshots, CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation,
     CspDirective, CspFetchKind, CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy,
@@ -524,7 +524,11 @@ pub struct Client<R: Resolver> {
     /// instead of local resolve + dial (M3-34, ADR 0039).
     connector: Option<Arc<dyn Connector>>,
     pool: Arc<ConnectionPool>,
-    jar: Arc<Mutex<CookieJar>>,
+    /// Cookie backend (M3-56, ADR 0046): a local jar by
+    /// default; the browser process installs its shared,
+    /// persisted store (directly, or mediated over the
+    /// broker in renderers).
+    cookies: Arc<dyn CookieStore>,
     tls: TlsState,
     max_redirects: usize,
     top_site: Option<Origin>,
@@ -656,7 +660,7 @@ impl<R: Resolver> Client<R> {
             egress_policy: None,
             connector: None,
             pool: Arc::new(ConnectionPool::new()),
-            jar: Arc::new(Mutex::new(CookieJar::new())),
+            cookies: Arc::new(LocalCookieStore::new(CookieJar::new())),
             tls: match TlsConnector::new() {
                 Ok(connector) => TlsState::Ready(connector),
                 Err(e) => TlsState::Failed(e.to_string()),
@@ -798,21 +802,27 @@ impl<R: Resolver> Client<R> {
         self.pool = pool;
     }
 
-    /// Number of cookies currently in the jar.
+    /// Number of cookies currently in the jar (as far as
+    /// the installed [`CookieStore`] can report locally).
     #[must_use]
     pub fn cookie_count(&self) -> usize {
-        self.jar
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.cookies.len()
     }
 
-    /// Empty the cookie jar.
+    /// Empty the cookie jar (where the installed
+    /// [`CookieStore`] supports it locally).
     pub fn clear_cookies(&self) {
-        self.jar
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.cookies.clear();
+    }
+
+    /// Replace the cookie backend (M3-56, ADR 0046): the
+    /// browser process installs its shared, persisted
+    /// store here (directly for its own clients, or
+    /// broker-mediated in renderers). Cookies already in
+    /// the previous backend stay there; install before
+    /// first use.
+    pub fn set_cookie_store(&mut self, store: Arc<dyn CookieStore>) {
+        self.cookies = store;
     }
 
     /// Install (or clear, with `None`) the embedding document's
@@ -1299,21 +1309,22 @@ impl<R: Resolver> Client<R> {
 
     /// The `Cookie` header value for one hop (jar lookup under
     /// the hop's partition and SameSite context).
-    fn cookie_header_for(&self, prepared: &Prepared, method: &Method) -> String {
+    async fn cookie_header_for(&self, prepared: &Prepared, method: &Method) -> String {
         let context = SendContext {
             same_site: prepared.same_site,
             top_level: prepared.top_level,
             method_is_get: *method == Method::GET,
         };
-        self.jar
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let url = prepared.parsed.url.as_str();
+        self.cookies
             .cookie_header(
+                &url,
                 &prepared.request_info,
                 &prepared.storage_key,
                 context,
                 SystemTime::now(),
             )
+            .await
     }
 
     /// Automatic CORS preflight for one hop (M3-07, Fetch
@@ -1387,7 +1398,7 @@ impl<R: Resolver> Client<R> {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        let credentials = !self.cookie_header_for(prepared, method).is_empty();
+        let credentials = !self.cookie_header_for(prepared, method).await.is_empty();
 
         let mut extra_headers = vec![
             ("origin".to_string(), origin.clone()),
@@ -1468,18 +1479,20 @@ impl<R: Resolver> Client<R> {
         };
         let key = PoolKey::new(&parsed.scheme, &parsed.host, parsed.port);
 
-        // CORS preflights (`send_cookies == false`) carry no
-        // cookies, per Fetch §3.2.5.
-        let cookie_header = if options.send_cookies {
-            self.cookie_header_for(prepared, method)
-        } else {
-            String::new()
-        };
-
         let pooled = self.pool.checkout(&key);
         let reused = pooled.is_some();
         let mut sender = pooled;
         let mut last_err: Option<Error> = None;
+        // CORS preflights (`send_cookies == false`) carry no
+        // cookies, per Fetch §3.2.5. The header is looked up
+        // after the connection is acquired (below): a
+        // brokered store decides from the dials the browser
+        // has recorded for this tab, and a fresh dial must
+        // precede the lookup or a redirect hop's cookies
+        // would be judged against the previous hop
+        // (M3-56 round 2). Pooled reuse needs no new dial —
+        // the browser's record of the original dial stands.
+        let mut cookie_header: Option<String> = None;
         for attempt in 0..2 {
             let mut active = match sender.take() {
                 Some(s) => s,
@@ -1489,6 +1502,7 @@ impl<R: Resolver> Client<R> {
                         let request = ConnectRequest {
                             host: parsed.host.clone(),
                             port: parsed.port,
+                            scheme: parsed.scheme.clone(),
                             purpose: ConnectPurpose::Fetch {
                                 top_level: prepared.purpose_top_level,
                             },
@@ -1501,6 +1515,14 @@ impl<R: Resolver> Client<R> {
                     }
                 },
             };
+            if cookie_header.is_none() {
+                cookie_header = Some(if options.send_cookies {
+                    self.cookie_header_for(prepared, method).await
+                } else {
+                    String::new()
+                });
+            }
+            let cookie_header = cookie_header.as_deref().unwrap_or_default();
             let version = if active.is_http2() {
                 Version::HTTP_2
             } else {
@@ -1511,7 +1533,7 @@ impl<R: Resolver> Client<R> {
                 method,
                 chunks,
                 &self.user_agent,
-                &cookie_header,
+                cookie_header,
                 prepared.referer.as_deref(),
                 RequestSpec {
                     content_type: options.content_type,
@@ -1561,22 +1583,24 @@ impl<R: Resolver> Client<R> {
         }))
     }
 
-    /// Store a hop's `Set-Cookie` headers in the jar.
-    fn store_cookies(&self, prepared: &Prepared, headers: &[(String, String)]) {
+    /// Store a hop's `Set-Cookie` headers via the cookie
+    /// backend.
+    async fn store_cookies(&self, prepared: &Prepared, headers: &[(String, String)]) {
         let values = set_cookie_values(headers);
         if values.is_empty() {
             return;
         }
+        let url = prepared.parsed.url.as_str();
         let rejected = self
-            .jar
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookies
             .store_response_cookies(
+                &url,
                 &values,
                 &prepared.request_info,
                 &prepared.storage_key,
                 SystemTime::now(),
-            );
+            )
+            .await;
         for reason in rejected {
             log::debug!("cookie rejected for {}: {reason}", prepared.parsed.host);
         }
@@ -1616,7 +1640,7 @@ impl<R: Resolver> Client<R> {
                     HopOptions::standard(content_type),
                 )
                 .await?;
-            self.store_cookies(&prepared, &hop.headers);
+            self.store_cookies(&prepared, &hop.headers).await;
             self.record_hsts_for_hop(&prepared, &hop.headers);
             self.check_coep(&prepared, &hop.headers)?;
 
@@ -1846,7 +1870,7 @@ impl<R: Resolver> Client<R> {
                     HopOptions::standard(None),
                 )
                 .await?;
-            self.store_cookies(&prepared, &hop.headers);
+            self.store_cookies(&prepared, &hop.headers).await;
             self.record_hsts_for_hop(&prepared, &hop.headers);
             self.check_coep(&prepared, &hop.headers)?;
             let location = hop
@@ -1947,6 +1971,7 @@ impl<R: Resolver> Client<R> {
             let request = ConnectRequest {
                 host: parsed.host.clone(),
                 port: parsed.port,
+                scheme: parsed.scheme.clone(),
                 purpose: ConnectPurpose::WebSocket,
             };
             let stream = connector

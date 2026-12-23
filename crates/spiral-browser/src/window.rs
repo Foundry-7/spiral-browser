@@ -431,6 +431,7 @@ fn host_worker(
     frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
     profile_dir: Option<PathBuf>,
     permissions: LocalNetworkAccess,
+    cookie_store: std::sync::Arc<dyn spiral_network::CookieStore>,
 ) {
     let mut host = match RendererHost::new(
         renderer_program_path(),
@@ -445,6 +446,7 @@ fn host_worker(
         }
     };
     host.set_local_network_access(permissions);
+    host.set_cookie_store(cookie_store);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -773,11 +775,30 @@ impl ShellApp {
         );
         let renderer_dir = profile_dir.as_deref().map(renderer_profile_dir);
         let host_permissions = permissions.clone();
+        // One browser-owned cookie store per profile
+        // (M3-56, ADR 0046), created here in the browser
+        // process and shared by the renderer host worker
+        // (via the broker) and downloads. Agent sessions
+        // and agent downloads get a separate memory-only
+        // store, never the user's.
+        let user_cookies: std::sync::Arc<dyn spiral_network::CookieStore> =
+            std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(
+                profile_dir.as_ref().map(|dir| dir.join("cookies.bin")),
+            ));
+        let agent_cookies: std::sync::Arc<dyn spiral_network::CookieStore> =
+            std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None));
+        let host_cookies = std::sync::Arc::clone(&user_cookies);
         std::thread::spawn(move || {
-            host_worker(host_cmd_rx, frame_tx, renderer_dir, host_permissions);
+            host_worker(
+                host_cmd_rx,
+                frame_tx,
+                renderer_dir,
+                host_permissions,
+                host_cookies,
+            );
         });
-        let downloads =
-            DownloadManager::new().map_err(|err| WindowError::Session(err.to_string()))?;
+        let downloads = DownloadManager::new(user_cookies, agent_cookies)
+            .map_err(|err| WindowError::Session(err.to_string()))?;
         let profile = if config.ephemeral {
             ProfileMode::Ephemeral
         } else {
@@ -1101,7 +1122,13 @@ impl ShellApp {
         // The address the user went to, not one a renderer named.
         let url = self.current_url_or_pending();
         let html = if let McpSessionError::Download { filename, .. } = err {
-            let offer = DownloadOffer::new(&url, filename);
+            // The page current when the file navigation
+            // failed offered it (the pending address is the
+            // file itself): record it so the saved-file
+            // re-fetch is judged under that page's document
+            // context, not the file URL's (M3-56 round 2).
+            let offered_from = self.current_url().to_string();
+            let offer = DownloadOffer::new(&url, filename, &offered_from);
             let html = offer.page();
             self.download_offer = Some(offer);
             html
@@ -1435,7 +1462,16 @@ impl ShellApp {
             Some(offer) => offer.filename.clone(),
             None => suggested_filename(&url),
         });
-        let result = self.runtime.block_on(self.downloads.download(&url, &dest));
+        // Judge the re-fetch under the offering page's
+        // context when this download came from an offer;
+        // a plain page download is its own document.
+        let page_url = match &offer {
+            Some(offer) if !offer.offered_from.is_empty() => offer.offered_from.clone(),
+            _ => url.clone(),
+        };
+        let result = self
+            .runtime
+            .block_on(self.downloads.download(&url, &dest, Some(&page_url)));
         if let Some(offer) = offer {
             let html = match &result {
                 Ok(record) => {

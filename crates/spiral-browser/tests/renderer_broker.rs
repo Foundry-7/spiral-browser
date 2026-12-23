@@ -92,6 +92,10 @@ async fn harness(egress: Option<EgressPolicy>, present: Option<&str>) -> Harness
         grants: NavigationGrants::default(),
         initiator: Initiator::new("https://app.example:443"),
         local_network: LocalNetworkAccess::interactive(None),
+        cookies: std::sync::Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        )),
+        site: spiral_network::Origin::parse("https://app.example"),
     };
     let token = new_token().unwrap();
     let (browser, renderer) = channel_pair();
@@ -116,6 +120,7 @@ fn request(port: u16, purpose: ConnectPurpose) -> ConnectRequest {
     ConnectRequest {
         host: "fixture.test".to_string(),
         port,
+        scheme: "https".to_string(),
         purpose,
     }
 }
@@ -134,7 +139,7 @@ async fn brokered_socket_reaches_the_server_during_a_navigation() {
     assert_eq!(err.kind, ConnectErrorKind::Denied, "{err}");
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 
-    h.grants.open(tab);
+    h.grants.open(tab, None, None);
     let stream = connector
         .connect(&request(port, NAV))
         .await
@@ -170,7 +175,7 @@ async fn a_navigation_cannot_exceed_its_connect_budget() {
     let h = harness(None, None).await;
     let tab = TabId(1);
     let connector = BrokeredConnector::new(Arc::clone(&h.client), tab);
-    h.grants.open(tab);
+    h.grants.open(tab, None, None);
     for _ in 0..NAVIGATION_CONNECT_BUDGET {
         connector
             .connect(&request(port, NAV))
@@ -212,7 +217,7 @@ async fn a_public_page_reaches_loopback_only_with_permission() {
     ] {
         let (port, accepted) = greeter();
         let h = harness(None, None).await;
-        h.grants.open(TabId(1));
+        h.grants.open(TabId(1), None, None);
         let public = "93.184.216.34".parse().unwrap();
         h.policy
             .initiator
@@ -271,7 +276,7 @@ async fn a_loopback_page_reaches_loopback_and_a_closed_tab_nothing() {
             .unwrap_err();
         assert_eq!(err.kind, ConnectErrorKind::Denied, "no document yet");
     }
-    h.grants.open(TabId(1));
+    h.grants.open(TabId(1), None, None);
     connector.connect(&request(port, NAV)).await.unwrap();
     h.grants.complete(TabId(1));
     for purpose in DOCUMENT_PURPOSES {
@@ -289,7 +294,7 @@ async fn a_loopback_page_reaches_loopback_and_a_closed_tab_nothing() {
 async fn a_tab_that_left_raises_no_question() {
     let (port, _) = greeter();
     let h = harness(None, None).await;
-    h.grants.open(TabId(1));
+    h.grants.open(TabId(1), None, None);
     let public = "93.184.216.34".parse().unwrap();
     h.policy
         .initiator
@@ -298,6 +303,7 @@ async fn a_tab_that_left_raises_no_question() {
     let slow = ConnectRequest {
         host: "slow.test".to_string(),
         port,
+        scheme: "wss".to_string(),
         purpose: ConnectPurpose::WebSocket,
     };
     let (result, ()) = tokio::join!(connector.connect(&slow), async {
@@ -314,11 +320,12 @@ async fn a_tab_that_left_raises_no_question() {
 async fn an_abandoned_connect_does_not_disturb_the_next() {
     let (port, _) = greeter();
     let h = harness(None, None).await;
-    h.grants.open(TabId(1));
+    h.grants.open(TabId(1), None, None);
     let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
     let slow = ConnectRequest {
         host: "slow.test".to_string(),
         port,
+        scheme: "https".to_string(),
         purpose: NAV,
     };
     tokio::time::timeout(Duration::from_millis(50), connector.connect(&slow))
@@ -331,11 +338,36 @@ async fn an_abandoned_connect_does_not_disturb_the_next() {
         .unwrap();
 }
 
+/// A caller that abandons a cookie exchange (the
+/// subresource loader's budget timeout does exactly
+/// this) must not leave its reply queued for the next
+/// request: the exchange runs in its own task and drains
+/// the reply, so the following connect stays in step
+/// (M3-56 round 2).
+#[tokio::test]
+async fn an_abandoned_cookie_query_does_not_disturb_the_next_connect() {
+    let (port, _) = greeter();
+    let h = harness(None, None).await;
+    h.grants.open(TabId(1), None, None);
+    let _ = tokio::time::timeout(
+        Duration::ZERO,
+        h.client
+            .cookie_query(TabId(1), "https://app.example/", true, true, true, false),
+    )
+    .await;
+    let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
+    let mut stream = connector.connect(&request(port, NAV)).await.unwrap();
+    let mut greeting = [0u8; 1];
+    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut greeting)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn egress_policy_applies_to_the_browser_resolved_set() {
     let (port, accepted) = greeter();
     let h = harness(Some(EgressPolicy::confined()), None).await;
-    h.grants.open(TabId(1));
+    h.grants.open(TabId(1), None, None);
     let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
     let err = connector.connect(&request(port, NAV)).await.unwrap_err();
     assert_eq!(err.kind, ConnectErrorKind::Denied);
@@ -347,7 +379,7 @@ async fn egress_policy_applies_to_the_browser_resolved_set() {
 async fn a_wrong_token_closes_the_channel() {
     let (port, accepted) = greeter();
     let h = harness(None, Some("not-the-token")).await;
-    h.grants.open(TabId(1));
+    h.grants.open(TabId(1), None, None);
     let served = tokio::time::timeout(Duration::from_secs(5), h.served)
         .await
         .expect("broker stops")

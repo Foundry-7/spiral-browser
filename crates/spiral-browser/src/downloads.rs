@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use spiral_agent::EgressLedger;
 use spiral_net::DnsResolver;
-use spiral_network::Client;
+use spiral_network::{navigation_security_context, Client, CookieStore};
 use thiserror::Error;
 
 use crate::agent::AgentRuntime;
@@ -284,10 +284,18 @@ impl DownloadManager {
     /// A manager whose user client matches the shell's own
     /// navigation policy (unconfined) and whose agent client is
     /// egress-confined (loopback and private destinations
-    /// refused).
-    pub fn new() -> Result<Self, DownloadError> {
-        let user_client = new_client()?;
+    /// refused). Both clients share the given browser-owned
+    /// cookie stores (M3-56, ADR 0046): user downloads send
+    /// the user's cookies, agent downloads the agent store's,
+    /// never each other's.
+    pub fn new(
+        user_cookies: std::sync::Arc<dyn CookieStore>,
+        agent_cookies: std::sync::Arc<dyn CookieStore>,
+    ) -> Result<Self, DownloadError> {
+        let mut user_client = new_client()?;
+        user_client.set_cookie_store(user_cookies);
         let mut agent_client = new_client()?;
+        agent_client.set_cookie_store(agent_cookies);
         agent_client.confine_egress();
         Ok(Self {
             user_client,
@@ -326,8 +334,9 @@ impl DownloadManager {
         &mut self,
         url: &str,
         dest: impl AsRef<Path>,
+        page_url: Option<&str>,
     ) -> DownloadResult<DownloadRecord> {
-        self.download_with(Initiator::User, url, dest.as_ref())
+        self.download_with(Initiator::User, url, dest.as_ref(), page_url)
             .await
     }
 
@@ -336,9 +345,10 @@ impl DownloadManager {
         initiator: Initiator,
         url: &str,
         dest: &Path,
+        page_url: Option<&str>,
     ) -> DownloadResult<DownloadRecord> {
         let dest = dest.to_path_buf();
-        match self.fetch_to(initiator, url, &dest).await {
+        match self.fetch_to(initiator, url, &dest, page_url).await {
             Ok((written, bytes)) => {
                 let record = DownloadRecord {
                     url: url.to_string(),
@@ -373,9 +383,12 @@ impl DownloadManager {
         dest: impl AsRef<Path>,
         runtime: &AgentRuntime,
         now: u64,
+        page_url: Option<&str>,
     ) -> DownloadResult<DownloadRecord> {
         let dest = dest.as_ref().to_path_buf();
-        let outcome = self.download_with(Initiator::Agent, url, &dest).await;
+        let outcome = self
+            .download_with(Initiator::Agent, url, &dest, page_url)
+            .await;
         let ledger: &EgressLedger = runtime.ledger();
         // `complete` mirrors the gate's outcome vocabulary;
         // failures carry the error text so the audit shows
@@ -398,11 +411,27 @@ impl DownloadManager {
         initiator: Initiator,
         url: &str,
         dest: &Path,
+        page_url: Option<&str>,
     ) -> DownloadResult<(PathBuf, u64)> {
         let client = match initiator {
             Initiator::User => &self.user_client,
             Initiator::Agent => &self.agent_client,
         };
+        // The page's own cookies ride along (M3-56 goal 6):
+        // judge this fetch as a navigation started by the
+        // page that offered the file, so SameSite sees that
+        // page as initiator. A navigation-shaped context
+        // (not a document one) keeps the fetch itself out
+        // of mixed-content/CSP judging and sends no
+        // Referer, matching a typed navigation to the file.
+        let context = page_url
+            .and_then(|value| spiral_core::Url::parse(value).ok())
+            .map(|page| {
+                let mut context = navigation_security_context(&page);
+                context.navigation_initiator = Some(page);
+                context
+            });
+        client.set_security_context(context);
         let mut response = client
             .get_streaming(url)
             .await
@@ -562,6 +591,10 @@ mod tests {
         DownloadManager::with_clients(loopback_client(port), loopback_client(port))
     }
 
+    fn memory_cookies() -> std::sync::Arc<dyn CookieStore> {
+        std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None))
+    }
+
     fn part_files(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir)
             .expect("read dir")
@@ -624,7 +657,7 @@ mod tests {
         let (url, port) = serve_bytes(200, b"hello downloads");
         let mut manager = loopback_manager(port);
         let dest = temp_dest("ok");
-        let record = manager.download(&url, &dest).await.expect("download");
+        let record = manager.download(&url, &dest, None).await.expect("download");
         assert_eq!(record.state, DownloadState::Complete);
         assert_eq!(record.bytes, 15);
         assert_eq!(record.dest, dest);
@@ -639,10 +672,10 @@ mod tests {
         std::fs::write(&dest, b"precious").expect("seed");
         let (url, port) = serve_bytes(200, b"first");
         let mut manager = loopback_manager(port);
-        let first = manager.download(&url, &dest).await.expect("first");
+        let first = manager.download(&url, &dest, None).await.expect("first");
         let (url, port) = serve_bytes(200, b"second");
         manager.user_client = loopback_client(port);
-        let second = manager.download(&url, &dest).await.expect("second");
+        let second = manager.download(&url, &dest, None).await.expect("second");
         assert_eq!(std::fs::read(&dest).expect("original"), b"precious");
         assert_eq!(first.dest, dest.with_file_name("file (1).bin"));
         assert_eq!(second.dest, dest.with_file_name("file (2).bin"));
@@ -696,7 +729,7 @@ mod tests {
         let (url, port) = serve_bytes(404, b"nope");
         let mut manager = loopback_manager(port);
         let dest = temp_dest("missing");
-        assert!(manager.download(&url, &dest).await.is_err());
+        assert!(manager.download(&url, &dest, None).await.is_err());
         assert!(!dest.exists());
         let record = &manager.records()[0];
         assert!(
@@ -709,7 +742,8 @@ mod tests {
     #[tokio::test]
     async fn default_agent_client_refuses_loopback() {
         let (url, _port) = serve_bytes(200, b"secret");
-        let mut manager = DownloadManager::new().expect("manager");
+        let mut manager =
+            DownloadManager::new(memory_cookies(), memory_cookies()).expect("manager");
         let dir =
             std::env::temp_dir().join(format!("spiral-download-confined-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -717,7 +751,7 @@ mod tests {
         let runtime = AgentRuntime::open(dir.join("ledger.jsonl")).expect("runtime");
         let dest = temp_dest("confined");
         assert!(manager
-            .download_agent_driven(&url, &dest, &runtime, 7)
+            .download_agent_driven(&url, &dest, &runtime, 7, None)
             .await
             .is_err());
         assert!(!dest.exists());
@@ -729,9 +763,13 @@ mod tests {
         // The user's own download of a page they loaded is not
         // egress-confined (navigation is not): loopback works.
         let (url, _port) = serve_bytes(200, b"intranet page");
-        let mut manager = DownloadManager::new().expect("manager");
+        let mut manager =
+            DownloadManager::new(memory_cookies(), memory_cookies()).expect("manager");
         let dest = temp_dest("user");
-        let record = manager.download(&url, &dest).await.expect("user download");
+        let record = manager
+            .download(&url, &dest, None)
+            .await
+            .expect("user download");
         assert_eq!(std::fs::read(&record.dest).expect("file"), b"intranet page");
     }
 
@@ -746,7 +784,7 @@ mod tests {
         let mut manager = loopback_manager(port);
         let dest = temp_dest("agent");
         let record = manager
-            .download_agent_driven(&url, &dest, &runtime, 42)
+            .download_agent_driven(&url, &dest, &runtime, 42, None)
             .await
             .expect("download");
         assert_eq!(record.state, DownloadState::Complete);
@@ -762,7 +800,7 @@ mod tests {
         let (url, port) = serve_truncated_body(100, b"partial");
         let mut manager = loopback_manager(port);
         let dest = temp_dest("interrupted");
-        assert!(manager.download(&url, &dest).await.is_err());
+        assert!(manager.download(&url, &dest, None).await.is_err());
         assert!(!dest.exists(), "destination must not exist");
         assert!(
             part_files(dest.parent().expect("dir")).is_empty(),
@@ -790,7 +828,7 @@ mod tests {
         let dest = temp_dest("agent-numbered");
         std::fs::write(&dest, b"precious").expect("seed");
         let record = manager
-            .download_agent_driven(&url, &dest, &runtime, 43)
+            .download_agent_driven(&url, &dest, &runtime, 43, None)
             .await
             .expect("download");
         let written = dest.with_file_name("file (1).bin");
@@ -833,7 +871,7 @@ mod tests {
         manager.remove_part = failing_remove_part;
         let dest = temp_dest("stuck-part");
         let record = manager
-            .download(&url, &dest)
+            .download(&url, &dest, None)
             .await
             .expect("landed download must succeed despite the stuck .part");
         assert_eq!(record.state, DownloadState::Complete);

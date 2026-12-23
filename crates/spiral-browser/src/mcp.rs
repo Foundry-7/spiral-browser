@@ -625,7 +625,7 @@ fn agent_runtime_dir() -> PathBuf {
 }
 
 /// Construction config for an [`AgentPageSession`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentRendererConfig {
     /// The `spiral-renderer` binary to spawn.
     pub program: PathBuf,
@@ -639,6 +639,10 @@ pub struct AgentRendererConfig {
     /// client): production is confined; tests allow their
     /// loopback fixture explicitly.
     pub broker_egress: Option<EgressPolicy>,
+    /// Cookie store for this session's renderers (M3-56):
+    /// `None` gives the session its own memory-only store,
+    /// separate from the user's browser store.
+    pub cookie_store: Option<std::sync::Arc<dyn spiral_network::CookieStore>>,
 }
 
 /// Commands from an [`AgentPageSession`] to its worker
@@ -720,6 +724,7 @@ impl AgentPageSession {
             runtime_dir: agent_runtime_dir(),
             profile_dir: None,
             broker_egress: Some(EgressPolicy::confined()),
+            cookie_store: None,
         })
     }
 
@@ -740,6 +745,10 @@ impl AgentPageSession {
         )
         .map_err(|e| McpSessionError::Network(format!("renderer host unavailable: {e}")))?;
         host.set_broker_egress_policy(config.broker_egress);
+        host.set_cookie_store(config.cookie_store.unwrap_or_else(|| {
+            std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None))
+                as std::sync::Arc<dyn spiral_network::CookieStore>
+        }));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || agent_worker_loop(host, rx));
         Ok(Self {
