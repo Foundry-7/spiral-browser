@@ -55,7 +55,7 @@ Gyre layout and paint, for every page loaded in a renderer.
 processes and checks pixels. The browser-process refresh path
 (`window.rs` `refresh_frame`, trusted surfaces) and the PNG
 slice (`fetch_and_render`) still render with an empty author
-sheet; parity is a leftover owned by M3-51.
+sheet; parity is a leftover owned by M3-64.
 
 ## Result
 
@@ -111,15 +111,24 @@ Commands run (in this worktree, macOS):
 Leftovers (each names its owner):
 
 - External stylesheets (`<link rel=stylesheet>`) do not
-  load yet → M3-51. The browser-process refresh path
-  (`window.rs` `refresh_frame`) and the PNG slice
-  (`fetch_and_render`) also keep the empty author sheet;
-  parity at those call sites rides with M3-51's stylesheet
-  collection work.
+  load yet → M3-51.
 - Media evaluation (`media` queries and `@media` rules
   actually matching) → M3-13.
 - `style="..."` attributes are not CSP-gated (`style-src-attr`
-  chain): Gyre reads the attribute inside the cascade, so
-  gating needs cascade plumbing rather than collection
-  filtering → M3-13. This task's goal 3 was scoped, per its
-  integration sketch, to collected `<style>` blocks.
+  chain), and the browser-process refresh path (`window.rs`
+  `refresh_frame`) and the PNG slice (`fetch_and_render`)
+  keep the empty author sheet (no `<style>` collection).
+  Gyre reads the attribute inside the cascade, so gating
+  needs cascade plumbing rather than collection filtering.
+  Both gaps → M3-64 (owns `window.rs`, `slice.rs`, the
+  renderer and Gyre); this task's goal 3 was scoped, per
+  its integration sketch, to collected `<style>` blocks.
+
+Review round 1 (cross-vendor, DeepSeek via `wave.sh review`):
+REQUEST CHANGES on two doc/ownership items, no code defect
+found. Fixed in the round-1 commit: `docs/product-feature-map.md`
+moves M3-50 to Shipped (the doc-drift audit names it, so the
+same PR corrects it per AGENTS §4), the stale `docs/architecture.md`
+"page stylesheets are not used" sentence now says `<style>`
+blocks apply, and the two leftovers above moved to the new
+M3-64. `just check` re-run green on the fixed head.
