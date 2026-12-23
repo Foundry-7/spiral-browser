@@ -47,29 +47,31 @@ failed to save (found in M3-59).
    (scheme, host, port — protocol v8, round 2) it
    actually dialled for that tab — never from the
    renderer's claims alone. First-party treatment is
-   bound to those records: a top-level query answers
-   first-party only for the spawn site, the recorded
-   navigation target's site, or a hop of the navigation
-   chain the browser dialled after anchoring on that
-   target (redirects and scheme upgrades included; the
-   client dials before it asks, so the hop is recorded
-   first), and a navigation store lands first-party
-   only for those sites. Cross-site subresource queries
-   get a partitioned key under the *current document's*
-   site — the chain's most recent hop — not the spawn
-   site, so a document that arrived by cross-site
-   redirect cannot reach the origin's Strict cookies.
-   `Set-Cookie` storage is bound to the set of origins
-   the browser dialled for the tab (pooling may reuse a
-   connection after interleaved dials): a renderer
-   cannot plant cookies for origins never dialled, and
-   a lone navigation dial that never anchored the chain
-   cannot plant first-party cookies either — those
-   partition instead. Cookie exchanges run cancel-safe
-   in their own tasks like connects, so a caller timeout
-   cannot desync the broker channel. A query or store
-   from a tab this renderer does not serve is refused
-   (empty header / ignored store), fail-closed.
+   bound to the spawn site and the recorded target's
+   site (plus the narrow same-host http→https upgrade
+   of either): dials never grant it, because the
+   renderer chooses its dials and a fabricated
+   "redirect hop" dial is indistinguishable from a real
+   one (round 3). Cross-site redirect hops therefore
+   fail closed — no first-party cookies sent, their
+   `Set-Cookie` values partitioned — until M3-66 starts
+   each hop in the destination site's own renderer.
+   Cross-site subresource queries get a partitioned key
+   under the current document's best-effort site (the
+   most recent anchored navigation dial, else target or
+   spawn site); that choice only ever selects a
+   partition top. `Set-Cookie` storage is bound to the
+   set of origins the browser dialled for the tab
+   (pooling may reuse a connection after interleaved
+   dials): a renderer cannot plant cookies for origins
+   never dialled, and dialling a site never makes its
+   cookies first-party. Cookie exchanges run
+   cancel-safe in their own tasks like connects, so a
+   caller timeout cannot desync the broker channel. A
+   query or store from a tab this renderer does not
+   serve is refused (empty header / ignored store),
+   fail-closed, and a tab's dial record is dropped when
+   its grants are revoked.
 3. **`HttpOnly` custody.** While the renderer writes TLS
    and HTTP itself (ADR 0039), `HttpOnly` values pass
    through renderer memory transiently as header text —
@@ -105,9 +107,13 @@ failed to save (found in M3-59).
 - The renderer's claimed `top_level`/`method_is_get`
   inputs select which browser-side rule applies, but
   the identities they range over (spawn site, recorded
-  initiator and target, dialled host) are browser
-  records, so a lying claim cannot widen release to a
-  site the browser never recorded for the tab.
+  initiator and target) are browser records predating
+  any renderer claim, so a lying claim — or a fabricated
+  dial — cannot widen release to a site the browser
+  never spawned or navigated this tab to.
+- Cross-site redirect hops currently lose first-party
+  cookies (fail-closed); identity-provider hops that
+  set or read their own cookies need M3-66.
 - WebSocket cookie sending is unchanged by this task
   (the ws path does not attach cookies today).
 

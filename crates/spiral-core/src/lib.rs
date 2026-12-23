@@ -262,8 +262,8 @@ pub enum BrokerRequest {
     },
     /// Ask for the `Cookie` header value for a request to
     /// `url` (M3-56, ADR 0046): the browser-owned cookie
-    /// store answers from its own records (renderer site,
-    /// recorded initiator, dialled purpose), never from
+    /// store answers from its own records (spawn site,
+    /// recorded initiator and target), never from
     /// renderer claims alone.
     CookieQuery {
         /// Request id, echoed in the reply.
@@ -279,8 +279,8 @@ pub enum BrokerRequest {
     },
     /// Hand `Set-Cookie` header values from a response to
     /// `url` to the browser-owned store (M3-56): accepted
-    /// only when the browser dialled that host/port for
-    /// this tab most recently.
+    /// only when the browser has dialled that origin for
+    /// this tab at any earlier point.
     CookieStore {
         /// Request id, echoed in the reply.
         id: u64,

@@ -123,19 +123,29 @@ the set of origins dialled per tab (a pooled connection
 reused after an interleaved dial no longer strands its
 cookies); cookie exchanges are cancel-safe spawned
 tasks like connects (a subresource-budget timeout can
-no longer desync the broker channel); and first-party
-and SameSite decisions follow the navigation chain the
-browser dialled — anchored on the recorded target or
-spawn site, then each redirect hop (broker connects now
-name the scheme, protocol v8; the client dials before
-it asks for cookies) — with subresources judged
-against the current document's site, not the spawn
-site, so a cross-site redirect cannot launder the
-origin's `Strict` cookies and redirect sign-ins
-(including scheme upgrades) keep working. Also from
-round 2: downloads re-fetch under the offering page's
-context, snapshot writes are locked and owner-only
-(0600), covering the browser-settings review notes.
+no longer desync the broker channel); and downloads
+re-fetch under the offering page's context, with
+snapshot writes locked and owner-only (0600, created
+that way, off the async task). Broker connects now
+name the scheme (protocol v8, round 2) so dial records
+carry origins.
+
+Review round 3 (cross-vendor) then removed the
+dial-derived first-party rights round 2 had added:
+the renderer chooses its dials, so an anchored-chain
+"redirect hop" dial is indistinguishable from a
+fabricated one — a compromised renderer could
+bootstrap any site's first-party read/plant rights
+with one extra dial. First-party answers and stores
+therefore come only from records predating any
+renderer claim (spawn site, recorded target) plus one
+narrow explicit rule (same-host http→https upgrade);
+cross-site redirect hops fail closed (partitioned,
+invisible first-party) and the renderer-move design
+that fixes them properly is ticketed → M3-66. Dial
+records now only choose partition tops and gate
+whether a store is accepted at all, and a tab's record
+is dropped when its grants are revoked.
 
 Commands run (in this worktree, macOS):
 
@@ -148,11 +158,12 @@ Commands run (in this worktree, macOS):
   downloads send the page's cookies (401 without, saved
   file bytes with); an agent session's cookie never
   appears in the user's store; a cross-host redirect
-  sign-in chain keeps each hop's cookie; a `Strict`
-  cookie is withheld from a subresource of a document
-  that arrived by cross-site redirect; a rotated cookie
-  over a pooled keep-alive connection (after an
-  interleaved second-host dial) is stored.
+  chain keeps the return-to-spawn hop's cookie while
+  the identity hop's fails closed; a cross-site
+  redirect hop receives none of the destination's
+  cookies; a rotated cookie over a pooled keep-alive
+  connection (after an interleaved second-host dial)
+  is stored.
 - `cargo test -p spiral-network` — all suites pass
   (trait refactor: async prepare/store paths, snapshot
   round-trip unit test in `cookies.rs`).
@@ -160,9 +171,9 @@ Commands run (in this worktree, macOS):
   8 passed, including the review-round binding tests
   (cross-site top-level claim gets nothing; unanchored
   navigation store partitions, recorded-target store
-  lands first-party; redirect chain moves the document
-  site; scheme-upgrade hop keeps first-party cookies;
-  pooled reuse binds to any earlier dial).
+  lands first-party; a dialled second site gets no
+  first-party rights; scheme upgrade kept, downgrade
+  refused; pooled reuse binds to any earlier dial).
 - `cargo test -p spiral-browser --test renderer_broker` —
   10 passed, including an abandoned cookie query not
   disturbing the next connect.
@@ -182,6 +193,10 @@ Leftovers (each names its owner):
 - Several workspace stores per profile (workspaces) stay
   unbuilt by design (ADR 0046 decision 1) → feature map
   §3 workspaces row when that work is ticketed.
+- Cross-site redirect hops fail closed on first-party
+  cookies (identity-provider intermediate hops lose
+  theirs) → M3-66 (start each hop in the destination
+  site's renderer).
 
 Deviations recorded: `docs/product-feature-map.md`
 shipped-cell update (the doc-drift audit names the line

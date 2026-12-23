@@ -96,7 +96,6 @@ async fn harness(egress: Option<EgressPolicy>, present: Option<&str>) -> Harness
             spiral_network::CookieJar::new(),
         )),
         site: spiral_network::Origin::parse("https://app.example"),
-        dials: Default::default(),
     };
     let token = new_token().unwrap();
     let (browser, renderer) = channel_pair();

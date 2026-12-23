@@ -12,7 +12,8 @@
 //! ephemeral profiles keep the jar in memory only.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -29,7 +30,7 @@ pub struct PersistentCookieStore {
     /// UI-thread download can store cookies concurrently,
     /// and one shared temp path without a lock would let
     /// them interleave into a corrupt or stale snapshot.
-    save_lock: Mutex<()>,
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl PersistentCookieStore {
@@ -56,7 +57,7 @@ impl PersistentCookieStore {
         Self {
             jar: Arc::new(Mutex::new(jar)),
             path,
-            save_lock: Mutex::new(()),
+            save_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -67,29 +68,43 @@ impl PersistentCookieStore {
         let Some(path) = &self.path else {
             return;
         };
-        let _guard = self
-            .save_lock
+        if let Err(err) = Self::write_snapshot(path, &self.jar, &self.save_lock) {
+            log::warn!("cookie snapshot write failed {path:?}: {err}");
+        }
+    }
+
+    /// Serialised, owner-only snapshot write for `path`:
+    /// the temp file is created with mode 0600 from the
+    /// start on unix (the snapshot holds session and
+    /// HttpOnly values; no world-readable window), then
+    /// atomically renamed over `path`.
+    fn write_snapshot(
+        path: &Path,
+        jar: &Arc<Mutex<CookieJar>>,
+        save_lock: &Arc<Mutex<()>>,
+    ) -> std::io::Result<()> {
+        let _guard = save_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bytes = self
-            .jar
+        let bytes = jar
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot();
         let tmp = path.with_extension("bin.tmp");
-        let write_tmp = |bytes: &[u8]| -> std::io::Result<()> {
-            std::fs::write(&tmp, bytes)?;
-            // The snapshot holds session and HttpOnly
-            // values: keep it owner-only regardless of the
-            // process umask (round 2 suggestion).
-            #[cfg(unix)]
-            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-            Ok(())
-        };
-        let result = write_tmp(&bytes).and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(err) = result {
-            log::warn!("cookie snapshot write failed {path:?}: {err}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
         }
+        #[cfg(not(unix))]
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, path)
     }
 }
 
@@ -119,6 +134,9 @@ impl CookieStore for PersistentCookieStore {
         now: SystemTime,
     ) -> Pin<Box<dyn Future<Output = Vec<CookieReject>> + Send + 'a>> {
         let jar = Arc::clone(&self.jar);
+        let save_jar = Arc::clone(&self.jar);
+        let save_lock = Arc::clone(&self.save_lock);
+        let path = self.path.clone();
         Box::pin(async move {
             let rejected = {
                 let mut jar = jar
@@ -126,7 +144,23 @@ impl CookieStore for PersistentCookieStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 jar.store_response_cookies(headers, request, key, now)
             };
-            self.save();
+            // The synchronous file write runs on a blocking
+            // thread, never on the async broker task that
+            // calls this (round 3 note).
+            if let Some(path) = path {
+                let log_path = path.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    Self::write_snapshot(&path, &save_jar, &save_lock)
+                })
+                .await;
+                match written {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log::warn!("cookie snapshot write failed {log_path:?}: {err}")
+                    }
+                    Err(err) => log::warn!("cookie snapshot write task failed: {err}"),
+                }
+            }
             rejected
         })
     }

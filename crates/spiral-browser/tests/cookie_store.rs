@@ -95,31 +95,30 @@ fn respond(path: &str, cookie_header: &str, port: u16) -> (&'static str, String,
             format!("{html}set-cookie: sid=chain; Domain=127.0.0.1; Path=/\r\n"),
             html_page("Chain", "<p>chain done</p>"),
         ),
-        // Strict cookie, then a cross-site redirect whose
-        // document loads a subresource back at the origin.
-        "/strict-login" => (
+        // A localhost cookie, then a cross-site redirect
+        // to a localhost page echoing what it received.
+        "/loc-login" => (
             ok,
-            format!("{html}set-cookie: strict=1; Path=/; SameSite=Strict\r\n"),
-            html_page("Strict", "<p>strict in</p>"),
+            format!("{html}set-cookie: loc=1; Domain=localhost; Path=/\r\n"),
+            html_page("Loc", "<p>loc in</p>"),
         ),
         "/strict-redirect" => (
             "302 Found",
             format!("{html}location: http://localhost:{port}/strict-landing\r\n"),
             Vec::new(),
         ),
-        "/strict-landing" => (
-            ok,
-            html,
-            html_page(
-                "Landing",
-                &format!("<p>landed</p><img src=\"http://127.0.0.1:{port}/strict-echo\">"),
-            ),
-        ),
-        "/strict-echo" => (
-            ok,
-            "content-type: text/plain\r\n".to_string(),
-            b"echo".to_vec(),
-        ),
+        "/strict-landing" => {
+            let shown = if cookie_header.is_empty() {
+                "missing"
+            } else {
+                cookie_header
+            };
+            (
+                ok,
+                html,
+                html_page("Landing", &format!("<p>landed cookie: {shown}</p>")),
+            )
+        }
         // Keep-alive pool sequence (round 2): sign in, load
         // a stylesheet from a second host, then rotate the
         // cookie over the pooled first-host connection.
@@ -350,53 +349,47 @@ fn downloads_send_the_pages_cookies() {
 }
 
 #[test]
-fn redirect_sign_in_survives_a_cross_host_chain() {
+fn cross_host_redirect_chain_keeps_only_the_return_cookie() {
     let port = start_server();
     let mut app = ephemeral_shell();
-    // 127.0.0.1 -> localhost (identity hop sets its own
-    // cookie) -> back to 127.0.0.1 (session cookie set on
-    // the final hop).
+    // 127.0.0.1 -> localhost (identity hop) -> back to
+    // 127.0.0.1 (session cookie set on the final hop).
+    // Round 3: the identity hop's site is neither spawn
+    // nor recorded target, so its cookie fails closed
+    // (partitioned, invisible first-party) pending the
+    // renderer-move design in M3-66; the return hop to
+    // the spawn site keeps its cookie.
     open(&mut app, &url(port, "/chain-start"));
     assert_eq!(app.find_text("chain done").1, 1);
     open(&mut app, &url(port, "/whoami"));
-    assert_eq!(app.find_text("sid=chain").1, 1, "final-hop cookie kept");
+    assert_eq!(app.find_text("sid=chain").1, 1, "return-hop cookie kept");
     open(&mut app, &format!("http://localhost:{port}/whoami"));
-    assert_eq!(app.find_text("idp=1").1, 1, "identity-hop cookie kept");
+    assert_eq!(
+        app.find_text("idp=1").1,
+        0,
+        "redirect-hop cookie fails closed"
+    );
+    assert_eq!(app.find_text("missing").1, 1);
     assert_eq!(app.find_text("sid=chain").1, 0, "no cross-site leak");
 }
 
 #[test]
-fn strict_cookies_stay_home_after_a_cross_site_redirect() {
-    let (port, log) = start_server_logged();
+fn cross_site_redirect_hop_sends_no_destination_cookies() {
+    let port = start_server();
     let mut app = ephemeral_shell();
-    open(&mut app, &url(port, "/strict-login"));
-    assert_eq!(app.find_text("strict in").1, 1);
-    // The document lands on localhost (in the 127.0.0.1
-    // renderer, via redirect) and loads an image back at
-    // the origin: the Strict cookie must be withheld.
+    // Sign in to localhost, then arrive there by a
+    // cross-site redirect from 127.0.0.1: the hop is
+    // neither spawn nor recorded target for the origin
+    // renderer, so the destination's cookies are not sent
+    // on it (round 3 fail-closed; M3-66 owns the fix).
+    open(&mut app, &format!("http://localhost:{port}/loc-login"));
+    assert_eq!(app.find_text("loc in").1, 1);
     open(&mut app, &url(port, "/strict-redirect"));
-    assert_eq!(app.find_text("landed").1, 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let echo_cookie = loop {
-        let found = log
-            .lock()
-            .expect("log")
-            .iter()
-            .find(|(path, _)| path == "/strict-echo")
-            .map(|(_, cookie)| cookie.clone());
-        if let Some(cookie) = found {
-            break cookie;
-        }
-        assert!(Instant::now() < deadline, "subresource never fetched");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(
-        !echo_cookie.contains("strict="),
-        "Strict leaked to redirected document: {echo_cookie:?}"
-    );
-    // The cookie itself is alive first-party at the origin.
-    open(&mut app, &url(port, "/whoami"));
-    assert_eq!(app.find_text("strict=1").1, 1);
+    assert_eq!(app.find_text("landed cookie: missing").1, 1);
+    assert_eq!(app.find_text("loc=1").1, 0);
+    // The cookie itself is alive first-party at localhost.
+    open(&mut app, &format!("http://localhost:{port}/whoami"));
+    assert_eq!(app.find_text("loc=1").1, 1);
 }
 
 #[test]
