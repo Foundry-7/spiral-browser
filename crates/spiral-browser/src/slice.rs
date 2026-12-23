@@ -104,7 +104,7 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
             DocumentError::File { .. } => SliceError::NotAPage(url.to_string()),
         },
     )?;
-    let (renderer, op_count) = render_dom_core(&dom)?;
+    let (renderer, op_count) = render_dom_core(&dom, &spiral_fmt::Stylesheet::default())?;
     Ok(SliceOutput {
         png: encode_png(&renderer).map_err(SliceError::Png)?,
         status: response.status,
@@ -271,7 +271,21 @@ pub fn render_html_frame(html: &str, url: &str) -> SliceResult<spiral_render::So
 /// the identical layout→paint→tile pipeline as
 /// [`render_html_frame`].
 pub fn render_dom_frame(dom: &spiral_dom::Dom) -> SliceResult<spiral_render::SoftwareRenderer> {
-    Ok(render_dom_core(dom)?.0)
+    render_dom_frame_with_stylesheet(dom, &spiral_fmt::Stylesheet::default())
+}
+
+/// Render an already-parsed DOM against a caller-supplied author
+/// stylesheet instead of an empty one (M3-50): the renderer
+/// collects the page's `<style>` blocks after its scripts have
+/// run, filters them through the document CSP, and passes the
+/// concatenated sheet here so the same rules reach both layout
+/// and paint. Callers with no page stylesheet keep
+/// [`render_dom_frame`].
+pub fn render_dom_frame_with_stylesheet(
+    dom: &spiral_dom::Dom,
+    stylesheet: &spiral_fmt::Stylesheet,
+) -> SliceResult<spiral_render::SoftwareRenderer> {
+    Ok(render_dom_core(dom, stylesheet)?.0)
 }
 
 /// One rendered frame plus the display-list op count that produced
@@ -282,20 +296,20 @@ fn render_html_core(
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let dom = spiral_fmt::parse_html(html)
         .map_err(|e| SliceError::Parse(format!("HTML parse failed for {html:?}: {e}")))?;
-    render_dom_core(&dom)
+    render_dom_core(&dom, &spiral_fmt::Stylesheet::default())
 }
 
-fn render_dom_core(dom: &spiral_dom::Dom) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
-    let stylesheet = spiral_fmt::Stylesheet { rules: Vec::new() };
+fn render_dom_core(
+    dom: &spiral_dom::Dom,
+    stylesheet: &spiral_fmt::Stylesheet,
+) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let (vw, vh) = TabState::DEFAULT_VIEWPORT;
     let engine = LayoutEngine::new(vw, vh);
-    let layout = engine
-        .layout(dom, &stylesheet)
-        .map_err(SliceError::Layout)?;
+    let layout = engine.layout(dom, stylesheet).map_err(SliceError::Layout)?;
 
     let paint = PaintEngine::new();
     let list = paint
-        .paint(dom, &layout, &stylesheet)
+        .paint(dom, &layout, stylesheet)
         .map_err(SliceError::Paint)?;
 
     let bg = spiral_core::Color {
