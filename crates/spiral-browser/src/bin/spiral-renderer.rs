@@ -481,6 +481,9 @@ struct RendererSession {
     dom: Option<spiral_dom::Dom>,
     url: Option<String>,
     final_url: Option<String>,
+    /// The page that started the current page's navigation, if one
+    /// did (M3-49). A reload repeats it.
+    initiator: Option<String>,
     find: FindSession,
     /// Typed error of the last failed navigation (M3-27):
     /// a bare `NavigateComplete` carries no detail, so the
@@ -546,7 +549,11 @@ impl RendererSession {
     /// subsequent fetches through this client. Non-2xx and
     /// parse/navigation failures leave the previous page in
     /// place and report `Err`.
-    async fn navigate(&mut self, url: &str) -> Result<usize, McpSessionError> {
+    async fn navigate(
+        &mut self,
+        url: &str,
+        initiator: Option<&str>,
+    ) -> Result<usize, McpSessionError> {
         // Snapshot the previous document context: the inner
         // navigation installs a navigation context before
         // fetching, and every failure path must restore the
@@ -555,7 +562,7 @@ impl RendererSession {
         // fetches inherit the failed URL's empty navigation
         // context instead of the retained page's policies.
         let previous_context = self.client.security_context();
-        match self.navigate_inner(url).await {
+        match self.navigate_inner(url, initiator).await {
             Ok(bytes) => {
                 self.last_navigation_error = None;
                 Ok(bytes)
@@ -568,10 +575,20 @@ impl RendererSession {
         }
     }
 
-    async fn navigate_inner(&mut self, url: &str) -> Result<usize, McpSessionError> {
+    async fn navigate_inner(
+        &mut self,
+        url: &str,
+        initiator: Option<&str>,
+    ) -> Result<usize, McpSessionError> {
         let parsed = Url::parse(url).map_err(|err| McpSessionError::Network(err.to_string()))?;
-        self.client
-            .set_security_context(Some(navigation_security_context(&parsed)));
+        let mut context = navigation_security_context(&parsed);
+        // An initiator that does not parse fails the navigation:
+        // dropping it would read as "typed address" and send more.
+        context.navigation_initiator = initiator
+            .map(Url::parse)
+            .transpose()
+            .map_err(|err| McpSessionError::Network(err.to_string()))?;
+        self.client.set_security_context(Some(context));
         let mut response = self
             .client
             .get_streaming(url)
@@ -621,6 +638,7 @@ impl RendererSession {
         self.dom = Some(dom);
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
+        self.initiator = initiator.map(str::to_string);
         self.find.clear();
         Ok(body.len())
     }
@@ -1037,6 +1055,7 @@ impl RendererSession {
             std::mem::replace(&mut *arena, spiral_dom::Dom::new())
         };
         self.dom = Some(dom);
+        self.initiator = Some(previous_context.document_url.to_string());
         self.url = Some(target.to_string());
         self.final_url = Some(target.to_string());
         self.find.clear();
@@ -1225,6 +1244,7 @@ fn make_session(
         dom: None,
         url: None,
         final_url: None,
+        initiator: None,
         find: FindSession::new(),
         last_navigation_error: None,
     })
@@ -1259,6 +1279,7 @@ async fn serve_navigation(
     sessions: &mut HashMap<TabId, RendererSession>,
     tab_id: TabId,
     url: &str,
+    initiator: Option<&str>,
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1281,8 +1302,9 @@ async fn serve_navigation(
     let previous_dom = session.dom.clone();
     let previous_url = session.url.clone();
     let previous_final = session.final_url.clone();
+    let previous_initiator = session.initiator.clone();
     let previous_context = session.client.security_context();
-    if let Err(err) = session.navigate(url).await {
+    if let Err(err) = session.navigate(url, initiator).await {
         eprintln!("spiral-renderer: navigate {url} failed: {err}");
         // An https error response can still carry a valid HSTS
         // header (recorded in-memory during the fetch); persist
@@ -1306,6 +1328,7 @@ async fn serve_navigation(
             session.dom = previous_dom;
             session.url = previous_url;
             session.final_url = previous_final;
+            session.initiator = previous_initiator;
             session.client.set_security_context(previous_context);
             session.last_navigation_error = Some(McpSessionError::Network(format!(
                 "render failed for {url}: {err}"
@@ -1323,6 +1346,7 @@ async fn serve_navigation(
         session.dom = previous_dom;
         session.url = previous_url;
         session.final_url = previous_final;
+        session.initiator = previous_initiator;
         session.client.set_security_context(previous_context);
         session.last_navigation_error = Some(McpSessionError::Network(format!(
             "invalid frame for {url}: {err}"
@@ -1402,28 +1426,34 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => break, // browser closed the channel: clean exit
         };
         match msg {
-            IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { tab_id, url }) => {
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
+                tab_id,
+                url,
+                initiator,
+            }) => {
                 serve_navigation(
                     &mut transport,
                     &mut sessions,
                     tab_id,
                     &url,
+                    initiator.as_deref(),
                     &args.profile_dir,
                     &broker,
                 )
                 .await?;
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id }) => {
-                let url = sessions
+                let page = sessions
                     .get(&tab_id)
-                    .and_then(|session| session.url.clone());
-                match url {
-                    Some(url) => {
+                    .and_then(|session| Some((session.url.clone()?, session.initiator.clone())));
+                match page {
+                    Some((url, initiator)) => {
                         serve_navigation(
                             &mut transport,
                             &mut sessions,
                             tab_id,
                             &url,
+                            initiator.as_deref(),
                             &args.profile_dir,
                             &broker,
                         )

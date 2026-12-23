@@ -13,8 +13,12 @@ use spiral_core::TabId;
 pub struct TabState {
     /// Tab id (matches `TabId`).
     pub id: TabId,
-    /// Current URL.
+    /// Current URL. While a navigation is in flight, and after one
+    /// fails, this is where it was headed.
     pub url: String,
+    /// URL of the page last shown in the tab, or `None` before the
+    /// first. A navigation the page asks for starts here (M3-49).
+    pub page_url: Option<String>,
     /// Display title (defaults to the URL's host, or "New Tab").
     pub title: String,
     /// `true` while a navigation is in flight.
@@ -40,6 +44,7 @@ impl TabState {
         Self {
             id,
             url,
+            page_url: None,
             title,
             loading: true,
             progress: 0.0,

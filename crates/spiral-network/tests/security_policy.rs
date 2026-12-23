@@ -47,6 +47,7 @@ fn doc_context(
         document_headers: ResponseSecurityHeaders::collect(headers),
         is_navigation,
         fetch_kind,
+        navigation_initiator: None,
     }
 }
 

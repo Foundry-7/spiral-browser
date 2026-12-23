@@ -5,6 +5,7 @@ use log::{info, warn};
 use spiral_core::{BrowserToRenderer, HelloMessage, IPCMessage, LogLevel, RendererToBrowser};
 use spiral_ipc::IpcTransport;
 
+use crate::renderer_host::{classify_url, IsolationClass};
 use crate::tab::TabRegistry;
 
 #[derive(Debug, Clone)]
@@ -66,6 +67,16 @@ fn handle_hello(registry: &mut TabRegistry, hello: HelloMessage) -> ProcessOutco
     )])
 }
 
+fn refuse_navigation(message: String) -> ProcessOutcome {
+    warn!("refusing renderer navigation: {message}");
+    ProcessOutcome::Reply(vec![IPCMessage::BrowserToRenderer(
+        BrowserToRenderer::Log {
+            level: LogLevel::Error,
+            message,
+        },
+    )])
+}
+
 fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOutcome {
     match ev {
         RendererToBrowser::RendererReady { tab_id } => {
@@ -74,14 +85,29 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         }
         RendererToBrowser::RequestNavigate { tab_id, url } => {
             info!("renderer requests navigate tab {tab_id} -> {url}");
-            if let Some(t) = registry.get_mut(tab_id) {
-                t.url = url.clone();
-                t.loading = true;
-                t.progress = 0.0;
-                t.loaded_at = None;
+            // No initiator would mean a typed address, which sends
+            // Strict cookies, so an unknown page is refused (M3-49).
+            let known = registry
+                .get_mut(tab_id)
+                .and_then(|t| t.page_url.clone().map(|page| (t, page)));
+            let Some((t, page)) = known else {
+                return refuse_navigation(format!("no page in tab {tab_id} to navigate from"));
+            };
+            if classify_url(&url, &[]) == IsolationClass::SharedTrusted {
+                return refuse_navigation(format!(
+                    "a page cannot open the shared-trusted URL {url:?}"
+                ));
             }
+            t.url.clone_from(&url);
+            t.loading = true;
+            t.progress = 0.0;
+            t.loaded_at = None;
             ProcessOutcome::Reply(vec![IPCMessage::BrowserToRenderer(
-                BrowserToRenderer::Navigate { tab_id, url },
+                BrowserToRenderer::Navigate {
+                    tab_id,
+                    url,
+                    initiator: Some(page),
+                },
             )])
         }
         RendererToBrowser::NavigateComplete { tab_id, url, title } => {
@@ -106,6 +132,7 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         RendererToBrowser::DOMLoaded { tab_id, title, url } => {
             if let Some(t) = registry.get_mut(tab_id) {
                 if !url.is_empty() {
+                    t.page_url = Some(url.clone());
                     t.url = url;
                 }
                 if !title.is_empty() {
@@ -152,6 +179,7 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         } => {
             if let Some(t) = registry.get_mut(tab_id) {
                 if !url.is_empty() {
+                    t.page_url = Some(url.clone());
                     t.url = url;
                 }
                 if !title.is_empty() {
@@ -187,7 +215,7 @@ pub async fn run_event_loop<T: IpcTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spiral_core::{BrowserToRenderer, LogLevel, RendererToBrowser};
+    use spiral_core::{BrowserToRenderer, LogLevel, RendererToBrowser, TabId};
 
     fn hello(tab: u64) -> IPCMessage {
         IPCMessage::Hello(HelloMessage {
@@ -260,26 +288,101 @@ mod tests {
         assert_eq!(tab.title, "Done");
     }
 
-    #[test]
-    fn request_navigate_replies_with_navigate() {
-        let mut reg = TabRegistry::new();
-        let id = reg.open("https://example.com/");
-        let outcome = process_message(
-            &mut reg,
-            IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
-                tab_id: id,
-                url: "https://example.com/next".to_string(),
-            }),
+    fn event(reg: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOutcome {
+        process_message(reg, IPCMessage::RendererToBrowser(ev))
+    }
+
+    fn draw(reg: &mut TabRegistry, tab_id: TabId, url: &str) {
+        let _ = event(
+            reg,
+            RendererToBrowser::Frame {
+                tab_id,
+                url: url.to_string(),
+                title: String::new(),
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            },
         );
-        match outcome {
-            ProcessOutcome::Reply(replies) => {
-                assert!(matches!(
-                    &replies[0],
-                    IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { url, .. })
-                        if url == "https://example.com/next"
-                ));
-            }
-            other => panic!("expected Reply, got {other:?}"),
+    }
+
+    /// Ask to navigate as the page would. `Some((url, initiator))` is
+    /// the navigation sent back; `None` means it was refused.
+    fn request(
+        reg: &mut TabRegistry,
+        tab_id: TabId,
+        url: &str,
+    ) -> Option<(String, Option<String>)> {
+        let ask = RendererToBrowser::RequestNavigate {
+            tab_id,
+            url: url.to_string(),
+        };
+        let ProcessOutcome::Reply(replies) = event(reg, ask) else {
+            panic!("expected a reply");
+        };
+        match replies.as_slice() {
+            [IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
+                url, initiator, ..
+            })] => Some((url.clone(), initiator.clone())),
+            [IPCMessage::BrowserToRenderer(BrowserToRenderer::Log {
+                level: LogLevel::Error,
+                ..
+            })] => None,
+            other => panic!("unexpected replies {other:?}"),
         }
+    }
+
+    const PAGE: &str = "https://news.example/";
+    const SHOP: &str = "https://shop.example/pay";
+
+    #[test]
+    fn request_navigate_names_the_drawn_page() {
+        let mut reg = TabRegistry::new();
+        let id = reg.open(PAGE);
+        draw(&mut reg, id, PAGE);
+        let from_page = Some((SHOP.to_string(), Some(PAGE.to_string())));
+        assert_eq!(request(&mut reg, id, SHOP), from_page);
+        assert_eq!(reg.get(id).unwrap().url, SHOP);
+
+        // Asking again before the first one lands is still the same page.
+        assert_eq!(request(&mut reg, id, SHOP), from_page);
+
+        // So is asking after it failed: a completion with no frame.
+        let _ = event(
+            &mut reg,
+            RendererToBrowser::NavigateComplete {
+                tab_id: id,
+                url: SHOP.to_string(),
+                title: String::new(),
+            },
+        );
+        assert_eq!(request(&mut reg, id, SHOP), from_page);
+
+        // Once the new page is drawn, it is the one asking.
+        draw(&mut reg, id, SHOP);
+        assert_eq!(
+            request(&mut reg, id, PAGE),
+            Some((PAGE.to_string(), Some(SHOP.to_string())))
+        );
+    }
+
+    #[test]
+    fn request_navigate_is_refused_without_a_known_page() {
+        let mut reg = TabRegistry::new();
+        let id = reg.open(PAGE);
+        assert_eq!(request(&mut reg, id, SHOP), None);
+        assert_eq!(request(&mut reg, TabId(999), SHOP), None);
+        assert_eq!(reg.get(id).unwrap().url, PAGE);
+    }
+
+    #[test]
+    fn request_navigate_to_a_shared_trusted_url_is_refused() {
+        let mut reg = TabRegistry::new();
+        let id = reg.open(PAGE);
+        draw(&mut reg, id, PAGE);
+        for url in ["about:blank", "spiral-fixture://alpha/"] {
+            assert_eq!(request(&mut reg, id, url), None, "{url}");
+        }
+        assert_eq!(reg.get(id).unwrap().url, PAGE);
     }
 }

@@ -159,6 +159,7 @@ fn document_context_with_kind(document: &str, fetch_kind: CspFetchKind) -> Secur
         document_headers: ResponseSecurityHeaders::default(),
         is_navigation: false,
         fetch_kind,
+        navigation_initiator: None,
     }
 }
 
@@ -285,4 +286,73 @@ async fn form_context_treats_target_as_first_party() {
         server.requests().last().and_then(|r| r.header("cookie")),
         Some("sid=abc")
     );
+}
+
+#[tokio::test]
+async fn navigation_from_another_site_withholds_strict_cookies() {
+    // M3-49: the page that started a navigation decides whether
+    // Strict cookies go, on every hop; Lax ones always do.
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set" => "HTTP/1.1 200 OK\r\nSet-Cookie: strict=1; Path=/; SameSite=Strict\r\nSet-Cookie: lax=1; Path=/; SameSite=Lax\r\nContent-Length: 2\r\n\r\nok".to_string(),
+        "/hop" => "HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n".to_string(),
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+    let client = loopback_client();
+    client.get(&format!("{base}/set")).await.unwrap();
+
+    let same_site_page = format!("{base}/page");
+    for (initiator, expected) in [
+        (None, "strict=1; lax=1"),
+        (Some(same_site_page.as_str()), "strict=1; lax=1"),
+        (Some("http://news.example.com/page"), "lax=1"),
+    ] {
+        for path in ["/echo", "/hop"] {
+            let url = format!("{base}{path}");
+            let mut context =
+                spiral_network::navigation_security_context(&Url::parse(&url).unwrap());
+            context.navigation_initiator = initiator.map(|page| Url::parse(page).unwrap());
+            client.set_security_context(Some(context));
+            let echoed = client.get(&url).await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&echoed.body),
+                expected,
+                "{path} from {initiator:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_redirect_hop_is_compared_with_the_starting_page() {
+    // M3-49: a same-site first hop must not vouch for the site it
+    // redirects to.
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set" => "HTTP/1.1 200 OK\r\nSet-Cookie: strict=1; Path=/; SameSite=Strict\r\nSet-Cookie: lax=1; Path=/; SameSite=Lax\r\nContent-Length: 2\r\n\r\nok".to_string(),
+        "/hop" => {
+            let port = req.header("host").and_then(|h| h.rsplit(':').next()).unwrap_or("");
+            common::redirect(&format!("http://shop.example:{port}/echo"))
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+    let port = base.rsplit(':').next().unwrap();
+    let client = loopback_client();
+    client
+        .get(&format!("http://shop.example:{port}/set"))
+        .await
+        .unwrap();
+
+    let url = format!("http://news.example:{port}/hop");
+    let mut context = spiral_network::navigation_security_context(&Url::parse(&url).unwrap());
+    context.navigation_initiator = Some(Url::parse("http://news.example/page").unwrap());
+    client.set_security_context(Some(context));
+    let echoed = client.get(&url).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&echoed.body), "lax=1");
 }

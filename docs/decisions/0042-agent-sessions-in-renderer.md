@@ -86,3 +86,12 @@ browser-process page path.
   logic**: reintroduces browser-side parsing authority
   over hostile bytes and stale-view divergence; the
   shared-helper split keeps all DOM logic renderer-side.
+
+## Amendment 2026-12-23 (M3-49): navigations name their initiator
+
+Driving GET forms as browser navigations lost the fact that a page
+started them, so another site's `SameSite=Strict` cookies were sent.
+`Navigate` now carries the initiating page (protocol v6), taken from
+the browser's record of the committed page. The renderer's network
+client compares its site with each hop's. No initiator means a typed
+address, or an agent's `navigate` call.

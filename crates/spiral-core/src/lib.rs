@@ -196,7 +196,12 @@ impl HelloMessage {
     /// against the renderer's DOM while the gate and ledger
     /// stay in the browser process. A version-4 peer has no
     /// such variants, so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 5;
+    ///
+    /// Version 6 (M3-49): [`BrowserToRenderer::Navigate`] names the
+    /// page that started the navigation. A version-5 renderer would
+    /// send `SameSite=Strict` cookies whatever that page was, so the
+    /// handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 6;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -350,6 +355,11 @@ pub enum BrowserToRenderer {
         tab_id: TabId,
         /// Destination URL.
         url: String,
+        /// The page that started this navigation, or `None` when
+        /// the user or agent named the address. Cookies marked
+        /// `SameSite=Strict` are withheld when its site differs
+        /// from the destination's.
+        initiator: Option<String>,
     },
     /// Update DOM operations.
     UpdateDOM {
@@ -1074,6 +1084,7 @@ mod tests {
         let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
             tab_id: TabId(1),
             url: "https://example.com".to_string(),
+            initiator: None,
         });
         match round_trip(&msg) {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate { url, .. }) => {
