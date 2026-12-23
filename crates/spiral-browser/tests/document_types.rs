@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use spiral_browser::mcp::{located_renderer_program, AgentPageSession, AgentRendererConfig};
 use spiral_browser::{
-    fetch_and_render, fixture_by_name, render_html_frame, McpSessionError, ShellApp, SliceError,
-    WindowConfig,
+    fetch_and_render, fixture_by_name, render_html, render_html_frame, McpSessionError, ShellApp,
+    SliceError, WindowConfig,
 };
 use spiral_core::LoadFailure;
 use spiral_net::EgressPolicy;
@@ -48,6 +48,12 @@ fn respond(path: &str) -> (&'static str, &'static str, Vec<u8>) {
             ok,
             "content-type: text/html; charset=windows-1252\r\n",
             b"\xef\xbb\xbf<title>caf\xc3\xa9</title>".to_vec(),
+        ),
+        // Two bytes that are one letter in UTF-8 and two here.
+        "/two-letters" => (
+            ok,
+            "content-type: text/html; charset=windows-1252\r\n",
+            b"<p>caf\xc3\xa9s</p>".to_vec(),
         ),
         "/missing" => (
             "404 Not Found",
@@ -320,6 +326,12 @@ async fn the_png_slice_follows_type_and_encoding() {
     let html = fetch_and_render(&url(port, "/html")).await.expect("html");
     let text = fetch_and_render(&url(port, "/plain")).await.expect("text");
     assert_ne!(html.png, text.png);
+    let declared = fetch_and_render(&url(port, "/two-letters"))
+        .await
+        .expect("windows-1252");
+    let render = |html: &str| render_html(html, "http://fixture/").expect("render").png;
+    assert_eq!(declared.png, render("<p>caf\u{c3}\u{a9}s</p>"));
+    assert_ne!(declared.png, render("<p>caf\u{e9}s</p>"));
     let err = fetch_and_render(&url(port, "/files/report.pdf"))
         .await
         .err()

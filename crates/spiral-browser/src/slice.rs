@@ -6,8 +6,9 @@
 //!    exchange over TCP (the default `spiral_filter::Filter` policy is
 //!    installed on the client via the core `FilterHook`, so known
 //!    trackers are blocked before any dialling).
-//! 2. **Parse** — the response body is decoded as UTF-8 (lossily) and
-//!    parsed with [`spiral_fmt::parse_html`].
+//! 2. **Parse** — the response is read as what its headers say it is
+//!    (HTML or plain text, in its declared encoding); a file is
+//!    refused (M3-59).
 //! 3. **Layout** — Gyre computes block layout for the DOM at the tab
 //!    viewport size.
 //! 4. **Paint** — [`spiral_paint::PaintEngine`] builds a
@@ -137,7 +138,8 @@ pub struct LoadedDocument {
 }
 
 /// Decide what a response is before parsing any of it, then read the
-/// rest and build its document. A file's body is left unread.
+/// rest and build its document. A file is
+/// refused as soon as its type is known, without reading the rest.
 ///
 /// # Errors
 ///
