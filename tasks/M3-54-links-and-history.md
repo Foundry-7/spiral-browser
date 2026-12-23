@@ -1,9 +1,9 @@
 ---
 id: M3-54
 title: Click links, and go back, forward and reload
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-54
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-49
   - M3-53
