@@ -193,7 +193,11 @@ to zero (regression pages, with `max-width:100%`); the
 image cache is keyed by (URL, integrity) so a later
 element's integrity judges its own fetch; the scope
 record and leftover owners corrected above (M3-13/M3-58/
-M3-64 goals extended in this PR); bot round-3 follow-ups
+M3-64 goals extended in this PR); CI follow-ups (the image
+walk no longer resolves styles inside `display:none`
+subtrees — a Windows main-thread stack overflow from the
+parser-nested `<head>` links — and the text-pattern test
+skips when the system has no serif font); bot round-3 follow-ups
 (character-reference/exponent pattern sizes fail closed,
 a concrete `background-image: none` longhand governs over
 the shorthand, stale M3-58 references in ADR/CHANGELOG

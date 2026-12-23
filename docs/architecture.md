@@ -59,7 +59,7 @@ without executing scripts.
 | `spiral-ui` | **Works, small.** Tab list and URL bar state for the window (ADR 0030). |
 | `spiral-theme` | **Works, small.** Colour tokens, light and dark, following the system setting. |
 | `spiral-crypto` | **Works.** Thin wrappers over `sha2` and `getrandom`. |
-| `spiral-imagedecoder` | **Partial.** PNG only; JPEG, WebP and AVIF are stubs. |
+| `spiral-imagedecoder` | **Works.** PNG, JPEG, GIF, WebP, JPEG XL, AVIF and SVG through vetted pure-Rust decoders behind one pre-allocation size gate (ADR 0045). |
 | `spiral-css` | **Frozen shim.** Used only by the `spiral-gyre` tests (ADR 0010). |
 
 Declared in the root manifest but used by no crate (staged on

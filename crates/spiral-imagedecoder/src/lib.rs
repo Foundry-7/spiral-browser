@@ -230,6 +230,21 @@ fn svg_has_oversized_pattern(tree: &resvg::usvg::Tree) -> bool {
     group_too_large(tree.root()) || tree.masks().iter().any(|mask| group_too_large(mask.root()))
 }
 
+/// Process-wide system font database for SVG text
+/// (loaded once; in the renderer sandbox system font
+/// directories may be unreadable, in which case SVG text
+/// simply has no glyphs to paint).
+static FONTDB: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+    std::sync::OnceLock::new();
+
+fn system_fontdb() -> &'static std::sync::Arc<resvg::usvg::fontdb::Database> {
+    FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    })
+}
+
 /// Image decoder.
 pub struct ImageDecoder;
 
@@ -397,7 +412,6 @@ impl ImageDecoder {
     /// raster formats.
     fn decode_svg(&self, data: &[u8]) -> Result<DecodedImage> {
         use std::io::Read as _;
-        use std::sync::OnceLock;
 
         /// Cap on (decompressed) SVG text size.
         const MAX_SVG_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -427,14 +441,8 @@ impl ImageDecoder {
             return Err(parse_err("nested gzip SVG refused"));
         }
 
-        static FONTDB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-        let fontdb = FONTDB.get_or_init(|| {
-            let mut db = resvg::usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            std::sync::Arc::new(db)
-        });
         let options = resvg::usvg::Options {
-            fontdb: std::sync::Arc::clone(fontdb),
+            fontdb: std::sync::Arc::clone(system_fontdb()),
             image_href_resolver: resvg::usvg::ImageHrefResolver {
                 resolve_data: Box::new(|_, _, _| None),
                 resolve_string: Box::new(|_, _| None),
@@ -745,6 +753,19 @@ mod tests {
 
     #[test]
     fn svg_pattern_used_by_text_is_refused() {
+        // Without any serif font on the system (minimal CI
+        // images), text lays out empty: no glyphs, no
+        // pattern allocation, nothing for the gate to
+        // refuse. Skip rather than assert either way.
+        let has_serif = system_fontdb()
+            .query(&resvg::usvg::fontdb::Query {
+                families: &[resvg::usvg::fontdb::Family::Serif],
+                ..Default::default()
+            })
+            .is_some();
+        if !has_serif {
+            return;
+        }
         // Text fills/strokes are paints too: resvg allocates
         // the pattern tile when rendering glyphs filled with
         // it, so the gate must visit text nodes (round 5).

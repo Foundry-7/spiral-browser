@@ -908,6 +908,7 @@ fn collect_image_refs(
         id: spiral_dom::NodeId,
         document: &Url,
         stylesheet: &spiral_fmt::Stylesheet,
+        hidden: bool,
         out: &mut Vec<ImageRef>,
     ) {
         for child in dom.get_children(id).unwrap_or_default() {
@@ -933,29 +934,45 @@ fn collect_image_refs(
                     }
                 }
             }
-            let style = spiral_gyre::ResolvedStyle::resolve(dom, child, stylesheet);
-            let raw = style
-                .background_image
-                .as_deref()
-                .map(str::trim)
-                .filter(|raw| !raw.is_empty());
-            if let Some(raw) = raw {
-                match Url::parse_with_base(raw, document) {
-                    Ok(resolved) => out.push(ImageRef {
-                        node: None,
-                        url: resolved.as_str(),
-                        integrity: None,
-                    }),
-                    Err(err) => {
-                        eprintln!("spiral-renderer: unresolvable background-image {raw:?}: {err}");
+            // Backgrounds inside a `display: none` subtree
+            // never paint, so they are not fetched — and not
+            // resolving styles there also keeps this walk off
+            // the deep parent chains the parser's void-stack
+            // nesting creates in `<head>` (a Windows
+            // main-thread stack overflow in CI, round 3).
+            // `<img>` refs above still collect regardless,
+            // as browsers load display:none images.
+            let mut child_hidden = hidden;
+            if !hidden {
+                let style = spiral_gyre::ResolvedStyle::resolve(dom, child, stylesheet);
+                if style.display == "none" {
+                    child_hidden = true;
+                }
+                let raw = style
+                    .background_image
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty());
+                if let Some(raw) = raw {
+                    match Url::parse_with_base(raw, document) {
+                        Ok(resolved) => out.push(ImageRef {
+                            node: None,
+                            url: resolved.as_str(),
+                            integrity: None,
+                        }),
+                        Err(err) => {
+                            eprintln!(
+                                "spiral-renderer: unresolvable background-image {raw:?}: {err}"
+                            );
+                        }
                     }
                 }
             }
-            walk(dom, child, document, stylesheet, out);
+            walk(dom, child, document, stylesheet, child_hidden, out);
         }
     }
     let mut refs = Vec::new();
-    walk(dom, dom.root, document, stylesheet, &mut refs);
+    walk(dom, dom.root, document, stylesheet, false, &mut refs);
     refs
 }
 
