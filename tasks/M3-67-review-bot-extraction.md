@@ -8,6 +8,7 @@ depends_on:
   - M3-17
 owns:
   - .github/workflows/pr-review.yml
+  - .github/workflows/ci.yml
   - scripts/review-extract.test.mjs
   - AGENTS.md
   - tasks/M3-67-review-bot-extraction.md
@@ -67,26 +68,46 @@ checked out of the workflow file itself.
 
 Done. The review-run extraction in `pr-review.yml`
 now groups the agent's text events by message in
-first-appearance order and selects the last message
-containing both `<h3>Spiral review</h3>` and the
-`spiral-review-meta` marker, falling back to the last
-message when none is structured (unchanged fail-closed
-behaviour at Post review). Diagnosed from the failed
+first-appearance order and selects a structured
+review under a strict shape (round 1): the final
+message may carry a preamble but must have the
+heading on its own line and the verdict marker —
+naming this HEAD — as its last non-blank line;
+earlier messages must additionally start with the
+heading. Mere mentions of the two strings never
+qualify, and with no structured message the last
+message is used so unstructured runs still fail
+closed at Post review. Diagnosed from the failed
 #163/#166 bot runs: the agent exited 0 but its final
 text was not the structured review, so the old
 last-message-only extraction found nothing to post.
+Known limit (round 1): an earlier complete pass
+draft followed by an unstructured correction would
+still publish the draft; the shape check cannot
+detect intent, and the strict final-message-first
+order bounds the common cases.
+
+The extraction test is also wired into CI's script
+tier (`.github/workflows/ci.yml`, widened owns —
+review round 1): `.github/*` changes classify as
+the script tier, so the suite runs on workflow-only
+diffs too.
 
 Commands run (in this worktree, macOS):
 
 - `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/pr-review.yml'))"` —
   parses.
 - `node --test scripts/review-extract.test.mjs` —
-  5 passed: structured review found when not last,
+  8 passed: structured review found when not last,
   split across one message's text events, last of
   several structured messages wins, unstructured
-  fallback unchanged, non-text events ignored. The
-  test reads the jq program out of the workflow file
-  itself, so it exercises the shipped filter.
+  fallback unchanged, non-text events ignored, a
+  later remark merely naming both strings ignored,
+  a quoted review inside narration not selected,
+  preamble-before-heading on the final message
+  tolerated. The test reads the jq program out of
+  the workflow file itself, so it exercises the
+  shipped filter.
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports incl.
   tool-coverage, doc-drift), re-run after the doc

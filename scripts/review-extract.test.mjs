@@ -20,7 +20,11 @@ const program = workflow.slice(programStart, programEnd);
 
 function extract(events) {
   const input = events.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n');
-  const run = spawnSync('jq', ['-Rrs', program], { input, encoding: 'utf8' });
+  const run = spawnSync('jq', ['-Rrs', program], {
+    input,
+    encoding: 'utf8',
+    env: { ...process.env, REVIEW_HEAD_SHA: 'abc123' },
+  });
   assert.equal(run.status, 0, run.stderr);
   return run.stdout;
 }
@@ -62,10 +66,34 @@ describe('review bot extraction (M3-67)', () => {
   });
 
   it('takes the last structured message when there are several', () => {
-    const later = STRUCTURED.replaceAll('abc123', 'def456');
+    const later = STRUCTURED.replace('merge it', 'hold it');
     const out = extract([text('msg_1', STRUCTURED), text('msg_2', later)]);
-    assert.match(out, /def456/);
-    assert.doesNotMatch(out, /abc123/);
+    assert.match(out, /hold it/);
+    assert.doesNotMatch(out, /merge it/);
+  });
+
+  it('ignores a later remark that merely names the two strings', () => {
+    const remark =
+      'The review above starts with `<h3>Spiral review</h3>` and ends with the `<!-- spiral-review-meta {...} -->` marker.';
+    const out = extract([text('msg_1', STRUCTURED), text('msg_2', remark)]);
+    assert.match(out, /Bottom line/);
+    assert.doesNotMatch(out, /starts with/);
+  });
+
+  it('does not select a quoted review embedded in narration', () => {
+    const quoted = `For reference, the format is:\n${STRUCTURED}\nThat was a quote.`;
+    const out = extract([text('msg_1', quoted), text('msg_2', 'giving up')]);
+    assert.equal(out.trim(), 'giving up');
+    assert.doesNotMatch(out, /<h3>Spiral review<\/h3>/);
+  });
+
+  it('tolerates a preamble before the heading on the final message', () => {
+    const out = extract([
+      text('msg_1', 'Checking the last file...'),
+      text('msg_2', `Final verdict below.\n${STRUCTURED}`),
+    ]);
+    assert.match(out, /<h3>Spiral review<\/h3>/);
+    assert.match(out, /Bottom line/);
   });
 
   it('falls back to the last message when nothing is structured', () => {
