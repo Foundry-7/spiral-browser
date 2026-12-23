@@ -51,7 +51,7 @@ pub fn parse_html(source: &str) -> Result<spiral_dom::Dom, FormatError> {
 }
 
 /// Parse `bytes` as HTML5, detecting the encoding first
-/// (BOM → `<meta>` prescan → `transport_encoding` →
+/// (BOM → `transport_encoding` → `<meta>` prescan →
 /// UTF-8; see [`encoding`]) and decoding to text for
 /// [`parse_html`]. `transport_encoding` is the response
 /// `Content-Type` charset label, if any.
@@ -112,7 +112,7 @@ pub fn parse_html_fragment(
 }
 
 /// Parse an HTML fragment from `bytes`, decoding with the
-/// detected encoding (BOM → meta prescan → `transport_encoding`
+/// detected encoding (BOM → `transport_encoding` → meta prescan
 /// → UTF-8) first. See [`parse_html_fragment`].
 pub fn parse_html_fragment_bytes(
     context: &spiral_dom::Dom,

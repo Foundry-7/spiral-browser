@@ -1056,14 +1056,10 @@ impl<'a> Tokeniser<'a> {
                     self.cursor.advance();
                 }
                 Some(_) => {
-                    // Multi-byte UTF-8 is handled by reading the
-                    // full char.
+                    // One `advance` consumes the whole character,
+                    // however many bytes it has.
                     let ch = self.cursor.current_char().expect("peek_byte returned Some");
                     buf.push(ch);
-                    let len = ch.len_utf8();
-                    for _ in 1..len {
-                        self.cursor.advance();
-                    }
                     self.cursor.advance();
                 }
             }
@@ -1730,6 +1726,19 @@ mod tests {
         // not a tag-open.
         let tok = next_in_raw_mode("if a < b then go</title>", Mode::Rawtext, "title");
         assert!(matches!(tok, Token::Character(s) if s == "if a < b then go"));
+    }
+
+    #[test]
+    fn rawtext_keeps_what_follows_a_multibyte_character() {
+        let tok = next_in_raw_mode(
+            "caf\u{e9}s \u{65e5}\u{672c} \u{1f600}ok</title>",
+            Mode::Rawtext,
+            "title",
+        );
+        assert!(
+            matches!(&tok, Token::Character(text) if text == "caf\u{e9}s \u{65e5}\u{672c} \u{1f600}ok"),
+            "{tok:?}"
+        );
     }
 
     #[test]

@@ -36,6 +36,9 @@ drops an invalid declaration.
 2. An unknown `display` keyword is ignored.
 3. A test named `html_default_styles` checks both.
 4. Reference images that change are regenerated and looked at.
+5. `white-space` works, and `pre` uses it. Plain-text pages (M3-59,
+   `text_document` in `slice.rs`) then use it too, in place of padding
+   for indentation.
 
 ## Reachability
 

@@ -89,37 +89,62 @@ pub struct DownloadRecord {
 /// for a policy-checked join when one is wired in.
 #[must_use]
 pub fn suggested_filename(url: &str) -> String {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
+    safe_filename(url.split(['?', '#']).next().unwrap_or(url))
+}
+
+/// Longest file name saved, in bytes. File systems stop at 255; the
+/// rest is room for the ` (1)` and `.part` additions.
+const MAX_NAME_BYTES: usize = 200;
+
+/// Characters that never belong in a file name: controls, the ones
+/// Windows refuses, and invisible marks that reorder text, which can
+/// make `exe.txt` out of a program.
+fn is_unsafe_in_name(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Reduce a name from a server to one plain file name that is safe
+/// on every platform (see [`suggested_filename`]). `download` when
+/// nothing usable is left.
+#[must_use]
+pub fn safe_filename(name: &str) -> String {
     // Split on '\\' too: Windows treats it as a separator, so a
     // traversal segment must collapse to its final component
     // here rather than survive into a `Path::join`.
-    let last = path.rsplit(['/', '\\']).next().unwrap_or("");
-    let last = last.trim();
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
     // Drop a leading drive prefix (`C:`).
-    let without_drive = if last.len() >= 2
-        && last.as_bytes()[0].is_ascii_alphabetic()
-        && last.as_bytes()[1] == b':'
-    {
-        &last[2..]
-    } else {
-        last
+    let without_drive = match last.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &last[2..],
+        _ => last,
     };
-    let sanitised: String = without_drive
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' => '_',
-            _ => ch,
-        })
-        .collect();
-    let sanitised = sanitised.trim_matches(|ch| ch == '.' || ch == ' ');
-    if sanitised.is_empty() || sanitised.chars().all(|c| c == '.') {
+    let replaced = without_drive.replace(is_unsafe_in_name, "_");
+    let trimmed = |name: &str| {
+        name.trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
+            .to_string()
+    };
+    let mut sanitised = trimmed(&replaced);
+    if sanitised.len() > MAX_NAME_BYTES {
+        // Shorten the stem, not a real extension.
+        let (stem, extension) = match sanitised.rsplit_once('.') {
+            Some((stem, extension)) if extension.len() <= 16 => (stem, format!(".{extension}")),
+            _ => (sanitised.as_str(), String::new()),
+        };
+        let mut end = MAX_NAME_BYTES - extension.len();
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitised = trimmed(&format!("{}{extension}", &stem[..end]));
+    }
+    if sanitised.is_empty() {
         "download".to_string()
-    } else if is_windows_reserved(sanitised) {
+    } else if is_windows_reserved(&sanitised) {
         // `CON`, `nul.txt`, `COM1.log`… name devices on Windows,
         // whatever the extension; prefix so the file is a file.
         format!("_{sanitised}")
     } else {
-        sanitised.to_string()
+        sanitised
     }
 }
 
@@ -441,6 +466,31 @@ enum Initiator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_file_names_become_one_plain_name() {
+        for (given, safe) in [
+            ("report.pdf", "report.pdf"),
+            ("na\u{ef}ve plan?.txt", "na\u{ef}ve plan_.txt"),
+            ("../../.ssh/authorized_keys", "authorized_keys"),
+            ("..\\..\\C:evil.exe", "evil.exe"),
+            ("/etc/passwd", "passwd"),
+            (".bashrc", "bashrc"),
+            ("a\0b\r\nc", "a_b__c"),
+            ("invoice\u{202e}txt.exe", "invoice_txt.exe"),
+            ("nul.txt", "_nul.txt"),
+            ("..", "download"),
+            ("folder/", "download"),
+            ("", "download"),
+        ] {
+            assert_eq!(safe_filename(given), safe, "{given:?}");
+        }
+        let long = safe_filename(&format!("{}.tar", "\u{e9}".repeat(400)));
+        assert!(
+            long.len() <= MAX_NAME_BYTES && long.ends_with("\u{e9}.tar"),
+            "{long}"
+        );
+    }
     use spiral_net::EgressPolicy;
     use std::io::{Read, Write};
     use std::net::TcpListener;

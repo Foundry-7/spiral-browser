@@ -6,8 +6,9 @@
 //!    exchange over TCP (the default `spiral_filter::Filter` policy is
 //!    installed on the client via the core `FilterHook`, so known
 //!    trackers are blocked before any dialling).
-//! 2. **Parse** — the response body is decoded as UTF-8 (lossily) and
-//!    parsed with [`spiral_fmt::parse_html`].
+//! 2. **Parse** — the response is read as what its headers say it is
+//!    (HTML or plain text, in its declared encoding); a file is
+//!    refused (M3-59).
 //! 3. **Layout** — Gyre computes block layout for the DOM at the tab
 //!    viewport size.
 //! 4. **Paint** — [`spiral_paint::PaintEngine`] builds a
@@ -22,6 +23,7 @@
 //! JavaScript execution is out of scope (Vortex binds in M2); the
 //! slice proves fetch/parse/layout/paint/render with real bytes.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use log::info;
@@ -30,7 +32,8 @@ use thiserror::Error;
 use spiral_core::BrowserConfig;
 use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
-use spiral_network::Client;
+use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
+use spiral_network::{Client, StreamingResponse};
 use spiral_paint::{DirtyRegion, PaintEngine, PaintRect};
 use spiral_render::{encode_png, TileCache};
 
@@ -58,6 +61,8 @@ pub enum SliceError {
     Io(#[from] std::io::Error),
     #[error("unsupported status {0} for {1}")]
     BadStatus(u16, String),
+    #[error("{0} is a file, not a page")]
+    NotAPage(String),
 }
 
 pub type SliceResult<T> = std::result::Result<T, SliceError>;
@@ -91,8 +96,161 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
         return Err(SliceError::BadStatus(response.status, url.to_string()));
     }
 
-    let html = String::from_utf8_lossy(&response.body).into_owned();
-    render_html(&html, url)
+    let dom = document_from_response(response.status, &response.headers, &response.body).map_err(
+        |err| match err {
+            DocumentError::Network(err) => SliceError::Network(err),
+            DocumentError::Parse(detail) => SliceError::Parse(detail),
+            DocumentError::Empty(status) => SliceError::BadStatus(status, url.to_string()),
+            DocumentError::File { .. } => SliceError::NotAPage(url.to_string()),
+        },
+    )?;
+    let (renderer, op_count) = render_dom_core(&dom)?;
+    Ok(SliceOutput {
+        png: encode_png(&renderer).map_err(SliceError::Png)?,
+        status: response.status,
+        op_count,
+    })
+}
+
+/// Why a response gave no document to show (M3-59).
+#[derive(Debug)]
+pub enum DocumentError {
+    /// The body did not arrive.
+    Network(spiral_core::Error),
+    /// The HTML parser failed.
+    Parse(String),
+    /// An error status with an empty body.
+    Empty(u16),
+    /// A file: a type Spiral cannot show, or one the server wants
+    /// saved. `filename` is the server's name for it, untrusted.
+    File {
+        /// The server's file name, if it gave one.
+        filename: Option<String>,
+    },
+}
+
+/// A response read and turned into a document.
+pub struct LoadedDocument {
+    /// The parsed page, or plain text wrapped in one.
+    pub dom: spiral_dom::Dom,
+    /// Size of the body.
+    pub bytes: usize,
+}
+
+/// Decide what a response is before parsing any of it, then read the
+/// rest and build its document. A file is
+/// refused as soon as its type is known, without reading the rest.
+///
+/// # Errors
+///
+/// See [`DocumentError`].
+pub async fn read_document(
+    response: &mut StreamingResponse,
+) -> std::result::Result<LoadedDocument, DocumentError> {
+    let (status, headers) = (response.status(), response.headers().clone());
+    let mut body: Vec<u8> = Vec::new();
+    let mut checked = false;
+    while let Some(chunk) = response
+        .next_chunk()
+        .await
+        .map_err(DocumentError::Network)?
+    {
+        body.extend_from_slice(&chunk);
+        if !checked && body.len() >= SNIFF_LEN {
+            showable_type(status, &headers, &body)?;
+            checked = true;
+        }
+    }
+    Ok(LoadedDocument {
+        dom: document_from_response(status, &headers, &body)?,
+        bytes: body.len(),
+    })
+}
+
+/// The document in a complete response (see [`read_document`]).
+///
+/// # Errors
+///
+/// See [`DocumentError`].
+pub fn document_from_response(
+    status: u16,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> std::result::Result<spiral_dom::Dom, DocumentError> {
+    let parsed = match showable_type(status, headers, body)? {
+        DocumentType::Html { charset } => {
+            spiral_fmt::parse_html_bytes(body, charset.as_deref()).map_err(|err| err.to_string())
+        }
+        DocumentType::Text { charset } => text_document(&spiral_fmt::encoding::decode_text_bytes(
+            body,
+            charset.as_deref(),
+        ))
+        .map_err(|err| err.to_string()),
+        DocumentType::Other { .. } => {
+            return Err(DocumentError::File { filename: None });
+        }
+    };
+    parsed.map_err(DocumentError::Parse)
+}
+
+/// The response's type, if it is one to show.
+fn showable_type(
+    status: u16,
+    headers: &HashMap<String, String>,
+    prefix: &[u8],
+) -> std::result::Result<DocumentType, DocumentError> {
+    let found = document_type(headers, prefix);
+    let asked = disposition(headers);
+    if (200..300).contains(&status) {
+        if asked.attachment || matches!(found, DocumentType::Other { .. }) {
+            return Err(DocumentError::File {
+                filename: asked.filename,
+            });
+        }
+    } else if prefix.is_empty() || matches!(found, DocumentType::Other { .. }) {
+        // Nothing to show, and an error is not worth saving.
+        return Err(DocumentError::Empty(status));
+    }
+    Ok(found)
+}
+
+/// Plain text as a document: one block per line, built node by node
+/// so that nothing in it is ever read as markup. Layout collapses
+/// spaces, so indentation becomes padding.
+fn text_document(text: &str) -> spiral_core::Result<spiral_dom::Dom> {
+    /// Width of a character and height of a line at the default
+    /// font size.
+    const CHAR_WIDTH: usize = 8;
+    const LINE_HEIGHT: usize = 20;
+    const TAB: usize = 8;
+    let mut dom = spiral_dom::Dom::new();
+    let html = dom.create_element("html");
+    dom.append_child(dom.root, html)?;
+    let body = dom.create_element("body");
+    dom.append_child(html, body)?;
+    for line in text.lines() {
+        let block = dom.create_element("div");
+        if line.trim().is_empty() {
+            dom.set_attribute(block, "style", &format!("height: {LINE_HEIGHT}px"))?;
+        } else {
+            let indent = line
+                .chars()
+                .map_while(|ch| match ch {
+                    ' ' => Some(1),
+                    '\t' => Some(TAB),
+                    _ => None,
+                })
+                .fold(0, |column, width| (column / width + 1) * width);
+            if indent > 0 {
+                let padding = format!("padding-left: {}px", indent * CHAR_WIDTH);
+                dom.set_attribute(block, "style", &padding)?;
+            }
+        }
+        let content = dom.create_text(line);
+        dom.append_child(block, content)?;
+        dom.append_child(body, block)?;
+    }
+    Ok(dom)
 }
 
 /// Parse and render `html` to a software framebuffer (the slice

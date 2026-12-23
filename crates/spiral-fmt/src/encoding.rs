@@ -2,10 +2,10 @@
 //!
 //! `parse_html` takes a `&str`, which presumes the caller already
 //! decoded. This module is the byte entry, following the WHATWG
-//! order: BOM first, then the `<meta>` prescan of the first
-//! 1024 bytes (WHATWG HTML §13.2.3.3), then a caller-supplied
-//! transport encoding (the response `Content-Type` charset),
-//! then UTF-8 — decoded with `encoding_rs`, so label matching
+//! order: BOM first, then a caller-supplied transport encoding
+//! (the response `Content-Type` charset), then the `<meta>`
+//! prescan of the first 1024 bytes (WHATWG HTML §13.2.3.3), then
+//! UTF-8 — decoded with `encoding_rs`, so label matching
 //! (including the canonicalisations, e.g. ISO-8859-1 →
 //! windows-1252) is the Encoding Standard's, not ours.
 //!
@@ -52,10 +52,22 @@ pub fn prescan_encoding(bytes: &[u8]) -> Option<DetectedEncoding> {
     prescan_meta(bytes).map(|encoding| detected(encoding, false))
 }
 
-/// Decode `bytes` to text: BOM, then `<meta>` prescan, then
-/// `transport_encoding` (a `Content-Type` charset label;
-/// unrecognised labels are ignored per the standard's label
-/// matching), then UTF-8. Returns the decoded text with the
+/// Decode plain text, which has no `<meta>` to consult: byte-order
+/// mark, then `transport_encoding`, then UTF-8.
+#[must_use]
+pub fn decode_text_bytes(bytes: &[u8], transport_encoding: Option<&str>) -> String {
+    transport_encoding
+        .and_then(|label| Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8)
+        .decode(bytes)
+        .0
+        .into_owned()
+}
+
+/// Decode `bytes` to text: BOM, then `transport_encoding` (a
+/// `Content-Type` charset label; unrecognised labels are ignored
+/// per the standard's label matching), then `<meta>` prescan, then
+/// UTF-8. Returns the decoded text with the
 /// detected encoding and whether any replacement characters
 /// were produced.
 ///
@@ -74,8 +86,9 @@ pub fn decode_html_bytes(
         let (text, _, had_errors) = encoding.decode(&bytes[bom_len..]);
         return (text.into_owned(), detected(encoding, true), had_errors);
     }
-    let encoding = prescan_meta(bytes)
-        .or_else(|| transport_encoding.and_then(|label| Encoding::for_label(label.as_bytes())))
+    let encoding = transport_encoding
+        .and_then(|label| Encoding::for_label(label.as_bytes()))
+        .or_else(|| prescan_meta(bytes))
         .unwrap_or(encoding_rs::UTF_8);
     let (text, _, had_errors) = encoding.decode(bytes);
     (text.into_owned(), detected(encoding, false), had_errors)
@@ -298,11 +311,31 @@ mod tests {
     fn meta_charset_decides_without_bom() {
         let bytes =
             b"<html><head><meta charset=\"windows-1252\"></head><body>caf\xe9</body></html>";
-        let (text, detected, had_errors) = decode_html_bytes(bytes, Some("utf-8"));
+        let (text, detected, had_errors) = decode_html_bytes(bytes, None);
         assert!(!detected.from_bom);
         assert_eq!(detected.name, "windows-1252");
         assert!(text.contains('é'), "decoded: {text:?}");
         assert!(!had_errors);
+        // An unknown header label decides nothing.
+        let (_, detected, _) = decode_html_bytes(bytes, Some("bogus"));
+        assert_eq!(detected.name, "windows-1252");
+    }
+
+    #[test]
+    fn the_transport_charset_beats_meta() {
+        let bytes = "<meta charset=\"windows-1252\">café".as_bytes();
+        let (text, detected, _) = decode_html_bytes(bytes, Some("utf-8"));
+        assert_eq!(detected.name, "UTF-8");
+        assert!(text.contains("café"), "decoded: {text:?}");
+    }
+
+    #[test]
+    fn plain_text_ignores_meta() {
+        let latin = b"<meta charset=\"utf-8\">caf\xe9";
+        assert!(decode_text_bytes(latin, Some("latin1")).ends_with("café"));
+        let cyrillic = "<meta charset=\"koi8-r\">é";
+        assert_eq!(decode_text_bytes(cyrillic.as_bytes(), None), cyrillic);
+        assert_eq!(decode_text_bytes(b"\xff\xfea\0", Some("utf-8")), "a");
     }
 
     #[test]

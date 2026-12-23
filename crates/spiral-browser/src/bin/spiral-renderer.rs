@@ -40,9 +40,9 @@
 //! by `NavigateComplete` carrying the final URL and document
 //! title. `Reload` re-runs the tab's current URL. Find runs
 //! over IPC against the parsed DOM held here. A failed fetch
-//! or render is answered with a bare `NavigateComplete` (no
-//! frame), so the shell keeps its previous frame instead of
-//! presenting garbage. Channel closure (browser exited or
+//! or render, and a response that is a file, is answered with a
+//! bare `NavigateComplete` (no frame); the browser then asks why
+//! and draws its own page (M3-59). Channel closure (browser exited or
 //! closed the tab) ends the process with success.
 
 #[cfg(any(unix, windows))]
@@ -54,8 +54,10 @@ use spiral_browser::broker::{BrokerClient, BrokerOnlyResolver, BrokeredConnector
 #[cfg(any(unix, windows))]
 use spiral_browser::mcp::{
     apply_click, apply_type, find_first, form_encode, form_fields, page_signals_for, resolve_url,
-    snapshot_text_of, McpSessionError,
+    snapshot_text_of, status_note, McpSessionError,
 };
+#[cfg(any(unix, windows))]
+use spiral_browser::slice::{document_from_response, read_document};
 #[cfg(any(unix, windows))]
 use spiral_browser::FindSession;
 #[cfg(any(unix, windows))]
@@ -484,6 +486,8 @@ struct RendererSession {
     /// The page that started the current page's navigation, if one
     /// did (M3-49). A reload repeats it.
     initiator: Option<String>,
+    /// HTTP status of the current page.
+    status: u16,
     find: FindSession,
     /// Typed error of the last failed navigation (M3-27):
     /// a bare `NavigateComplete` carries no detail, so the
@@ -495,49 +499,31 @@ struct RendererSession {
 /// browser reconstructs the identical variant and message.
 #[cfg(any(unix, windows))]
 fn agent_error_from_session(err: McpSessionError) -> AgentError {
-    match err {
-        McpSessionError::Network(detail) => AgentError {
-            kind: AgentErrorKind::Network,
-            status: 0,
-            url: String::new(),
+    let (kind, status, url, detail) = match err {
+        McpSessionError::Network(detail) | McpSessionError::InvalidConfig(detail) => {
+            (AgentErrorKind::Network, 0, String::new(), detail)
+        }
+        McpSessionError::Load {
+            cause,
+            host,
             detail,
-        },
-        McpSessionError::BadStatus(status, url) => AgentError {
-            kind: AgentErrorKind::BadStatus,
-            status,
-            url,
-            detail: String::new(),
-        },
-        McpSessionError::Parse(url, detail) => AgentError {
-            kind: AgentErrorKind::Parse,
-            status: 0,
-            url,
-            detail,
-        },
-        McpSessionError::NoPage => AgentError {
-            kind: AgentErrorKind::NoPage,
-            status: 0,
-            url: String::new(),
-            detail: String::new(),
-        },
-        McpSessionError::NoMatch(detail) => AgentError {
-            kind: AgentErrorKind::NoMatch,
-            status: 0,
-            url: String::new(),
-            detail,
-        },
-        McpSessionError::BadSelector(detail) => AgentError {
-            kind: AgentErrorKind::BadSelector,
-            status: 0,
-            url: String::new(),
-            detail,
-        },
-        McpSessionError::InvalidConfig(detail) => AgentError {
-            kind: AgentErrorKind::Network,
-            status: 0,
-            url: String::new(),
-            detail,
-        },
+        } => (AgentErrorKind::Load(cause), 0, host, detail),
+        McpSessionError::Download { url, filename } => (AgentErrorKind::Download, 0, url, filename),
+        McpSessionError::BadStatus(status, url) => {
+            (AgentErrorKind::BadStatus, status, url, String::new())
+        }
+        McpSessionError::Parse(url, detail) => (AgentErrorKind::Parse, 0, url, detail),
+        McpSessionError::NoPage => (AgentErrorKind::NoPage, 0, String::new(), String::new()),
+        McpSessionError::NoMatch(detail) => (AgentErrorKind::NoMatch, 0, String::new(), detail),
+        McpSessionError::BadSelector(detail) => {
+            (AgentErrorKind::BadSelector, 0, String::new(), detail)
+        }
+    };
+    AgentError {
+        kind,
+        status,
+        url,
+        detail,
     }
 }
 
@@ -546,9 +532,9 @@ impl RendererSession {
     /// (M3-22): a navigation context first (HSTS/filter per
     /// hop), then — after a successful parse — the document
     /// context from response headers + `<meta>` policies for
-    /// subsequent fetches through this client. Non-2xx and
-    /// parse/navigation failures leave the previous page in
-    /// place and report `Err`.
+    /// subsequent fetches through this client. A server's error
+    /// page is a page (M3-59). Failures, and responses that are
+    /// files, leave the previous page in place and report `Err`.
     async fn navigate(
         &mut self,
         url: &str,
@@ -589,32 +575,17 @@ impl RendererSession {
             .transpose()
             .map_err(|err| McpSessionError::Network(err.to_string()))?;
         self.client.set_security_context(Some(context));
-        let mut response = self
-            .client
-            .get_streaming(url)
-            .await
-            .map_err(|err| McpSessionError::Network(err.to_string()))?;
-        let status = response.status();
-        if !(200..300).contains(&status) {
-            return Err(McpSessionError::BadStatus(status, url.to_string()));
-        }
+        let mut response = self.client.get_streaming(url).await?;
         let final_url = response.final_url().to_string();
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .next_chunk()
+        let document = read_document(&mut response)
             .await
-            .map_err(|err| McpSessionError::Network(err.to_string()))?
-        {
-            body.extend_from_slice(&chunk);
-        }
-        let html = String::from_utf8_lossy(&body).into_owned();
-        let dom = spiral_fmt::parse_html(&html)
-            .map_err(|err| McpSessionError::Parse(url.to_string(), err.to_string()))?;
+            .map_err(|err| McpSessionError::from_document(url, err))?;
+        let dom = document.dom;
         let final_parsed = Url::parse(&final_url).unwrap_or(parsed);
         let bundle = ResponseSecurityHeaders::collect(&headers);
         let meta = spiral_fmt::extract_meta_policies(&dom);
@@ -639,8 +610,9 @@ impl RendererSession {
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
         self.initiator = initiator.map(str::to_string);
+        self.status = response.status();
         self.find.clear();
-        Ok(body.len())
+        Ok(document.bytes)
     }
 
     /// Fetch one external script's text through this
@@ -1016,27 +988,19 @@ impl RendererSession {
             Ok(response) => response,
             Err(err) => {
                 self.client.set_security_context(Some(previous_context));
-                return Err(McpSessionError::Network(err.to_string()));
+                return Err(err.into());
             }
         };
-        if !(200..300).contains(&response.status) {
-            self.client.set_security_context(Some(previous_context));
-            return Err(McpSessionError::BadStatus(
-                response.status,
-                target.to_string(),
-            ));
-        }
         let headers: Vec<(String, String)> = response
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let html = String::from_utf8_lossy(&response.body).into_owned();
-        let dom = match spiral_fmt::parse_html(&html) {
+        let dom = match document_from_response(response.status, &response.headers, &response.body) {
             Ok(dom) => dom,
             Err(err) => {
                 self.client.set_security_context(Some(previous_context));
-                return Err(McpSessionError::Parse(target.to_string(), err.to_string()));
+                return Err(McpSessionError::from_document(target, err));
             }
         };
         let bundle = ResponseSecurityHeaders::collect(&headers);
@@ -1058,9 +1022,10 @@ impl RendererSession {
         self.initiator = Some(previous_context.document_url.to_string());
         self.url = Some(target.to_string());
         self.final_url = Some(target.to_string());
+        self.status = response.status;
         self.find.clear();
         Ok((
-            format!("submitted; now on {target}"),
+            format!("submitted; now on {target}{}", status_note(response.status)),
             target.to_string(),
             self.document_title(),
         ))
@@ -1128,6 +1093,10 @@ impl RendererSession {
                     "renderer failed to load page".to_string(),
                 )),
             },
+            AgentAction::PageStatus => {
+                outcome.message = self.status.to_string();
+                Ok(())
+            }
             AgentAction::SubmitPost { url, body } => {
                 match self.agent_submit_post(url, body).await {
                     Ok((message, page_url, title)) => {
@@ -1245,13 +1214,14 @@ fn make_session(
         url: None,
         final_url: None,
         initiator: None,
+        status: 0,
         find: FindSession::new(),
         last_navigation_error: None,
     })
 }
 
 /// Send a bare completion with no frame (the failure answer:
-/// the shell keeps whatever it was already presenting).
+/// the browser asks for the reason, M3-59).
 #[cfg(any(unix, windows))]
 async fn send_bare_complete(
     transport: &mut Box<dyn IpcTransport>,
@@ -1303,6 +1273,7 @@ async fn serve_navigation(
     let previous_url = session.url.clone();
     let previous_final = session.final_url.clone();
     let previous_initiator = session.initiator.clone();
+    let previous_status = session.status;
     let previous_context = session.client.security_context();
     if let Err(err) = session.navigate(url, initiator).await {
         eprintln!("spiral-renderer: navigate {url} failed: {err}");
@@ -1329,6 +1300,7 @@ async fn serve_navigation(
             session.url = previous_url;
             session.final_url = previous_final;
             session.initiator = previous_initiator;
+            session.status = previous_status;
             session.client.set_security_context(previous_context);
             session.last_navigation_error = Some(McpSessionError::Network(format!(
                 "render failed for {url}: {err}"
@@ -1347,6 +1319,7 @@ async fn serve_navigation(
         session.url = previous_url;
         session.final_url = previous_final;
         session.initiator = previous_initiator;
+        session.status = previous_status;
         session.client.set_security_context(previous_context);
         session.last_navigation_error = Some(McpSessionError::Network(format!(
             "invalid frame for {url}: {err}"

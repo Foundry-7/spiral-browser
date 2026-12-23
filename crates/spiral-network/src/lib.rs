@@ -59,7 +59,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri, Version};
 use hyper_util::rt::TokioIo;
 use spiral_context::{Origin, StorageKey};
-use spiral_core::{Decision, Error, FilterHook, Host, Party, Resolver, Result, Url};
+use spiral_core::{Decision, Error, FilterHook, Host, LoadFailure, Party, Resolver, Result, Url};
 use spiral_net::egress_policy::EgressPolicy;
 use spiral_net::TlsConnector;
 use tokio::net::TcpStream;
@@ -67,6 +67,7 @@ use tokio::time::timeout;
 
 pub mod connector;
 pub mod cookies;
+pub mod document_type;
 pub mod policy;
 pub mod pool;
 pub mod psl;
@@ -255,6 +256,15 @@ fn set_cookie_values(headers: &[(String, String)]) -> Vec<String> {
         .filter(|(name, _)| name == "set-cookie")
         .map(|(_, value)| value.clone())
         .collect()
+}
+
+/// A failure to load from `host`, for a known reason.
+fn load_error(cause: LoadFailure, host: &str, detail: String) -> Error {
+    Error::Load {
+        cause,
+        host: host.to_string(),
+        detail,
+    }
 }
 
 /// Whether `status` is a redirect the client follows when a
@@ -1190,14 +1200,19 @@ impl<R: Resolver> Client<R> {
     /// Resolve `host` to every address, egress-checked as a set.
     async fn resolve_addresses(&self, prepared: &Prepared, original: &str) -> Result<Vec<IpAddr>> {
         let host = &prepared.parsed.host;
-        let addresses =
-            self.resolver.resolve(host).await.map_err(|e| {
-                Error::Network(format!("resolving {host} for {original} failed: {e}"))
-            })?;
+        let addresses = self.resolver.resolve(host).await.map_err(|e| {
+            load_error(
+                LoadFailure::NameNotFound,
+                host,
+                format!("resolving {host} for {original} failed: {e}"),
+            )
+        })?;
         if addresses.is_empty() {
-            return Err(Error::Network(format!(
-                "Resolver returned no addresses for {host}"
-            )));
+            return Err(load_error(
+                LoadFailure::NameNotFound,
+                host,
+                format!("Resolver returned no addresses for {host}"),
+            ));
         }
         if let Some(policy) = &self.egress_policy {
             policy
@@ -1260,7 +1275,7 @@ impl<R: Resolver> Client<R> {
             connector::ADDRESS_RACE_STAGGER,
         )
         .await
-        .map_err(|failure| Error::Network(failure.to_string()))?;
+        .map_err(|failure| ConnectError::from(failure).into_load_error(&parsed.host))?;
         self.finish_dial(parsed, stream).await
     }
 
@@ -1463,7 +1478,7 @@ impl<R: Resolver> Client<R> {
                         let stream = connector
                             .connect(&request)
                             .await
-                            .map_err(|e| Error::Network(e.to_string()))?;
+                            .map_err(|e| e.into_load_error(&parsed.host))?;
                         self.finish_dial(parsed, stream).await?
                     }
                 },
@@ -1506,8 +1521,11 @@ impl<R: Resolver> Client<R> {
                     });
                 }
                 Err(e) => {
-                    let err =
-                        Error::Network(format!("HTTP exchange with {} failed: {e}", parsed.host));
+                    let err = load_error(
+                        LoadFailure::Interrupted,
+                        &parsed.host,
+                        format!("HTTP exchange with {} failed: {e}", parsed.host),
+                    );
                     if reused && attempt == 0 && method.is_idempotent() {
                         log::debug!(
                             "stale pooled connection for {}: retrying fresh: {e}",
@@ -1751,7 +1769,14 @@ impl<R: Resolver> Client<R> {
     pub async fn get_streaming(&self, url: &str) -> Result<StreamingResponse> {
         timeout(REQUEST_TIMEOUT, self.get_streaming_inner(url))
             .await
-            .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+            .map_err(|_| {
+                let host = parse_url(url).map(|parsed| parsed.host).unwrap_or_default();
+                load_error(
+                    LoadFailure::TimedOut,
+                    &host,
+                    format!("request to {url} timed out"),
+                )
+            })?
     }
 
     async fn get_streaming_inner(&self, url: &str) -> Result<StreamingResponse> {
@@ -1789,10 +1814,11 @@ impl<R: Resolver> Client<R> {
                 is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
             if follow {
                 if redirects_done >= self.max_redirects {
-                    return Err(Error::Network(format!(
-                        "too many redirects (max {}) for {url}",
-                        self.max_redirects
-                    )));
+                    return Err(load_error(
+                        LoadFailure::TooManyRedirects,
+                        &current.host,
+                        format!("too many redirects (max {}) for {url}", self.max_redirects),
+                    ));
                 }
                 hop.body.collect().await.map_err(|e| {
                     Error::Network(format!(

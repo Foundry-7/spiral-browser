@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
-use spiral_core::{Error, Result};
+use spiral_core::{Error, LoadFailure, Result};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
@@ -176,15 +176,41 @@ impl TlsConnector {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Network`] on an invalid server name, a
-    /// handshake failure, or certificate verification failure.
+    /// Returns [`Error::Network`] on an invalid server name, and
+    /// [`Error::Load`] on a handshake or certificate failure.
     /// Never falls back to plaintext.
     pub async fn connect(&self, stream: TcpStream, host: &str) -> Result<TlsStream<TcpStream>> {
         let server_name = server_name_for_host(host)?;
         self.connector
             .connect(server_name, stream)
             .await
-            .map_err(|e| Error::Network(format!("TLS handshake with {host} failed: {e}")))
+            .map_err(|e| Error::Load {
+                cause: handshake_failure(&e),
+                host: host.to_string(),
+                detail: format!("TLS handshake with {host} failed: {e}"),
+            })
+    }
+}
+
+/// Why a handshake failed, from the rustls error inside `error`.
+fn handshake_failure(error: &std::io::Error) -> LoadFailure {
+    use rustls::CertificateError as C;
+    let certificate = match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::InvalidCertificate(certificate)) => certificate,
+        _ => return LoadFailure::SecureConnection,
+    };
+    match certificate {
+        C::Expired => LoadFailure::CertificateExpired { days: None },
+        C::ExpiredContext { time, not_after } => LoadFailure::CertificateExpired {
+            days: Some(time.as_secs().saturating_sub(not_after.as_secs()) / 86_400),
+        },
+        C::NotValidYet | C::NotValidYetContext { .. } => LoadFailure::CertificateNotYetValid,
+        C::NotValidForName | C::NotValidForNameContext { .. } => LoadFailure::CertificateWrongHost,
+        C::UnknownIssuer => LoadFailure::CertificateUntrusted,
+        _ => LoadFailure::CertificateInvalid,
     }
 }
 
@@ -212,12 +238,24 @@ mod tests {
         server: Arc<rustls::ServerConfig>,
     }
 
-    #[allow(deprecated)] // ring provider pin; see client_config_from_store
     fn rig() -> TestRig {
-        let generated =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen cert");
-        let cert_der = generated.cert.der().to_vec();
-        let key_der = generated.signing_key.serialize_der();
+        rig_valid(2001, 3001)
+    }
+
+    /// A rig whose certificate is valid between two new years.
+    #[allow(deprecated)] // ring provider pin; see client_config_from_store
+    fn rig_valid(from: i32, until: i32) -> TestRig {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        params.not_before = rcgen::date_time_ymd(from, 1, 1);
+        params.not_after = rcgen::date_time_ymd(until, 1, 1);
+        let signing_key = rcgen::KeyPair::generate().expect("key");
+        let cert_der = params
+            .self_signed(&signing_key)
+            .expect("rcgen cert")
+            .der()
+            .to_vec();
+        let key_der = signing_key.serialize_der();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certs = vec![CertificateDer::from(cert_der.clone())];
         let key = PrivateKeyDer::try_from(key_der).expect("key der parses");
@@ -274,6 +312,51 @@ mod tests {
         let mut buf = [0u8; 4];
         tls.read_exact(&mut buf).await.expect("read");
         assert_eq!(&buf, b"pong");
+    }
+
+    /// The reason `client` gives for refusing `server` as `name`.
+    async fn refusal(
+        client: &TlsConnector,
+        server: Arc<rustls::ServerConfig>,
+        name: &str,
+    ) -> LoadFailure {
+        let port = spawn_tls_echo(server).await;
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        match client.connect(stream, name).await {
+            Err(Error::Load { cause, host, .. }) if host == name => cause,
+            other => panic!("expected a load failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn certificate_failures_say_what_is_wrong() {
+        let good = rig();
+        assert_eq!(
+            refusal(&good.client, good.server.clone(), "wrong.example").await,
+            LoadFailure::CertificateWrongHost
+        );
+        assert_eq!(
+            refusal(
+                &TlsConnector::new().expect("connector"),
+                good.server,
+                "localhost"
+            )
+            .await,
+            LoadFailure::CertificateUntrusted
+        );
+        let expired = rig_valid(2001, 2002);
+        let cause = refusal(&expired.client, expired.server, "localhost").await;
+        assert!(
+            matches!(cause, LoadFailure::CertificateExpired { days: Some(days) } if days > 8000),
+            "{cause:?}"
+        );
+        let early = rig_valid(3000, 3001);
+        assert_eq!(
+            refusal(&early.client, early.server, "localhost").await,
+            LoadFailure::CertificateNotYetValid
+        );
     }
 
     #[tokio::test]

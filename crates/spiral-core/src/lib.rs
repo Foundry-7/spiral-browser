@@ -201,7 +201,12 @@ impl HelloMessage {
     /// page that started the navigation. A version-5 renderer would
     /// send `SameSite=Strict` cookies whatever that page was, so the
     /// handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 6;
+    ///
+    /// Version 7 (M3-59): a failed load says why
+    /// ([`AgentErrorKind::Load`], [`AgentErrorKind::Download`]) and
+    /// [`AgentAction::PageStatus`] joins the protocol. A version-6
+    /// peer decodes none of them, so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 7;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -616,6 +621,10 @@ pub enum AgentAction {
     /// `NavigateComplete` carries no failure detail, so the
     /// browser asks after an unsuccessful navigation drive.
     LastNavigationError,
+    /// Report the current page's HTTP status in the outcome's
+    /// `message` (M3-59): a server's error page is a page like any
+    /// other, so an agent has to be told that it is one.
+    PageStatus,
 }
 
 /// The outcome of one [`AgentAction`] (M3-27). Exactly the
@@ -664,11 +673,49 @@ pub struct AgentError {
     pub kind: AgentErrorKind,
     /// HTTP status (`BadStatus` only; 0 otherwise).
     pub status: u16,
-    /// URL the failure concerns (`BadStatus`/`Parse`).
+    /// URL the failure concerns (`BadStatus`/`Parse`/`Download`), or
+    /// the host that failed (`Load`).
     pub url: String,
     /// Variant payload: network/parse detail, selector text
-    /// (`NoMatch`), or the bad-selector payload.
+    /// (`NoMatch`), the bad-selector payload, or the server's file
+    /// name (`Download`; empty when it gave none).
     pub detail: String,
+}
+
+/// Why no response came back for a page (M3-59). Carried from the
+/// network layer to the browser, which words it for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoadFailure {
+    /// The host name has no address, or could not be looked up.
+    NameNotFound,
+    /// The host refused the connection.
+    Refused,
+    /// No answer in time.
+    TimedOut,
+    /// No route to the host.
+    Unreachable,
+    /// Spiral's own policy refused the connection.
+    Blocked,
+    /// The site kept redirecting.
+    TooManyRedirects,
+    /// The certificate has expired, this many whole days ago when
+    /// known.
+    CertificateExpired {
+        /// Days since it expired.
+        days: Option<u64>,
+    },
+    /// The certificate is not valid yet.
+    CertificateNotYetValid,
+    /// The certificate belongs to another site.
+    CertificateWrongHost,
+    /// Nobody Spiral trusts issued the certificate.
+    CertificateUntrusted,
+    /// The certificate is wrong in some other way.
+    CertificateInvalid,
+    /// The secure connection could not be set up.
+    SecureConnection,
+    /// The connection broke before the page arrived.
+    Interrupted,
 }
 
 /// Session-error kinds that can cross the IPC boundary.
@@ -676,7 +723,12 @@ pub struct AgentError {
 pub enum AgentErrorKind {
     /// Transport/network failure.
     Network,
-    /// Non-2xx page fetch.
+    /// The server never delivered a page, for a known reason.
+    Load(LoadFailure),
+    /// The response is a file, not something to show. Only a report:
+    /// the browser decides whether to save it, and where.
+    Download,
+    /// Non-2xx response with nothing to show.
     BadStatus,
     /// Page parse failure.
     Parse,
@@ -780,6 +832,17 @@ pub enum Error {
 
     #[error("Network error: {0}")]
     Network(String),
+
+    /// A network failure whose reason is known (M3-59).
+    #[error("Network error: {detail}")]
+    Load {
+        /// What went wrong.
+        cause: LoadFailure,
+        /// The host it went wrong with.
+        host: String,
+        /// Technical detail, for logs.
+        detail: String,
+    },
 
     #[error("JavaScript error: {0}")]
     JavaScript(String),

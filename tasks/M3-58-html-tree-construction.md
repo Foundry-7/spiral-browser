@@ -35,6 +35,9 @@ fixed crashes only.
    before starting, from a count of which causes account for the
    failures.
 3. SVG and MathML elements get their own namespaces.
+4. A page that declares no encoding and is not valid UTF-8 falls back to
+   an older encoding, as the standard suggests, rather than showing
+   replacement marks (found in M3-59).
 
 ## Reachability
 
