@@ -90,22 +90,26 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
 - **Tab handling.** With basic tabs: reopen a closed tab, duplicate
   a tab, drag to reorder or into another window, and a vertical tab
   list as well as the horizontal strip (design the strip for both
-  from the start). Later: hover previews, tabs side by side, and a
-  sidebar for bookmarks, history and downloads. Muting a tab and
-  media controls on it wait for sound, which needs the M3-04 media
-  decision first.
+  from the start). Next, straight after basic tabs: two tabs side by
+  side, which Chrome 145 and Firefox 149 both added in 2026. Later:
+  hover previews, and a sidebar for bookmarks, history and downloads.
+  Muting a tab and media controls on it wait for sound, which needs
+  the M3-04 media decision first.
+- **Workspaces with separate sign-ins.** Named tab sets inside one
+  profile, each with its own cookies and site storage, so two
+  accounts on one site work side by side. History, bookmarks and
+  settings stay shared, unlike profiles. Comes early, straight after
+  basic tabs: Firefox 153 (as a preview) and Brave 1.92 built in the
+  same kind of separation in 2026, so users will expect it. Builds on
+  the browser-owned cookie store (M3-56). _Exit sketch:_ two
+  workspaces signed in to one site never see each other's cookies or
+  storage.
 - **Where a tab came from.** Each tab records whether the user, a
   page or an agent opened it, and which page or agent. The browser
   sets this, never the renderer. The December audit dropped the tab
   view of this and kept only ledger data; the owner brought it back
   on 2026-12-23. _Exit sketch:_ a tab opened by a page or an agent
   never shows as opened by the user.
-- **Workspaces with separate sign-ins.** Named tab sets inside one
-  profile, each with its own cookies and site storage, so two
-  accounts on one site work side by side. History, bookmarks and
-  settings stay shared, unlike profiles. Builds on the browser-owned
-  cookie store (M3-56). _Exit sketch:_ two workspaces signed in to
-  one site never see each other's cookies or storage.
 - **Omnibox.** Local suggestions from history/bookmarks/open tabs
   only; user-selectable search engines (keyword triggers); invalid
   URL vs search disambiguation. No network suggestions, ever.
