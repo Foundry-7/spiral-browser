@@ -119,6 +119,32 @@ fn respond(path: &str, cookie_header: &str, port: u16) -> (&'static str, String,
                 html_page("Landing", &format!("<p>landed cookie: {shown}</p>")),
             )
         }
+        "/strict-login" => (
+            ok,
+            format!("{html}set-cookie: strict=1; Path=/; SameSite=Strict\r\n"),
+            html_page("Strict", "<p>strict in</p>"),
+        ),
+        "/strict-redirect-img" => (
+            "302 Found",
+            format!("{html}location: http://localhost:{port}/strict-img-landing\r\n"),
+            Vec::new(),
+        ),
+        "/strict-img-landing" => (
+            ok,
+            html,
+            html_page(
+                "ImgLanding",
+                &format!(
+                    "<p>img landed</p><link rel=\"stylesheet\" \
+                     href=\"http://127.0.0.1:{port}/strict-style.css\">"
+                ),
+            ),
+        ),
+        "/strict-style.css" => (
+            ok,
+            "content-type: text/css\r\n".to_string(),
+            b"p { color: blue; }".to_vec(),
+        ),
         // Keep-alive pool sequence (round 2): sign in, load
         // a stylesheet from a second host, then rotate the
         // cookie over the pooled first-host connection.
@@ -390,6 +416,43 @@ fn cross_site_redirect_hop_sends_no_destination_cookies() {
     // The cookie itself is alive first-party at localhost.
     open(&mut app, &format!("http://localhost:{port}/whoami"));
     assert_eq!(app.find_text("loc=1").1, 1);
+}
+
+#[test]
+fn strict_cookie_withheld_from_redirected_documents_subresource() {
+    // Round 4 end-to-end: sign in with a Strict cookie at
+    // the origin, land cross-site via redirect, and load a
+    // stylesheet back at the origin. The honest client's
+    // partitioned/cross-site verdict must veto the
+    // spawn-site first-party answer: no Cookie header on
+    // the subresource request.
+    let (port, log) = start_server_logged();
+    let mut app = ephemeral_shell();
+    open(&mut app, &url(port, "/strict-login"));
+    assert_eq!(app.find_text("strict in").1, 1);
+    open(&mut app, &url(port, "/strict-redirect-img"));
+    assert_eq!(app.find_text("img landed").1, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let style_cookie = loop {
+        let found = log
+            .lock()
+            .expect("log")
+            .iter()
+            .find(|(path, _)| path == "/strict-style.css")
+            .map(|(_, cookie)| cookie.clone());
+        if let Some(cookie) = found {
+            break cookie;
+        }
+        assert!(Instant::now() < deadline, "stylesheet never fetched");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !style_cookie.contains("strict="),
+        "Strict leaked to redirected document's subresource: {style_cookie:?}"
+    );
+    // The cookie itself is alive first-party at the origin.
+    open(&mut app, &url(port, "/whoami"));
+    assert_eq!(app.find_text("strict=1").1, 1);
 }
 
 #[test]

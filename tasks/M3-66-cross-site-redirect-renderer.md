@@ -36,7 +36,13 @@ Granting rights by dialled host instead was rejected in
 review: the renderer chooses its dials, so a fabricated
 "redirect hop" dial is indistinguishable from a real
 one and would hand a compromised renderer every site's
-session cookies.
+session cookies. M3-56 round 4 already makes the
+client's SameSite/partitioned verdicts narrow the
+broker's answers, so an honest redirected document is
+judged correctly; what remains is a compromised
+origin-process renderer lying about its document
+context, plus the lost intermediate-hop cookies
+above.
 
 ## Goal
 

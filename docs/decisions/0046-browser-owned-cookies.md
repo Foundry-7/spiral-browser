@@ -71,7 +71,18 @@ failed to save (found in M3-59).
    query or store from a tab this renderer does not
    serve is refused (empty header / ignored store),
    fail-closed, and a tab's dial record is dropped when
-   its grants are revoked.
+   its grants are revoked. Finally (round 4), the
+   client's own SameSite verdict and partitioned-key
+   claim travel with each query/store and may only
+   narrow: the broker ANDs the verdict with its own
+   and treats a partitioned claim as a first-party
+   veto, so an honest renderer showing a redirected
+   document gets partitioned treatment for the origin
+   even though the spawn record alone would allow
+   first-party. A compromised renderer in the origin's
+   process can still lie about its document context
+   until M3-66 moves redirected documents to their own
+   renderer; that residual is recorded, not solved.
 3. **`HttpOnly` custody.** While the renderer writes TLS
    and HTTP itself (ADR 0039), `HttpOnly` values pass
    through renderer memory transiently as header text —

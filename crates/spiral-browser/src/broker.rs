@@ -496,6 +496,8 @@ impl BrokerPolicy {
         url: &str,
         top_level: bool,
         method_is_get: bool,
+        client_same_site: bool,
+        client_partitioned: bool,
     ) -> String {
         if !self.grants.serves(tab_id) {
             return String::new();
@@ -527,7 +529,20 @@ impl BrokerPolicy {
             || target_site
                 .as_ref()
                 .is_some_and(|target| is_scheme_upgrade(&origin_site, target));
-        let (key, same_site) = if top_level {
+        let (key, same_site) = if client_partitioned {
+            // Round 4: the client's partitioned verdict
+            // vetoes first-party treatment outright. An
+            // honest client partitions exactly when the
+            // embedding document is another site (e.g. a
+            // document that arrived by cross-site redirect
+            // loading the origin as a subresource), so the
+            // origin's Strict cookies stay home; a lying
+            // claim only ever withholds more.
+            let document_site = self
+                .document_site(tab_id, &target_site)
+                .unwrap_or_else(|| renderer_site.clone());
+            (StorageKey::partitioned(origin, document_site), false)
+        } else if top_level {
             if !own_site {
                 return String::new();
             }
@@ -535,14 +550,16 @@ impl BrokerPolicy {
             // recorded initiator page decides same-site (a
             // reload retains the initiator that started the
             // navigation, so a cross-site form's reload still
-            // withholds Strict cookies — M3-49).
-            let same = self
-                .grants
-                .initiator(tab_id)
-                .is_none_or(|initiator| spiral_network::policy::is_same_site(&initiator, &parsed));
+            // withholds Strict cookies — M3-49), ANDed with
+            // the client's own verdict (round 4: claims
+            // narrow, never widen).
+            let same = client_same_site
+                && self.grants.initiator(tab_id).is_none_or(|initiator| {
+                    spiral_network::policy::is_same_site(&initiator, &parsed)
+                });
             (StorageKey::first_party(origin), same)
         } else if own_site {
-            (StorageKey::first_party(origin), true)
+            (StorageKey::first_party(origin), client_same_site)
         } else {
             // Partitioned subresources ride under the
             // current document's best-effort site (the most
@@ -577,7 +594,13 @@ impl BrokerPolicy {
     /// pooled reuse after interleaved dials still binds),
     /// under a key recomputed here from the browser's
     /// records.
-    async fn cookie_store(&self, tab_id: TabId, url: &str, headers: &[String]) {
+    async fn cookie_store(
+        &self,
+        tab_id: TabId,
+        url: &str,
+        headers: &[String],
+        client_partitioned: bool,
+    ) {
         if !self.grants.serves(tab_id) || headers.is_empty() {
             return;
         }
@@ -614,12 +637,13 @@ impl BrokerPolicy {
         // session fixation by construction. Anything else
         // partitions under the current document site,
         // invisible to a future first-party visit.
-        let eligible_first = origin_site == renderer_site
-            || target_site.as_ref() == Some(&origin_site)
-            || is_scheme_upgrade(&origin_site, &renderer_site)
-            || target_site
-                .as_ref()
-                .is_some_and(|target| is_scheme_upgrade(&origin_site, target));
+        let eligible_first = !client_partitioned
+            && (origin_site == renderer_site
+                || target_site.as_ref() == Some(&origin_site)
+                || is_scheme_upgrade(&origin_site, &renderer_site)
+                || target_site
+                    .as_ref()
+                    .is_some_and(|target| is_scheme_upgrade(&origin_site, target)));
         let key = if eligible_first {
             StorageKey::first_party(origin)
         } else {
@@ -683,9 +707,18 @@ pub async fn serve_broker<R: Resolver>(
                 url,
                 top_level,
                 method_is_get,
+                client_same_site,
+                client_partitioned,
             } => {
                 let header = policy
-                    .cookie_query(tab_id, &url, top_level, method_is_get)
+                    .cookie_query(
+                        tab_id,
+                        &url,
+                        top_level,
+                        method_is_get,
+                        client_same_site,
+                        client_partitioned,
+                    )
                     .await;
                 channel
                     .send(&encode_reply(&BrokerReply::Cookies { id, header })?, None)
@@ -697,8 +730,11 @@ pub async fn serve_broker<R: Resolver>(
                 tab_id,
                 url,
                 headers,
+                client_partitioned,
             } => {
-                policy.cookie_store(tab_id, &url, &headers).await;
+                policy
+                    .cookie_store(tab_id, &url, &headers, client_partitioned)
+                    .await;
                 channel
                     .send(&encode_reply(&BrokerReply::CookieStored { id })?, None)
                     .await
@@ -884,12 +920,21 @@ impl BrokerClient {
         url: &str,
         top_level: bool,
         method_is_get: bool,
+        client_same_site: bool,
+        client_partitioned: bool,
     ) -> String {
         let client = Arc::clone(self);
         let url = url.to_string();
         tokio::spawn(async move {
             client
-                .cookie_query_exchange(tab_id, &url, top_level, method_is_get)
+                .cookie_query_exchange(
+                    tab_id,
+                    &url,
+                    top_level,
+                    method_is_get,
+                    client_same_site,
+                    client_partitioned,
+                )
                 .await
         })
         .await
@@ -902,6 +947,8 @@ impl BrokerClient {
         url: &str,
         top_level: bool,
         method_is_get: bool,
+        client_same_site: bool,
+        client_partitioned: bool,
     ) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let Ok(payload) = encode_request(&BrokerRequest::CookieQuery {
@@ -910,6 +957,8 @@ impl BrokerClient {
             url: url.to_string(),
             top_level,
             method_is_get,
+            client_same_site,
+            client_partitioned,
         }) else {
             return String::new();
         };
@@ -932,21 +981,37 @@ impl BrokerClient {
     /// log, never the response's failure. Cancel-safe like
     /// `cookie_query`: the exchange runs in its own task
     /// so an abandoned caller cannot desync the channel.
-    pub async fn cookie_store(self: &Arc<Self>, tab_id: TabId, url: &str, headers: &[String]) {
+    pub async fn cookie_store(
+        self: &Arc<Self>,
+        tab_id: TabId,
+        url: &str,
+        headers: &[String],
+        client_partitioned: bool,
+    ) {
         let client = Arc::clone(self);
         let (url, headers) = (url.to_string(), headers.to_vec());
-        let _ =
-            tokio::spawn(async move { client.cookie_store_exchange(tab_id, &url, &headers).await })
-                .await;
+        let _ = tokio::spawn(async move {
+            client
+                .cookie_store_exchange(tab_id, &url, &headers, client_partitioned)
+                .await
+        })
+        .await;
     }
 
-    async fn cookie_store_exchange(&self, tab_id: TabId, url: &str, headers: &[String]) {
+    async fn cookie_store_exchange(
+        &self,
+        tab_id: TabId,
+        url: &str,
+        headers: &[String],
+        client_partitioned: bool,
+    ) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let Ok(payload) = encode_request(&BrokerRequest::CookieStore {
             id,
             tab_id,
             url: url.to_string(),
             headers: headers.to_vec(),
+            client_partitioned,
         }) else {
             return;
         };
@@ -981,13 +1046,20 @@ impl CookieStore for BrokerCookieStore {
         &'a self,
         url: &'a str,
         _request: &'a RequestInfo,
-        _key: &'a StorageKey,
+        key: &'a StorageKey,
         context: SendContext,
         _now: SystemTime,
     ) -> Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
         Box::pin(async move {
             self.client
-                .cookie_query(self.tab_id, url, context.top_level, context.method_is_get)
+                .cookie_query(
+                    self.tab_id,
+                    url,
+                    context.top_level,
+                    context.method_is_get,
+                    context.same_site,
+                    key.is_partitioned(),
+                )
                 .await
         })
     }
@@ -997,7 +1069,7 @@ impl CookieStore for BrokerCookieStore {
         url: &'a str,
         headers: &'a [String],
         _request: &'a RequestInfo,
-        _key: &'a StorageKey,
+        key: &'a StorageKey,
         _now: SystemTime,
     ) -> Pin<
         Box<
@@ -1007,7 +1079,9 @@ impl CookieStore for BrokerCookieStore {
         >,
     > {
         Box::pin(async move {
-            self.client.cookie_store(self.tab_id, url, headers).await;
+            self.client
+                .cookie_store(self.tab_id, url, headers, key.is_partitioned())
+                .await;
             Vec::new()
         })
     }
@@ -1134,13 +1208,13 @@ mod tests {
         // top-level query for bank.example gets nothing,
         // HttpOnly/Strict included (review round 1).
         assert_eq!(
-            evil.cookie_query(TabId(1), "https://bank.example/", true, true)
+            evil.cookie_query(TabId(1), "https://bank.example/", true, true, true, false)
                 .await,
             ""
         );
         // Its own spawn site still answers.
         assert!(evil
-            .cookie_query(TabId(1), "https://evil.example/", true, true)
+            .cookie_query(TabId(1), "https://evil.example/", true, true, true, false)
             .await
             .contains("own=1"));
         // And so does the site the browser recorded as this
@@ -1148,7 +1222,7 @@ mod tests {
         let bank_target = Url::parse("https://bank.example/").unwrap();
         evil.grants.open(TabId(2), None, Some(&bank_target));
         assert!(evil
-            .cookie_query(TabId(2), "https://bank.example/", true, true)
+            .cookie_query(TabId(2), "https://bank.example/", true, true, true, false)
             .await
             .contains("sid=secret"));
     }
@@ -1180,13 +1254,14 @@ mod tests {
                 "sid=chosen; Domain=bank.example; Path=/; Secure; SameSite=None; Partitioned"
                     .to_string(),
             ],
+            false,
         )
         .await;
         let bank = cookie_policy("https://bank.example", Arc::clone(&cookies));
         let bank_target = Url::parse("https://bank.example/").unwrap();
         bank.grants.open(TabId(9), None, Some(&bank_target));
         assert_eq!(
-            bank.cookie_query(TabId(9), "https://bank.example/", true, true)
+            bank.cookie_query(TabId(9), "https://bank.example/", true, true, true, false)
                 .await,
             "",
             "planted cookie must not be first-party for bank.example"
@@ -1194,7 +1269,7 @@ mod tests {
         // It landed partitioned under the evil.example top
         // site, where only cross-site subresource sends see it.
         assert!(evil
-            .cookie_query(TabId(1), "https://bank.example/", false, true)
+            .cookie_query(TabId(1), "https://bank.example/", false, true, true, false)
             .await
             .contains("sid=chosen"));
         // A store for the recorded navigation target does land
@@ -1211,10 +1286,11 @@ mod tests {
             TabId(2),
             "https://bank.example/",
             &["legit=1; Domain=bank.example; Path=/".to_string()],
+            false,
         )
         .await;
         let header = bank
-            .cookie_query(TabId(9), "https://bank.example/", true, true)
+            .cookie_query(TabId(9), "https://bank.example/", true, true, true, false)
             .await;
         assert!(header.contains("legit=1"), "target store landed: {header}");
         assert!(!header.contains("sid=chosen"), "partition kept apart");
@@ -1250,7 +1326,7 @@ mod tests {
             BrokerPurpose::Navigation,
         );
         assert_eq!(
-            bank.cookie_query(TabId(1), "https://evil.example/", true, true)
+            bank.cookie_query(TabId(1), "https://evil.example/", true, true, true, false)
                 .await,
             ""
         );
@@ -1258,13 +1334,14 @@ mod tests {
             TabId(1),
             "https://evil.example/",
             &["hop=1; Path=/; Secure; SameSite=None; Partitioned".to_string()],
+            false,
         )
         .await;
         let evil = cookie_policy("https://evil.example", Arc::clone(&cookies));
         let evil_target = Url::parse("https://evil.example/").unwrap();
         evil.grants.open(TabId(9), None, Some(&evil_target));
         let evil_header = evil
-            .cookie_query(TabId(9), "https://evil.example/", true, true)
+            .cookie_query(TabId(9), "https://evil.example/", true, true, true, false)
             .await;
         assert!(
             !evil_header.contains("hop=1"),
@@ -1274,7 +1351,7 @@ mod tests {
         // site (evil.example, the last anchored dial), where
         // a cross-site subresource send can see it.
         assert!(bank
-            .cookie_query(TabId(1), "https://evil.example/", false, true)
+            .cookie_query(TabId(1), "https://evil.example/", false, true, true, false)
             .await
             .contains("hop=1"));
     }
@@ -1303,7 +1380,7 @@ mod tests {
             BrokerPurpose::Navigation,
         );
         assert!(http_bank
-            .cookie_query(TabId(1), "https://bank.example/", true, true)
+            .cookie_query(TabId(1), "https://bank.example/", true, true, true, false)
             .await
             .contains("sid=upgraded"));
         // The reverse (https spawn claiming http) is not an
@@ -1314,7 +1391,7 @@ mod tests {
         https_bank.grants.open(TabId(2), None, Some(&https_target));
         assert_eq!(
             https_bank
-                .cookie_query(TabId(2), "http://bank.example/", true, true)
+                .cookie_query(TabId(2), "http://bank.example/", true, true, true, false)
                 .await,
             ""
         );
@@ -1349,10 +1426,11 @@ mod tests {
             TabId(1),
             "https://a.example/",
             &["pooled=1; Path=/".to_string()],
+            false,
         )
         .await;
         assert!(app
-            .cookie_query(TabId(1), "https://a.example/", true, true)
+            .cookie_query(TabId(1), "https://a.example/", true, true, true, false)
             .await
             .contains("pooled=1"));
         // An origin never dialled for this tab is refused
@@ -1361,12 +1439,80 @@ mod tests {
             TabId(1),
             "https://never.example/",
             &["x=1; Domain=never.example; Path=/; Secure; SameSite=None; Partitioned".to_string()],
+            false,
         )
         .await;
         assert_eq!(
-            app.cookie_query(TabId(1), "https://never.example/", false, true)
+            app.cookie_query(TabId(1), "https://never.example/", false, true, true, false)
                 .await,
             ""
+        );
+    }
+
+    #[tokio::test]
+    async fn renderer_claims_only_narrow_never_widen() {
+        // Round 4: the client's SameSite/partitioned
+        // claims are ANDed with (never substituted for)
+        // the broker's records. An honest client showing
+        // a cross-site-redirected document computes a
+        // partitioned, cross-site verdict for the origin;
+        // that claim must veto the spawn-site first-party
+        // answer the records alone would give.
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let bank = cookie_policy("https://bank.example", Arc::clone(&cookies));
+        store_first_party(
+            &bank,
+            "https://bank.example/",
+            "sid=s; Path=/; SameSite=Strict",
+        )
+        .await;
+        let target = Url::parse("https://bank.example/").unwrap();
+        bank.grants.open(TabId(1), None, Some(&target));
+        bank.record_dial(
+            TabId(1),
+            "https",
+            "bank.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
+        // Partitioned claim vetoes first-party outright.
+        assert_eq!(
+            bank.cookie_query(TabId(1), "https://bank.example/", false, true, false, true)
+                .await,
+            ""
+        );
+        // A cross-site client verdict alone withholds Strict.
+        assert_eq!(
+            bank.cookie_query(TabId(1), "https://bank.example/", false, true, false, false)
+                .await,
+            ""
+        );
+        // Honest same-site claims send it.
+        assert!(bank
+            .cookie_query(TabId(1), "https://bank.example/", false, true, true, false)
+            .await
+            .contains("sid=s"));
+        // And a partitioned store claim cannot plant
+        // first-party even at the spawn site.
+        bank.cookie_store(
+            TabId(1),
+            "https://bank.example/",
+            &["planted=1; Path=/; Secure; SameSite=None; Partitioned".to_string()],
+            true,
+        )
+        .await;
+        let header = bank
+            .cookie_query(TabId(1), "https://bank.example/", true, true, true, false)
+            .await;
+        assert!(
+            header.contains("sid=s"),
+            "honest cookie still sent: {header}"
+        );
+        assert!(
+            !header.contains("planted="),
+            "partitioned plant kept out: {header}"
         );
     }
 

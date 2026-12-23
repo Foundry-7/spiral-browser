@@ -147,10 +147,29 @@ records now only choose partition tops and gate
 whether a store is accepted at all, and a tab's record
 is dropped when its grants are revoked.
 
+Review round 4 (cross-vendor) closed the remaining
+honest-renderer hole: a document that arrived by
+cross-site redirect still runs in the origin site's
+renderer, and its subresources back to the origin
+were answered first-party from the spawn record
+alone, leaking `Strict`/`Lax`/`HttpOnly` cookies the
+client had correctly judged partitioned/cross-site.
+The client's SameSite verdict and partitioned-key
+claim now travel in `CookieQuery`/`CookieStore`
+(protocol v8, still unmerged) and may only narrow:
+the broker ANDs verdicts and treats a partitioned
+claim as a first-party veto on both paths. Residual,
+recorded in ADR 0046/SECURITY.md: a compromised
+renderer in the origin's process can still lie about
+its document context until M3-66 moves the document.
+Downloads re-fetch under a navigation-shaped context
+initiated by the offering page, so the file fetch is
+not mixed-content-blocked or referrer-tagged.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test cookie_store` —
-  7 passed: sign-in cookie crosses ports (different
+  8 passed: sign-in cookie crosses ports (different
   renderer processes) and survives a restart on a
   persistent profile, ephemeral starts empty and writes
   no file; another site's renderer gets nothing;
@@ -163,17 +182,20 @@ Commands run (in this worktree, macOS):
   redirect hop receives none of the destination's
   cookies; a rotated cookie over a pooled keep-alive
   connection (after an interleaved second-host dial)
-  is stored.
+  is stored; a `Strict` cookie is withheld (server
+  log proves no `Cookie` header) from a stylesheet
+  loaded by a cross-site-redirected document.
 - `cargo test -p spiral-network` — all suites pass
   (trait refactor: async prepare/store paths, snapshot
   round-trip unit test in `cookies.rs`).
 - `cargo test -p spiral-browser --lib broker::tests` —
-  8 passed, including the review-round binding tests
+  9 passed, including the review-round binding tests
   (cross-site top-level claim gets nothing; unanchored
   navigation store partitions, recorded-target store
   lands first-party; a dialled second site gets no
   first-party rights; scheme upgrade kept, downgrade
-  refused; pooled reuse binds to any earlier dial).
+  refused; pooled reuse binds to any earlier dial;
+  renderer claims only narrow).
 - `cargo test -p spiral-browser --test renderer_broker` —
   10 passed, including an abandoned cookie query not
   disturbing the next connect.
@@ -203,4 +225,17 @@ shipped-cell update (the doc-drift audit names the line
 when this task flips to done — permitted exception);
 six pre-existing test files gained `cookie_store: None`
 for the new `AgentRendererConfig` field (mechanical,
-no behaviour change).
+no behaviour change); round 4 notes — a typed file URL
+is judged as offered by the previous page, so a
+cross-site previous page withholds `Strict` cookies
+on the re-fetch (fail-closed, recorded here); agent
+downloads actually run through the session renderer's
+client and share its store, while the window
+`DownloadManager`'s agent client (tests only today)
+holds a separate memory store — ADR 0046 decision 4
+wording matches the reachable path; the PR is over
+the ~800-line guideline (four review rounds on one
+trust boundary, most bulge test/protocol plumbing)
+and was not split because every intermediate state
+was either insecure (rounds 1–3 findings) or left
+unreachable behaviour.

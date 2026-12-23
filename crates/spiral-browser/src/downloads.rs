@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use spiral_agent::EgressLedger;
 use spiral_net::DnsResolver;
-use spiral_network::{document_security_context, Client, CookieStore, ResponseSecurityHeaders};
+use spiral_network::{navigation_security_context, Client, CookieStore};
 use thiserror::Error;
 
 use crate::agent::AgentRuntime;
@@ -418,14 +418,18 @@ impl DownloadManager {
             Initiator::Agent => &self.agent_client,
         };
         // The page's own cookies ride along (M3-56 goal 6):
-        // judge this fetch under a document context for the
-        // page that offered the file, so partitioning and
-        // SameSite see the same embedding the page's own
-        // requests would.
+        // judge this fetch as a navigation started by the
+        // page that offered the file, so SameSite sees that
+        // page as initiator. A navigation-shaped context
+        // (not a document one) keeps the fetch itself out
+        // of mixed-content/CSP judging and sends no
+        // Referer, matching a typed navigation to the file.
         let context = page_url
             .and_then(|value| spiral_core::Url::parse(value).ok())
             .map(|page| {
-                document_security_context(&page, &ResponseSecurityHeaders::default(), &[], None)
+                let mut context = navigation_security_context(&page);
+                context.navigation_initiator = Some(page);
+                context
             });
         client.set_security_context(context);
         let mut response = client

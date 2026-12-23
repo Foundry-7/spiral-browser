@@ -352,7 +352,7 @@ async fn an_abandoned_cookie_query_does_not_disturb_the_next_connect() {
     let _ = tokio::time::timeout(
         Duration::ZERO,
         h.client
-            .cookie_query(TabId(1), "https://app.example/", true, true),
+            .cookie_query(TabId(1), "https://app.example/", true, true, true, false),
     )
     .await;
     let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));

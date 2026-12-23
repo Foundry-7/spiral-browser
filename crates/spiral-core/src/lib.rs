@@ -276,6 +276,16 @@ pub enum BrokerRequest {
         top_level: bool,
         /// The request method is GET.
         method_is_get: bool,
+        /// The client's own SameSite verdict for this
+        /// request (M3-56 round 4): it may only narrow —
+        /// the broker ANDs it with its own record-based
+        /// verdict, never the other way round.
+        client_same_site: bool,
+        /// The client computed a partitioned storage key
+        /// for this request (round 4): likewise narrowing
+        /// only — a partitioned claim vetoes first-party
+        /// treatment even where broker records would allow.
+        client_partitioned: bool,
     },
     /// Hand `Set-Cookie` header values from a response to
     /// `url` to the browser-owned store (M3-56): accepted
@@ -290,6 +300,11 @@ pub enum BrokerRequest {
         url: String,
         /// Raw `Set-Cookie` header values.
         headers: Vec<String>,
+        /// The client computed a partitioned storage key
+        /// for this response (M3-56 round 4): narrowing
+        /// only — a partitioned claim vetoes first-party
+        /// storage even where broker records would allow.
+        client_partitioned: bool,
     },
 }
 
