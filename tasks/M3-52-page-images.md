@@ -98,7 +98,7 @@ tile for `background-image`. One fuzz target per decoder
 
 Commands run (in this worktree, macOS):
 
-- `cargo test -p spiral-imagedecoder --lib` — 21 passed
+- `cargo test -p spiral-imagedecoder --lib` — 23 passed
   (all seven formats decode 8x8 red fixtures; oversized
   PNG header refused at the dimension gate; garbage
   refused; svgz and double-gzip bombs refused; SVG local
@@ -197,5 +197,10 @@ M3-64 goals extended in this PR); bot round-3 follow-ups
 (character-reference/exponent pattern sizes fail closed,
 a concrete `background-image: none` longhand governs over
 the shorthand, stale M3-58 references in ADR/CHANGELOG
-pointed at M3-13) fixed in the same round. `just check`
-re-run green on the fixed head.
+pointed at M3-13) fixed in the same round; wave round 5
+then closed the remaining pattern-gate traversal holes
+(text fills/strokes via flattened paths, mask contents
+via the tree's mask list — a 12000px pattern tile via
+`<text>` or `<mask>` allocated ~1 GiB before the fix;
+regression tests added). `just check` re-run green on
+the fixed head.

@@ -179,13 +179,17 @@ fn looks_like_svg(data: &[u8]) -> bool {
             .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
 }
 
-/// Whether any paint server in the parsed tree is a
-/// pattern whose tile exceeds 1024px on a side or the pixel
-/// cap. Pattern tiles are allocated at their declared size
-/// during rendering, outside the canvas gate; checking the
-/// parsed tree (not raw text) means XML comments, CDATA,
-/// character references and quoted `>` in attribute values
-/// cannot hide a declaration (review rounds 2-4).
+/// Whether any paint server reachable in the parsed tree
+/// is a pattern whose tile exceeds 1024px on a side or the
+/// pixel cap. Pattern tiles are allocated at their declared
+/// size during rendering, outside the canvas gate; checking
+/// the parsed tree (not raw text) means XML comments,
+/// CDATA, character references and quoted `>` in attribute
+/// values cannot hide a declaration (review rounds 2-4).
+/// Reachable means: every path fill/stroke, every text
+/// node's flattened paths (where span paints land), nested
+/// pattern content, and every mask's content tree (round
+/// 5: text and mask uses allocate tiles too).
 fn svg_has_oversized_pattern(tree: &resvg::usvg::Tree) -> bool {
     fn paint_too_large(paint: &resvg::usvg::Paint) -> bool {
         match paint {
@@ -213,10 +217,17 @@ fn svg_has_oversized_pattern(tree: &resvg::usvg::Tree) -> bool {
                         .stroke()
                         .is_some_and(|stroke| paint_too_large(stroke.paint()))
             }
-            resvg::usvg::Node::Image(_) | resvg::usvg::Node::Text(_) => false,
+            // Text renders from its flattened paths, whose
+            // paints are the spans' fills/strokes.
+            resvg::usvg::Node::Text(text) => group_too_large(text.flattened()),
+            resvg::usvg::Node::Image(_) => false,
         }
     }
-    group_too_large(tree.root())
+    // Masks are registered on the tree rather than reached
+    // through their (possibly cyclic) referencing groups;
+    // visiting each mask's content once covers masked
+    // pattern uses without following mask-of-mask cycles.
+    group_too_large(tree.root()) || tree.masks().iter().any(|mask| group_too_large(mask.root()))
 }
 
 /// Image decoder.
@@ -730,6 +741,41 @@ mod tests {
             .decode(svg)
             .expect("small pattern allowed");
         assert_eq!(pixel(&image, 4, 4), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_pattern_used_by_text_is_refused() {
+        // Text fills/strokes are paints too: resvg allocates
+        // the pattern tile when rendering glyphs filled with
+        // it, so the gate must visit text nodes (round 5).
+        for paint_attr in ["fill", "stroke"] {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\">\
+                 <defs><pattern id=\"p\" width=\"12000\" height=\"12000\" patternUnits=\"userSpaceOnUse\">\
+                 <rect width=\"12000\" height=\"12000\" fill=\"#ff0000\"/></pattern></defs>\
+                 <text x=\"0\" y=\"14\" font-size=\"14\" {paint_attr}=\"url(#p)\">X</text></svg>"
+            );
+            let err = ImageDecoder::new()
+                .decode(svg.as_bytes())
+                .expect_err("refused");
+            assert!(
+                err.to_string().contains("pattern"),
+                "{paint_attr}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_pattern_used_inside_mask_is_refused() {
+        // Mask contents are rendered too, so a pattern fill
+        // inside a mask allocates its tile just the same
+        // (round 5).
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><pattern id="p" width="12000" height="12000" patternUnits="userSpaceOnUse"><rect width="12000" height="12000" fill="#ff0000"/></pattern><mask id="m"><rect width="8" height="8" fill="url(#p)"/></mask></defs><rect width="8" height="8" fill="#00ff00" mask="url(#m)"/></svg>"##;
+        let err = ImageDecoder::new().decode(svg).expect_err("refused");
+        assert!(
+            err.to_string().contains("pattern"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
