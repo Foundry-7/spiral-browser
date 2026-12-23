@@ -190,6 +190,11 @@ impl SubresourceLoader {
             .filter(|budget| !budget.is_zero())
             .ok_or(SubresourceRefusal::TimeLimit)?;
         self.fetches_used += 1;
+        // Bytes are charged to the total as they are read
+        // (inside the future, so a time-out mid-body still
+        // charges what arrived), including a body the
+        // integrity check is about to refuse: the bytes
+        // were transferred either way (review round 2).
         let loaded = tokio::time::timeout(
             remaining,
             fetch_stylesheet_within(
@@ -198,14 +203,11 @@ impl SubresourceLoader {
                 self.limits.max_bytes_per_fetch,
                 self.limits.max_total_bytes,
                 total_remaining,
+                &mut self.bytes_used,
             ),
         )
         .await
         .map_err(|_| SubresourceRefusal::TimeLimit)??;
-        // Charge every completed download to the total,
-        // including one the integrity check is about to
-        // refuse: the bytes were still transferred.
-        self.bytes_used += loaded.body.len();
         if let Some(integrity) = integrity.filter(|value| !value.trim().is_empty()) {
             if !sri_matches(integrity, &loaded.body) {
                 return Err(SubresourceRefusal::IntegrityFailed);
@@ -224,6 +226,7 @@ async fn fetch_stylesheet_within<R: Resolver>(
     max_bytes_per_fetch: usize,
     max_total_bytes: usize,
     total_remaining: usize,
+    charged: &mut usize,
 ) -> Result<LoadedSubresource, SubresourceRefusal> {
     let mut response: StreamingResponse = client
         .get_streaming_for_kind(url, CspFetchKind::StyleElem)
@@ -265,10 +268,17 @@ async fn fetch_stylesheet_within<R: Resolver>(
             .await
             .map_err(|err| SubresourceRefusal::FetchFailed(err.to_string()))?;
         let Some(chunk) = chunk else { break };
+        // Charge the chunk to the page total the moment it
+        // arrives, before the cap verdict: bytes already
+        // transferred by a refused body still count, so
+        // repeated oversized sheets cannot amplify past
+        // the total (review round 2).
+        *charged += chunk.len();
         // Bound the read by whichever budget is tighter,
-        // and blame the refusal on that budget.
+        // and blame the refusal on that budget (the total
+        // wins ties).
         if body.len() + chunk.len() > max_bytes_per_fetch.min(total_remaining) {
-            return Err(if total_remaining < max_bytes_per_fetch {
+            return Err(if total_remaining <= max_bytes_per_fetch {
                 SubresourceRefusal::TotalByteLimit(max_total_bytes)
             } else {
                 SubresourceRefusal::PerFetchByteLimit(max_bytes_per_fetch)
@@ -426,6 +436,37 @@ mod tests {
             *requests.lock().expect("counter lock"),
             1,
             "no second transfer was issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_bodies_still_charge_the_total_budget() {
+        // Both budgets are 8 bytes and the body is longer:
+        // the first fetch is refused at the cap, but the
+        // bytes already read are charged, so the second
+        // call refuses on the total before any transfer
+        // (review round 2: previously each oversized sheet
+        // re-downloaded up to the per-fetch cap).
+        let (port, requests) = serve_once("200 OK", "content-type: text/css\r\n", CSS);
+        let url = format!("http://127.0.0.1:{port}/s.css");
+        let limits = SubresourceLimits {
+            max_total_bytes: 8,
+            max_bytes_per_fetch: 8,
+            ..SubresourceLimits::default()
+        };
+        let mut loader = SubresourceLoader::new(limits);
+        let client = client();
+        let first = loader.fetch_stylesheet(&client, &url, None).await;
+        assert!(first.is_err(), "the oversized body is refused: {first:?}");
+        let second = loader.fetch_stylesheet(&client, &url, None).await;
+        assert!(
+            matches!(second, Err(SubresourceRefusal::TotalByteLimit(8))),
+            "expected TotalByteLimit, got {second:?}"
+        );
+        assert_eq!(
+            *requests.lock().expect("counter lock"),
+            1,
+            "the refused body charged the budget; no second transfer"
         );
     }
 

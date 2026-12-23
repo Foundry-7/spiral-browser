@@ -130,11 +130,12 @@ Commands run (in this worktree, macOS):
 - `cargo test -p spiral-browser --test page_styles` — 4
   passed (M3-50 regression: assembly rework preserves
   inline/CSP/script-style behaviour).
-- `cargo test -p spiral-browser --lib subresource` — 6
+- `cargo test -p spiral-browser --lib subresource` — 7
   passed (load through loader, zero-budget refusal,
   count limit, per-fetch byte cap, total byte cap stops
-  further transfers, mixed-content refusal under an
-  https document context).
+  further transfers, refused bodies still charge the
+  total, mixed-content refusal under an https document
+  context).
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports, doc-drift),
   re-run after the doc updates below.
@@ -163,3 +164,14 @@ redirected-import relative-resolution case, empty-`@import`
 URL ignored, case/space-tolerant `charset=` parsing, and
 `rel="alternate stylesheet"` not applied. `just check`
 re-run green on the fixed head.
+
+Review round 2 found the remaining hole in that fix: a
+body refused at a byte cap had read bytes charged nowhere,
+so 32 oversized sheets could still transfer ~64 MiB
+against an 8 MiB total. Fixed by charging each chunk to
+the page total as it arrives (including the crossing
+chunk and mid-body time-outs; the total budget wins ties
+when blaming a refusal), pinned by a unit test where an
+8-byte total and an oversized body refuse the second
+fetch before any transfer. `just check` re-run green on
+the fixed head.
