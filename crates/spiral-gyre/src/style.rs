@@ -163,6 +163,12 @@ pub struct ResolvedStyle {
     /// `background-color` value. Not inherited; `None`
     /// initial is transparent.
     pub background_color: Option<Value>,
+    /// `background-image` URL reference, extracted from a
+    /// quoted `url("…")` in the longhand or the `background`
+    /// shorthand (M3-52). Not inherited. Unquoted `url(…)`
+    /// references fail in the CSS parser and never reach
+    /// here (recorded subset, M3-13).
+    pub background_image: Option<String>,
     /// `border-top-color` value. Not inherited; `None`
     /// initial is `currentColor`.
     pub border_top_color: Option<Value>,
@@ -240,6 +246,7 @@ impl Default for ResolvedStyle {
             vertical_align: "baseline".to_string(),
             color: None,
             background_color: None,
+            background_image: None,
             border_top_color: None,
             border_right_color: None,
             border_bottom_color: None,
@@ -688,6 +695,7 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "border-left-color",
     "color",
     "background-color",
+    "background-image",
     "opacity",
     "position",
     "top",
@@ -2193,6 +2201,28 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
         parent.background_color.clone(),
         None,
     );
+    // `background-image` longhand first, else a quoted
+    // `url(…)` component of the (unexpanded) `background`
+    // shorthand. `none` and other values extract nothing.
+    let from_shorthand = |pool: &[DeclEntry]| match effective_folded(pool, "background", false) {
+        EffectiveValue::Concrete(value) => url_from_value(&value),
+        _ => None,
+    };
+    style.background_image = match effective_folded(pool, "background-image", false) {
+        EffectiveValue::Inherited => parent.background_image.clone(),
+        // A concrete longhand governs even when it extracts
+        // nothing (`none`): falling back to the shorthand
+        // would resurrect an image the author switched off
+        // (bot round 3).
+        EffectiveValue::Concrete(value) => url_from_value(&value),
+        EffectiveValue::Initial => {
+            if winning_entry(pool, "background-image", |_| true).is_some() {
+                None // explicit `initial`/`unset`: no shorthand rescue
+            } else {
+                from_shorthand(pool)
+            }
+        }
+    };
     style.border_top_color = option_value(
         effective_folded(pool, "border-top-color", false),
         parent.border_top_color.clone(),
@@ -2303,8 +2333,24 @@ fn extract_border_color(val: &Value) -> Value {
     Value::Keyword("currentColor".to_string())
 }
 
+/// Extract a `url("…")` reference from a declaration value
+/// (M3-52): a `url` function whose first argument is a
+/// string (or bare keyword), or the first such function
+/// inside a shorthand value list. `none` and every other
+/// shape extract nothing.
+fn url_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Function(name, args) if name == "url" => match args.first() {
+            Some(Value::String(url)) => Some(url.trim().to_string()),
+            Some(Value::Keyword(url)) => Some(url.trim().to_string()),
+            _ => None,
+        },
+        Value::List(parts) => parts.iter().find_map(url_from_value),
+        _ => None,
+    }
+}
+
 /// Convert a CSS colour value to a painting colour.
-///
 /// Handles `Value::Color` (hex and named colours,
 /// resolved by the parser) and `rgb()`/`rgba()`
 /// functions whose components are numbers or
@@ -3355,6 +3401,25 @@ mod tests {
             })
         );
         assert_eq!(style.opacity, 0.5);
+    }
+
+    #[test]
+    fn background_image_url_is_extracted() {
+        // Quoted url() in the longhand (M3-52).
+        let (_, _, style) = styled("div { background-image: url(\"/x.png\"); }");
+        assert_eq!(style.background_image.as_deref(), Some("/x.png"));
+        // Quoted url() inside the `background` shorthand.
+        let (_, _, style) = styled("div { background: url(\"/y.png\") red; }");
+        assert_eq!(style.background_image.as_deref(), Some("/y.png"));
+        // `none` and absence extract nothing.
+        let (_, _, style) = styled("div { background-image: none; }");
+        assert_eq!(style.background_image, None);
+        // A concrete `none` longhand governs over the
+        // shorthand instead of falling back to its url.
+        let (_, _, style) = styled("div { background: url(\"/y.png\"); background-image: none; }");
+        assert_eq!(style.background_image, None);
+        let (_, _, style) = styled("div { color: red; }");
+        assert_eq!(style.background_image, None);
     }
 
     #[test]

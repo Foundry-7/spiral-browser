@@ -196,7 +196,7 @@ fn push_logo(ops: &mut Vec<RenderOp>, logo_box: &LayoutNode, dark_surface: bool)
                 y: logo_box.box_model.content.y,
                 width: LOGO_SIZE,
                 height: LOGO_SIZE,
-                data: decoded.data,
+                data: decoded.data.into(),
                 img_width: decoded.width,
                 img_height: decoded.height,
             });
@@ -313,12 +313,12 @@ mod tests {
         };
         assert_eq!(
             image_data(false),
-            ink.data,
+            ink.data.into(),
             "light theme must draw the ink logo"
         );
         assert_eq!(
             image_data(true),
-            sheet.data,
+            sheet.data.into(),
             "dark theme must draw the sheet logo"
         );
     }

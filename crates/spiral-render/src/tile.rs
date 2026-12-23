@@ -370,9 +370,9 @@ mod tests {
                     y: 5.0,
                     width: 16.0,
                     height: 16.0,
-                    data: vec![
+                    data: std::sync::Arc::from(vec![
                         255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
-                    ],
+                    ]),
                     img_width: 2,
                     img_height: 2,
                 },

@@ -117,7 +117,10 @@ canonical filter hosts, `ws:` HSTS upgrade and automatic
 CORS preflight; M3-07),
 0044 one subresource loader (per-page count/byte/time
 limits, per-fetch CSP kind through the client, cross-origin
-stylesheets under CSP + broker purpose; M3-51).
+stylesheets under CSP + broker purpose; M3-51),
+0045 image format coverage (browser parity plus JPEG XL:
+image crate raster, zenjxl-decoder, avif-rust, resvg SVG,
+one pre-allocation size gate; M3-52).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

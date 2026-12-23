@@ -169,6 +169,38 @@ impl SubresourceLoader {
         url: &str,
         integrity: Option<&str>,
     ) -> Result<LoadedSubresource, SubresourceRefusal> {
+        self.fetch_resource(client, url, ResourceKind::Stylesheet, integrity)
+            .await
+    }
+
+    /// Fetch one image through `client`, judging it as an
+    /// image (M3-52): CSP fetch kind `Img` per hop inside
+    /// the client, then status, `nosniff` type enforcement
+    /// and the shared size/time/count accounting. Without
+    /// `nosniff` the declared content type does not decide
+    /// — the decoder sniffs the format from the bytes, as
+    /// browsers do. `integrity` is the element's
+    /// `integrity` attribute, if any.
+    pub async fn fetch_image<R: Resolver>(
+        &mut self,
+        client: &Client<R>,
+        url: &str,
+        integrity: Option<&str>,
+    ) -> Result<LoadedSubresource, SubresourceRefusal> {
+        self.fetch_resource(client, url, ResourceKind::Image, integrity)
+            .await
+    }
+
+    /// Shared accounting and fetch path for both resource
+    /// kinds; only the CSP fetch kind and the content-type
+    /// judgement differ.
+    async fn fetch_resource<R: Resolver>(
+        &mut self,
+        client: &Client<R>,
+        url: &str,
+        kind: ResourceKind,
+        integrity: Option<&str>,
+    ) -> Result<LoadedSubresource, SubresourceRefusal> {
         if self.fetches_used >= self.limits.max_fetches {
             return Err(SubresourceRefusal::FetchCountLimit(self.limits.max_fetches));
         }
@@ -197,9 +229,10 @@ impl SubresourceLoader {
         // were transferred either way (review round 2).
         let loaded = tokio::time::timeout(
             remaining,
-            fetch_stylesheet_within(
+            fetch_resource_within(
                 client,
                 url,
+                kind,
                 self.limits.max_bytes_per_fetch,
                 self.limits.max_total_bytes,
                 total_remaining,
@@ -217,19 +250,32 @@ impl SubresourceLoader {
     }
 }
 
+/// Which kind of subresource is being fetched: selects the
+/// CSP fetch kind and the content-type judgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResourceKind {
+    Stylesheet,
+    Image,
+}
+
 /// The fetch-and-judge half of
 /// [`SubresourceLoader::fetch_stylesheet`], split out so the
 /// time budget wraps the whole exchange including the body.
-async fn fetch_stylesheet_within<R: Resolver>(
+async fn fetch_resource_within<R: Resolver>(
     client: &Client<R>,
     url: &str,
+    kind: ResourceKind,
     max_bytes_per_fetch: usize,
     max_total_bytes: usize,
     total_remaining: usize,
     charged: &mut usize,
 ) -> Result<LoadedSubresource, SubresourceRefusal> {
+    let csp_kind = match kind {
+        ResourceKind::Stylesheet => CspFetchKind::StyleElem,
+        ResourceKind::Image => CspFetchKind::Img,
+    };
     let mut response: StreamingResponse = client
-        .get_streaming_for_kind(url, CspFetchKind::StyleElem)
+        .get_streaming_for_kind(url, csp_kind)
         .await
         .map_err(|err| SubresourceRefusal::FetchFailed(err.to_string()))?;
     let status = response.status();
@@ -249,16 +295,29 @@ async fn fetch_stylesheet_within<R: Resolver>(
     let nosniff = headers
         .get("x-content-type-options")
         .is_some_and(|value| value.to_ascii_lowercase().contains("nosniff"));
-    // No declared type: only `nosniff` refuses, since it
-    // forbids deciding the type from the body. Without it
-    // the body is judged as CSS text (unsupported rules are
-    // skipped downstream).
-    if essence.as_deref() != Some("text/css") {
-        if nosniff {
-            return Err(SubresourceRefusal::Nosniff);
+    match kind {
+        ResourceKind::Stylesheet => {
+            // No declared type: only `nosniff` refuses,
+            // since it forbids deciding the type from the
+            // body. Without it the body is judged as CSS
+            // text (unsupported rules are skipped downstream).
+            if essence.as_deref() != Some("text/css") {
+                if nosniff {
+                    return Err(SubresourceRefusal::Nosniff);
+                }
+                if let Some(other) = essence {
+                    return Err(SubresourceRefusal::ContentType(other));
+                }
+            }
         }
-        if let Some(other) = essence {
-            return Err(SubresourceRefusal::ContentType(other));
+        ResourceKind::Image => {
+            // `nosniff` requires a declared image type;
+            // without it the decoder sniffs the format from
+            // the bytes, as browsers do for `<img>`.
+            let declared_image = essence.as_deref().is_some_and(|e| e.starts_with("image/"));
+            if nosniff && !declared_image {
+                return Err(SubresourceRefusal::Nosniff);
+            }
         }
     }
     let mut body: Vec<u8> = Vec::new();
@@ -467,6 +526,38 @@ mod tests {
             *requests.lock().expect("counter lock"),
             1,
             "the refused body charged the budget; no second transfer"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_loads_through_the_loader() {
+        let (port, _) = serve_once(
+            "200 OK",
+            "content-type: image/png\r\n",
+            include_bytes!("../../spiral-imagedecoder/tests/fixtures/red.png"),
+        );
+        let mut loader = SubresourceLoader::default();
+        let loaded = loader
+            .fetch_image(&client(), &format!("http://127.0.0.1:{port}/red.png"), None)
+            .await
+            .expect("image loads");
+        assert_eq!(loaded.body.len(), 75);
+    }
+
+    #[tokio::test]
+    async fn nosniff_refuses_a_non_image_type_for_images() {
+        let (port, _) = serve_once(
+            "200 OK",
+            "content-type: text/html\r\nx-content-type-options: nosniff\r\n",
+            include_bytes!("../../spiral-imagedecoder/tests/fixtures/red.png"),
+        );
+        let mut loader = SubresourceLoader::default();
+        let refused = loader
+            .fetch_image(&client(), &format!("http://127.0.0.1:{port}/red.png"), None)
+            .await;
+        assert!(
+            matches!(refused, Err(SubresourceRefusal::Nosniff)),
+            "expected Nosniff, got {refused:?}"
         );
     }
 

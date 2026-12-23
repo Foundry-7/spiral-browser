@@ -200,6 +200,30 @@ pub fn is_auto_size(val: &Value) -> bool {
     matches!(val, Value::Keyword(kw) if kw.eq_ignore_ascii_case("auto") || kw.eq_ignore_ascii_case("none"))
 }
 
+/// Whether the node is an `<img>` element (M3-52 replaced
+/// sizing).
+pub(crate) fn is_img_element(dom: &Dom, node_id: NodeId) -> bool {
+    dom.get_tag(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+}
+
+/// An HTML dimension attribute (`width`/`height` on
+/// `<img>`) as a pixel length: the leading numeric prefix,
+/// when positive and finite. Percentage dimensions are out
+/// of the subset and read as absent (M3-52).
+pub(crate) fn dimension_attr(dom: &Dom, node_id: NodeId, name: &str) -> Option<f32> {
+    let raw = dom.get_attribute(node_id, name)?.trim();
+    if raw.ends_with('%') {
+        return None;
+    }
+    let prefix: String = raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let value: f32 = prefix.parse().ok()?;
+    (value > 0.0 && value.is_finite()).then_some(value)
+}
+
 /// Content-box width from a specified CSS `width`, honouring
 /// `box-sizing`. `None` when `width` is `auto` or unsupported.
 /// Percentages resolve against `containing_width`.
@@ -396,6 +420,12 @@ fn adjust_for_box_sizing(style: &ResolvedStyle, extras: f32, specified: f32) -> 
     }
 }
 
+/// Natural pixel sizes of loaded `<img>` elements by node
+/// id (M3-52): threaded into intrinsic measurement so
+/// shrink-to-fit wrappers size around the image itself,
+/// not zero.
+pub(crate) type ImageSizes = std::collections::HashMap<NodeId, (u32, u32)>;
+
 /// Max-content content width of `node_id`: the width it would take
 /// with no wrapping, given `available_width` for percentage
 /// resolution during the walk. Text is its unwrapped collapsed
@@ -408,8 +438,16 @@ pub fn max_content_width(
     stylesheet: &Stylesheet,
     node_id: NodeId,
     available_width: f32,
+    image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width(dom, stylesheet, node_id, available_width, false)
+    intrinsic_width(
+        dom,
+        stylesheet,
+        node_id,
+        available_width,
+        false,
+        image_sizes,
+    )
 }
 
 /// Min-content content width of `node_id`: the narrowest width
@@ -420,8 +458,9 @@ pub fn min_content_width(
     stylesheet: &Stylesheet,
     node_id: NodeId,
     available_width: f32,
+    image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width(dom, stylesheet, node_id, available_width, true)
+    intrinsic_width(dom, stylesheet, node_id, available_width, true, image_sizes)
 }
 
 /// Content-based min-content width, ignoring a definite `width`
@@ -435,8 +474,17 @@ pub fn content_min_content_width(
     stylesheet: &Stylesheet,
     node_id: NodeId,
     available_width: f32,
+    image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width_inner(dom, stylesheet, node_id, available_width, true, true)
+    intrinsic_width_inner(
+        dom,
+        stylesheet,
+        node_id,
+        available_width,
+        true,
+        true,
+        image_sizes,
+    )
 }
 
 fn intrinsic_width(
@@ -445,8 +493,17 @@ fn intrinsic_width(
     node_id: NodeId,
     available: f32,
     min_mode: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width_inner(dom, stylesheet, node_id, available, min_mode, false)
+    intrinsic_width_inner(
+        dom,
+        stylesheet,
+        node_id,
+        available,
+        min_mode,
+        false,
+        image_sizes,
+    )
 }
 
 fn intrinsic_width_inner(
@@ -456,6 +513,7 @@ fn intrinsic_width_inner(
     available: f32,
     min_mode: bool,
     ignore_specified_here: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
     let node = match dom.get_node(node_id) {
         Some(node) => node,
@@ -482,7 +540,7 @@ fn intrinsic_width_inner(
         Node::Document(doc) => doc
             .children
             .iter()
-            .map(|&child| outer_intrinsic(dom, stylesheet, child, available, min_mode))
+            .map(|&child| outer_intrinsic(dom, stylesheet, child, available, min_mode, image_sizes))
             .fold(0.0, f32::max),
         Node::Element(_) => {
             let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
@@ -493,20 +551,50 @@ fn intrinsic_width_inner(
                 if let Some(specified) = specified_content_width(&style, available) {
                     return clamp_width(&style, available, specified);
                 }
+                // Replaced `<img>` without a CSS width: the
+                // `width` attribute is its specified size,
+                // else its natural width from the layout
+                // context's image map (M3-52) — without it a
+                // shrink-to-fit wrapper (float,
+                // inline-block) would collapse to zero.
+                if is_img_element(dom, node_id) {
+                    let attr = dimension_attr(dom, node_id, "width");
+                    let natural = image_sizes.get(&node_id).map(|&(w, _)| w as f32);
+                    let width = attr.or(natural).unwrap_or(0.0);
+                    return clamp_width(&style, available, width);
+                }
             }
             let children = dom.get_children(node_id).unwrap_or_default();
             let content = match container_kind(&style) {
-                ContainerKind::FlexRow => {
-                    flex_intrinsic(dom, stylesheet, &children, available, min_mode, true)
-                }
-                ContainerKind::FlexColumn => {
-                    flex_intrinsic(dom, stylesheet, &children, available, min_mode, false)
-                }
-                ContainerKind::Grid => {
-                    grid_intrinsic(dom, stylesheet, &style, &children, available, min_mode)
-                }
+                ContainerKind::FlexRow => flex_intrinsic(
+                    dom,
+                    stylesheet,
+                    &children,
+                    available,
+                    min_mode,
+                    true,
+                    image_sizes,
+                ),
+                ContainerKind::FlexColumn => flex_intrinsic(
+                    dom,
+                    stylesheet,
+                    &children,
+                    available,
+                    min_mode,
+                    false,
+                    image_sizes,
+                ),
+                ContainerKind::Grid => grid_intrinsic(
+                    dom,
+                    stylesheet,
+                    &style,
+                    &children,
+                    available,
+                    min_mode,
+                    image_sizes,
+                ),
                 ContainerKind::BlockOrInline => {
-                    block_intrinsic(dom, stylesheet, &children, available, min_mode)
+                    block_intrinsic(dom, stylesheet, &children, available, min_mode, image_sizes)
                 }
             };
             clamp_width(&style, available, content)
@@ -568,8 +656,9 @@ fn outer_intrinsic(
     node_id: NodeId,
     available: f32,
     min_mode: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
-    let content = intrinsic_width(dom, stylesheet, node_id, available, min_mode);
+    let content = intrinsic_width(dom, stylesheet, node_id, available, min_mode, image_sizes);
     let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
     let (border_padding, margins) = horizontal_extras(&style, available);
     content + border_padding + margins
@@ -581,6 +670,7 @@ fn block_intrinsic(
     children: &[NodeId],
     available: f32,
     min_mode: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
     let mut result = 0.0_f32;
     let mut run_max = 0.0_f32;
@@ -608,13 +698,24 @@ fn block_intrinsic(
         }
         if is_inline_level(dom, stylesheet, child_id) {
             in_run = true;
-            run_max += outer_intrinsic(dom, stylesheet, child_id, available, false);
-            run_min_peak =
-                run_min_peak.max(outer_intrinsic(dom, stylesheet, child_id, available, true));
+            run_max += outer_intrinsic(dom, stylesheet, child_id, available, false, image_sizes);
+            run_min_peak = run_min_peak.max(outer_intrinsic(
+                dom,
+                stylesheet,
+                child_id,
+                available,
+                true,
+                image_sizes,
+            ));
         } else {
             flush(&mut result, &mut run_max, &mut run_min_peak, &mut in_run);
             result = result.max(outer_intrinsic(
-                dom, stylesheet, child_id, available, min_mode,
+                dom,
+                stylesheet,
+                child_id,
+                available,
+                min_mode,
+                image_sizes,
             ));
         }
     }
@@ -629,6 +730,7 @@ fn flex_intrinsic(
     available: f32,
     min_mode: bool,
     row: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
     let mut outers: Vec<f32> = Vec::new();
     for &child_id in children {
@@ -637,7 +739,12 @@ fn flex_intrinsic(
             continue;
         }
         outers.push(flex_item_outer_intrinsic(
-            dom, stylesheet, child_id, available, min_mode,
+            dom,
+            stylesheet,
+            child_id,
+            available,
+            min_mode,
+            image_sizes,
         ));
     }
     if outers.is_empty() {
@@ -661,6 +768,7 @@ fn flex_item_outer_intrinsic(
     node_id: NodeId,
     available: f32,
     min_mode: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
     let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
     let (border_padding, margins) = horizontal_extras(&style, available);
@@ -668,7 +776,7 @@ fn flex_item_outer_intrinsic(
         Some(basis) if !matches!(basis, Value::Keyword(kw) if kw == "auto" || kw == "content") => {
             resolve_length(basis, available)
         }
-        _ => intrinsic_width(dom, stylesheet, node_id, available, min_mode),
+        _ => intrinsic_width(dom, stylesheet, node_id, available, min_mode, image_sizes),
     };
     content + border_padding + margins
 }
@@ -680,6 +788,7 @@ fn grid_intrinsic(
     children: &[NodeId],
     available: f32,
     min_mode: bool,
+    image_sizes: &ImageSizes,
 ) -> f32 {
     let items: Vec<f32> = children
         .iter()
@@ -687,7 +796,9 @@ fn grid_intrinsic(
             let child_style = ResolvedStyle::resolve(dom, child_id, stylesheet);
             child_style.display != "none" && !child_style.is_out_of_flow()
         })
-        .map(|&child_id| outer_intrinsic(dom, stylesheet, child_id, available, min_mode))
+        .map(|&child_id| {
+            outer_intrinsic(dom, stylesheet, child_id, available, min_mode, image_sizes)
+        })
         .collect();
     if items.is_empty() {
         return 0.0;
@@ -725,6 +836,12 @@ mod tests {
     use super::*;
     use spiral_fmt::Value as CssValue;
 
+    static NO_IMAGES: std::sync::OnceLock<ImageSizes> = std::sync::OnceLock::new();
+
+    fn no_images() -> &'static ImageSizes {
+        NO_IMAGES.get_or_init(ImageSizes::new)
+    }
+
     fn text_dom(content: &str) -> (Dom, NodeId) {
         let mut dom = Dom::new();
         let text = dom.create_text(content);
@@ -759,19 +876,34 @@ mod tests {
         let (dom, text) = text_dom("  alpha   beta  gamma ");
         let sheet = Stylesheet { rules: Vec::new() };
         // "alpha beta gamma" = 16 chars * 8px.
-        assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 128.0);
+        assert_eq!(
+            max_content_width(&dom, &sheet, text, 800.0, no_images()),
+            128.0
+        );
         // Longest word "alpha"/"gamma" = 5 * 8px.
-        assert_eq!(min_content_width(&dom, &sheet, text, 800.0), 40.0);
+        assert_eq!(
+            min_content_width(&dom, &sheet, text, 800.0, no_images()),
+            40.0
+        );
     }
 
     #[test]
     fn breaks_inside_unspaced_text_add_no_space() {
         let sheet = Stylesheet { rules: Vec::new() };
         let (dom, text) = text_dom("well-known");
-        assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 80.0);
-        assert_eq!(min_content_width(&dom, &sheet, text, 800.0), 40.0);
+        assert_eq!(
+            max_content_width(&dom, &sheet, text, 800.0, no_images()),
+            80.0
+        );
+        assert_eq!(
+            min_content_width(&dom, &sheet, text, 800.0, no_images()),
+            40.0
+        );
         let (dom, text) = text_dom("\u{6f22}\u{5b57}");
-        assert_eq!(max_content_width(&dom, &sheet, text, 800.0), 32.0);
+        assert_eq!(
+            max_content_width(&dom, &sheet, text, 800.0, no_images()),
+            32.0
+        );
     }
 
     #[test]
@@ -807,7 +939,10 @@ mod tests {
         let wide_text = dom.create_text("abcdefghij");
         dom.append_child(wide, wide_text).unwrap();
         let sheet = Stylesheet { rules: Vec::new() };
-        assert_eq!(max_content_width(&dom, &sheet, container, 800.0), 80.0);
+        assert_eq!(
+            max_content_width(&dom, &sheet, container, 800.0, no_images()),
+            80.0
+        );
 
         // Two inline spans side by side sum in max-content.
         let mut dom = Dom::new();
@@ -819,7 +954,13 @@ mod tests {
             let text = dom.create_text(word);
             dom.append_child(span, text).unwrap();
         }
-        assert_eq!(max_content_width(&dom, &sheet, paragraph, 800.0), 64.0);
-        assert_eq!(min_content_width(&dom, &sheet, paragraph, 800.0), 32.0);
+        assert_eq!(
+            max_content_width(&dom, &sheet, paragraph, 800.0, no_images()),
+            64.0
+        );
+        assert_eq!(
+            min_content_width(&dom, &sheet, paragraph, 800.0, no_images()),
+            32.0
+        );
     }
 }

@@ -34,7 +34,7 @@ use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
 use spiral_network::{Client, StreamingResponse};
-use spiral_paint::{DirtyRegion, PaintEngine, PaintRect};
+use spiral_paint::{DirtyRegion, ImageStore, PaintEngine, PaintRect};
 use spiral_render::{encode_png, TileCache};
 
 use crate::tab::TabState;
@@ -104,7 +104,11 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
             DocumentError::File { .. } => SliceError::NotAPage(url.to_string()),
         },
     )?;
-    let (renderer, op_count) = render_dom_core(&dom, &spiral_fmt::Stylesheet::default())?;
+    let (renderer, op_count) = render_dom_core(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &RenderImages::default(),
+    )?;
     Ok(SliceOutput {
         png: encode_png(&renderer).map_err(SliceError::Png)?,
         status: response.status,
@@ -285,7 +289,91 @@ pub fn render_dom_frame_with_stylesheet(
     dom: &spiral_dom::Dom,
     stylesheet: &spiral_fmt::Stylesheet,
 ) -> SliceResult<spiral_render::SoftwareRenderer> {
-    Ok(render_dom_core(dom, stylesheet)?.0)
+    render_dom_frame_with_images(dom, stylesheet, &RenderImages::default())
+}
+
+/// Decoded page images for one render (M3-52): natural
+/// sizes by `<img>` node id for layout, pixels by resolved
+/// URL for paint, and the document URL relative references
+/// resolve against. The renderer fetches and decodes them
+/// (in its sandbox, through the subresource loader); the
+/// default is no images, which renders `<img>` by its CSS
+/// size/attributes/`alt` only.
+/// Per-page cap on decoded image bytes retained for one
+/// render (M3-52 review round 1): fetched bytes are already
+/// bounded by the loader, but decoding expands them (a
+/// small compressed file can declare megapixels), and one
+/// image referenced by many elements must not multiply
+/// that. Beyond the cap an image is skipped (its elements
+/// fall back to attributes/`alt`).
+pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct RenderImages {
+    /// Natural pixel sizes by `<img>` element node id.
+    pub sizes: HashMap<spiral_dom::NodeId, (u32, u32)>,
+    /// Decoded images by resolved absolute URL.
+    pub store: ImageStore,
+    /// Document URL for resolving relative references.
+    pub base_url: String,
+    /// Decoded-byte budget for this render; see
+    /// [`MAX_DECODED_BYTES`].
+    pub decoded_cap: usize,
+    decoded_bytes: usize,
+}
+
+impl Default for RenderImages {
+    fn default() -> Self {
+        Self {
+            sizes: HashMap::new(),
+            store: ImageStore::new(),
+            base_url: String::new(),
+            decoded_cap: MAX_DECODED_BYTES,
+            decoded_bytes: 0,
+        }
+    }
+}
+
+impl RenderImages {
+    /// Store one decoded image under its (resolved URL,
+    /// integrity) key if the decoded-byte budget allows;
+    /// returns whether it was stored. Re-inserting a
+    /// stored key replaces it without double-charging.
+    pub fn insert_image(
+        &mut self,
+        url: String,
+        integrity: String,
+        image: spiral_paint::PaintImage,
+    ) -> bool {
+        let key = (url, integrity);
+        let replaced = self.store.get(&key).map_or(0, |old| old.rgba.len());
+        let net = image.rgba.len().saturating_sub(replaced);
+        if self.decoded_bytes + net > self.decoded_cap {
+            return false;
+        }
+        self.decoded_bytes += net;
+        self.store.insert(key, image);
+        true
+    }
+
+    /// Decoded bytes currently retained.
+    #[must_use]
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
+    }
+}
+
+/// Render an already-parsed DOM with a caller-supplied
+/// author stylesheet and decoded page images (M3-52): the
+/// renderer's path, where `<img>` elements size from their
+/// loaded images and paint their pixels, and
+/// `background-image` layers draw from the same store.
+pub fn render_dom_frame_with_images(
+    dom: &spiral_dom::Dom,
+    stylesheet: &spiral_fmt::Stylesheet,
+    images: &RenderImages,
+) -> SliceResult<spiral_render::SoftwareRenderer> {
+    Ok(render_dom_core(dom, stylesheet, images)?.0)
 }
 
 /// One rendered frame plus the display-list op count that produced
@@ -296,20 +384,27 @@ fn render_html_core(
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let dom = spiral_fmt::parse_html(html)
         .map_err(|e| SliceError::Parse(format!("HTML parse failed for {html:?}: {e}")))?;
-    render_dom_core(&dom, &spiral_fmt::Stylesheet::default())
+    render_dom_core(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &RenderImages::default(),
+    )
 }
 
 fn render_dom_core(
     dom: &spiral_dom::Dom,
     stylesheet: &spiral_fmt::Stylesheet,
+    images: &RenderImages,
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let (vw, vh) = TabState::DEFAULT_VIEWPORT;
     let engine = LayoutEngine::new(vw, vh);
-    let layout = engine.layout(dom, stylesheet).map_err(SliceError::Layout)?;
+    let layout = engine
+        .layout_with_image_sizes(dom, stylesheet, &images.sizes)
+        .map_err(SliceError::Layout)?;
 
     let paint = PaintEngine::new();
     let list = paint
-        .paint(dom, &layout, stylesheet)
+        .paint_with_images(dom, &layout, stylesheet, &images.base_url, &images.store)
         .map_err(SliceError::Paint)?;
 
     let bg = spiral_core::Color {
@@ -399,5 +494,30 @@ mod tests {
     fn slice_config_defaults() {
         let cfg = slice_config();
         assert_eq!(cfg.homepage, "about:blank");
+    }
+
+    #[test]
+    fn decoded_byte_cap_refuses_further_images() {
+        fn image(bytes: usize) -> spiral_paint::PaintImage {
+            spiral_paint::PaintImage {
+                width: 1,
+                height: 1,
+                rgba: std::sync::Arc::from(vec![0u8; bytes]),
+            }
+        }
+        let mut images = RenderImages {
+            decoded_cap: 10,
+            ..Default::default()
+        };
+        assert!(images.insert_image("http://x/a.png".to_string(), String::new(), image(8)));
+        assert_eq!(images.decoded_bytes(), 8);
+        // A second distinct image crosses the cap: refused
+        // and not retained.
+        assert!(!images.insert_image("http://x/b.png".to_string(), String::new(), image(8)));
+        assert_eq!(images.store.len(), 1);
+        assert_eq!(images.decoded_bytes(), 8);
+        // Replacing a stored key charges only the growth.
+        assert!(images.insert_image("http://x/a.png".to_string(), String::new(), image(10)));
+        assert_eq!(images.decoded_bytes(), 10);
     }
 }

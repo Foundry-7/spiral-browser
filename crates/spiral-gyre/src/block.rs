@@ -18,8 +18,10 @@
 
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 use crate::measure::{
-    clamp_height, clamp_width, horizontal_extras, max_content_width, min_content_width,
-    non_auto_length, specified_content_height, specified_content_width,
+    clamp_height, clamp_width, dimension_attr, horizontal_extras, is_img_element,
+    max_content_width, max_height_content, max_width_content, min_content_width,
+    min_height_content, min_width_content, non_auto_length, specified_content_height,
+    specified_content_width,
 };
 use crate::style::ResolvedStyle;
 use spiral_core::{Error, Result};
@@ -32,6 +34,10 @@ pub(crate) struct LayoutCtx<'a> {
     pub stylesheet: &'a Stylesheet,
     /// Viewport rectangle (also the initial containing block).
     pub viewport: LayoutDimensions,
+    /// Natural pixel sizes of loaded `<img>` elements by
+    /// node id (M3-52 replaced sizing); empty when the
+    /// caller loaded no images.
+    pub image_sizes: &'a std::collections::HashMap<NodeId, (u32, u32)>,
 }
 
 /// How a caller wants a box sized and how its margins behave.
@@ -573,7 +579,14 @@ fn layout_abspos(
                     - margins_w
                     - border_padding_w)
                     .max(0.0);
-                shrink_width(dom, ctx.stylesheet, node_id, style.clone(), available)
+                shrink_width(
+                    dom,
+                    ctx.stylesheet,
+                    node_id,
+                    style.clone(),
+                    available,
+                    ctx.image_sizes,
+                )
             }
         },
     };
@@ -660,9 +673,10 @@ fn shrink_width(
     node_id: NodeId,
     style: ResolvedStyle,
     available: f32,
+    image_sizes: &crate::measure::ImageSizes,
 ) -> f32 {
-    let max_c = max_content_width(dom, stylesheet, node_id, available);
-    let min_c = min_content_width(dom, stylesheet, node_id, available);
+    let max_c = max_content_width(dom, stylesheet, node_id, available, image_sizes);
+    let min_c = min_content_width(dom, stylesheet, node_id, available, image_sizes);
     let upper = max_c.max(min_c);
     let width = available.clamp(min_c.min(upper), upper);
     clamp_width(&style, available, width)
@@ -1205,6 +1219,110 @@ pub(crate) fn layout_box(
     }
 }
 
+/// Replaced content size for an `<img>` element (M3-52):
+/// CSS `width`/`height` win, then the dimension attributes;
+/// a missing dimension follows the natural aspect ratio
+/// when the image loaded, and with no loaded image the box
+/// collapses to the specified dimension (or zero) — except
+/// that `alt` text with no size at all gets a text-sized
+/// box so the paint step can draw it. `None` for any other
+/// element.
+fn replaced_content_size(
+    ctx: &LayoutCtx,
+    dom: &Dom,
+    node_id: NodeId,
+    style: &ResolvedStyle,
+    containing_width: f32,
+    containing_height: Option<f32>,
+) -> Option<(f32, f32)> {
+    if !is_img_element(dom, node_id) {
+        return None;
+    }
+    let natural = ctx
+        .image_sizes
+        .get(&node_id)
+        .map(|&(w, h)| (w as f32, h as f32))
+        .filter(|(w, h)| *w > 0.0 && *h > 0.0);
+    // A specified CSS `width`/`height` — including `auto`
+    // — overrides the presentational attribute; the
+    // attribute counts only when CSS says nothing (review
+    // round 1: `height:auto` must not fall back to the
+    // `height` attribute).
+    let spec_w = if style.width.is_some() {
+        specified_content_width(style, containing_width)
+    } else {
+        dimension_attr(dom, node_id, "width")
+    };
+    let spec_h = if style.height.is_some() {
+        specified_content_height(style, containing_width, containing_height)
+    } else {
+        dimension_attr(dom, node_id, "height")
+    };
+    let ratio = natural.map(|(nw, nh)| nw / nh);
+    let (mut width, mut height) = match (spec_w, spec_h, natural) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((nw, nh))) => (w, w * nh / nw),
+        (None, Some(h), Some((nw, nh))) => (h * nw / nh, h),
+        (None, None, Some((nw, nh))) => (nw, nh),
+        (Some(w), None, None) => (w, 0.0),
+        (None, Some(h), None) => (0.0, h),
+        (None, None, None) => {
+            let alt = dom.get_attribute(node_id, "alt").unwrap_or_default();
+            if alt.trim().is_empty() {
+                return None;
+            }
+            let font_size = style.font_size_px();
+            (
+                alt.chars().count() as f32 * font_size * 0.6,
+                font_size * 1.25,
+            )
+        }
+    };
+    // Min/max clamping must preserve the aspect ratio when
+    // the clamped axis was not definite: `max-width:100%`
+    // on a wide image shrinks the height with it instead
+    // of leaving a distorted strip (review round 1).
+    if let Some(max_w) = max_width_content(style, containing_width) {
+        if width > max_w {
+            width = max_w;
+            if spec_h.is_none() {
+                if let Some(ratio) = ratio {
+                    height = width / ratio;
+                }
+            }
+        }
+    }
+    if let Some(max_h) = max_height_content(style, containing_width, containing_height) {
+        if height > max_h {
+            height = max_h;
+            if spec_w.is_none() {
+                if let Some(ratio) = ratio {
+                    width = height * ratio;
+                }
+            }
+        }
+    }
+    let min_w = min_width_content(style, containing_width);
+    if width < min_w {
+        width = min_w;
+        if spec_h.is_none() {
+            if let Some(ratio) = ratio {
+                height = width / ratio;
+            }
+        }
+    }
+    let min_h = min_height_content(style, containing_width, containing_height);
+    if height < min_h {
+        height = min_h;
+        if spec_w.is_none() {
+            if let Some(ratio) = ratio {
+                width = height * ratio;
+            }
+        }
+    }
+    Some((width.max(0.0), height.max(0.0)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_element(
     ctx: &LayoutCtx,
@@ -1239,6 +1357,7 @@ fn layout_element(
             node_id,
             style.clone(),
             available,
+            ctx.image_sizes,
         ))
     } else {
         None
@@ -1253,6 +1372,21 @@ fn layout_element(
         shrink,
         hint.auto_margins_block,
     );
+    // Replaced elements (`<img>`, M3-52) size from their
+    // image/attributes instead of their contents; every
+    // formatter below receives the replaced content width.
+    let replaced = replaced_content_size(
+        ctx,
+        dom,
+        node_id,
+        &style,
+        containing_width,
+        containing_height,
+    );
+    let content_width = match replaced {
+        Some((width, _)) => clamp_width(&style, containing_width, width),
+        None => geom.content_width,
+    };
     let border_box_x = margin_edge_x + geom.margin_left;
     let content_x = border_box_x + geom.border_left + geom.padding_left;
     let content_top = border_box_y + geom.border_top + geom.padding_top;
@@ -1279,7 +1413,7 @@ fn layout_element(
                 container_style: &style,
                 content_x,
                 content_top,
-                content_width: geom.content_width,
+                content_width,
                 content_height: geom.specified_height,
             };
             let result = crate::flex::layout_flex(input)?;
@@ -1299,7 +1433,7 @@ fn layout_element(
                 container_style: &style,
                 content_x,
                 content_top,
-                content_width: geom.content_width,
+                content_width,
                 content_height: geom.specified_height,
                 subgrid: hint.subgrid.clone(),
             };
@@ -1320,7 +1454,7 @@ fn layout_element(
                 &style,
                 content_x,
                 content_top,
-                geom.content_width,
+                content_width,
                 geom.specified_height,
                 collapse_through_top,
             )?;
@@ -1341,9 +1475,12 @@ fn layout_element(
             )
         };
 
-    let content_height = match geom.specified_height {
-        Some(height) => height,
-        None => clamp_height(&style, containing_width, containing_height, auto_height),
+    let content_height = match replaced {
+        Some((_, height)) => clamp_height(&style, containing_width, containing_height, height),
+        None => match geom.specified_height {
+            Some(height) => height,
+            None => clamp_height(&style, containing_width, containing_height, auto_height),
+        },
     };
 
     let margin_top = match first_block_top {
@@ -1380,7 +1517,7 @@ fn layout_element(
             content: LayoutDimensions {
                 x: content_x,
                 y: content_top,
-                width: geom.content_width,
+                width: content_width,
                 height: content_height,
             },
         },
@@ -1394,7 +1531,7 @@ fn layout_element(
         let padding_box = LayoutDimensions {
             x: border_box_x + geom.border_left,
             y: border_box_y + geom.border_top,
-            width: geom.content_width + geom.padding_left + geom.padding_right,
+            width: content_width + geom.padding_left + geom.padding_right,
             height: content_height + geom.padding_top + geom.padding_bottom,
         };
         pending = resolve_pending(
@@ -1550,6 +1687,7 @@ pub fn layout_node(
     y: f32,
     containing_width: f32,
 ) -> Result<crate::LayoutNode> {
+    let no_images = std::collections::HashMap::new();
     let ctx = LayoutCtx {
         stylesheet,
         viewport: LayoutDimensions {
@@ -1558,6 +1696,7 @@ pub fn layout_node(
             width: containing_width,
             height: containing_width,
         },
+        image_sizes: &no_images,
     };
     let mut placed = layout_root(&ctx, dom, node_id, x, y, containing_width)?;
     let pending = std::mem::take(&mut placed.pending);
