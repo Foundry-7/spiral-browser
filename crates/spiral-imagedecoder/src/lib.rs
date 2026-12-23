@@ -179,105 +179,44 @@ fn looks_like_svg(data: &[u8]) -> bool {
             .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
 }
 
-/// Whether any `<pattern>` in the SVG text declares a tile
-/// over 1024px on a side or over the pixel cap (attributes
-/// are read crudely and conservatively: a false positive
-/// refuses the image, never admits an oversized tile).
-fn svg_pattern_too_large(text: &str) -> bool {
-    /// Raw attribute value (quotes stripped), if the
-    /// attribute is present at a whitespace boundary.
-    fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-        let mut search_from = 0;
-        while let Some(pos) = tag[search_from..].find(name) {
-            let start = search_from + pos;
-            let boundary_ok = start == 0 || tag[..start].ends_with(|c: char| c.is_whitespace());
-            if boundary_ok {
-                let after = tag[start + name.len()..].trim_start();
-                if let Some(after_eq) = after.strip_prefix('=') {
-                    let v = after_eq.trim_start();
-                    let quote = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-                    let body = &v[quote.len_utf8()..];
-                    let close = body.find(quote)?;
-                    return Some(&body[..close]);
-                }
+/// Whether any paint server in the parsed tree is a
+/// pattern whose tile exceeds 1024px on a side or the pixel
+/// cap. Pattern tiles are allocated at their declared size
+/// during rendering, outside the canvas gate; checking the
+/// parsed tree (not raw text) means XML comments, CDATA,
+/// character references and quoted `>` in attribute values
+/// cannot hide a declaration (review rounds 2-4).
+fn svg_has_oversized_pattern(tree: &resvg::usvg::Tree) -> bool {
+    fn paint_too_large(paint: &resvg::usvg::Paint) -> bool {
+        match paint {
+            resvg::usvg::Paint::Pattern(pattern) => {
+                let rect = pattern.rect();
+                let (w, h) = (rect.width(), rect.height());
+                w > 1024.0
+                    || h > 1024.0
+                    || w * h > MAX_IMAGE_PIXELS as f32
+                    || group_too_large(pattern.root())
             }
-            search_from = start + name.len();
+            _ => false,
         }
-        None
     }
-
-    /// Decode numeric XML character references (`&#123;`,
-    /// `&#x1F600;`); anything else passes through unchanged
-    /// (named entities cannot appear in a number).
-    fn decode_char_refs(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let mut rest = raw;
-        while let Some(pos) = rest.find("&#") {
-            out.push_str(&rest[..pos]);
-            let after = &rest[pos + 2..];
-            let (digits, radix, consumed) = if let Some(hex) = after.strip_prefix(['x', 'X']) {
-                let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-                (digits, 16, 2)
-            } else {
-                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                (digits, 10, 0)
-            };
-            let terminator = pos + 2 + consumed + digits.len();
-            if digits.is_empty() || !rest[terminator..].starts_with(';') {
-                out.push_str("&#");
-                rest = &rest[pos + 2..];
-                continue;
+    fn group_too_large(group: &resvg::usvg::Group) -> bool {
+        group.children().iter().any(node_too_large)
+    }
+    fn node_too_large(node: &resvg::usvg::Node) -> bool {
+        match node {
+            resvg::usvg::Node::Group(group) => group_too_large(group),
+            resvg::usvg::Node::Path(path) => {
+                path.fill()
+                    .is_some_and(|fill| paint_too_large(fill.paint()))
+                    || path
+                        .stroke()
+                        .is_some_and(|stroke| paint_too_large(stroke.paint()))
             }
-            match u32::from_str_radix(&digits, radix)
-                .ok()
-                .and_then(char::from_u32)
-            {
-                Some(c) => out.push(c),
-                None => out.push_str(&rest[pos..=terminator]),
-            }
-            rest = &rest[terminator + 1..];
+            resvg::usvg::Node::Image(_) | resvg::usvg::Node::Text(_) => false,
         }
-        out.push_str(rest);
-        out
     }
-
-    /// Parsed attribute number, distinguishing absent
-    /// (`None` outer) from present-but-unparsable
-    /// (`Some(None)`): the latter refuses (fail closed).
-    fn attr_number(tag: &str, name: &str) -> Option<Option<f64>> {
-        let raw = attr_value(tag, name)?;
-        let decoded = decode_char_refs(raw);
-        Some(decoded.trim().parse::<f64>().ok())
-    }
-
-    let mut rest = text;
-    while let Some(pos) = rest.find("<pattern") {
-        let tag = &rest[pos..];
-        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
-        let width = attr_number(tag, "width");
-        let height = attr_number(tag, "height");
-        // Present but unparsable (character references,
-        // whitespace, exponents the old scan missed) must
-        // refuse, never admit (bot round 3).
-        if matches!(width, Some(None)) || matches!(height, Some(None)) {
-            return true;
-        }
-        if let (Some(Some(w)), Some(Some(h))) = (width, height) {
-            if w > 1024.0 || h > 1024.0 || w * h > MAX_IMAGE_PIXELS as f64 {
-                return true;
-            }
-        } else if let Some(Some(w)) = width {
-            if w > 1024.0 {
-                return true;
-            }
-        } else if let Some(Some(h)) = height {
-            if h > 1024.0 {
-                return true;
-            }
-        }
-        rest = &rest[pos + "<pattern".len()..];
-    }
-    false
+    group_too_large(tree.root())
 }
 
 /// Image decoder.
@@ -495,10 +434,10 @@ impl ImageDecoder {
             .map_err(|e| parse_err(format!("SVG parse failed: {e}")))?;
         // Pattern tiles are allocated at their declared
         // size during rendering, outside the canvas gate;
-        // refuse oversized pattern declarations up front
-        // (review round 2 note).
-        let text = std::str::from_utf8(text_bytes).unwrap_or_default();
-        if svg_pattern_too_large(text) {
+        // refuse oversized patterns from the parsed tree
+        // (review rounds 2-4: raw-text scanning is bypassed
+        // by character references, quoted `>`, comments).
+        if svg_has_oversized_pattern(&tree) {
             return Err(parse_err("SVG pattern tile exceeds image limits"));
         }
         let size = tree.size().to_int_size();
@@ -752,6 +691,45 @@ mod tests {
             let err = ImageDecoder::new().decode(svg).expect_err("refused");
             assert!(err.to_string().contains("pattern"), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn svg_pattern_with_quoted_gt_before_size_is_refused() {
+        // `>` inside a quoted attribute value must not hide
+        // the size attributes from the gate (review round 4:
+        // the raw-text scan truncated the tag there). The
+        // parsed-tree check sees the real 1500x1500 tile.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><pattern id="p" data-x=">" width="1500" height="1500" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#ff0000"/></pattern></defs><rect width="8" height="8" fill="url(#p)"/></svg>"##;
+        let err = ImageDecoder::new().decode(svg).expect_err("refused");
+        assert!(
+            err.to_string().contains("pattern"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn svg_malformed_hex_ref_in_comment_does_not_panic() {
+        // A malformed character reference inside a comment is
+        // not markup: the tree-based gate never sees it, the
+        // rect renders, and nothing panics (review round 4
+        // reproduced a panic in the old raw-text scan here).
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><!-- <pattern width="&#x1"> --><rect width="8" height="8" fill="#ff0000"/></svg>"##;
+        let image = ImageDecoder::new()
+            .decode(svg)
+            .expect("comment pattern is inert");
+        assert_eq!(pixel(&image, 4, 4), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_small_hex_ref_pattern_size_is_allowed() {
+        // `&#x38;` is "8": a well-formed small pattern size
+        // decodes through the XML parser and passes the
+        // gate (review round 4).
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><pattern id="p" width="&#x38;" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#ff0000"/></pattern></defs><rect width="8" height="8" fill="url(#p)"/></svg>"##;
+        let image = ImageDecoder::new()
+            .decode(svg)
+            .expect("small pattern allowed");
+        assert_eq!(pixel(&image, 4, 4), [255, 0, 0, 255]);
     }
 
     #[test]

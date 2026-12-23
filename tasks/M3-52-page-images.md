@@ -98,11 +98,14 @@ tile for `background-image`. One fuzz target per decoder
 
 Commands run (in this worktree, macOS):
 
-- `cargo test -p spiral-imagedecoder --lib` — 17 passed
+- `cargo test -p spiral-imagedecoder --lib` — 21 passed
   (all seven formats decode 8x8 red fixtures; oversized
   PNG header refused at the dimension gate; garbage
   refused; svgz and double-gzip bombs refused; SVG local
-  `<image href>` not read; oversized SVG pattern refused).
+  `<image href>` not read; oversized SVG patterns refused
+  incl. character-reference, exponent and quoted-`>`
+  declarations; malformed hex reference in a comment and
+  a valid small hex pattern both handled without panic).
 - `cargo test -p spiral-browser --test page_images` — 4
   passed, 1 ignored (screenshot capture, run explicitly
   and eyeballed: red body band from a linked image):
@@ -182,7 +185,7 @@ Review round 2 (cross-vendor critical): REQUEST CHANGES,
 all fixed: double-gzipped SVG refused after the capped
 decompression (single-layer .svgz only; regression test);
 oversized SVG `<pattern>` tiles refused before render
-(declared-size scan, regression test); intrinsic
+(parsed-tree check, regression tests); intrinsic
 measurement now threads natural image sizes through
 measure/flex/grid so shrink-to-fit wrappers (float,
 inline-block) size around the image instead of collapsing
