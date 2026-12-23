@@ -1,9 +1,9 @@
 ---
 id: M3-56
 title: Keep cookies in the browser process and across restarts
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-56
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-34
   - M3-49
