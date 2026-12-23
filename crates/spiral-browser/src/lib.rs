@@ -8,6 +8,7 @@ pub mod agent;
 pub mod broker;
 pub mod display_list;
 pub mod downloads;
+mod error_page;
 pub mod event_loop;
 pub mod find;
 pub mod local_network;

@@ -46,6 +46,9 @@ session makes its own `Client` with its own cookie jar:
    the HTTP request today.
 4. Agent sessions keep their own store, separate from the user's.
 5. `SECURITY.md` says what is and isn't protected.
+6. A download sends the cookies the page's own request would. The
+   browser's download client has an empty jar today, so a file behind a
+   sign-in fails to save (found in M3-59).
 
 ## Integration sketch
 

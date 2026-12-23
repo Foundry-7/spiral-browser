@@ -21,7 +21,9 @@
 //! from the URL bar, find-in-page (Cmd/Ctrl+F), downloads of
 //! the current page (Cmd/Ctrl+D; never overwriting, policy
 //! matched to navigation, M3-21), and profile-partitioned
-//! history (`HistoryStore`). M3-19 moves untrusted pages out
+//! history (`HistoryStore`). A load that fails, or that brings
+//! a file, shows a page the browser writes itself (M3-59), and
+//! Cmd/Ctrl+R loads the address again. M3-19 moves untrusted pages out
 //! of this process: network navigations are fetched, parsed,
 //! laid out and painted by per-site renderer processes, and
 //! find/history read what those renderers report over IPC; the
@@ -53,8 +55,9 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::downloads::{
     default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
 };
+use crate::error_page::{failure_page, DownloadOffer};
 use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer};
-use crate::mcp::PageSession;
+use crate::mcp::{last_navigation_error, McpSessionError, PageSession};
 use crate::renderer_host::{classify_url, EnsureOutcome, IsolationClass, RendererHost};
 use crate::slice::{render_dom_frame, render_html_frame, SliceError};
 
@@ -425,7 +428,7 @@ fn renderer_runtime_dir() -> PathBuf {
 /// runtimes, and the renderer only speaks when spoken to.
 fn host_worker(
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
-    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, String>)>,
+    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
     profile_dir: Option<PathBuf>,
     permissions: LocalNetworkAccess,
 ) {
@@ -437,7 +440,7 @@ fn host_worker(
     ) {
         Ok(host) => host,
         Err(err) => {
-            let _ = frame_tx.send((0, Err(format!("renderer host unavailable: {err}"))));
+            let _ = frame_tx.send((0, Err(worker_error("renderer host unavailable", &err))));
             return;
         }
     };
@@ -448,17 +451,23 @@ fn host_worker(
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            let _ = frame_tx.send((0, Err(format!("renderer runtime: {err}"))));
+            let _ = frame_tx.send((0, Err(worker_error("renderer runtime", &err))));
             return;
         }
     };
     runtime.block_on(host_command_loop(host, cmd_rx, frame_tx));
 }
 
+/// A failure on this side of the renderer, with no reason the user
+/// could act on.
+fn worker_error(context: &str, err: &dyn std::fmt::Display) -> McpSessionError {
+    McpSessionError::Network(format!("{context}: {err}"))
+}
+
 async fn host_command_loop(
     mut host: RendererHost,
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
-    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, String>)>,
+    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
 ) {
     let mut last_site: Option<String> = None;
     while let Ok(cmd) = cmd_rx.recv() {
@@ -502,22 +511,24 @@ async fn host_command_loop(
 
 /// Drive one navigation to its frame: ensure the site's
 /// renderer, await the `Frame` (a bare completion is the
-/// renderer's failure answer), and drain the trailing
+/// renderer's failure answer, so it is asked why), and drain the trailing
 /// `NavigateComplete` so reuse never misreads it.
 async fn drive_navigation(
     host: &mut RendererHost,
     url: &str,
     viewport: (f32, f32),
     last_site: &mut Option<String>,
-) -> Result<PresentedFrame, String> {
+) -> Result<PresentedFrame, McpSessionError> {
     let outcome = host
         .ensure_renderer(SHELL_TAB_ID, url, viewport)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| worker_error("renderer", &err))?;
     let site = match outcome {
         EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => site,
         EnsureOutcome::SharedTrusted { .. } => {
-            return Err("navigation classified shared-trusted in worker".to_string());
+            return Err(McpSessionError::Network(
+                "navigation classified shared-trusted in worker".to_string(),
+            ));
         }
     };
     *last_site = Some(site.clone());
@@ -526,7 +537,7 @@ async fn drive_navigation(
             let msg = host
                 .next_message(&site)
                 .await
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| worker_error("renderer", &err))?;
             match msg {
                 IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
                     url,
@@ -547,7 +558,7 @@ async fn drive_navigation(
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(format!("renderer completed {url} without a frame"));
+                    return Err(last_navigation_error(host, SHELL_TAB_ID, &site, url).await);
                 }
                 _ => continue,
             }
@@ -555,7 +566,9 @@ async fn drive_navigation(
     };
     match tokio::time::timeout(Duration::from_secs(30), wait).await {
         Ok(result) => result,
-        Err(_) => Err("renderer navigation timed out".to_string()),
+        Err(_) => Err(McpSessionError::Network(
+            "renderer navigation timed out".to_string(),
+        )),
     }
 }
 
@@ -609,7 +622,7 @@ pub struct ShellApp {
     host_cmd: Option<std::sync::mpsc::Sender<HostCommand>>,
     /// Navigation results posted by the host worker, tagged
     /// with the generation that requested them.
-    frame_rx: std::sync::mpsc::Receiver<(u64, Result<PresentedFrame, String>)>,
+    frame_rx: std::sync::mpsc::Receiver<(u64, Result<PresentedFrame, McpSessionError>)>,
     /// Whether a remote navigation is awaiting its frame.
     navigation_in_flight: bool,
     /// Monotonic navigation counter; every new navigation
@@ -627,6 +640,8 @@ pub struct ShellApp {
     pending_url: Option<String>,
     /// Failure of the most recent remote navigation, if any.
     navigation_error: Option<String>,
+    /// The file the page on screen offers to save (M3-59).
+    download_offer: Option<DownloadOffer>,
     /// Last find status reported for a remote page.
     remote_find_status: (usize, usize),
     /// Shell-side mirror of the active find query (the remote
@@ -814,6 +829,7 @@ impl ShellApp {
             remote_title: None,
             pending_url: None,
             navigation_error: None,
+            download_offer: None,
             remote_find_status: (0, 0),
             remote_find_query: String::new(),
             find_request_seq: 0,
@@ -911,6 +927,7 @@ impl ShellApp {
         self.nav_generation += 1;
         self.pending_generation = None;
         self.leave_remote_page();
+        self.download_offer = None;
         self.fixture = fixture;
         self.kind = PageKind::Fixture;
         self.remote_url = None;
@@ -961,6 +978,7 @@ impl ShellApp {
             self.nav_generation += 1;
             self.pending_generation = None;
             self.leave_remote_page();
+            self.download_offer = None;
             self.kind = PageKind::Fixture;
             self.remote_url = None;
             self.remote_title = None;
@@ -1004,6 +1022,7 @@ impl ShellApp {
         .map_err(|_| WindowError::Session("renderer host unavailable".to_string()))?;
         self.pending_generation = Some(generation);
         self.navigation_in_flight = true;
+        self.download_offer = None;
         self.pending_url = Some(url.to_string());
         self.kind = PageKind::Remote;
         self.remote_find_status = (0, 0);
@@ -1052,16 +1071,12 @@ impl ShellApp {
                             true
                         }
                         Err(err) => {
-                            log::error!("refusing renderer frame: {err}");
-                            self.navigation_error = Some(err);
-                            self.pending_url = None;
+                            self.show_failure(&worker_error("refusing renderer frame", &err));
                             false
                         }
                     },
                     Err(err) => {
-                        log::error!("navigation failed: {err}");
-                        self.navigation_error = Some(err);
-                        self.pending_url = None;
+                        self.show_failure(&err);
                         false
                     }
                 }
@@ -1070,12 +1085,66 @@ impl ShellApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.navigation_in_flight = false;
                 self.pending_generation = None;
-                self.navigation_error =
-                    Some("renderer host worker vanished without a result".to_string());
-                log::error!("navigation worker vanished without a result");
+                self.show_failure(&McpSessionError::Network(
+                    "renderer host worker vanished without a result".to_string(),
+                ));
                 false
             }
         }
+    }
+
+    /// The pending navigation brought no page: show the browser's
+    /// own page saying why, or offering the file it brought.
+    fn show_failure(&mut self, err: &McpSessionError) {
+        log::error!("navigation failed: {err}");
+        self.navigation_error = Some(err.to_string());
+        // The address the user went to, not one a renderer named.
+        let url = self.current_url_or_pending();
+        let html = if let McpSessionError::Download { filename, .. } = err {
+            let offer = DownloadOffer::new(&url, filename);
+            let html = offer.page();
+            self.download_offer = Some(offer);
+            html
+        } else {
+            failure_page(&url, err)
+        };
+        self.show_built_in(&url, &html);
+    }
+
+    fn current_url_or_pending(&self) -> String {
+        self.pending_url
+            .clone()
+            .unwrap_or_else(|| self.current_url().to_string())
+    }
+
+    /// Present browser-written `html` in place of the page at `url`.
+    /// Not a visit, so not history.
+    fn show_built_in(&mut self, url: &str, html: &str) {
+        self.leave_remote_page();
+        self.session_page_loads += 1;
+        self.kind = PageKind::Fixture;
+        self.remote_url = None;
+        self.remote_title = None;
+        self.pending_url = None;
+        let shown = self
+            .session
+            .load_document(url, html)
+            .map_err(|err| WindowError::Session(err.to_string()))
+            .and_then(|()| self.refresh_frame());
+        if let Err(err) = shown {
+            log::error!("built-in page failed to render: {err}");
+        }
+        if self.mode != ChromeMode::UrlBar {
+            self.ui.set_url_bar(url);
+        }
+        self.request_redraw();
+    }
+
+    /// Load the current address again (Cmd/Ctrl+R): a reload, or a
+    /// retry when the page on screen says it failed.
+    pub fn reload(&mut self) -> WindowResult<()> {
+        let url = self.current_url_or_pending();
+        self.navigate_to(&url)
     }
 
     /// Poll for a completed remote navigation (called from
@@ -1340,7 +1409,9 @@ impl ShellApp {
     /// Download the current page URL (Cmd/Ctrl+D) into the
     /// downloads directory under the URL's suggested filename
     /// (a taken name gets a numbered suffix; never overwrites).
-    fn download_current(&mut self) -> WindowResult<DownloadRecord> {
+    /// On a page offering a file, save that file under the name
+    /// shown and say how it went.
+    pub fn download_current(&mut self) -> WindowResult<DownloadRecord> {
         // The shell-tracked URL (fixture session or renderer
         // report), never a browser-process parse of the page.
         let url = self.current_url().to_string();
@@ -1359,10 +1430,23 @@ impl ShellApp {
                 "no downloads directory: pass --downloads-dir or set HOME".to_string(),
             )
         })?;
-        let dest = dir.join(suggested_filename(&url));
-        self.runtime
-            .block_on(self.downloads.download(&url, &dest))
-            .map_err(|err| WindowError::Download(err.to_string()))
+        let offer = self.download_offer.clone();
+        let dest = dir.join(match &offer {
+            Some(offer) => offer.filename.clone(),
+            None => suggested_filename(&url),
+        });
+        let result = self.runtime.block_on(self.downloads.download(&url, &dest));
+        if let Some(offer) = offer {
+            let html = match &result {
+                Ok(record) => {
+                    self.download_offer = None;
+                    offer.saved_page(&record.dest)
+                }
+                Err(err) => offer.failed_page(err),
+            };
+            self.show_built_in(&url, &html);
+        }
+        result.map_err(|err| WindowError::Download(err.to_string()))
     }
 
     /// Bring the prompt on screen in line with the oldest waiting
@@ -1444,6 +1528,14 @@ impl ShellApp {
         match code {
             KeyCode::KeyL if command => self.begin_url_bar(),
             KeyCode::KeyF if command => self.begin_find(),
+            KeyCode::KeyR if command => {
+                if !repeat {
+                    if let Err(err) = self.reload() {
+                        log::error!("reload failed: {err}");
+                    }
+                    self.request_redraw();
+                }
+            }
             KeyCode::KeyD if command => match self.download_current() {
                 Ok(record) => log::info!(
                     "downloaded {} ({} bytes) to {}",

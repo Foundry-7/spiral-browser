@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use spiral_core::Resolver;
+use spiral_core::{LoadFailure, Resolver};
 use spiral_net::egress_policy::EgressPolicy;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -99,6 +99,25 @@ impl ConnectError {
             _ => ConnectErrorKind::Other,
         };
         Self::new(kind, format!("connect to {addr} failed: {error}"))
+    }
+}
+
+impl ConnectError {
+    /// This failure as an error of loading from `host`.
+    pub(crate) fn into_load_error(self, host: &str) -> spiral_core::Error {
+        let cause = match self.kind {
+            ConnectErrorKind::Dns => LoadFailure::NameNotFound,
+            ConnectErrorKind::Denied | ConnectErrorKind::LocalNetworkAccess => LoadFailure::Blocked,
+            ConnectErrorKind::Refused => LoadFailure::Refused,
+            ConnectErrorKind::TimedOut => LoadFailure::TimedOut,
+            ConnectErrorKind::Unreachable => LoadFailure::Unreachable,
+            ConnectErrorKind::Other => LoadFailure::Interrupted,
+        };
+        spiral_core::Error::Load {
+            cause,
+            host: host.to_string(),
+            detail: self.message,
+        }
     }
 }
 
@@ -210,13 +229,7 @@ impl<R: Resolver> DirectConnector<R> {
         }
         match race_tcp_connect(addresses, port, self.connect_timeout, ADDRESS_RACE_STAGGER).await {
             Ok(stream) => Ok(stream),
-            Err(failure) => Err(match failure.error {
-                AttemptError::Io(error) => ConnectError::from_io(failure.addr, &error),
-                AttemptError::TimedOut => ConnectError::new(
-                    ConnectErrorKind::TimedOut,
-                    format!("connect to {} timed out", failure.addr),
-                ),
-            }),
+            Err(failure) => Err(failure.into()),
         }
     }
 }
@@ -251,6 +264,15 @@ pub(crate) struct RaceFailure {
     pub addr: SocketAddr,
     /// How it failed.
     pub error: AttemptError,
+}
+
+impl From<RaceFailure> for ConnectError {
+    fn from(failure: RaceFailure) -> Self {
+        match &failure.error {
+            AttemptError::Io(error) => Self::from_io(failure.addr, error),
+            AttemptError::TimedOut => Self::new(ConnectErrorKind::TimedOut, failure.to_string()),
+        }
+    }
 }
 
 impl fmt::Display for RaceFailure {

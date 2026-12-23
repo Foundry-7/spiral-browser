@@ -86,7 +86,8 @@ impl FixtureServer {
                 let (status, body, extra) = if path == "/bad" {
                     (
                         "500 Internal Server Error",
-                        "boom".to_string(),
+                        // Empty: a body would be shown as a page.
+                        String::new(),
                         String::new(),
                     )
                 } else if path == "/csp-form" {

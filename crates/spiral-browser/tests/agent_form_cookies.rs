@@ -65,10 +65,14 @@ impl Server {
                     "/bad" => ("500 Internal Server Error", String::new()),
                     _ => ("200 OK", String::new()),
                 };
-                let body = format!(
+                let mut body = format!(
                     "<html><body><form id=\"out\" action=\"{action}\"><input name=\"q\" value=\"x\"></form>\
                      <form id=\"own\" action=\"/echo\"></form></body></html>"
                 );
+                if status != "200 OK" {
+                    // An error with a page to show would not fail.
+                    body.clear();
+                }
                 let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}",

@@ -53,7 +53,7 @@ use spiral_agent::{
 };
 use spiral_core::{
     validate_frame_rgba, AgentAction, AgentError, AgentErrorKind, AgentOutcome, BrowserToRenderer,
-    IPCMessage, RendererToBrowser, TabId,
+    IPCMessage, LoadFailure, RendererToBrowser, TabId,
 };
 use spiral_dom::{Dom, NodeId, NodeKind};
 use spiral_net::{DnsResolver, EgressPolicy};
@@ -63,6 +63,7 @@ use thiserror::Error;
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
 use crate::renderer_host::{EnsureOutcome, RendererHost};
+use crate::slice::{document_from_response, read_document, DocumentError};
 
 /// Gate/ledger grant id presented for MCP-originated calls.
 const MCP_GRANT_ID: &str = "mcp";
@@ -89,6 +90,24 @@ fn unix_now() -> u64 {
 pub enum McpSessionError {
     #[error("network: {0}")]
     Network(String),
+    /// The server never delivered a page, for a known reason.
+    #[error("network: {detail}")]
+    Load {
+        /// What went wrong.
+        cause: LoadFailure,
+        /// The host it went wrong with.
+        host: String,
+        /// Technical detail.
+        detail: String,
+    },
+    /// The response is a file, which only the browser may save.
+    #[error("{url} is a file, not a page Spiral can show; nothing was saved")]
+    Download {
+        /// The requested URL.
+        url: String,
+        /// The server's name for the file: untrusted, may be empty.
+        filename: String,
+    },
     #[error("page fetch returned HTTP {0} for {1}")]
     BadStatus(u16, String),
     #[error("parse failure for {0}: {1}")]
@@ -101,6 +120,47 @@ pub enum McpSessionError {
     BadSelector(String),
     #[error("invalid MCP server configuration: {0}")]
     InvalidConfig(String),
+}
+
+impl From<spiral_core::Error> for McpSessionError {
+    fn from(err: spiral_core::Error) -> Self {
+        let detail = err.to_string();
+        match err {
+            spiral_core::Error::Load { cause, host, .. } => Self::Load {
+                cause,
+                host,
+                detail,
+            },
+            _ => Self::Network(detail),
+        }
+    }
+}
+
+impl McpSessionError {
+    /// The failure to show `url`'s response as a page.
+    #[must_use]
+    pub fn from_document(url: &str, err: DocumentError) -> Self {
+        let url = url.to_string();
+        match err {
+            DocumentError::Network(err) => err.into(),
+            DocumentError::Parse(detail) => Self::Parse(url, detail),
+            DocumentError::Empty(status) => Self::BadStatus(status, url),
+            DocumentError::File { filename } => Self::Download {
+                url,
+                filename: filename.unwrap_or_default(),
+            },
+        }
+    }
+}
+
+/// ` (HTTP 404)` for an error page, nothing for an ordinary one.
+#[must_use]
+pub fn status_note(status: u16) -> String {
+    if (200..300).contains(&status) {
+        String::new()
+    } else {
+        format!(" (HTTP {status})")
+    }
 }
 
 /// The browser-process page session tools act on.
@@ -181,66 +241,53 @@ impl PageSession {
         Ok(dom.get_attribute(id, name).map(str::to_string))
     }
 
-    /// Fetch and parse `url`, replacing the current page.
-    /// Non-2xx responses are errors and leave the previous
-    /// page in place.
+    /// Fetch and parse `url`, replacing the current page. A
+    /// server's error page is a page (M3-59); a failure or a file
+    /// leaves the previous page in place.
     ///
     /// Fetching is streaming (M3-01) so the resolved final URL
     /// after redirects is observable and stored for the gate's
     /// `AuthorizeCall` supply; the buffered `get` discards it.
     /// Body bytes are reassembled exactly as before.
     pub async fn navigate(&mut self, url: &str) -> Result<String, McpSessionError> {
-        let mut response = self
-            .client
-            .get_streaming(url)
-            .await
-            .map_err(|e| McpSessionError::Network(e.to_string()))?;
-        if !(200..300).contains(&response.status()) {
-            return Err(McpSessionError::BadStatus(
-                response.status(),
-                url.to_string(),
-            ));
-        }
+        let mut response = self.client.get_streaming(url).await?;
         let final_url = response.final_url().to_string();
-        let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .next_chunk()
+        let document = read_document(&mut response)
             .await
-            .map_err(|e| McpSessionError::Network(e.to_string()))?
-        {
-            body.extend_from_slice(&chunk);
-        }
-        let html = String::from_utf8_lossy(&body).into_owned();
+            .map_err(|err| McpSessionError::from_document(url, err))?;
         let redirect_observed = final_url != url;
-        self.store_page(url, Some(final_url), redirect_observed, &html)?;
-        Ok(format!("loaded {url} ({} bytes)", body.len()))
+        self.store_page(url, Some(final_url), redirect_observed, document.dom);
+        Ok(format!(
+            "loaded {url} ({} bytes){}",
+            document.bytes,
+            status_note(response.status())
+        ))
     }
 
     /// Parse `html` and store it as the current page under
     /// `url` (the shell's fixture path, M3-02; no fetch).
     /// Find state resets with every stored page.
     pub fn load_document(&mut self, url: &str, html: &str) -> Result<(), McpSessionError> {
-        self.store_page(url, Some(url.to_string()), false, html)
+        let dom = spiral_fmt::parse_html(html)
+            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        self.store_page(url, Some(url.to_string()), false, dom);
+        Ok(())
     }
 
-    /// Shared store step for navigate/submit/load_document:
-    /// parse first (a parse failure leaves the previous page
-    /// in place), then swap page fields and clear find.
+    /// Shared store step for navigate/submit/load_document: swap
+    /// page fields and clear find.
     fn store_page(
         &mut self,
         url: &str,
         final_url: Option<String>,
         redirect_observed: bool,
-        html: &str,
-    ) -> Result<(), McpSessionError> {
-        let dom = spiral_fmt::parse_html(html)
-            .map_err(|e| McpSessionError::Parse(url.to_string(), e.to_string()))?;
+        dom: Dom,
+    ) {
         self.redirect_observed = redirect_observed;
         self.final_url = final_url;
         self.url = Some(url.to_string());
         self.dom = Some(dom);
         self.find.clear();
-        Ok(())
     }
 
     /// The stored DOM, if a page is loaded.
@@ -518,15 +565,16 @@ impl PageSession {
         url: &str,
         response: &spiral_core::HttpResponse,
     ) -> Result<String, McpSessionError> {
-        if !(200..300).contains(&response.status) {
-            return Err(McpSessionError::BadStatus(response.status, url.to_string()));
-        }
-        let html = String::from_utf8_lossy(&response.body).into_owned();
+        let dom = document_from_response(response.status, &response.headers, &response.body)
+            .map_err(|err| McpSessionError::from_document(url, err))?;
         // Buffered POST: final URL after redirects is not
         // reported by this client path, so the submitted
         // target is supplied as-is (documented on the field).
-        self.store_page(url, Some(url.to_string()), false, &html)?;
-        Ok(format!("submitted; now on {url}"))
+        self.store_page(url, Some(url.to_string()), false, dom);
+        Ok(format!(
+            "submitted; now on {url}{}",
+            status_note(response.status)
+        ))
     }
 }
 
@@ -621,6 +669,9 @@ struct AgentNavReport {
     requested_url: String,
     final_url: String,
     title: String,
+    /// The renderer's word for the page's HTTP status, only ever
+    /// repeated to the agent.
+    status: String,
     /// What started the navigation, kept so that restoring the
     /// page sends the same cookies as loading it did.
     initiator: Option<String>,
@@ -823,7 +874,13 @@ impl AgentPageSession {
         }
         match reply.error {
             Some(err) => Err(err),
-            None => Ok(format!("loaded {url}")),
+            None => {
+                let status = reply.report.and_then(|report| report.status.parse().ok());
+                Ok(format!(
+                    "loaded {url}{}",
+                    status_note(status.unwrap_or(200))
+                ))
+            }
         }
     }
 
@@ -1042,6 +1099,7 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
                                         .unwrap_or_else(|| page_url.clone()),
                                     final_url: page_url.clone(),
                                     title: outcome.title.clone().unwrap_or_default(),
+                                    status: String::new(),
                                     initiator: committed.take().map(|page| page.final_url),
                                 });
                             }
@@ -1169,23 +1227,25 @@ async fn drive_to_report(
                         .map_err(|err| McpSessionError::Network(err.to_string()))?;
                     let _ = tokio::time::timeout(Duration::from_secs(1), host.next_message(&site))
                         .await;
+                    let status = exchange_agent_action_raw(
+                        host,
+                        AGENT_TAB_ID,
+                        &site,
+                        0,
+                        AgentAction::PageStatus,
+                    )
+                    .await?
+                    .message;
                     return Ok(AgentNavReport {
                         requested_url: url.to_string(),
                         final_url,
                         title,
+                        status,
                         initiator,
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    // Typed failure recall (review round 1):
-                    // the bare completion carries no detail.
-                    let typed =
-                        exchange_agent_action_raw(host, &site, 0, AgentAction::LastNavigationError)
-                            .await?;
-                    return Err(match typed.error {
-                        Some(wire) => session_error_from_wire(wire),
-                        None => McpSessionError::Network(format!("renderer failed to load {url}")),
-                    });
+                    return Err(last_navigation_error(host, AGENT_TAB_ID, &site, url).await);
                 }
                 _ => continue,
             }
@@ -1197,26 +1257,44 @@ async fn drive_to_report(
     Ok((site, report))
 }
 
+/// Why `site`'s renderer just failed to load `url`: its bare
+/// completion carries no detail, so it is asked.
+pub(crate) async fn last_navigation_error(
+    host: &mut RendererHost,
+    tab_id: TabId,
+    site: &str,
+    url: &str,
+) -> McpSessionError {
+    match exchange_agent_action_raw(host, tab_id, site, 0, AgentAction::LastNavigationError).await {
+        Ok(AgentOutcome {
+            error: Some(wire), ..
+        }) => session_error_from_wire(wire),
+        Ok(_) => McpSessionError::Network(format!("renderer failed to load {url}")),
+        Err(err) => err,
+    }
+}
+
 /// One agent-action exchange: queue+flush the request,
 /// then await the matching `AgentResult`. Raw form: the
 /// outcome's typed error travels intact for callers that
 /// interpret it themselves (navigation failure recall).
 async fn exchange_agent_action_raw(
     host: &mut RendererHost,
+    tab_id: TabId,
     site: &str,
     request_id: u64,
     action: AgentAction,
 ) -> Result<AgentOutcome, McpSessionError> {
     host.queue_message(
-        AGENT_TAB_ID,
+        tab_id,
         IPCMessage::BrowserToRenderer(BrowserToRenderer::AgentRequest {
-            tab_id: AGENT_TAB_ID,
+            tab_id,
             request_id,
             action,
         }),
     )
     .map_err(|err| McpSessionError::Network(err.to_string()))?;
-    host.flush(AGENT_TAB_ID)
+    host.flush(tab_id)
         .await
         .map_err(|err| McpSessionError::Network(err.to_string()))?;
     let wait = async {
@@ -1232,7 +1310,7 @@ async fn exchange_agent_action_raw(
             }) = incoming
             {
                 if got == request_id {
-                    return Ok(*outcome);
+                    return Ok::<_, McpSessionError>(*outcome);
                 }
             }
         }
@@ -1254,7 +1332,7 @@ async fn exchange_agent_action(
     let Some(site) = last_site else {
         return Err(McpSessionError::NoPage);
     };
-    let outcome = exchange_agent_action_raw(host, site, request_id, action).await?;
+    let outcome = exchange_agent_action_raw(host, AGENT_TAB_ID, site, request_id, action).await?;
     match outcome.error {
         Some(wire) => Err(session_error_from_wire(wire)),
         None => Ok(outcome),
@@ -1266,6 +1344,15 @@ async fn exchange_agent_action(
 fn session_error_from_wire(err: AgentError) -> McpSessionError {
     match err.kind {
         AgentErrorKind::Network => McpSessionError::Network(err.detail),
+        AgentErrorKind::Load(cause) => McpSessionError::Load {
+            cause,
+            host: err.url,
+            detail: err.detail,
+        },
+        AgentErrorKind::Download => McpSessionError::Download {
+            url: err.url,
+            filename: err.detail,
+        },
         AgentErrorKind::BadStatus => McpSessionError::BadStatus(err.status, err.url),
         AgentErrorKind::Parse => McpSessionError::Parse(err.url, err.detail),
         AgentErrorKind::NoPage => McpSessionError::NoPage,
