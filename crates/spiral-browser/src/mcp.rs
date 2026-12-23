@@ -445,6 +445,10 @@ impl PageSession {
     /// perform the submission through the confined client
     /// (GET navigations replace the page; POST bodies are
     /// form-encoded). The response becomes the current page.
+    ///
+    /// Only for the shell's built-in pages: a GET form here does not
+    /// name the submitting page, so `SameSite=Strict` cookies would go
+    /// to another site. Web pages use [`AgentPageSession`] (M3-49).
     pub async fn submit_form(&mut self, selector: &str) -> Result<String, McpSessionError> {
         let (action_raw, method, fields) = {
             let id = self.find(selector)?;

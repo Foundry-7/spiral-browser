@@ -448,7 +448,8 @@ impl RendererHost {
     ///
     /// # Errors
     ///
-    /// As [`Self::ensure_renderer`].
+    /// As [`Self::ensure_renderer`], and when a page tries to open a
+    /// shared-trusted URL: no renderer would apply the initiator.
     pub async fn ensure_renderer_from(
         &mut self,
         tab_id: TabId,
@@ -457,6 +458,11 @@ impl RendererHost {
         initiator: Option<&str>,
     ) -> Result<EnsureOutcome> {
         if self.classification(url) == IsolationClass::SharedTrusted {
+            if initiator.is_some() {
+                return Err(Error::Ipc(format!(
+                    "a page cannot open the shared-trusted URL {url:?}"
+                )));
+            }
             return Ok(EnsureOutcome::SharedTrusted { tab_id });
         }
         let site = site_key(url).unwrap_or_else(|| format!("tab:{tab_id}"));

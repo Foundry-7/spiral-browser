@@ -65,13 +65,16 @@ Done 2026-12-23.
   sending more cookies.
 - Reloading a page, or restoring it after a failed navigation,
   repeats its original initiator.
+- A page cannot open a shared-trusted URL: no renderer would apply the
+  initiator there, so the host refuses instead of dropping it.
 - An agent calling the `navigate` tool counts as a typed address,
   even if a page suggested the URL.
 - The in-process `PageSession` is unchanged: it serves only the
   shell's built-in pages.
 - `cargo test -p spiral-browser --test agent_form_cookies`: 3 passed.
   Covers the cross-site form, a same-site form, a typed address, a
-  restore after failure, a reload, and an initiator that is not a URL.
+  restore after failure, a reload, an initiator that is not a URL, and
+  a page opening a shared-trusted URL.
 - `cargo test -p spiral-network --test cookies_client`: 9 passed,
   including a redirect that crosses from the starting site to another.
 - `just check` on macOS: ALL GREEN.

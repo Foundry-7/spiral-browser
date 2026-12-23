@@ -216,6 +216,14 @@ async fn a_reload_or_a_bad_initiator_never_adds_strict_cookies() {
         .await
         .unwrap();
     assert!(!finished(&mut host, &site).await);
+
+    // A shared-trusted URL has no renderer to judge the initiator, so
+    // a page may not open one; a typed address still may.
+    assert!(host.ensure_renderer(TAB, "about:blank", VIEW).await.is_ok());
+    assert!(host
+        .ensure_renderer_from(TAB, "about:blank", VIEW, Some("http://localhost/form"))
+        .await
+        .is_err());
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&runtime);
 
