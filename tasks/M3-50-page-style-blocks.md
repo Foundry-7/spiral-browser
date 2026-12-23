@@ -1,9 +1,9 @@
 ---
 id: M3-50
 title: Apply the page's own `<style>` rules
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-50
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-24
   - M3-40
