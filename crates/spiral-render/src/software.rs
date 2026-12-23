@@ -360,7 +360,12 @@ impl SoftwareRenderer {
         let rgba = color_to_rgba(color);
         let (x0, y0) = xform.apply(x, y);
         let (x1, y1) = xform.apply(x + width, y + height);
-        self.stroke_rect(x0, y0, x1, y1, rgba, stroke_width, clip);
+        let sx = if xform.a.is_finite() && xform.a > 0.0 {
+            xform.a
+        } else {
+            1.0
+        };
+        self.stroke_rect(x0, y0, x1, y1, rgba, stroke_width * sx, clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -381,9 +386,23 @@ impl SoftwareRenderer {
         let (tx, ty) = xform.apply(x, y);
         // One cell is as wide as layout measures a column; the glyph
         // keeps its proportions and is centred in the font size.
-        let column = font_size * CHAR_WIDTH_EM;
+        // A scaled transform (HiDPI painting, M3-53) scales the
+        // column metrics with it — assuming the uniform-scale
+        // matrices the slice path builds; rotated transforms
+        // keep the pre-existing translation-only approximation.
+        let sx = if xform.a.is_finite() && xform.a > 0.0 {
+            xform.a
+        } else {
+            1.0
+        };
+        let sy = if xform.d.is_finite() && xform.d > 0.0 {
+            xform.d
+        } else {
+            1.0
+        };
+        let column = font_size * sx * CHAR_WIDTH_EM;
         let scale = (column / font::GLYPH_ADVANCE as f32).max(0.1);
-        let top = ty + (font_size - font::GLYPH_HEIGHT as f32 * scale) / 2.0;
+        let top = ty + (font_size * sy - font::GLYPH_HEIGHT as f32 * scale) / 2.0;
         let mut columns = 0;
         for ch in text.chars() {
             let cx = tx + columns as f32 * column;

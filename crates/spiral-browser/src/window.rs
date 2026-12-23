@@ -206,6 +206,36 @@ pub fn blit_frame(
     }
 }
 
+/// Blit a frame scaled (nearest-neighbour) to fill the
+/// whole output buffer (M3-53 round 1): frames shrunk by
+/// the protocol byte cap still cover a large window
+/// instead of leaving background strips. Pure and
+/// headless-testable like [`blit_frame`].
+pub fn blit_frame_scaled(
+    frame: &[Rgba],
+    frame_w: u32,
+    frame_h: u32,
+    out: &mut [u32],
+    out_w: u32,
+    out_h: u32,
+    background: u32,
+) {
+    if frame_w == 0 || frame_h == 0 || out_w == 0 || out_h == 0 || frame.is_empty() {
+        out.fill(background);
+        return;
+    }
+    let out_stride = out_w as usize;
+    for y in 0..out_h as usize {
+        let src_y = (y * frame_h as usize) / out_h as usize;
+        let src_row = src_y * frame_w as usize;
+        let dst_row = y * out_stride;
+        for x in 0..out_w as usize {
+            let src_x = (x * frame_w as usize) / out_w as usize;
+            out[dst_row + x] = pack_pixel(frame[src_row + src_x]);
+        }
+    }
+}
+
 struct WindowSurface {
     window: Rc<Window>,
     // Kept alive for the surface's lifetime: softbuffer's
@@ -244,6 +274,10 @@ enum PageKind {
 
 /// The shell's single tab identity in the renderer host.
 const SHELL_TAB_ID: TabId = TabId(1);
+
+/// Logical pixels per line scroll step (wheel notch or
+/// arrow key), M3-53.
+const LINE_SCROLL: f32 = 48.0;
 
 /// Directory under the profile that renderers may read and write
 /// (their HSTS store). History and permissions stay outside it: a
@@ -335,7 +369,25 @@ struct PresentedFrame {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    /// Full laid-out page height in logical pixels
+    /// (M3-53), as reported by the renderer.
+    page_height: f32,
+    /// Scroll offset (logical pixels) this frame was
+    /// painted at (M3-53).
+    scroll_y: f32,
 }
+
+/// Tag bit marking scroll/resize view replies on the
+/// frame channel (M3-53 round 2): the remaining bits
+/// carry the navigation generation the request was
+/// dispatched under, so a late reply for a superseded
+/// page is dropped instead of painting over it.
+const VIEW_TAG: u64 = 1 << 63;
+/// Frame-channel tag for find repaint frames (round 2
+/// suggestion): adopted under the same guards as view
+/// frames but never counted against outstanding view
+/// requests.
+const FIND_GENERATION: u64 = u64::MAX - 1;
 
 /// Commands from the shell to its renderer-host worker thread.
 enum HostCommand {
@@ -344,7 +396,20 @@ enum HostCommand {
     Navigate {
         generation: u64,
         url: String,
-        viewport: (f32, f32),
+        /// Logical viewport `(width, height, scale)`.
+        viewport: (f32, f32, f32),
+    },
+    /// Scroll the presented page to `scroll_y` (logical
+    /// pixels); the reply frame is posted tagged with
+    /// `generation` (`VIEW_TAG | nav generation`).
+    Scroll { scroll_y: f32, generation: u64 },
+    /// Resize the viewport (logical size + display scale);
+    /// the reply frame is posted tagged with `generation`.
+    Resize {
+        width: f32,
+        height: f32,
+        scale: f32,
+        generation: u64,
     },
     /// The shell now shows a trusted page of its own: the remote
     /// page it left may no longer connect or ask (fire-and-forget).
@@ -482,13 +547,40 @@ async fn host_command_loop(
                 let result = drive_navigation(&mut host, &url, viewport, &mut last_site).await;
                 let _ = frame_tx.send((generation, result));
             }
+            HostCommand::Scroll {
+                scroll_y,
+                generation,
+            } => {
+                let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Scroll {
+                    tab_id: SHELL_TAB_ID,
+                    scroll_y,
+                });
+                let result = drive_view_frame(&mut host, &last_site, msg).await;
+                let _ = frame_tx.send((generation, result));
+            }
+            HostCommand::Resize {
+                width,
+                height,
+                scale,
+                generation,
+            } => {
+                let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
+                    tab_id: SHELL_TAB_ID,
+                    width,
+                    height,
+                    scale,
+                    respond: true,
+                });
+                let result = drive_view_frame(&mut host, &last_site, msg).await;
+                let _ = frame_tx.send((generation, result));
+            }
             HostCommand::LeavePage => host.leave_page(SHELL_TAB_ID),
             HostCommand::Find {
                 msg,
                 request_id,
                 reply,
             } => {
-                let result = exchange_find(&mut host, &last_site, msg, request_id).await;
+                let result = exchange_find(&mut host, &last_site, msg, request_id, &frame_tx).await;
                 let _ = reply.send(result);
             }
             HostCommand::FindClear => {
@@ -518,11 +610,12 @@ async fn host_command_loop(
 async fn drive_navigation(
     host: &mut RendererHost,
     url: &str,
-    viewport: (f32, f32),
+    viewport: (f32, f32, f32),
     last_site: &mut Option<String>,
 ) -> Result<PresentedFrame, McpSessionError> {
+    host.set_viewport_scale(viewport.2);
     let outcome = host
-        .ensure_renderer(SHELL_TAB_ID, url, viewport)
+        .ensure_renderer(SHELL_TAB_ID, url, (viewport.0, viewport.1))
         .await
         .map_err(|err| worker_error("renderer", &err))?;
     let site = match outcome {
@@ -542,12 +635,14 @@ async fn drive_navigation(
                 .map_err(|err| worker_error("renderer", &err))?;
             match msg {
                 IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                    tab_id: _,
                     url,
                     title,
                     width,
                     height,
                     rgba,
-                    ..
+                    page_height,
+                    scroll_y,
                 }) => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), host.next_message(&site))
                         .await;
@@ -557,6 +652,8 @@ async fn drive_navigation(
                         width,
                         height,
                         rgba,
+                        page_height,
+                        scroll_y,
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
@@ -574,13 +671,79 @@ async fn drive_navigation(
     }
 }
 
+/// One scroll/resize view exchange on the worker
+/// (M3-53): queue+flush the message, then await the
+/// repainted `Frame` it answers with.
+async fn drive_view_frame(
+    host: &mut RendererHost,
+    last_site: &Option<String>,
+    msg: IPCMessage,
+) -> Result<PresentedFrame, McpSessionError> {
+    let site = last_site
+        .as_deref()
+        .ok_or_else(|| McpSessionError::Network("no page to repaint".to_string()))?;
+    host.queue_message(SHELL_TAB_ID, msg)
+        .map_err(|err| worker_error("renderer", &err))?;
+    host.flush(SHELL_TAB_ID)
+        .await
+        .map_err(|err| worker_error("renderer", &err))?;
+    let wait = async {
+        loop {
+            let incoming = host
+                .next_message(site)
+                .await
+                .map_err(|err| worker_error("renderer", &err))?;
+            match incoming {
+                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                    url,
+                    title,
+                    width,
+                    height,
+                    rgba,
+                    page_height,
+                    scroll_y,
+                    ..
+                }) => {
+                    return Ok(PresentedFrame {
+                        url,
+                        title,
+                        width,
+                        height,
+                        rgba,
+                        page_height,
+                        scroll_y,
+                    });
+                }
+                // The renderer's explicit no-frame reply
+                // (nothing retained to repaint): fail the
+                // view request now instead of timing out.
+                IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                    return Err(McpSessionError::Network(
+                        "renderer produced no repainted frame".to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(30), wait).await {
+        Ok(result) => result,
+        Err(_) => Err(McpSessionError::Network(
+            "renderer view repaint timed out".to_string(),
+        )),
+    }
+}
+
 /// One find exchange on the worker: queue+flush the request,
-/// then await the matching `FindResult`.
+/// then await the matching `FindResult`. A repainted frame
+/// arriving first (find scrolling its match into view,
+/// M3-53) is forwarded to the shell as a view frame.
 async fn exchange_find(
     host: &mut RendererHost,
     last_site: &Option<String>,
     msg: IPCMessage,
     request_id: u64,
+    frame_tx: &std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
 ) -> Option<(usize, usize)> {
     let site = last_site.as_deref()?;
     host.queue_message(SHELL_TAB_ID, msg).ok()?;
@@ -590,16 +753,39 @@ async fn exchange_find(
             .await
             .ok()?
             .ok()?;
-        if let IPCMessage::RendererToBrowser(RendererToBrowser::FindResult {
-            request_id: got,
-            current,
-            total,
-            ..
-        }) = incoming
-        {
-            if got == request_id {
+        match incoming {
+            IPCMessage::RendererToBrowser(RendererToBrowser::FindResult {
+                request_id: got,
+                current,
+                total,
+                ..
+            }) if got == request_id => {
                 return Some((current, total));
             }
+            IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                url,
+                title,
+                width,
+                height,
+                rgba,
+                page_height,
+                scroll_y,
+                ..
+            }) => {
+                let _ = frame_tx.send((
+                    FIND_GENERATION,
+                    Ok(PresentedFrame {
+                        url,
+                        title,
+                        width,
+                        height,
+                        rgba,
+                        page_height,
+                        scroll_y,
+                    }),
+                ));
+            }
+            _ => {}
         }
     }
     None
@@ -633,6 +819,30 @@ pub struct ShellApp {
     nav_generation: u64,
     /// Generation of the pending remote navigation, if any.
     pending_generation: Option<u64>,
+    /// Scroll/resize view requests currently outstanding
+    /// with the host worker (M3-53 round 1: at most one;
+    /// later targets wait in the pending slots below so a
+    /// burst of wheel events costs one repaint). Keeps
+    /// the event loop polling while idle.
+    view_outstanding: usize,
+    /// Latest scroll target waiting for the outstanding
+    /// view request to land.
+    pending_scroll: Option<f32>,
+    /// Latest resize waiting likewise (sent before any
+    /// pending scroll, which then applies to the new size).
+    pending_resize: Option<(f32, f32, f32)>,
+    /// A failure page is currently presented (M3-53
+    /// round 2): late view replies must not paint over it.
+    failure_shown: bool,
+    /// Logical viewport size `(width, height)` in pixels.
+    viewport: (f32, f32),
+    /// Display scale factor (device px per logical px).
+    scale_factor: f32,
+    /// Current vertical scroll offset, logical pixels.
+    scroll_y: f32,
+    /// Last renderer-reported page height, logical pixels
+    /// (0 until a remote frame lands).
+    page_height: f32,
     /// Which pipeline produced the presented page.
     kind: PageKind,
     /// Renderer-reported final URL/title of the presented page.
@@ -831,6 +1041,7 @@ impl ShellApp {
         let mut ui = BrowserUi::new();
         ui.add_tab(fixture.url);
         ui.set_url_bar(fixture.url);
+        let viewport = (config.width as f32, config.height as f32);
         let mut app = Self {
             config,
             fixture,
@@ -857,6 +1068,14 @@ impl ShellApp {
             session_page_loads: 0,
             nav_generation: 0,
             pending_generation: None,
+            view_outstanding: 0,
+            pending_scroll: None,
+            pending_resize: None,
+            failure_shown: false,
+            viewport,
+            scale_factor: 1.0,
+            scroll_y: 0.0,
+            page_height: 0.0,
             history,
             history_path,
             downloads,
@@ -947,6 +1166,9 @@ impl ShellApp {
         // remote navigation: its frame must not overwrite this.
         self.nav_generation += 1;
         self.pending_generation = None;
+        self.pending_scroll = None;
+        self.pending_resize = None;
+        self.failure_shown = false;
         self.leave_remote_page();
         self.download_offer = None;
         self.fixture = fixture;
@@ -998,6 +1220,9 @@ impl ShellApp {
             self.session_page_loads += 1;
             self.nav_generation += 1;
             self.pending_generation = None;
+            self.pending_scroll = None;
+            self.pending_resize = None;
+            self.failure_shown = false;
             self.leave_remote_page();
             self.download_offer = None;
             self.kind = PageKind::Fixture;
@@ -1021,7 +1246,7 @@ impl ShellApp {
         // Remote navigation: collect any finished result
         // first, then hand the URL to the host worker. The
         // event loop never waits on the fetch or the render.
-        let _ = self.poll_inflight();
+        let _ = self.poll_frames();
         if self.navigation_in_flight {
             return Err(WindowError::Navigate(
                 "a navigation is already in progress".to_string(),
@@ -1032,7 +1257,12 @@ impl ShellApp {
                 "renderer host unavailable".to_string(),
             ));
         };
-        let viewport = (self.config.width as f32, self.config.height as f32);
+        let viewport = (self.viewport.0, self.viewport.1, self.scale_factor);
+        self.pending_scroll = None;
+        self.pending_resize = None;
+        self.failure_shown = false;
+        self.scroll_y = 0.0;
+        self.page_height = 0.0;
         self.nav_generation += 1;
         let generation = self.nav_generation;
         cmd.send(HostCommand::Navigate {
@@ -1053,70 +1283,300 @@ impl ShellApp {
         Ok(())
     }
 
-    /// Collect a finished remote navigation, if any: on
-    /// success presents the validated frame and records
-    /// history from what the renderer reported. Returns
-    /// whether a frame was presented.
-    fn poll_inflight(&mut self) -> bool {
-        if !self.navigation_in_flight {
-            return false;
+    /// Clamp a desired scroll offset to the reported
+    /// page height and current viewport (M3-53): the
+    /// browser-side copy of the renderer's clamp.
+    fn clamp_scroll(&self, y: f32) -> f32 {
+        if !y.is_finite() {
+            return 0.0;
         }
-        match self.frame_rx.try_recv() {
-            Ok((generation, result)) => {
-                self.navigation_in_flight = false;
-                if self.pending_generation != Some(generation) {
-                    // A newer navigation (fixture/`about:`/remote)
-                    // superseded this one while it was in flight:
-                    // drop the stale result, keep the current page.
-                    log::info!("dropping stale navigation result (generation {generation})");
-                    return false;
+        let max_scroll = (self.page_height - self.viewport.1).max(0.0);
+        y.clamp(0.0, max_scroll)
+    }
+
+    /// Current vertical scroll offset in logical pixels.
+    #[must_use]
+    pub fn scroll_offset(&self) -> f32 {
+        self.scroll_y
+    }
+
+    /// Last renderer-reported page height in logical
+    /// pixels (0 before any remote frame lands).
+    #[must_use]
+    pub fn page_height(&self) -> f32 {
+        self.page_height
+    }
+
+    /// Current logical viewport size and display scale.
+    #[must_use]
+    pub fn viewport_size(&self) -> (f32, f32, f32) {
+        (self.viewport.0, self.viewport.1, self.scale_factor)
+    }
+
+    /// Scroll the presented remote page so `y` (logical
+    /// pixels) is at the viewport top, clamped to the
+    /// reported page height (M3-53). The repaint arrives
+    /// as a view frame; poll with [`Self::poll_renderer`].
+    pub fn scroll_to(&mut self, y: f32) {
+        let target = self.clamp_scroll(y);
+        if target == self.scroll_y {
+            return;
+        }
+        self.scroll_y = target;
+        if self.kind == PageKind::Remote {
+            self.send_view_command(HostCommand::Scroll {
+                scroll_y: target,
+                generation: 0,
+            });
+        }
+    }
+
+    /// Scroll by `dy` logical pixels (positive down).
+    pub fn scroll_by(&mut self, dy: f32) {
+        let target = self.scroll_y + dy;
+        self.scroll_to(target);
+    }
+
+    /// Scroll one viewport page down.
+    pub fn page_down(&mut self) {
+        self.scroll_by(self.viewport.1);
+    }
+
+    /// Scroll one viewport page up.
+    pub fn page_up(&mut self) {
+        self.scroll_by(-self.viewport.1);
+    }
+
+    /// Resize the viewport (logical size + display
+    /// scale, M3-53) and ask the renderer to relayout
+    /// and repaint. Invalid dimensions are ignored.
+    pub fn resize_to(&mut self, width: f32, height: f32, scale: f32) {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            self.scale_factor
+        };
+        self.viewport = (width, height);
+        self.scale_factor = scale;
+        self.scroll_y = self.clamp_scroll(self.scroll_y);
+        if self.kind == PageKind::Remote {
+            self.send_view_command(HostCommand::Resize {
+                width,
+                height,
+                scale,
+                generation: 0,
+            });
+        }
+    }
+
+    /// Send a scroll/resize view command, coalescing
+    /// bursts (M3-53 round 1): while one request is
+    /// outstanding only the latest target per kind is
+    /// kept, and it is sent when the answer lands (see
+    /// `poll_frames`), so replies can never arrive out
+    /// of order against a newer optimistic offset.
+    fn send_view_command(&mut self, cmd: HostCommand) {
+        if self.view_outstanding > 0 {
+            match &cmd {
+                HostCommand::Scroll { scroll_y, .. } => self.pending_scroll = Some(*scroll_y),
+                HostCommand::Resize {
+                    width,
+                    height,
+                    scale,
+                    ..
+                } => self.pending_resize = Some((*width, *height, *scale)),
+                _ => {}
+            }
+            return;
+        }
+        self.dispatch_view_command(cmd);
+    }
+
+    fn dispatch_view_command(&mut self, cmd: HostCommand) {
+        let generation = VIEW_TAG | self.nav_generation;
+        let cmd = match cmd {
+            HostCommand::Scroll { scroll_y, .. } => HostCommand::Scroll {
+                scroll_y,
+                generation,
+            },
+            HostCommand::Resize {
+                width,
+                height,
+                scale,
+                ..
+            } => HostCommand::Resize {
+                width,
+                height,
+                scale,
+                generation,
+            },
+            other => other,
+        };
+        let sent = self
+            .host_cmd
+            .as_ref()
+            .is_some_and(|cmd_tx| cmd_tx.send(cmd).is_ok());
+        if sent {
+            self.view_outstanding += 1;
+        } else {
+            log::error!("view command: host worker unavailable");
+        }
+    }
+
+    /// Send the latest pending view target, if any and
+    /// nothing is outstanding (resize before scroll: the
+    /// scroll then applies to the new viewport).
+    fn flush_pending_view(&mut self) {
+        if self.view_outstanding > 0 {
+            return;
+        }
+        if let Some((width, height, scale)) = self.pending_resize.take() {
+            self.dispatch_view_command(HostCommand::Resize {
+                width,
+                height,
+                scale,
+                generation: 0,
+            });
+        } else if let Some(scroll_y) = self.pending_scroll.take() {
+            self.dispatch_view_command(HostCommand::Scroll {
+                scroll_y,
+                generation: 0,
+            });
+        }
+    }
+
+    /// Present one validated remote frame. Navigation
+    /// frames also move the chrome (url/title/history);
+    /// view frames (scroll/resize/find repaints) only
+    /// replace the pixels and the scroll facts.
+    fn adopt_frame(&mut self, frame: PresentedFrame, navigation: bool) -> bool {
+        match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
+            Ok(renderer) => {
+                self.frame = renderer;
+                self.page_height = if frame.page_height.is_finite() && frame.page_height > 0.0 {
+                    frame.page_height
+                } else {
+                    0.0
+                };
+                // While a newer scroll target is pending,
+                // keep the optimistic offset (round 2): this
+                // older reply must not rewind it and lose
+                // the distance built up since it was sent.
+                if navigation || self.pending_scroll.is_none() {
+                    self.scroll_y = self.clamp_scroll(frame.scroll_y);
                 }
-                self.pending_generation = None;
-                match result {
-                    Ok(frame) => match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
-                        Ok(renderer) => {
-                            self.frame = renderer;
-                            self.remote_url = Some(frame.url.clone());
-                            self.remote_title = Some(frame.title.clone());
-                            self.pending_url = None;
-                            self.remote_find_status = (0, 0);
-                            self.record_history_for(&frame.url, &frame.title);
-                            self.ui.set_url_bar(&frame.url);
-                            // A find typed while this navigation
-                            // was in flight re-runs against the
-                            // new page now that it has landed.
-                            if self.mode == ChromeMode::Find && !self.chrome_text.is_empty() {
-                                let query = self.chrome_text.clone();
-                                let _ = self.find_text(&query);
-                            }
-                            true
-                        }
-                        Err(err) => {
-                            self.show_failure(&worker_error("refusing renderer frame", &err));
-                            false
-                        }
-                    },
-                    Err(err) => {
-                        self.show_failure(&err);
-                        false
+                if navigation {
+                    self.failure_shown = false;
+                    self.remote_url = Some(frame.url.clone());
+                    self.remote_title = Some(frame.title.clone());
+                    self.pending_url = None;
+                    self.remote_find_status = (0, 0);
+                    self.record_history_for(&frame.url, &frame.title);
+                    self.ui.set_url_bar(&frame.url);
+                    // A find typed while this navigation
+                    // was in flight re-runs against the
+                    // new page now that it has landed.
+                    if self.mode == ChromeMode::Find && !self.chrome_text.is_empty() {
+                        let query = self.chrome_text.clone();
+                        let _ = self.find_text(&query);
                     }
                 }
+                true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.navigation_in_flight = false;
-                self.pending_generation = None;
-                self.show_failure(&McpSessionError::Network(
-                    "renderer host worker vanished without a result".to_string(),
-                ));
+            Err(err) => {
+                if navigation {
+                    self.show_failure(&worker_error("refusing renderer frame", &err));
+                } else {
+                    log::error!("refusing renderer view frame: {err}");
+                }
                 false
             }
         }
     }
 
+    /// Drain finished remote frames: navigation results
+    /// (generation-tagged) and view repaints (M3-53).
+    /// Returns whether any frame was presented.
+    fn poll_frames(&mut self) -> bool {
+        let mut presented = false;
+        loop {
+            match self.frame_rx.try_recv() {
+                Ok((generation, result)) if generation == FIND_GENERATION => {
+                    // Find repaint (not counted outstanding):
+                    // adopt only for the page still presented.
+                    if !self.navigation_in_flight
+                        && self.kind == PageKind::Remote
+                        && !self.failure_shown
+                    {
+                        if let Ok(frame) = result {
+                            if self.remote_url.as_deref() == Some(frame.url.as_str()) {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                        }
+                    }
+                }
+                Ok((generation, result)) if generation & VIEW_TAG != 0 => {
+                    self.view_outstanding = self.view_outstanding.saturating_sub(1);
+                    // Adopt only the reply dispatched for the
+                    // page still presented (round 2): a reply
+                    // from before a navigation, a trusted-page
+                    // switch, or a failure is dropped.
+                    let dispatched_for = generation & !VIEW_TAG;
+                    if dispatched_for == self.nav_generation
+                        && self.kind == PageKind::Remote
+                        && !self.navigation_in_flight
+                        && !self.failure_shown
+                    {
+                        if let Ok(frame) = result {
+                            presented |= self.adopt_frame(frame, false);
+                        }
+                    }
+                }
+                Ok((generation, result)) => {
+                    self.navigation_in_flight = false;
+                    if self.pending_generation != Some(generation) {
+                        // A newer navigation (fixture/`about:`/remote)
+                        // superseded this one while it was in flight:
+                        // drop the stale result, keep the current page.
+                        log::info!("dropping stale navigation result (generation {generation})");
+                        continue;
+                    }
+                    self.pending_generation = None;
+                    match result {
+                        Ok(frame) => {
+                            presented |= self.adopt_frame(frame, true);
+                        }
+                        Err(err) => {
+                            self.show_failure(&err);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.navigation_in_flight {
+                        self.navigation_in_flight = false;
+                        self.pending_generation = None;
+                        self.show_failure(&McpSessionError::Network(
+                            "renderer host worker vanished without a result".to_string(),
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        self.flush_pending_view();
+        presented
+    }
+
     /// The pending navigation brought no page: show the browser's
     /// own page saying why, or offering the file it brought.
     fn show_failure(&mut self, err: &McpSessionError) {
+        self.failure_shown = true;
+        self.pending_scroll = None;
+        self.pending_resize = None;
         log::error!("navigation failed: {err}");
         self.navigation_error = Some(err.to_string());
         // The address the user went to, not one a renderer named.
@@ -1178,7 +1638,7 @@ impl ShellApp {
     /// `about_to_wait`, redraws, and headless tests). Returns
     /// whether a new frame was presented.
     pub fn poll_renderer(&mut self) -> bool {
-        self.poll_inflight()
+        self.poll_frames()
     }
 
     fn record_history_for(&mut self, url: &str, title: &str) {
@@ -1599,6 +2059,40 @@ impl ShellApp {
                 ChromeMode::Find => self.submit_find(!shift),
                 ChromeMode::Normal => {}
             },
+            // Page scrolling keys (M3-53): Normal mode only,
+            // so typing in the URL/find bars keeps its keys.
+            KeyCode::PageDown if self.mode == ChromeMode::Normal && !command => {
+                self.page_down();
+                self.request_redraw();
+            }
+            KeyCode::Space if self.mode == ChromeMode::Normal && !command => {
+                if shift {
+                    self.page_up();
+                } else {
+                    self.page_down();
+                }
+                self.request_redraw();
+            }
+            KeyCode::PageUp if self.mode == ChromeMode::Normal && !command => {
+                self.page_up();
+                self.request_redraw();
+            }
+            KeyCode::Home if self.mode == ChromeMode::Normal && !command => {
+                self.scroll_to(0.0);
+                self.request_redraw();
+            }
+            KeyCode::End if self.mode == ChromeMode::Normal && !command => {
+                self.scroll_to(f32::MAX);
+                self.request_redraw();
+            }
+            KeyCode::ArrowDown if self.mode == ChromeMode::Normal && !command => {
+                self.scroll_by(LINE_SCROLL);
+                self.request_redraw();
+            }
+            KeyCode::ArrowUp if self.mode == ChromeMode::Normal && !command => {
+                self.scroll_by(-LINE_SCROLL);
+                self.request_redraw();
+            }
             KeyCode::Backspace if self.mode != ChromeMode::Normal => self.backspace(),
             _ if self.mode != ChromeMode::Normal => {
                 if let Some(ch) = char_for_code(*code, shift) {
@@ -1627,7 +2121,20 @@ impl ShellApp {
         let pixels = self.frame.pixels().to_vec();
         let background = self.background;
         if let Ok(mut buffer) = state.surface.buffer_mut() {
-            blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            // Native-size blit when the frame matches the
+            // surface; scaled otherwise (a frame shrunk by
+            // the byte cap, or a window resized before its
+            // repaint lands) so the page always fills it.
+            if frame_w == w && frame_h == h {
+                blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            } else if self.kind == PageKind::Remote {
+                blit_frame_scaled(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            } else {
+                // Trusted/failure pages render at the
+                // default viewport; keep their aspect by
+                // anchoring native-size (round 2 note).
+                blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            }
             if let Some(shown) = &self.shown_prompt {
                 // Over the page, full width, so no page content can
                 // sit beside it and pass for part of it.
@@ -1680,6 +2187,13 @@ impl ApplicationHandler for ShellApp {
                 return;
             }
         };
+        // Seed viewport/scale from the real window so the
+        // first navigation already paints at display size
+        // (M3-53 round 2), instead of depending on winit
+        // sending Resized/ScaleFactorChanged at creation.
+        let scale = window.scale_factor() as f32;
+        let size = window.inner_size();
+        self.resize_to(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.request_redraw();
         self.surface_state = Some(WindowSurface {
             window,
@@ -1700,14 +2214,14 @@ impl ApplicationHandler for ShellApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.poll_inflight() {
+        if self.poll_frames() {
             self.request_redraw();
         }
         // Nothing wakes the loop when the host worker posts a
         // frame, so poll on a short wait-until deadline while a
-        // navigation is in flight and block indefinitely
-        // otherwise (no busy-wait at idle).
-        if self.navigation_in_flight {
+        // navigation or view repaint is in flight and block
+        // indefinitely otherwise (no busy-wait at idle).
+        if self.navigation_in_flight || self.view_outstanding > 0 {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
             ));
@@ -1730,8 +2244,39 @@ impl ApplicationHandler for ShellApp {
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
                 self.on_key_press(event_loop, &key.physical_key, key.repeat);
             }
-            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
-                let _ = self.poll_inflight();
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => -(y * LINE_SCROLL),
+                    winit::event::MouseScrollDelta::PixelDelta(p) => {
+                        -(p.y as f32) / self.scale_factor.max(0.01)
+                    }
+                };
+                self.scroll_by(dy);
+                self.request_redraw();
+            }
+            WindowEvent::Resized(size) => {
+                let scale = self
+                    .surface_state
+                    .as_ref()
+                    .map_or(1.0, |state| state.window.scale_factor() as f32);
+                self.resize_to(size.width as f32 / scale, size.height as f32 / scale, scale);
+                let _ = self.poll_frames();
+                self.draw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let scale = scale_factor as f32;
+                let size = self
+                    .surface_state
+                    .as_ref()
+                    .map_or(winit::dpi::PhysicalSize::default(), |state| {
+                        state.window.inner_size()
+                    });
+                self.resize_to(size.width as f32 / scale, size.height as f32 / scale, scale);
+                let _ = self.poll_frames();
+                self.draw();
+            }
+            WindowEvent::RedrawRequested => {
+                let _ = self.poll_frames();
                 self.draw();
             }
             _ => {}
@@ -1811,6 +2356,23 @@ mod tests {
         assert_eq!(out[1], pack_pixel([0, 255, 0, 255]));
         assert_eq!(out[2], 0xAABB_CCDD);
         assert_eq!(out[4], 0xAABB_CCDD);
+    }
+
+    #[test]
+    fn blit_frame_scaled_fills_the_surface() {
+        // A 2x1 frame scaled into 4x2 fills every pixel
+        // (M3-53 round 1: cap-shrunk frames cover large
+        // windows instead of leaving background strips).
+        let frame: Vec<Rgba> = vec![[255, 0, 0, 255], [0, 0, 255, 255]];
+        let mut out = vec![0u32; 8];
+        blit_frame_scaled(&frame, 2, 1, &mut out, 4, 2, 0);
+        let red = pack_pixel([255, 0, 0, 255]);
+        let blue = pack_pixel([0, 0, 255, 255]);
+        assert_eq!(out, vec![red, red, blue, blue, red, red, blue, blue]);
+        // Degenerate geometry fills background, never panics.
+        let mut tiny = vec![7u32; 4];
+        blit_frame_scaled(&frame, 0, 0, &mut tiny, 2, 2, 9);
+        assert_eq!(tiny, vec![9, 9, 9, 9]);
     }
 
     #[test]
