@@ -48,9 +48,8 @@ subset limits, in roughly this order:
   registered listeners firing after the first paint
   produce new frames over IPC (today the per-navigation
   runtime is discarded after a 1s timer budget).
-  Input-event dispatch to page listeners lands here or
-  in the shell input task that owns it — say which in
-  this task's Result. Element listeners registered today
+  Input-event dispatch to page listeners lands here;
+  M3-54 delivers the clicks and M3-55 the typing. Element listeners registered today
   (`node:<id>` targets) are stored but never dispatched.
 - **DOM API depth**: `querySelector(All)` over a real
   selector engine, `innerHTML`, `insertBefore`/

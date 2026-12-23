@@ -382,6 +382,9 @@ Last wave: 2026-12-22 (I-4 Page JavaScript merged: #146 M3-24 page scripts in th
 | M3-24 Page script execution | done | PR #146 merged 2026-12-22 (ADR 0041): classic parser scripts run in the renderer (live DOM bindings, timers adopted from PR #110, CSP inline/fetch/eval verdicts). Left open → M3-45. |
 | M3-27 Agent sessions in renderer | done | PR #147 merged 2026-12-22 (ADR 0042): MCP/agent tool effects run over IPC in per-site renderers (protocol v5); gate, trust and ledger stay in the browser. Left open → M3-45. |
 | M3-06 Measurement closure | done | PR #150 merged 2026-12-22: real-site corpus 8/8 (snapshot corpus through the binary path) and layout reftests 25/25, both baseline-gated; Speedometer explicitly deferred. Left open → M3-46. |
+| M3-07 Networking completion 2 | done | PR #153 merged 2026-12-23 (ADR 0043): HTTP/2, public-suffix domains, address racing, automatic CORS preflight. Left open → M3-47. |
+| M3-35 Windows launch time | done | PR #154 merged 2026-12-23: confined launch setup 7.6–12.7 s → 14–47 ms in CI. Left open → M3-48. |
+| M3-49 Strict cookies on page navigations | done | PR #155 merged 2026-12-23: a navigation names the page that started it (IPC protocol v6), so `SameSite=Strict` cookies stay home on cross-site ones. |
 | Review-bot model pin | done | PR #151 merged 2026-12-22: bot/wave/light tiers track the `~deepseek/deepseek-flash-latest` alias after intermittent dated-variant server errors. |
 
 ## Next
@@ -401,8 +404,21 @@ every merge needs the owner's `owner:approved` label.
 | ~~Fix first~~ | done 2026-12-22: #145 (M3-43) merged | — |
 | ~~I-4 Page JavaScript~~ | done 2026-12-22: #146 (M3-24), #147 (M3-27) merged | — |
 | ~~I-5 Measurement~~ | done 2026-12-22: #150 (M3-06) merged (Speedometer → M3-46) | Numbers in `gates/M3.md` |
-| Then | M3-07, M3-09, M3-10, M3-13, M3-11, M3-12, M3-03 (rebase #110), M3-26, M3-29, M3-31, M3-36, M3-37, M3-41, M3-42, M3-23 (owner-gated workflow); small: M3-30 (review throttle), M3-35 (test deadline), M3-44 (conflict labels) | Each task's own accept |
-| Later | M3-04 media, M3-05 WebDriver BiDi | After the corpus renders |
+| I-6 Pages with style | M3-59, M3-50, M3-51 | A page served as plain text runs nothing; a site's own CSS applies |
+| I-7 A window you can use | M3-53, M3-54, M3-57 | Scroll, click a link and go back, in a real font |
+| I-8 Images and sign-in | M3-52, M3-56, M3-55 | Images draw; a person signs in and still is after a restart |
+| I-9 Scripts and processes | M3-45, M3-37, M3-60 | Page listeners run; a cross-origin redirect changes process; unused processes end |
+| I-10 Conformance | M3-58, M3-13, M3-09 | Parser, layout and Test262 numbers rise |
+| I-11 Close the gate | M3-05, M3-46, M3-31 | Speedometer measured; signed update applied and rolled back |
+| Alongside, small | M3-41 (with I-6), M3-42, M3-44, M3-47, M3-48, M3-30, M3-23 (owner-gated workflow) | Each task's own accept |
+| After the gate items | M3-61, M3-62, M3-10, M3-11, M3-12, M3-03 (rebase #110), M3-36, M3-26, M3-32, M3-33, M3-04; M3-29 waits for its trigger | Each task's own accept |
+
+**Plan check 2026-12-23.** Compared the plan with `PLAN.md`, the gate,
+every finished task's leftovers and the code. Thirteen pieces of work
+had no task: M3-50 to M3-62. M3-32, M3-33 and M3-45 to M3-48 had tasks
+but no place in this table. M3-05 moved up from "Later" because the
+Speedometer run needs it. M3-31 needs the owner's decision on who holds
+the signing key before I-11.
 
 Gate M3 (`gates/M3.md`) lists what makes "windowed alpha …
 sandboxed" true; auto-update is M3-31.

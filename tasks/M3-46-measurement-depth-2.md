@@ -42,8 +42,14 @@ This task owns the remainder, in roughly this order:
   `url/`, http-state/csp/security-policy, storage
   subsets; plus upstream layout reftest import into
   `tests/layout-wpt` at scale, and the live-fetch
-  variant of the real-site corpus once dialling is
-  robust to unreachable address families.
+  variant of the real-site corpus. Unreachable address
+  families no longer block it: M3-07 races addresses.
+- **A corpus check that sees the page.** A site passes today
+  when a frame arrives, its title matches and find-in-page
+  finds a word, so all 8 pass with no stylesheets or images.
+  Once M3-50 to M3-52 land, record those files with each
+  snapshot and compare the drawn page with a reviewed
+  reference.
 - **Scheduled wiring**: run the corpus and layout
   harnesses in `.github/workflows/scheduled.yml`
   alongside parser-wpt/Test262 (informational tier).

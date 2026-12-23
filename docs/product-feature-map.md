@@ -42,18 +42,24 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Area | Shipped | Open |
 |---|---|---|
 | History, downloads, find-in-page | M3-02, M3-21 | M3-42 |
-| Windowed shell, per-site renderers | M3-01, M3-19 | M3-37 |
+| Windowed shell, per-site renderers | M3-01, M3-19 | M3-37, M3-60 |
+| Page stylesheets, other page files, images | — | M3-50, M3-51, M3-52 |
+| Scrolling, links, back/forward, forms in the window | — | M3-53, M3-54, M3-55 |
+| Content types, encodings and error pages | — | M3-59 |
+| Cookies shared across a site and kept after a restart | — | M3-56 |
+| HTML parser conformance | M3-43 | M3-58 |
 | Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
 | Local Network Access permission | M3-34 | M3-36 |
 | Security-policy suite on navigation | M3-22 | — |
 | Agent trust from origin, MCP token | M3-20, M3-27 | M3-45 |
-| Readable page text | M3-38, M3-39 | M3-41 |
+| Readable page text | M3-38, M3-39 | M3-41, M3-57 |
+| Agent (MCP) server started from the browser | — | M3-61 |
 | Page JavaScript execution | M3-24 | M3-45 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | — | M3-05 |
 | Measurement closure (corpus, layout WPT, Speedometer) | M3-06 | M3-46 |
-| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07 | M3-10, M3-09, M3-13, M3-12 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07 | M3-47, M3-62, M3-10, M3-09, M3-13, M3-12 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | — | M3-31 |
 
@@ -75,7 +81,8 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   history or storage between them (test proves both directions).
 - **Bookmarks.** Add/edit/move/delete, folders, search, import
   (§3 import), stored per profile in `spiral-storage`.
-- **Tabs and sessions.** Pinned tabs, tab groups, tab search,
+- **Tabs and sessions.** Opening, switching and closing tabs (the
+  window has one today), pinned tabs, tab groups, tab search,
   session restore after restart, crash recovery (restore last
   session, mark unclean shutdown), tab discarding/freezing UI over
   the lifecycle work (Bet 4 stays spike-only, ADR 0011). _Exit:_
@@ -172,6 +179,8 @@ The policy engine exists (M2-11); the user surface does not.
   measured from the M3-06 corpus): fullscreen, picture-in-picture,
   clipboard, notifications, wake lock, gamepad, MIDI — each behind
   §5 prompts where it needs one.
+- **Frames** (candidate): `<iframe>` is not drawn. A frame from
+  another site needs its own renderer process, so an ADR comes first.
 - **Canvas 2D, then WebGL/WebGPU** (candidate): sequenced *after*
   GPU rasterisation (M3-12) proves the tile seam; a spike measures
   the paint-op gap before any task is written.

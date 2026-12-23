@@ -42,7 +42,7 @@ the file stays outside `<profile>/renderer/`.
 ## Reachability
 
 `main.rs --window` → `ShellApp` → the permissions view. Goal 2 is
-reachable once M3-24 loads subresources.
+reachable once pages load subresources (M3-51).
 
 ## Result
 

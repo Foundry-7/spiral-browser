@@ -47,6 +47,11 @@ task's headline scope:
    `Access-Control-Allow-Origin`; it should be, before page
    script (`fetch`, M3-45) consumes responses
    (critical-review round 2 suggestion).
+6. **Notes from the review of PR #153.** A preflight that follows a
+   cross-origin redirect should send `Origin: null`. A form sent while
+   an explicit top site is set is judged against that site, not the
+   submitting page (`Client::prepare`; the browser never sets one).
+   Whether public-suffix matching works for punycode names is untested.
 
 ## Integration sketch
 
