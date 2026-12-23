@@ -87,6 +87,22 @@ describe('review bot extraction (M3-67)', () => {
     assert.doesNotMatch(out, /<h3>Spiral review<\/h3>/);
   });
 
+  it('keeps a final blocked review over an earlier pass draft', () => {
+    const blocked = [
+      '<h3>Spiral review</h3>',
+      '',
+      '**Verdict: BLOCKED**',
+      '**Bottom line:** hold it.',
+      '',
+      'Reviewed HEAD: `abc123`',
+      '<!-- spiral-review-meta {"head": "abc123", "verdict": "blocked"} -->',
+    ].join('\n');
+    const out = extract([text('msg_1', STRUCTURED), text('msg_2', blocked)]);
+    assert.match(out, /hold it/);
+    assert.match(out, /blocked/);
+    assert.doesNotMatch(out, /merge it/);
+  });
+
   it('tolerates a preamble before the heading on the final message', () => {
     const out = extract([
       text('msg_1', 'Checking the last file...'),

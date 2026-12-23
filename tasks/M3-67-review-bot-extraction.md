@@ -81,11 +81,14 @@ closed at Post review. Diagnosed from the failed
 #163/#166 bot runs: the agent exited 0 but its final
 text was not the structured review, so the old
 last-message-only extraction found nothing to post.
-Known limit (round 1): an earlier complete pass
-draft followed by an unstructured correction would
-still publish the draft; the shape check cannot
-detect intent, and the strict final-message-first
-order bounds the common cases.
+Known limit (round 1, narrowed round 2): an earlier
+complete pass draft followed by an unstructured
+correction (no heading/marker attempt) would still
+publish the draft → M3-68. A final message that
+attempts a review at all always wins over drafts,
+however its marker is spaced (round 2 — the selector
+preferring a compact-marker draft over a spaced-marker
+final `blocked` review was the round-2 blocker).
 
 The extraction test is also wired into CI's script
 tier (`.github/workflows/ci.yml`, widened owns —
@@ -98,16 +101,17 @@ Commands run (in this worktree, macOS):
 - `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/pr-review.yml'))"` —
   parses.
 - `node --test scripts/review-extract.test.mjs` —
-  8 passed: structured review found when not last,
+  9 passed: structured review found when not last,
   split across one message's text events, last of
   several structured messages wins, unstructured
   fallback unchanged, non-text events ignored, a
   later remark merely naming both strings ignored,
   a quoted review inside narration not selected,
   preamble-before-heading on the final message
-  tolerated. The test reads the jq program out of
-  the workflow file itself, so it exercises the
-  shipped filter.
+  tolerated, and a final blocked review (spaced
+  marker) kept over an earlier pass draft. The test
+  reads the jq program out of the workflow file
+  itself, so it exercises the shipped filter.
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports incl.
   tool-coverage, doc-drift), re-run after the doc
