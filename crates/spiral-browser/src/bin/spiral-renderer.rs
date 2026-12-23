@@ -2159,6 +2159,15 @@ async fn send_view_frame(
     tab_id: TabId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(session) = sessions.get_mut(&tab_id) else {
+        transport
+            .send(&IPCMessage::RendererToBrowser(
+                RendererToBrowser::NavigateComplete {
+                    tab_id,
+                    url: String::new(),
+                    title: String::new(),
+                },
+            ))
+            .await?;
         return Ok(());
     };
     let url = session
@@ -2183,6 +2192,11 @@ async fn send_view_frame(
     }
     if let Err(err) = validate_frame_rgba(width, height, &rgba) {
         eprintln!("spiral-renderer: refusing view frame for tab {tab_id}: {err}");
+        transport
+            .send(&IPCMessage::RendererToBrowser(
+                RendererToBrowser::NavigateComplete { tab_id, url, title },
+            ))
+            .await?;
         return Ok(());
     }
     transport

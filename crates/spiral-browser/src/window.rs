@@ -377,10 +377,17 @@ struct PresentedFrame {
     scroll_y: f32,
 }
 
-/// Frame-channel generation for non-navigation view
-/// frames (scroll/resize/find repaints, M3-53): adopted
-/// whenever no navigation is in flight.
-const VIEW_GENERATION: u64 = u64::MAX;
+/// Tag bit marking scroll/resize view replies on the
+/// frame channel (M3-53 round 2): the remaining bits
+/// carry the navigation generation the request was
+/// dispatched under, so a late reply for a superseded
+/// page is dropped instead of painting over it.
+const VIEW_TAG: u64 = 1 << 63;
+/// Frame-channel tag for find repaint frames (round 2
+/// suggestion): adopted under the same guards as view
+/// frames but never counted against outstanding view
+/// requests.
+const FIND_GENERATION: u64 = u64::MAX - 1;
 
 /// Commands from the shell to its renderer-host worker thread.
 enum HostCommand {
@@ -393,11 +400,17 @@ enum HostCommand {
         viewport: (f32, f32, f32),
     },
     /// Scroll the presented page to `scroll_y` (logical
-    /// pixels); the reply frame is posted as a view frame.
-    Scroll { scroll_y: f32 },
+    /// pixels); the reply frame is posted tagged with
+    /// `generation` (`VIEW_TAG | nav generation`).
+    Scroll { scroll_y: f32, generation: u64 },
     /// Resize the viewport (logical size + display scale);
-    /// the reply frame is posted as a view frame.
-    Resize { width: f32, height: f32, scale: f32 },
+    /// the reply frame is posted tagged with `generation`.
+    Resize {
+        width: f32,
+        height: f32,
+        scale: f32,
+        generation: u64,
+    },
     /// The shell now shows a trusted page of its own: the remote
     /// page it left may no longer connect or ask (fire-and-forget).
     LeavePage,
@@ -534,18 +547,22 @@ async fn host_command_loop(
                 let result = drive_navigation(&mut host, &url, viewport, &mut last_site).await;
                 let _ = frame_tx.send((generation, result));
             }
-            HostCommand::Scroll { scroll_y } => {
+            HostCommand::Scroll {
+                scroll_y,
+                generation,
+            } => {
                 let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Scroll {
                     tab_id: SHELL_TAB_ID,
                     scroll_y,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
-                let _ = frame_tx.send((VIEW_GENERATION, result));
+                let _ = frame_tx.send((generation, result));
             }
             HostCommand::Resize {
                 width,
                 height,
                 scale,
+                generation,
             } => {
                 let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
                     tab_id: SHELL_TAB_ID,
@@ -555,7 +572,7 @@ async fn host_command_loop(
                     respond: true,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
-                let _ = frame_tx.send((VIEW_GENERATION, result));
+                let _ = frame_tx.send((generation, result));
             }
             HostCommand::LeavePage => host.leave_page(SHELL_TAB_ID),
             HostCommand::Find {
@@ -756,7 +773,7 @@ async fn exchange_find(
                 ..
             }) => {
                 let _ = frame_tx.send((
-                    VIEW_GENERATION,
+                    FIND_GENERATION,
                     Ok(PresentedFrame {
                         url,
                         title,
@@ -814,6 +831,9 @@ pub struct ShellApp {
     /// Latest resize waiting likewise (sent before any
     /// pending scroll, which then applies to the new size).
     pending_resize: Option<(f32, f32, f32)>,
+    /// A failure page is currently presented (M3-53
+    /// round 2): late view replies must not paint over it.
+    failure_shown: bool,
     /// Logical viewport size `(width, height)` in pixels.
     viewport: (f32, f32),
     /// Display scale factor (device px per logical px).
@@ -1051,6 +1071,7 @@ impl ShellApp {
             view_outstanding: 0,
             pending_scroll: None,
             pending_resize: None,
+            failure_shown: false,
             viewport,
             scale_factor: 1.0,
             scroll_y: 0.0,
@@ -1145,6 +1166,9 @@ impl ShellApp {
         // remote navigation: its frame must not overwrite this.
         self.nav_generation += 1;
         self.pending_generation = None;
+        self.pending_scroll = None;
+        self.pending_resize = None;
+        self.failure_shown = false;
         self.leave_remote_page();
         self.download_offer = None;
         self.fixture = fixture;
@@ -1196,6 +1220,9 @@ impl ShellApp {
             self.session_page_loads += 1;
             self.nav_generation += 1;
             self.pending_generation = None;
+            self.pending_scroll = None;
+            self.pending_resize = None;
+            self.failure_shown = false;
             self.leave_remote_page();
             self.download_offer = None;
             self.kind = PageKind::Fixture;
@@ -1231,6 +1258,9 @@ impl ShellApp {
             ));
         };
         let viewport = (self.viewport.0, self.viewport.1, self.scale_factor);
+        self.pending_scroll = None;
+        self.pending_resize = None;
+        self.failure_shown = false;
         self.scroll_y = 0.0;
         self.page_height = 0.0;
         self.nav_generation += 1;
@@ -1294,7 +1324,10 @@ impl ShellApp {
         }
         self.scroll_y = target;
         if self.kind == PageKind::Remote {
-            self.send_view_command(HostCommand::Scroll { scroll_y: target });
+            self.send_view_command(HostCommand::Scroll {
+                scroll_y: target,
+                generation: 0,
+            });
         }
     }
 
@@ -1334,6 +1367,7 @@ impl ShellApp {
                 width,
                 height,
                 scale,
+                generation: 0,
             });
         }
     }
@@ -1347,11 +1381,12 @@ impl ShellApp {
     fn send_view_command(&mut self, cmd: HostCommand) {
         if self.view_outstanding > 0 {
             match &cmd {
-                HostCommand::Scroll { scroll_y } => self.pending_scroll = Some(*scroll_y),
+                HostCommand::Scroll { scroll_y, .. } => self.pending_scroll = Some(*scroll_y),
                 HostCommand::Resize {
                     width,
                     height,
                     scale,
+                    ..
                 } => self.pending_resize = Some((*width, *height, *scale)),
                 _ => {}
             }
@@ -1361,6 +1396,25 @@ impl ShellApp {
     }
 
     fn dispatch_view_command(&mut self, cmd: HostCommand) {
+        let generation = VIEW_TAG | self.nav_generation;
+        let cmd = match cmd {
+            HostCommand::Scroll { scroll_y, .. } => HostCommand::Scroll {
+                scroll_y,
+                generation,
+            },
+            HostCommand::Resize {
+                width,
+                height,
+                scale,
+                ..
+            } => HostCommand::Resize {
+                width,
+                height,
+                scale,
+                generation,
+            },
+            other => other,
+        };
         let sent = self
             .host_cmd
             .as_ref()
@@ -1384,9 +1438,13 @@ impl ShellApp {
                 width,
                 height,
                 scale,
+                generation: 0,
             });
         } else if let Some(scroll_y) = self.pending_scroll.take() {
-            self.dispatch_view_command(HostCommand::Scroll { scroll_y });
+            self.dispatch_view_command(HostCommand::Scroll {
+                scroll_y,
+                generation: 0,
+            });
         }
     }
 
@@ -1403,8 +1461,15 @@ impl ShellApp {
                 } else {
                     0.0
                 };
-                self.scroll_y = self.clamp_scroll(frame.scroll_y);
+                // While a newer scroll target is pending,
+                // keep the optimistic offset (round 2): this
+                // older reply must not rewind it and lose
+                // the distance built up since it was sent.
+                if navigation || self.pending_scroll.is_none() {
+                    self.scroll_y = self.clamp_scroll(frame.scroll_y);
+                }
                 if navigation {
+                    self.failure_shown = false;
                     self.remote_url = Some(frame.url.clone());
                     self.remote_title = Some(frame.title.clone());
                     self.pending_url = None;
@@ -1439,12 +1504,32 @@ impl ShellApp {
         let mut presented = false;
         loop {
             match self.frame_rx.try_recv() {
-                Ok((generation, result)) if generation == VIEW_GENERATION => {
+                Ok((generation, result)) if generation == FIND_GENERATION => {
+                    // Find repaint (not counted outstanding):
+                    // adopt only for the page still presented.
+                    if !self.navigation_in_flight
+                        && self.kind == PageKind::Remote
+                        && !self.failure_shown
+                    {
+                        if let Ok(frame) = result {
+                            if self.remote_url.as_deref() == Some(frame.url.as_str()) {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                        }
+                    }
+                }
+                Ok((generation, result)) if generation & VIEW_TAG != 0 => {
                     self.view_outstanding = self.view_outstanding.saturating_sub(1);
-                    // A view frame landing mid-navigation is
-                    // stale by definition: the navigation
-                    // frame supersedes it.
-                    if !self.navigation_in_flight {
+                    // Adopt only the reply dispatched for the
+                    // page still presented (round 2): a reply
+                    // from before a navigation, a trusted-page
+                    // switch, or a failure is dropped.
+                    let dispatched_for = generation & !VIEW_TAG;
+                    if dispatched_for == self.nav_generation
+                        && self.kind == PageKind::Remote
+                        && !self.navigation_in_flight
+                        && !self.failure_shown
+                    {
                         if let Ok(frame) = result {
                             presented |= self.adopt_frame(frame, false);
                         }
@@ -1489,6 +1574,9 @@ impl ShellApp {
     /// The pending navigation brought no page: show the browser's
     /// own page saying why, or offering the file it brought.
     fn show_failure(&mut self, err: &McpSessionError) {
+        self.failure_shown = true;
+        self.pending_scroll = None;
+        self.pending_resize = None;
         log::error!("navigation failed: {err}");
         self.navigation_error = Some(err.to_string());
         // The address the user went to, not one a renderer named.
@@ -1973,8 +2061,16 @@ impl ShellApp {
             },
             // Page scrolling keys (M3-53): Normal mode only,
             // so typing in the URL/find bars keeps its keys.
-            KeyCode::PageDown | KeyCode::Space if self.mode == ChromeMode::Normal && !command => {
+            KeyCode::PageDown if self.mode == ChromeMode::Normal && !command => {
                 self.page_down();
+                self.request_redraw();
+            }
+            KeyCode::Space if self.mode == ChromeMode::Normal && !command => {
+                if shift {
+                    self.page_up();
+                } else {
+                    self.page_down();
+                }
                 self.request_redraw();
             }
             KeyCode::PageUp if self.mode == ChromeMode::Normal && !command => {
@@ -2031,8 +2127,13 @@ impl ShellApp {
             // repaint lands) so the page always fills it.
             if frame_w == w && frame_h == h {
                 blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
-            } else {
+            } else if self.kind == PageKind::Remote {
                 blit_frame_scaled(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            } else {
+                // Trusted/failure pages render at the
+                // default viewport; keep their aspect by
+                // anchoring native-size (round 2 note).
+                blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
             }
             if let Some(shown) = &self.shown_prompt {
                 // Over the page, full width, so no page content can
@@ -2086,6 +2187,13 @@ impl ApplicationHandler for ShellApp {
                 return;
             }
         };
+        // Seed viewport/scale from the real window so the
+        // first navigation already paints at display size
+        // (M3-53 round 2), instead of depending on winit
+        // sending Resized/ScaleFactorChanged at creation.
+        let scale = window.scale_factor() as f32;
+        let size = window.inner_size();
+        self.resize_to(size.width as f32 / scale, size.height as f32 / scale, scale);
         window.request_redraw();
         self.surface_state = Some(WindowSurface {
             window,

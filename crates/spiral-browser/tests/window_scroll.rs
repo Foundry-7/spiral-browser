@@ -304,6 +304,82 @@ fn back_to_back_scrolls_present_the_final_offset() {
     assert_eq!(pixel_at(&app, 2, 2), [0, 0, 255, 255]);
 }
 
+#[test]
+fn resize_during_a_failed_navigation_keeps_the_failure_page() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall"));
+    assert_eq!(pixel_at(&app, 2, 2), RED);
+    // A refused port on the same site: the reused renderer
+    // keeps the old page retained, and the queued resize
+    // repaints it — that late frame must not paint over
+    // the failure page (round 2).
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    app.navigate_to(&format!("http://127.0.0.1:{dead}/fail"))
+        .expect("navigate");
+    app.resize_to(512.0, 384.0, 1.0);
+    settle_nav(&mut app);
+    assert!(app.navigation_error().is_some(), "navigation failed");
+    for _ in 0..40 {
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(app.navigation_error().is_some());
+    assert_ne!(pixel_at(&app, 2, 2), RED, "old page repainted over failure");
+}
+
+#[test]
+fn late_scroll_reply_does_not_paint_over_a_trusted_page() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall"));
+    app.scroll_to(600.0);
+    // Deliberately no polling: the scroll reply is still
+    // in flight when the trusted page replaces it.
+    open(&mut app, "about:blank");
+    for _ in 0..40 {
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        pixel_at(&app, 2, 2),
+        [255, 255, 255, 255],
+        "trusted page overwritten by late remote repaint"
+    );
+}
+
+#[test]
+fn pending_scroll_does_not_follow_the_user_to_a_new_page() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall"));
+    app.scroll_to(600.0);
+    app.scroll_to(1200.0);
+    open(&mut app, &url(port, "/tall"));
+    assert_eq!(app.scroll_offset(), 0.0);
+    assert_eq!(pixel_at(&app, 2, 2), RED);
+}
+
+#[test]
+fn three_page_downs_with_a_reply_between_land_on_the_third() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall"));
+    app.page_down();
+    app.page_down();
+    // First reply lands (band 14 at row 100 is blue);
+    // the second target stays pending and optimistic.
+    wait_view(&mut app, |app| pixel_at(app, 2, 100) == [0, 0, 255, 255]);
+    app.page_down();
+    // Band 38 at the top (2304/60) is blue.
+    wait_view(&mut app, |app| {
+        (app.scroll_offset() - 2304.0).abs() < 1.0 && pixel_at(app, 2, 2) == [0, 0, 255, 255]
+    });
+}
+
 /// Rendered-output evidence capture (as in `page_images`):
 /// writes the scrolled `/tall` frame as a PNG to
 /// `$SPIRAL_SCREENSHOT_OUT` for attaching to the PR.

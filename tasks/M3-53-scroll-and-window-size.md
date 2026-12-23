@@ -94,10 +94,24 @@ physical→logical pixel-delta conversion, scaled
 blitting to the surface, and an explicit no-frame
 reply so a failed repaint cannot stall the worker.
 
+Review round 2 (cross-vendor) tagged every view
+reply with the navigation generation it was
+dispatched under (find repaints get their own tag and
+are adopted only for the still-presented page),
+cleared pending scroll/resize targets on every page
+change and failure, suppressed offset adoption while
+a newer target is pending (no rewind/lost input),
+kept scaled blitting to remote pages, seeded the
+viewport from the real window at `resumed`, and made
+Shift+Space page up. Late replies for superseded,
+trusted, or failure pages are now dropped; four
+integration tests cover the failure-page, trusted-page,
+pending-across-navigation and triple-page-down cases.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_scroll` —
-  8 passed (1 ignored capture): wheel-equivalent
+  12 passed (1 ignored capture): wheel-equivalent
   programmatic scroll moves the visible band and
   clamps at both ends, page-down advances one
   viewport, resize relayouts to the new logical size,
@@ -111,7 +125,14 @@ Commands run (in this worktree, macOS):
   detour on a reused renderer, back-to-back scrolls
   coalesce to the final offset, and cap-shrunk
   frames scale to fill the surface (unit-tested
-  blit). Screenshot evidence captured by the ignored
+  blit). Review round 2 additions: a resize during
+  a failing navigation leaves the failure page
+  presented, a late scroll reply does not paint
+  over `about:blank`, a pending scroll does not
+  follow the user to a new page, and three
+  page-downs with a reply adopted between the
+  second and third land on the third. Screenshot
+  evidence captured by the ignored
   `capture_scrolled_screenshot` test (scrolled frame
   stored outside the repo; pixel assertions above
   are the proof).
