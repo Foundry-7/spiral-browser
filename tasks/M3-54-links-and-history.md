@@ -11,6 +11,7 @@ owns:
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/src/event_loop.rs
   - crates/spiral-browser/src/tab.rs
+  - crates/spiral-browser/src/shell.rs
   - crates/spiral-browser/src/renderer_host.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-gyre/
@@ -40,8 +41,8 @@ history is recorded (M3-02) and the renderer already accepts `Reload`.
    `SameSite=Strict` cookies follow M3-49. Back, forward and reload
    repeat the original one.
 4. The page-started route refuses trusted hosts using the renderer
-   host's own list. `event_loop.rs` checks an empty list today (review
-   of PR #155).
+   host's own list, passed in by the caller (`shell.rs`).
+   `event_loop.rs` checks an empty list today (review of PR #155).
 5. A page cannot send the window to `file:` or a shared-trusted address,
    and `javascript:` links do nothing.
 6. Clicks reach the renderer with the element they hit. Running page

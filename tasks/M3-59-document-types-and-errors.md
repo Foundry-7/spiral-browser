@@ -10,6 +10,7 @@ depends_on:
 owns:
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/mcp.rs
+  - crates/spiral-browser/src/slice.rs
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/src/downloads.rs
   - crates/spiral-core/src/lib.rs
@@ -49,7 +50,8 @@ By reading the same function (`navigate_inner`):
 4. A server's error page is shown. A failed connection, name lookup or
    certificate shows a built-in page saying what went wrong, with a way
    to retry. No way around a certificate error is offered.
-5. Agent sessions follow the same rules.
+5. Agent sessions follow the same rules, and the PNG slice
+   (`slice.rs`) follows 1 and 3.
 
 ## Integration sketch
 
@@ -60,7 +62,8 @@ decides to save a file and picks where.
 
 ## Reachability
 
-`main.rs --window` and the agent session's `navigate`, on every load.
+`main.rs --window`, the agent session's `navigate` and the PNG slice
+(`fetch_and_render`), on every load.
 
 ## Result
 

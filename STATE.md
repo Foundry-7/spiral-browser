@@ -409,7 +409,7 @@ every merge needs the owner's `owner:approved` label.
 | I-8 Images and sign-in | M3-52, M3-56, M3-55 | Images draw; a person signs in and still is after a restart |
 | I-9 Scripts and processes | M3-45, M3-37, M3-60 | Page listeners run; a cross-origin redirect changes process; unused processes end |
 | I-10 Conformance | M3-58, M3-13, M3-09 | Parser, layout and Test262 numbers rise |
-| I-11 Close the gate | M3-05, M3-46, M3-31 | Speedometer measured; signed update applied and rolled back |
+| I-11 Close the gate | M3-05, M3-46, M3-31 | The corpus matches reviewed pictures of the pages; Speedometer measured; signed update applied and rolled back |
 | Alongside, small | M3-41 (with I-6), M3-42, M3-44, M3-47, M3-48, M3-30, M3-23 (owner-gated workflow) | Each task's own accept |
 | After the gate items | M3-61, M3-62, M3-10, M3-11, M3-12, M3-03 (rebase #110), M3-36, M3-26, M3-32, M3-33, M3-04; M3-29 waits for its trigger | Each task's own accept |
 

@@ -6,6 +6,7 @@ branch:
 agent:
 depends_on:
   - M3-34
+  - M3-51
 owns:
   - crates/spiral-browser/src/local_network.rs
   - crates/spiral-browser/src/window.rs

@@ -5,7 +5,12 @@ status: todo
 branch:
 agent:
 depends_on:
+  - M3-05
   - M3-06
+  - M3-09
+  - M3-45
+  - M3-52
+  - M3-57
 owns:
   - tests/
   - docs/research/
@@ -47,9 +52,9 @@ This task owns the remainder, in roughly this order:
 - **A corpus check that sees the page.** A site passes today
   when a frame arrives, its title matches and find-in-page
   finds a word, so all 8 pass with no stylesheets or images.
-  Once M3-50 to M3-52 land, record those files with each
-  snapshot and compare the drawn page with a reviewed
-  reference.
+  Record the stylesheets and images (M3-51, M3-52) with
+  each snapshot and compare the drawn page with a reviewed
+  reference. Gate M3 requires this.
 - **Scheduled wiring**: run the corpus and layout
   harnesses in `.github/workflows/scheduled.yml`
   alongside parser-wpt/Test262 (informational tier).
