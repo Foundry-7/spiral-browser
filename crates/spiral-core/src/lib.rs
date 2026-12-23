@@ -265,8 +265,6 @@ pub enum BrokerRequest {
         top_level: bool,
         /// The request method is GET.
         method_is_get: bool,
-        /// The request is a form submission.
-        form: bool,
     },
     /// Hand `Set-Cookie` header values from a response to
     /// `url` to the browser-owned store (M3-56): accepted

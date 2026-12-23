@@ -26,7 +26,7 @@ failed to save (found in M3-59).
    unchanged, package `spiral-network`) is owned by a
    `CookieStore` the browser creates per profile and
    shares: persistent profiles snapshot it to
-   `cookies.postcard` in the profile directory (atomic
+   `cookies.bin` in the profile directory (atomic
    rename on every accepted store batch; corrupt or
    unreadable snapshots are discarded with a warning, as
    history does); `--ephemeral` profiles keep it in
@@ -42,18 +42,25 @@ failed to save (found in M3-59).
    channel. The browser recomputes the storage key and
    sending context from its own records — the site this
    renderer process was spawned for, the per-tab
-   navigation initiator it recorded when it granted the
-   navigation (M3-49), and the purpose of the connection
-   it actually dialled — never from the renderer's claims
-   alone. Queries for the renderer's own site get
-   first-party treatment; cross-site subresource queries
-   get a partitioned key under the renderer site, so only
+   navigation initiator and target it recorded when it
+   granted the navigation (M3-49), and the purpose of the
+   connection it actually dialled — never from the
+   renderer's claims alone. First-party treatment is
+   bound to those records: a top-level query answers
+   first-party only for the renderer's spawn site or the
+   recorded navigation target's site, and a navigation
+   store lands first-party only for the recorded
+   target. Cross-site subresource queries get a
+   partitioned key under the renderer site, so only
    CHIPS cookies can flow there. `Set-Cookie` storage is
-   bound to the last host the browser dialled for that
-   tab: a renderer cannot plant cookies for origins it
-   never connected to. A query or store from a tab this
-   renderer does not serve is refused (empty header /
-   ignored store), fail-closed.
+   also bound to the last host the browser dialled for
+   that tab: a renderer cannot plant cookies for origins
+   it never connected to, and a navigation dial alone
+   (without the recorded target) cannot plant
+   first-party cookies either — those partition instead.
+   A query or store from a tab this renderer does not
+   serve is refused (empty header / ignored store),
+   fail-closed.
 3. **`HttpOnly` custody.** While the renderer writes TLS
    and HTTP itself (ADR 0039), `HttpOnly` values pass
    through renderer memory transiently as header text —
@@ -86,12 +93,12 @@ failed to save (found in M3-59).
   `Cookie` header and one for its `Set-Cookie` storage;
   both ride the existing serialised broker channel, so
   no new connections or processes appear.
-- The renderer's claimed `top_level`/`method_is_get`/
-  `form` inputs select which browser-side rule applies,
-  but the identities they range over (initiator, site,
-  dialled host) are browser records; a renderer lying
-  about form-ness can only convert its own site's
-  send/no-send choice, never widen cross-site release.
+- The renderer's claimed `top_level`/`method_is_get`
+  inputs select which browser-side rule applies, but
+  the identities they range over (spawn site, recorded
+  initiator and target, dialled host) are browser
+  records, so a lying claim cannot widen release to a
+  site the browser never recorded for the tab.
 - WebSocket cookie sending is unchanged by this task
   (the ws path does not attach cookies today).
 

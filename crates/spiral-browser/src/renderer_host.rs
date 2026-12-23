@@ -484,7 +484,10 @@ impl RendererHost {
         self.local_network.withdraw(tab_id);
         if let Some(handle) = self.state.renderers.get_mut(&site) {
             let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
-            handle.grants.open(tab_id, initiator_url.as_ref());
+            let target_url = Url::parse(url).ok();
+            handle
+                .grants
+                .open(tab_id, initiator_url.as_ref(), target_url.as_ref());
             handle
                 .transport
                 .send(&IPCMessage::BrowserToRenderer(
@@ -729,7 +732,8 @@ impl RendererHost {
         };
         // The initial navigation is in flight from here.
         let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
-        grants.open(tab_id, initiator_url.as_ref());
+        let target_url = Url::parse(url).ok();
+        grants.open(tab_id, initiator_url.as_ref(), target_url.as_ref());
 
         let transport = match self
             .finish_spawn(&listener, &mut child, tab_id, url, initiator)
@@ -944,23 +948,31 @@ impl RendererHost {
                 IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
                     tab_id,
                     initiator,
+                    url,
                     ..
                 }) => Some((
                     *tab_id,
                     initiator
                         .as_deref()
                         .and_then(|value| Url::parse(value).ok()),
+                    Url::parse(url).ok(),
                 )),
                 IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id }) => {
-                    // Keep the recorded initiator: a reload
-                    // re-runs the navigation that started the
-                    // current page (M3-49/M3-56).
-                    Some((*tab_id, handle.grants.initiator(*tab_id)))
+                    // Keep the recorded initiator and target: a
+                    // reload re-runs the navigation that started
+                    // the current page (M3-49/M3-56).
+                    Some((
+                        *tab_id,
+                        handle.grants.initiator(*tab_id),
+                        handle.grants.target(*tab_id),
+                    ))
                 }
                 _ => None,
             };
-            if let Some((tab_id, initiator)) = queued_nav {
-                handle.grants.open(tab_id, initiator.as_ref());
+            if let Some((tab_id, initiator, target)) = queued_nav {
+                handle
+                    .grants
+                    .open(tab_id, initiator.as_ref(), target.as_ref());
             }
             match handle.transport.send(&msg).await {
                 Ok(()) => sent += 1,

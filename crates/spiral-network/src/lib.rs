@@ -349,10 +349,6 @@ struct Prepared {
     /// navigations.
     purpose_top_level: bool,
     referer: Option<String>,
-    /// This hop is a form submission (M3-56): threaded into
-    /// the cookie sending context so a browser-side store
-    /// can judge SameSite against its own initiator record.
-    form: bool,
 }
 
 /// Per-exchange knobs for one hop beyond method/body/target:
@@ -1154,7 +1150,6 @@ impl<R: Resolver> Client<R> {
             top_level,
             purpose_top_level,
             referer,
-            form: sending_page.is_some(),
         })
     }
 
@@ -1319,7 +1314,6 @@ impl<R: Resolver> Client<R> {
             same_site: prepared.same_site,
             top_level: prepared.top_level,
             method_is_get: *method == Method::GET,
-            form: prepared.form,
         };
         let url = prepared.parsed.url.as_str();
         self.cookies
@@ -1960,7 +1954,6 @@ impl<R: Resolver> Client<R> {
             top_level: true,
             purpose_top_level: false,
             referer: None,
-            form: false,
         };
         let host_header = host_header(&parsed.host, parsed.port, parsed.secure);
         if let Some(connector) = &self.connector {

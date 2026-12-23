@@ -783,7 +783,7 @@ impl ShellApp {
         // store, never the user's.
         let user_cookies: std::sync::Arc<dyn spiral_network::CookieStore> =
             std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(
-                profile_dir.as_ref().map(|dir| dir.join("cookies.postcard")),
+                profile_dir.as_ref().map(|dir| dir.join("cookies.bin")),
             ));
         let agent_cookies: std::sync::Arc<dyn spiral_network::CookieStore> =
             std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None));

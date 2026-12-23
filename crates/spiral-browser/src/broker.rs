@@ -103,6 +103,10 @@ struct GrantState {
     /// SameSite for cookie mediation; never the renderer's
     /// claim). `None` is a typed/bookmarked navigation.
     initiators: HashMap<TabId, Option<Url>>,
+    /// The URL the browser asked this tab to navigate to
+    /// (M3-56: binds first-party cookie answers and stores
+    /// to the recorded target, never a renderer claim).
+    targets: HashMap<TabId, Option<Url>>,
 }
 
 impl NavigationGrants {
@@ -117,10 +121,11 @@ impl NavigationGrants {
     /// The host sent a navigation for `tab_id`: one more in flight,
     /// with its own [`NAVIGATION_CONNECT_BUDGET`]. `initiator`
     /// is the browser-recorded page that started it (M3-56).
-    pub fn open(&self, tab_id: TabId, initiator: Option<&Url>) {
+    pub fn open(&self, tab_id: TabId, initiator: Option<&Url>, target: Option<&Url>) {
         let mut state = self.state();
         state.tabs.insert(tab_id);
         state.initiators.insert(tab_id, initiator.cloned());
+        state.targets.insert(tab_id, target.cloned());
         let grant = state.in_flight.entry(tab_id).or_insert(Grant {
             pending: 0,
             left: 0,
@@ -133,6 +138,12 @@ impl NavigationGrants {
     /// navigation, if any (browser-side record, M3-56).
     pub fn initiator(&self, tab_id: TabId) -> Option<Url> {
         self.state().initiators.get(&tab_id).cloned().flatten()
+    }
+
+    /// The browser-recorded navigation target URL for
+    /// `tab_id` (M3-56 cookie binding).
+    pub fn target(&self, tab_id: TabId) -> Option<Url> {
+        self.state().targets.get(&tab_id).cloned().flatten()
     }
 
     /// One of `tab_id`'s navigations completed. The budget left
@@ -169,6 +180,7 @@ impl NavigationGrants {
         state.in_flight.remove(&tab_id);
         state.tabs.remove(&tab_id);
         state.initiators.remove(&tab_id);
+        state.targets.remove(&tab_id);
     }
 
     /// Whether this renderer serves `tab_id`.
@@ -345,7 +357,6 @@ impl BrokerPolicy {
         url: &str,
         top_level: bool,
         method_is_get: bool,
-        form: bool,
     ) -> String {
         if !self.grants.serves(tab_id) {
             return String::new();
@@ -357,15 +368,33 @@ impl BrokerPolicy {
         };
         let renderer_site = spiral_network::psl::site_for_origin(site);
         let origin_site = spiral_network::psl::site_for_origin(&origin);
+        let target_site = self
+            .grants
+            .target(tab_id)
+            .and_then(|target| Origin::parse(&target.as_str()))
+            .map(|target_origin| spiral_network::psl::site_for_origin(&target_origin));
         let (key, same_site) = if top_level {
+            // First-party answers are bound to browser
+            // records: the claimed origin's site must be this
+            // renderer's spawn site or the site of the
+            // navigation the browser recorded for this tab
+            // (review round 1: without the check a renderer
+            // spawned for one site could claim a top-level
+            // query for any other site and be handed its
+            // first-party, HttpOnly and Strict cookies).
+            // Redirect hops to further sites answer empty
+            // here (fail closed); their cookies store
+            // partitioned on the store path below.
+            let eligible =
+                origin_site == renderer_site || target_site.as_ref() == Some(&origin_site);
+            if !eligible {
+                return String::new();
+            }
             // Mirrors the client's navigation branch: the
             // recorded initiator page decides same-site (a
             // reload retains the initiator that started the
             // navigation, so a cross-site form's reload still
-            // withholds Strict cookies — M3-49). The `form`
-            // claim cannot widen this: with no recorded
-            // initiator the answer is same-site either way.
-            let _ = form;
+            // withholds Strict cookies — M3-49).
             let same = self
                 .grants
                 .initiator(tab_id)
@@ -380,7 +409,6 @@ impl BrokerPolicy {
             same_site,
             top_level,
             method_is_get,
-            form,
         };
         self.cookies
             .cookie_header(
@@ -429,7 +457,22 @@ impl BrokerPolicy {
         }
         let renderer_site = spiral_network::psl::site_for_origin(site);
         let origin_site = spiral_network::psl::site_for_origin(&origin);
-        let key = if purpose == BrokerPurpose::Navigation || origin_site == renderer_site {
+        // First-party storage is bound like the query path:
+        // the origin's site must be this renderer's spawn
+        // site or the recorded navigation target's site
+        // (review round 1: a navigation-dialled host alone
+        // must not let a renderer plant first-party cookies
+        // for a site the browser never navigated this tab
+        // to). Anything else partitions under the renderer
+        // site, invisible to a future first-party visit.
+        let target_site = self
+            .grants
+            .target(tab_id)
+            .and_then(|target| Origin::parse(&target.as_str()))
+            .map(|target_origin| spiral_network::psl::site_for_origin(&target_origin));
+        let eligible_first = origin_site == renderer_site
+            || (purpose == BrokerPurpose::Navigation && target_site.as_ref() == Some(&origin_site));
+        let key = if eligible_first {
             StorageKey::first_party(origin)
         } else {
             StorageKey::partitioned(origin, renderer_site)
@@ -492,10 +535,9 @@ pub async fn serve_broker<R: Resolver>(
                 url,
                 top_level,
                 method_is_get,
-                form,
             } => {
                 let header = policy
-                    .cookie_query(tab_id, &url, top_level, method_is_get, form)
+                    .cookie_query(tab_id, &url, top_level, method_is_get)
                     .await;
                 channel
                     .send(&encode_reply(&BrokerReply::Cookies { id, header })?, None)
@@ -679,7 +721,6 @@ impl BrokerClient {
         url: &str,
         top_level: bool,
         method_is_get: bool,
-        form: bool,
     ) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let Ok(payload) = encode_request(&BrokerRequest::CookieQuery {
@@ -688,7 +729,6 @@ impl BrokerClient {
             url: url.to_string(),
             top_level,
             method_is_get,
-            form,
         }) else {
             return String::new();
         };
@@ -756,13 +796,7 @@ impl CookieStore for BrokerCookieStore {
     ) -> Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
         Box::pin(async move {
             self.client
-                .cookie_query(
-                    self.tab_id,
-                    url,
-                    context.top_level,
-                    context.method_is_get,
-                    context.form,
-                )
+                .cookie_query(self.tab_id, url, context.top_level, context.method_is_get)
                 .await
         })
     }
@@ -831,7 +865,7 @@ mod tests {
     fn grants_are_per_tab_and_budgeted() {
         let grants = NavigationGrants::default();
         assert!(!grants.spend(TabId(1)), "nothing in flight");
-        grants.open(TabId(1), None);
+        grants.open(TabId(1), None, None);
         for _ in 0..NAVIGATION_CONNECT_BUDGET {
             assert!(grants.spend(TabId(1)));
         }
@@ -844,8 +878,8 @@ mod tests {
     #[test]
     fn queued_navigations_keep_their_own_grants() {
         let grants = NavigationGrants::default();
-        grants.open(TabId(1), None);
-        grants.open(TabId(1), None);
+        grants.open(TabId(1), None, None);
+        grants.open(TabId(1), None, None);
         assert_eq!(
             grants.remaining(TabId(1)),
             Some(2 * NAVIGATION_CONNECT_BUDGET)
@@ -858,10 +892,141 @@ mod tests {
         grants.complete(TabId(1));
         assert_eq!(grants.remaining(TabId(1)), None);
         // Revoke drops everything at once.
-        grants.open(TabId(1), None);
-        grants.open(TabId(1), None);
+        grants.open(TabId(1), None, None);
+        grants.open(TabId(1), None, None);
         grants.revoke(TabId(1));
         assert!(!grants.spend(TabId(1)));
+    }
+
+    fn cookie_policy(site_url: &str, cookies: Arc<dyn CookieStore>) -> BrokerPolicy {
+        BrokerPolicy {
+            grants: NavigationGrants::default(),
+            initiator: Initiator::new(site_url),
+            local_network: LocalNetworkAccess::interactive(None),
+            cookies,
+            site: Origin::parse(site_url),
+            last_dial: Default::default(),
+        }
+    }
+
+    async fn store_first_party(policy: &BrokerPolicy, url: &str, header: &str) {
+        let parsed = Url::parse(url).unwrap();
+        let origin = Origin::parse(url).unwrap();
+        let key = StorageKey::first_party(origin);
+        policy
+            .cookies
+            .store_response_cookies(
+                url,
+                &[header.to_string()],
+                &RequestInfo::from_url(&parsed),
+                &key,
+                SystemTime::now(),
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn top_level_cookie_query_is_bound_to_browser_records() {
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let evil = cookie_policy("https://evil.example", Arc::clone(&cookies));
+        store_first_party(
+            &evil,
+            "https://bank.example/",
+            "sid=secret; Path=/; HttpOnly; SameSite=Strict",
+        )
+        .await;
+        store_first_party(&evil, "https://evil.example/", "own=1; Path=/").await;
+        let target = Url::parse("https://evil.example/").unwrap();
+        evil.grants.open(TabId(1), None, Some(&target));
+        // A renderer spawned for evil.example claiming a
+        // top-level query for bank.example gets nothing,
+        // HttpOnly/Strict included (review round 1).
+        assert_eq!(
+            evil.cookie_query(TabId(1), "https://bank.example/", true, true)
+                .await,
+            ""
+        );
+        // Its own spawn site still answers.
+        assert!(evil
+            .cookie_query(TabId(1), "https://evil.example/", true, true)
+            .await
+            .contains("own=1"));
+        // And so does the site the browser recorded as this
+        // tab's navigation target.
+        let bank_target = Url::parse("https://bank.example/").unwrap();
+        evil.grants.open(TabId(2), None, Some(&bank_target));
+        assert!(evil
+            .cookie_query(TabId(2), "https://bank.example/", true, true)
+            .await
+            .contains("sid=secret"));
+    }
+
+    #[tokio::test]
+    async fn navigation_cookie_store_is_bound_to_recorded_target() {
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let evil = cookie_policy("https://evil.example", Arc::clone(&cookies));
+        let evil_target = Url::parse("https://evil.example/").unwrap();
+        evil.grants.open(TabId(1), None, Some(&evil_target));
+        // Even with a navigation-purpose dial to bank.example
+        // recorded, the tab's recorded target is evil.example,
+        // so the store cannot land first-party (session
+        // fixation, review round 1).
+        evil.last_dial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                TabId(1),
+                ("bank.example".to_string(), 443, BrokerPurpose::Navigation),
+            );
+        evil.cookie_store(
+            TabId(1),
+            "https://bank.example/",
+            &[
+                "sid=chosen; Domain=bank.example; Path=/; Secure; SameSite=None; Partitioned"
+                    .to_string(),
+            ],
+        )
+        .await;
+        let bank = cookie_policy("https://bank.example", Arc::clone(&cookies));
+        let bank_target = Url::parse("https://bank.example/").unwrap();
+        bank.grants.open(TabId(9), None, Some(&bank_target));
+        assert_eq!(
+            bank.cookie_query(TabId(9), "https://bank.example/", true, true)
+                .await,
+            "",
+            "planted cookie must not be first-party for bank.example"
+        );
+        // It landed partitioned under the evil.example top
+        // site, where only cross-site subresource sends see it.
+        assert!(evil
+            .cookie_query(TabId(1), "https://bank.example/", false, true)
+            .await
+            .contains("sid=chosen"));
+        // A store for the recorded navigation target does land
+        // first-party.
+        evil.grants.open(TabId(2), None, Some(&bank_target));
+        evil.last_dial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                TabId(2),
+                ("bank.example".to_string(), 443, BrokerPurpose::Navigation),
+            );
+        evil.cookie_store(
+            TabId(2),
+            "https://bank.example/",
+            &["legit=1; Domain=bank.example; Path=/".to_string()],
+        )
+        .await;
+        let header = bank
+            .cookie_query(TabId(9), "https://bank.example/", true, true)
+            .await;
+        assert!(header.contains("legit=1"), "target store landed: {header}");
+        assert!(!header.contains("sid=chosen"), "partition kept apart");
     }
 
     #[test]

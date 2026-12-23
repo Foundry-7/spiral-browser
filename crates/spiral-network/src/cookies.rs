@@ -296,11 +296,6 @@ pub struct SendContext {
     pub top_level: bool,
     /// The request method is GET.
     pub method_is_get: bool,
-    /// The request is a form submission (M3-56): the
-    /// sending-page initiator decides `same_site` for
-    /// navigations, and the browser-side store recomputes
-    /// it against its own initiator record.
-    pub form: bool,
 }
 
 impl SendContext {
@@ -311,7 +306,6 @@ impl SendContext {
             same_site: true,
             top_level: true,
             method_is_get: true,
-            form: false,
         }
     }
 
@@ -322,7 +316,6 @@ impl SendContext {
             same_site: false,
             top_level: false,
             method_is_get,
-            form: false,
         }
     }
 
@@ -333,7 +326,6 @@ impl SendContext {
             same_site: false,
             top_level: true,
             method_is_get,
-            form: false,
         }
     }
 }
@@ -643,7 +635,13 @@ impl CookieJar {
             fn time(&mut self) -> Result<SystemTime, spiral_core::Error> {
                 let secs = self.i64()?;
                 let nanos = self.u32()?;
-                if secs < 0 || nanos >= 1_000_000_000 {
+                // Bound well inside every platform's SystemTime
+                // range (9999-12-31): a crafted snapshot must
+                // discard, never overflow the epoch addition
+                // (Windows FILETIME range is far narrower than
+                // i64 seconds).
+                const MAX_SNAPSHOT_SECS: i64 = 253_402_300_799;
+                if !(0..=MAX_SNAPSHOT_SECS).contains(&secs) || nanos >= 1_000_000_000 {
                     return Err(bad("invalid timestamp"));
                 }
                 Ok(SystemTime::UNIX_EPOCH + Duration::new(secs as u64, nanos))
@@ -676,6 +674,8 @@ impl CookieJar {
             let expires = if expires_secs < 0 {
                 let _nanos = reader.u32()?;
                 None
+            } else if expires_secs > 253_402_300_799 {
+                return Err(bad("expiry timestamp out of range"));
             } else {
                 let nanos = reader.u32()?;
                 if nanos >= 1_000_000_000 {
@@ -2011,5 +2011,12 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(CookieJar::restore_snapshot(&trailing).is_err());
+        // A crafted far-future `created` timestamp (the last
+        // 12 bytes: i64 seconds + u32 nanos) is refused, never
+        // overflowing the epoch addition on narrow platforms.
+        let mut crafted = bytes.clone();
+        let end = crafted.len();
+        crafted[end - 12..end - 4].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(CookieJar::restore_snapshot(&crafted).is_err());
     }
 }

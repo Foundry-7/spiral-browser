@@ -6,7 +6,7 @@
 //! share the same store object directly, and agent
 //! sessions get a separate memory-only instance so agent
 //! and user cookies never mix. Persistent profiles
-//! snapshot the jar to `cookies.postcard` in the profile
+//! snapshot the jar to `cookies.bin` in the profile
 //! directory on every accepted store batch (atomic
 //! temp-file-plus-rename, the same pattern as history);
 //! ephemeral profiles keep the jar in memory only.

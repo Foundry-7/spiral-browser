@@ -170,7 +170,7 @@ fn sign_in_survives_ports_restarts_and_not_ephemeral() {
     // the browser-owned jar sends the cookie there.
     open(&mut app, &url(port_b, "/whoami"));
     assert_eq!(app.find_text("sid=abc123").1, 1, "cookie crosses ports");
-    assert!(profile.join("cookies.postcard").is_file(), "jar persisted");
+    assert!(profile.join("cookies.bin").is_file(), "jar persisted");
     drop(app);
 
     // After a restart the persistent profile still has it.

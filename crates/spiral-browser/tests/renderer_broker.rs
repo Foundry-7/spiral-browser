@@ -139,7 +139,7 @@ async fn brokered_socket_reaches_the_server_during_a_navigation() {
     assert_eq!(err.kind, ConnectErrorKind::Denied, "{err}");
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 
-    h.grants.open(tab, None);
+    h.grants.open(tab, None, None);
     let stream = connector
         .connect(&request(port, NAV))
         .await
@@ -175,7 +175,7 @@ async fn a_navigation_cannot_exceed_its_connect_budget() {
     let h = harness(None, None).await;
     let tab = TabId(1);
     let connector = BrokeredConnector::new(Arc::clone(&h.client), tab);
-    h.grants.open(tab, None);
+    h.grants.open(tab, None, None);
     for _ in 0..NAVIGATION_CONNECT_BUDGET {
         connector
             .connect(&request(port, NAV))
@@ -217,7 +217,7 @@ async fn a_public_page_reaches_loopback_only_with_permission() {
     ] {
         let (port, accepted) = greeter();
         let h = harness(None, None).await;
-        h.grants.open(TabId(1), None);
+        h.grants.open(TabId(1), None, None);
         let public = "93.184.216.34".parse().unwrap();
         h.policy
             .initiator
@@ -276,7 +276,7 @@ async fn a_loopback_page_reaches_loopback_and_a_closed_tab_nothing() {
             .unwrap_err();
         assert_eq!(err.kind, ConnectErrorKind::Denied, "no document yet");
     }
-    h.grants.open(TabId(1), None);
+    h.grants.open(TabId(1), None, None);
     connector.connect(&request(port, NAV)).await.unwrap();
     h.grants.complete(TabId(1));
     for purpose in DOCUMENT_PURPOSES {
@@ -294,7 +294,7 @@ async fn a_loopback_page_reaches_loopback_and_a_closed_tab_nothing() {
 async fn a_tab_that_left_raises_no_question() {
     let (port, _) = greeter();
     let h = harness(None, None).await;
-    h.grants.open(TabId(1), None);
+    h.grants.open(TabId(1), None, None);
     let public = "93.184.216.34".parse().unwrap();
     h.policy
         .initiator
@@ -319,7 +319,7 @@ async fn a_tab_that_left_raises_no_question() {
 async fn an_abandoned_connect_does_not_disturb_the_next() {
     let (port, _) = greeter();
     let h = harness(None, None).await;
-    h.grants.open(TabId(1), None);
+    h.grants.open(TabId(1), None, None);
     let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
     let slow = ConnectRequest {
         host: "slow.test".to_string(),
@@ -340,7 +340,7 @@ async fn an_abandoned_connect_does_not_disturb_the_next() {
 async fn egress_policy_applies_to_the_browser_resolved_set() {
     let (port, accepted) = greeter();
     let h = harness(Some(EgressPolicy::confined()), None).await;
-    h.grants.open(TabId(1), None);
+    h.grants.open(TabId(1), None, None);
     let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
     let err = connector.connect(&request(port, NAV)).await.unwrap_err();
     assert_eq!(err.kind, ConnectErrorKind::Denied);
@@ -352,7 +352,7 @@ async fn egress_policy_applies_to_the_browser_resolved_set() {
 async fn a_wrong_token_closes_the_channel() {
     let (port, accepted) = greeter();
     let h = harness(None, Some("not-the-token")).await;
-    h.grants.open(TabId(1), None);
+    h.grants.open(TabId(1), None, None);
     let served = tokio::time::timeout(Duration::from_secs(5), h.served)
         .await
         .expect("broker stops")

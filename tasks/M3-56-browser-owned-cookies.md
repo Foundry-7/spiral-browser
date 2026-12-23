@@ -67,7 +67,7 @@ restart, and shows another site's renderer cannot get it.
 
 Done (ADR 0046). One cookie store per profile now lives
 in the browser process (`PersistentCookieStore`,
-`cookies.postcard` in the profile directory, atomic
+`cookies.bin` in the profile directory, atomic
 rename on every accepted store batch; `--ephemeral`
 keeps it in memory only). Renderers mediate every lookup
 and store through the broker: the client reaches cookies
@@ -99,6 +99,24 @@ partitions are now normalised to site level (first-party
 by registrable domain; CHIPS by site pair), with
 per-cookie domain/host-only rules unchanged.
 
+Review round 1 (cross-vendor) tightened the binding the
+first version only claimed: first-party answers and
+stores are now bound to the navigation target the
+browser recorded for the tab (`NavigationGrants`
+target, alongside the initiator it already recorded),
+not just the spawn site and last dial — a renderer for
+one site can no longer claim another site's top-level
+cookies, nor plant first-party cookies for a site the
+browser never navigated the tab to (they partition
+instead). Broker unit tests cover both attacks and the
+legitimate recorded-target paths. The same round
+bounded snapshot timestamps to the year-9999 range so a
+crafted snapshot discards instead of overflowing on
+narrow platforms, renamed the snapshot `cookies.bin`
+(the format is hand-rolled, not postcard), and dropped
+the dead renderer-supplied `form` claim from
+`SendContext` and the broker protocol.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test cookie_store` —
@@ -113,6 +131,11 @@ Commands run (in this worktree, macOS):
 - `cargo test -p spiral-network` — all suites pass
   (trait refactor: async prepare/store paths, snapshot
   round-trip unit test in `cookies.rs`).
+- `cargo test -p spiral-browser --lib broker::tests` —
+  5 passed, including the two review-round binding
+  tests (cross-site top-level claim gets nothing;
+  navigation-purpose store for a non-target host
+  partitions, recorded-target store lands first-party).
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports, doc-drift),
   re-run after the doc updates below.
