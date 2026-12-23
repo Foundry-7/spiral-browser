@@ -40,9 +40,12 @@ history is recorded (M3-02) and the renderer already accepts `Reload`.
 3. The page that holds the link is the navigation's starting page, so
    `SameSite=Strict` cookies follow M3-49. Back, forward and reload
    repeat the original one.
-4. The page-started route refuses trusted hosts using the renderer
-   host's own list, passed in by the caller (`shell.rs`).
-   `event_loop.rs` checks an empty list today (review of PR #155).
+4. The page-started route refuses trusted hosts using one list. The
+   window's host worker makes that list today (`window.rs`, empty) and
+   gives it to `RendererHost`; the same list goes to whatever handles
+   `RequestNavigate`. `event_loop.rs` checks its own empty list (review
+   of PR #155) and only a test runs it, through `BrowserShell`: either
+   the window uses it with the shared list, or it is removed.
 5. A page cannot send the window to `file:` or a shared-trusted address,
    and `javascript:` links do nothing.
 6. Clicks reach the renderer with the element they hit. Running page

@@ -17,6 +17,7 @@ owns:
   - docs/decisions/
   - tasks/M3-46-measurement-depth-2.md
 accept:
+  - "cargo run --release --manifest-path tests/real-site-corpus/Cargo.toml"
   - "cargo run --release --manifest-path tests/speedometer/Cargo.toml"
   - "cargo run --release --manifest-path tests/test262-smoke/Cargo.toml"
   - "cargo run --release --manifest-path tests/layout-wpt/Cargo.toml"

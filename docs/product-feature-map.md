@@ -97,9 +97,9 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   suggestions in editable fields; dictionary downloads are
   user-initiated signed packs, never silent.
 - **Downloads completion.** UI surface (list, pause/resume where
-  the protocol allows, open/save prompts), Content-Disposition
-  naming (left open in M3-02), danger warnings for executable
-  types. Safety rules from M3-21 stay.
+  the protocol allows, open/save prompts), danger warnings for
+  executable types. Safety rules from M3-21 stay. _Moved to M3:_
+  Content-Disposition naming (M3-59).
 - **Find completion.** Unicode case folding and cross-node spans
   (left open in M3-02).
 - **Import/export.** One-shot import from Chrome/Firefox/Safari:
@@ -154,9 +154,10 @@ The policy engine exists (M2-11); the user surface does not.
   sets the grant. No prompt may be raised by an agent/extended
   surface without the same user decision.
 - **Certificate and error UX.** Certificate viewer (chain, expiry,
-  HSTS state), interstitials for TLS failure, mixed content and
-  CSP refusals with a per-site override path that is explicit and
-  recorded — never a silent downgrade.
+  HSTS state), and a per-site override path for TLS, mixed content
+  and CSP refusals that is explicit and recorded — never a silent
+  downgrade. _Moved to M3:_ the page shown when a connection or
+  certificate fails, with no override (M3-59).
 - **Certificate Transparency enforcement** (candidate, sequenced
   after the viewer above): CT log inclusion checks in the policy
   layer (M2-11 family), measured before any claim; the viewer
@@ -195,8 +196,8 @@ The policy engine exists (M2-11); the user surface does not.
   order and visible focus, keyboard-only navigation of chrome,
   forced-colours and reduced-motion honouring, an accessibility
   tree for assistive tech, screen-reader labels on shell controls.
-  IME/text input (left open in M3-02) is a prerequisite, not a
-  follow-up.
+  IME/text input is a prerequisite, not a follow-up. _Moved to
+  M3:_ it lands with window forms (M3-55).
 - **DevTools** (candidate): minimal first — console output,
   view-source, element inspection over the stored DOM; full
   network/inspector panels only after the corpus renders and
@@ -295,9 +296,8 @@ with integration sketch required before any task is claimed.
   waves and sequenced tasks exactly as listed in `STATE.md` (§Next)
   and `PLAN.md` (M3) — those files own live sequencing, so this map
   deliberately does not enumerate task IDs here — plus M3-31
-  auto-update. _Exit: Gate M3 passes — windowed alpha, named
-  real-site corpus with published pass rate, sandboxed,
-  auto-updated._
+  auto-update. _Exit: Gate M3 passes (`gates/M3.md` holds the
+  criteria)._
 - **M4 — daily-driver desktop:** §3 spine, §4 vault (passkeys per
   its spike), §5 site controls, §6 accessibility/IME and minimal
   DevTools, §7 agent surfaces, §9 installers/default-browser.

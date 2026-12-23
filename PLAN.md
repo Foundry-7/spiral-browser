@@ -122,8 +122,9 @@ names the task inheriting each unmet criterion. M2 is waived
   (M3-06); then workers/service workers, media stack evaluation,
   WebDriver support.
   _Exit: a windowed alpha rendering a named corpus of real sites,
-  with their styles and images, with a published pass rate; a person
-  can scroll and follow links; sandboxed, auto-updated._
+  with their own styles, images and fonts, with a published pass
+  rate; a person can scroll, resize, click links and go back;
+  sandboxed, auto-updated._
 
 ## Product feature map (M4+)
 
