@@ -25,8 +25,8 @@ of those files by name, fix spelling and grammar only.
 1. **Add no facts.** The method lets an editor add a fact they know to be
    true. Here, a fact needs a source in this repository. If a sentence
    needs a detail you can't find, ask.
-2. **Keep every number with its scope.** "654/1513 (43.2%) on the measured
-   WPT parser harness" never becomes "43% of web tests". Dates, versions,
+2. **Keep every number with its scope.** "693/1513 (45.8%) on the measured
+   WPT parser harness" never becomes "46% of web tests". Dates, versions,
    counts and links stay exact.
 3. **Keep the limits.** "Not yet", "subset", "macOS first", "types only"
    and "no claim is made" are the point of Spiral's writing, even where
