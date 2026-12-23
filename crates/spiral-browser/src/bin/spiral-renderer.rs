@@ -1131,11 +1131,31 @@ async fn pump_page_timers(vortex: &mut Vortex, budget: std::time::Duration) {
 /// (with its security-suite state), the parsed DOM, and find
 /// state over that DOM.
 #[cfg(any(unix, windows))]
+/// The last successfully painted page's render inputs,
+/// retained so scroll/resize/find can repaint the same
+/// page at a new viewport slice without refetching
+/// (M3-53).
+#[derive(Debug, Clone)]
+struct RetainedPage {
+    stylesheet: spiral_fmt::Stylesheet,
+    images: spiral_browser::slice::RenderImages,
+    layout: spiral_gyre::LayoutNode,
+    page_height: f32,
+}
+
 struct RendererSession {
     client: Client<BrokerOnlyResolver>,
     dom: Option<spiral_dom::Dom>,
     url: Option<String>,
     final_url: Option<String>,
+    /// Current viewport in logical pixels (spawn args,
+    /// then `Resize` messages) and display scale.
+    viewport: (f32, f32),
+    scale: f32,
+    /// Current vertical scroll offset in logical pixels.
+    scroll_y: f32,
+    /// Render inputs of the last painted page.
+    retained: Option<RetainedPage>,
     /// The page that started the current page's navigation, if one
     /// did (M3-49). A reload repeats it.
     initiator: Option<String>,
@@ -1800,6 +1820,56 @@ impl RendererSession {
         self.find.status()
     }
 
+    /// Repaint the retained page at the current viewport,
+    /// scale and scroll offset (M3-53), refreshing the
+    /// retained layout/page height from the new render.
+    /// `None` when there is no page to repaint or the
+    /// render fails (the browser keeps its last frame).
+    fn rerender(&mut self) -> Option<spiral_browser::slice::RenderedFrame> {
+        let dom = self.dom.as_ref()?;
+        let retained = self.retained.as_ref()?;
+        let view = spiral_browser::slice::PageView {
+            width: self.viewport.0,
+            height: self.viewport.1,
+            scroll_y: self.scroll_y,
+            scale: self.scale,
+            fragment: None,
+        };
+        let rendered = spiral_browser::slice::render_dom_frame_view(
+            dom,
+            &retained.stylesheet,
+            &retained.images,
+            &view,
+        )
+        .ok()?;
+        self.scroll_y = rendered.scroll_y;
+        if let Some(retained) = self.retained.as_mut() {
+            retained.layout = rendered.layout.clone();
+            retained.page_height = rendered.page_height;
+        }
+        Some(rendered)
+    }
+
+    /// Scroll so the current find match is in view
+    /// (M3-53); returns whether the offset changed.
+    fn scroll_to_current_match(&mut self) -> bool {
+        let Some(found) = self.find.current_match() else {
+            return false;
+        };
+        let Some(retained) = self.retained.as_ref() else {
+            return false;
+        };
+        let Some(y) = spiral_browser::slice::layout_node_y(&retained.layout, found.node) else {
+            return false;
+        };
+        if y < self.scroll_y || y >= self.scroll_y + self.viewport.1 {
+            self.scroll_y = y;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Refresh the in-memory HSTS store from the on-disk
     /// snapshot (M3-22 review): other renderer processes may
     /// have recorded entries since this process loaded its
@@ -1851,6 +1921,7 @@ fn make_session(
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
     tab_id: TabId,
+    viewport: (f32, f32),
 ) -> Result<RendererSession, String> {
     let mut client = Client::new(BrokerOnlyResolver);
     client.set_connector(Some(std::sync::Arc::new(BrokeredConnector::new(
@@ -1871,6 +1942,10 @@ fn make_session(
         dom: None,
         url: None,
         final_url: None,
+        viewport,
+        scale: 1.0,
+        scroll_y: 0.0,
+        retained: None,
         initiator: None,
         status: 0,
         find: FindSession::new(),
@@ -1902,6 +1977,7 @@ async fn send_bare_complete(
 /// process, then answer with `Frame` + `NavigateComplete`.
 /// Any failure along the way degrades to a bare completion.
 #[cfg(any(unix, windows))]
+#[allow(clippy::too_many_arguments)]
 async fn serve_navigation(
     transport: &mut Box<dyn IpcTransport>,
     sessions: &mut HashMap<TabId, RendererSession>,
@@ -1910,11 +1986,12 @@ async fn serve_navigation(
     initiator: Option<&str>,
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
+    viewport: (f32, f32),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::hash_map::Entry;
     let session = match sessions.entry(tab_id) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => match make_session(profile_dir, broker, tab_id) {
+        Entry::Vacant(entry) => match make_session(profile_dir, broker, tab_id, viewport) {
             Ok(session) => entry.insert(session),
             Err(err) => {
                 eprintln!("spiral-renderer: {err}");
@@ -1931,6 +2008,8 @@ async fn serve_navigation(
     let previous_url = session.url.clone();
     let previous_final = session.final_url.clone();
     let previous_initiator = session.initiator.clone();
+    let previous_retained = session.retained.clone();
+    let previous_scroll_y = session.scroll_y;
     let previous_status = session.status;
     let previous_context = session.client.security_context();
     if let Err(err) = session.navigate(url, initiator).await {
@@ -1969,8 +2048,21 @@ async fn serve_navigation(
                 )
             }
         };
-        spiral_browser::slice::render_dom_frame_with_images(dom, &stylesheet, &images)
+        let fragment = Url::parse(&final_url)
+            .ok()
+            .and_then(|parsed| parsed.fragment().map(str::to_string));
+        let view = spiral_browser::slice::PageView {
+            width: session.viewport.0,
+            height: session.viewport.1,
+            scroll_y: 0.0,
+            scale: session.scale,
+            fragment,
+        };
+        let rendered =
+            spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view);
+        (rendered, stylesheet, images)
     };
+    let (rendered, stylesheet, images) = rendered;
     let frame = match rendered {
         Ok(frame) => frame,
         Err(err) => {
@@ -1979,6 +2071,8 @@ async fn serve_navigation(
             session.url = previous_url;
             session.final_url = previous_final;
             session.initiator = previous_initiator;
+            session.retained = previous_retained.clone();
+            session.scroll_y = previous_scroll_y;
             session.status = previous_status;
             session.client.set_security_context(previous_context);
             session.last_navigation_error = Some(McpSessionError::Network(format!(
@@ -1987,9 +2081,16 @@ async fn serve_navigation(
             return send_bare_complete(transport, tab_id, url.to_string()).await;
         }
     };
-    let (width, height) = (frame.width(), frame.height());
-    let mut rgba = Vec::with_capacity(frame.pixels().len() * 4);
-    for pixel in frame.pixels() {
+    session.scroll_y = frame.scroll_y;
+    session.retained = Some(RetainedPage {
+        stylesheet,
+        images,
+        layout: frame.layout.clone(),
+        page_height: frame.page_height,
+    });
+    let (width, height) = (frame.renderer.width(), frame.renderer.height());
+    let mut rgba = Vec::with_capacity(frame.renderer.pixels().len() * 4);
+    for pixel in frame.renderer.pixels() {
         rgba.extend_from_slice(pixel);
     }
     if let Err(err) = validate_frame_rgba(width, height, &rgba) {
@@ -1998,6 +2099,8 @@ async fn serve_navigation(
         session.url = previous_url;
         session.final_url = previous_final;
         session.initiator = previous_initiator;
+        session.retained = previous_retained.clone();
+        session.scroll_y = previous_scroll_y;
         session.status = previous_status;
         session.client.set_security_context(previous_context);
         session.last_navigation_error = Some(McpSessionError::Network(format!(
@@ -2013,6 +2116,8 @@ async fn serve_navigation(
             width,
             height,
             rgba,
+            page_height: frame.page_height,
+            scroll_y: frame.scroll_y,
         }))
         .await?;
     transport
@@ -2023,6 +2128,52 @@ async fn serve_navigation(
                 title,
             },
         ))
+        .await?;
+    Ok(())
+}
+
+/// Repaint the session's retained page at its current
+/// viewport/scroll and send the resulting `Frame` alone
+/// (M3-53 scroll/resize/find replies carry no
+/// `NavigateComplete`). Failures keep the browser's
+/// last frame: logged, never fatal to the channel.
+#[cfg(any(unix, windows))]
+async fn send_view_frame(
+    transport: &mut Box<dyn IpcTransport>,
+    sessions: &mut HashMap<TabId, RendererSession>,
+    tab_id: TabId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(session) = sessions.get_mut(&tab_id) else {
+        return Ok(());
+    };
+    let Some(rendered) = session.rerender() else {
+        return Ok(());
+    };
+    let url = session
+        .final_url
+        .clone()
+        .unwrap_or_else(|| session.url.clone().unwrap_or_default());
+    let title = session.document_title();
+    let (width, height) = (rendered.renderer.width(), rendered.renderer.height());
+    let mut rgba = Vec::with_capacity(rendered.renderer.pixels().len() * 4);
+    for pixel in rendered.renderer.pixels() {
+        rgba.extend_from_slice(pixel);
+    }
+    if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        eprintln!("spiral-renderer: refusing view frame for tab {tab_id}: {err}");
+        return Ok(());
+    }
+    transport
+        .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+            tab_id,
+            url,
+            title,
+            width,
+            height,
+            rgba,
+            page_height: rendered.page_height,
+            scroll_y: rendered.scroll_y,
+        }))
         .await?;
     Ok(())
 }
@@ -2091,6 +2242,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     initiator.as_deref(),
                     &args.profile_dir,
                     &broker,
+                    (args.width, args.height),
                 )
                 .await?;
             }
@@ -2108,6 +2260,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             initiator.as_deref(),
                             &args.profile_dir,
                             &broker,
+                            (args.width, args.height),
                         )
                         .await?;
                     }
@@ -2147,6 +2300,28 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     ))
                     .await?;
             }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Scroll { tab_id, scroll_y }) => {
+                if let Some(session) = sessions.get_mut(&tab_id) {
+                    session.scroll_y = scroll_y;
+                }
+                send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
+                tab_id,
+                width,
+                height,
+                scale,
+            }) => {
+                if let Some(session) = sessions.get_mut(&tab_id) {
+                    session.viewport = (width, height);
+                    session.scale = if scale.is_finite() && scale > 0.0 {
+                        scale
+                    } else {
+                        1.0
+                    };
+                }
+                send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+            }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindText {
                 tab_id,
                 request_id,
@@ -2156,6 +2331,16 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     Some(session) => session.find_text(&query),
                     None => (0, 0),
                 };
+                // Scroll the match into view first (M3-53):
+                // the frame goes out before the result so
+                // the browser's find exchange can forward
+                // it instead of dropping it.
+                let scrolled = sessions
+                    .get_mut(&tab_id)
+                    .is_some_and(|session| session.scroll_to_current_match());
+                if scrolled {
+                    send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+                }
                 transport
                     .send(&IPCMessage::RendererToBrowser(
                         RendererToBrowser::FindResult {
@@ -2176,6 +2361,12 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     Some(session) => session.find_advance(step),
                     None => (0, 0),
                 };
+                let scrolled = sessions
+                    .get_mut(&tab_id)
+                    .is_some_and(|session| session.scroll_to_current_match());
+                if scrolled {
+                    send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+                }
                 transport
                     .send(&IPCMessage::RendererToBrowser(
                         RendererToBrowser::FindResult {

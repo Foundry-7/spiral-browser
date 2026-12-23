@@ -34,7 +34,7 @@ use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
 use spiral_network::{Client, StreamingResponse};
-use spiral_paint::{DirtyRegion, ImageStore, PaintEngine, PaintRect};
+use spiral_paint::{DirtyRegion, DisplayList, ImageStore, PaintEngine, PaintRect, RenderOp};
 use spiral_render::{encode_png, TileCache};
 
 use crate::tab::TabState;
@@ -397,15 +397,159 @@ fn render_dom_core(
     images: &RenderImages,
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let (vw, vh) = TabState::DEFAULT_VIEWPORT;
+    let rendered = render_dom_core_view(
+        dom,
+        stylesheet,
+        images,
+        &PageView {
+            width: vw,
+            height: vh,
+            scroll_y: 0.0,
+            scale: 1.0,
+            fragment: None,
+        },
+    )?;
+    Ok((rendered.renderer, rendered.op_count))
+}
+
+/// The viewport a [`render_dom_frame_view`] call paints:
+/// logical-pixel size, desired scroll offset, display
+/// scale factor, and an optional URL fragment to scroll
+/// to instead of `scroll_y` (M3-53).
+#[derive(Debug, Clone)]
+pub struct PageView {
+    /// Viewport width in logical pixels.
+    pub width: f32,
+    /// Viewport height in logical pixels.
+    pub height: f32,
+    /// Desired vertical scroll offset in logical pixels.
+    pub scroll_y: f32,
+    /// Device pixels per logical pixel.
+    pub scale: f32,
+    /// Fragment (`#name`) to scroll into view on this
+    /// render, when the address carried one.
+    pub fragment: Option<String>,
+}
+
+impl Default for PageView {
+    fn default() -> Self {
+        let (width, height) = TabState::DEFAULT_VIEWPORT;
+        Self {
+            width,
+            height,
+            scroll_y: 0.0,
+            scale: 1.0,
+            fragment: None,
+        }
+    }
+}
+
+/// One painted viewport slice plus the facts the shell
+/// needs around it (M3-53): the full page height, the
+/// scroll offset actually painted (clamped), and the
+/// layout tree (retained by the renderer so find can
+/// scroll to a match without relayout bookkeeping).
+pub struct RenderedFrame {
+    /// The painted viewport-sized framebuffer.
+    pub renderer: spiral_render::SoftwareRenderer,
+    /// Full laid-out page height in logical pixels.
+    pub page_height: f32,
+    /// Scroll offset (logical pixels) painted.
+    pub scroll_y: f32,
+    /// Display-list op count behind the frame.
+    pub op_count: usize,
+    /// The layout tree the frame was painted from.
+    pub layout: spiral_gyre::LayoutNode,
+}
+
+/// Render `dom` into one viewport slice (M3-53): layout
+/// at the logical viewport size, paint only the rows
+/// the scroll offset shows, rasterised at the display
+/// scale. The frame is bounded by the protocol frame
+/// limits however tall the page is (the painted height
+/// never exceeds them, and the effective scale shrinks
+/// to fit the byte cap).
+pub fn render_dom_frame_view(
+    dom: &spiral_dom::Dom,
+    stylesheet: &spiral_fmt::Stylesheet,
+    images: &RenderImages,
+    view: &PageView,
+) -> SliceResult<RenderedFrame> {
+    render_dom_core_view(dom, stylesheet, images, view)
+}
+
+fn render_dom_core_view(
+    dom: &spiral_dom::Dom,
+    stylesheet: &spiral_fmt::Stylesheet,
+    images: &RenderImages,
+    view: &PageView,
+) -> SliceResult<RenderedFrame> {
+    let sane = |value: f32, fallback: f32| {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            fallback
+        }
+    };
+    let (default_w, default_h) = TabState::DEFAULT_VIEWPORT;
+    let vw = sane(view.width, default_w);
+    let vh = sane(view.height, default_h);
+    let scale = sane(view.scale, 1.0);
     let engine = LayoutEngine::new(vw, vh);
     let layout = engine
         .layout_with_image_sizes(dom, stylesheet, &images.sizes)
         .map_err(SliceError::Layout)?;
 
+    let page_height = layout_page_height(&layout);
+    let desired = match &view.fragment {
+        Some(fragment) => find_fragment_y(dom, &layout, fragment).unwrap_or(view.scroll_y),
+        None => view.scroll_y,
+    };
+    let max_scroll = (page_height - vh).max(0.0);
+    let scroll_y = if desired.is_finite() {
+        desired.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
     let paint = PaintEngine::new();
     let list = paint
         .paint_with_images(dom, &layout, stylesheet, &images.base_url, &images.store)
         .map_err(SliceError::Paint)?;
+    let op_count = list.ops.len();
+
+    // Device-pixel frame size, bounded by the protocol
+    // frame limits however large the viewport or scale
+    // is asked for (M3-53 goal 5).
+    let mut dev_w = ((vw * scale).round() as u32).clamp(1, spiral_core::MAX_FRAME_DIMENSION);
+    let mut dev_h = ((vh * scale).round() as u32).clamp(1, spiral_core::MAX_FRAME_DIMENSION);
+    let bytes = (dev_w as usize)
+        .checked_mul(dev_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .unwrap_or(usize::MAX);
+    if bytes > spiral_core::MAX_FRAME_RGBA_LEN {
+        let shrink = (spiral_core::MAX_FRAME_RGBA_LEN as f64 / bytes as f64).sqrt();
+        dev_w = (((dev_w as f64) * shrink) as u32).max(1);
+        dev_h = (((dev_h as f64) * shrink) as u32).max(1);
+    }
+    let sx = dev_w as f32 / vw;
+    let sy = dev_h as f32 / vh;
+
+    // Paint the visible slice: one outer transform maps
+    // page coordinates to device pixels at the scroll
+    // offset. Skipped when it would be the identity, so
+    // the default (slice/fixture) path stays pixel-equal
+    // to a direct render.
+    let list = if scroll_y == 0.0 && sx == 1.0 && sy == 1.0 {
+        list
+    } else {
+        DisplayList {
+            ops: vec![RenderOp::Transform {
+                matrix: [sx, 0.0, 0.0, sy, 0.0, -sy * scroll_y],
+                ops: list.ops,
+            }],
+        }
+    };
 
     let bg = spiral_core::Color {
         r: 255,
@@ -419,11 +563,68 @@ fn render_dom_core(
     let mut cache = TileCache::new(TileCache::DEFAULT_TILE_SIZE, TileCache::DEFAULT_CAPACITY)
         .map_err(SliceError::Renderer)?;
     let mut dirty = DirtyRegion::new();
-    dirty.mark(PaintRect::new(0.0, 0.0, vw, vh));
+    dirty.mark(PaintRect::new(0.0, 0.0, dev_w as f32, dev_h as f32));
     let renderer = cache
-        .render(&list, vw as u32, vh as u32, [bg.r, bg.g, bg.b, 255], &dirty)
+        .render(&list, dev_w, dev_h, [bg.r, bg.g, bg.b, 255], &dirty)
         .map_err(SliceError::Renderer)?;
-    Ok((renderer, list.ops.len()))
+    Ok(RenderedFrame {
+        renderer,
+        page_height,
+        scroll_y,
+        op_count,
+        layout,
+    })
+}
+
+/// The bottom edge of the laid-out page in logical
+/// pixels: the lowest box bottom over the whole tree.
+#[must_use]
+pub fn layout_page_height(root: &spiral_gyre::LayoutNode) -> f32 {
+    fn bottom(node: &spiral_gyre::LayoutNode) -> f32 {
+        let model = &node.box_model;
+        let own = model.content.y
+            + model.content.height
+            + model.padding.bottom
+            + model.border.bottom
+            + model.margin.bottom;
+        node.children.iter().map(bottom).fold(own, f32::max)
+    }
+    bottom(root).max(0.0)
+}
+
+/// The layout `y` of `node_id`'s content box top, if the
+/// node was laid out.
+#[must_use]
+pub fn layout_node_y(root: &spiral_gyre::LayoutNode, node_id: spiral_dom::NodeId) -> Option<f32> {
+    if root.node_id == node_id {
+        return Some(root.box_model.content.y);
+    }
+    root.children
+        .iter()
+        .find_map(|child| layout_node_y(child, node_id))
+}
+
+/// The scroll offset putting the `#fragment` target's
+/// top at the viewport top: the element with a matching
+/// `id` (else an `<a name>`), at its border-box top.
+fn find_fragment_y(
+    dom: &spiral_dom::Dom,
+    layout: &spiral_gyre::LayoutNode,
+    fragment: &str,
+) -> Option<f32> {
+    if fragment.is_empty() {
+        return None;
+    }
+    let mut by_name = None;
+    for (id, _depth) in dom.descendants(dom.root) {
+        if dom.get_attribute(id, "id") == Some(fragment) {
+            return layout_node_y(layout, id);
+        }
+        if by_name.is_none() && dom.get_attribute(id, "name") == Some(fragment) {
+            by_name = Some(id);
+        }
+    }
+    by_name.and_then(|id| layout_node_y(layout, id))
 }
 
 /// Parse and render `html` and PNG-encode the framebuffer. The

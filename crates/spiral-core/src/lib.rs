@@ -213,7 +213,16 @@ impl HelloMessage {
     /// including redirects — for cookie mediation. A version-7
     /// peer's dials would record no scheme and misjudge
     /// first-party partitions, so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 8;
+    ///
+    /// Version 9 (M3-53): [`BrowserToRenderer::Resize`] names
+    /// the display scale factor, a new
+    /// [`BrowserToRenderer::Scroll`] message moves the
+    /// viewport over the laid-out page, and
+    /// [`RendererToBrowser::Frame`] reports the page height
+    /// and the scroll offset it was painted at. A version-8
+    /// peer renders a fixed viewport at scale 1 with no
+    /// scrolling, so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 9;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -453,6 +462,21 @@ pub enum BrowserToRenderer {
         width: f32,
         /// New height in logical pixels.
         height: f32,
+        /// Display scale factor (device pixels per logical
+        /// pixel, M3-53): frames are painted at this scale
+        /// so text stays sharp on HiDPI displays.
+        scale: f32,
+    },
+    /// Scroll the laid-out page so `scroll_y` (logical
+    /// pixels from the page top) is the viewport's top
+    /// (M3-53). Answered with a fresh `Frame` painted at
+    /// that offset; the browser clamps the offset to the
+    /// reported page height before sending.
+    Scroll {
+        /// Tab to scroll.
+        tab_id: TabId,
+        /// Desired vertical scroll offset in logical pixels.
+        scroll_y: f32,
     },
     /// Input event.
     InputEvent {
@@ -575,6 +599,14 @@ pub enum RendererToBrowser {
         height: u32,
         /// RGBA8 pixels, exactly `width * height * 4` bytes.
         rgba: Vec<u8>,
+        /// Full laid-out page height in logical pixels
+        /// (M3-53): the browser clamps scroll offsets to
+        /// it. Finite and non-negative by construction on
+        /// the sending side; receivers clamp defensively.
+        page_height: f32,
+        /// Vertical scroll offset (logical pixels) this
+        /// frame was painted at (M3-53).
+        scroll_y: f32,
     },
     /// Find-in-page status answering a `FindText`/`FindAdvance`
     /// request: `current` is 1-based (0 when there are no
@@ -1274,6 +1306,7 @@ mod tests {
             tab_id: TabId(1),
             width: 1024.0,
             height: 768.5,
+            scale: 2.0,
         });
         match round_trip(&msg) {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize { width, height, .. }) => {
@@ -1387,6 +1420,8 @@ mod tests {
                 width: 2,
                 height: 1,
                 rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+                page_height: 768.0,
+                scroll_y: 0.0,
             }),
             IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
                 tab_id: TabId(1),

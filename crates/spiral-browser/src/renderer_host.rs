@@ -337,6 +337,10 @@ pub struct RendererHost {
     /// private in-memory jar; the shell installs the
     /// profile's persistent store.
     cookie_store: Arc<dyn CookieStore>,
+    /// Display scale factor sent with the spawn-time
+    /// `Resize` (M3-53): the shell sets it from its
+    /// window; agent hosts keep the default 1.0.
+    viewport_scale: f32,
     #[cfg(any(unix, windows))]
     state: HostState,
 }
@@ -375,6 +379,7 @@ impl RendererHost {
             broker_egress: None,
             local_network: LocalNetworkAccess::default(),
             cookie_store: Arc::new(LocalCookieStore::new(CookieJar::new())),
+            viewport_scale: 1.0,
             #[cfg(any(unix, windows))]
             state,
         })
@@ -396,6 +401,17 @@ impl RendererHost {
     /// renderer's broker mediates through (M3-56).
     pub fn set_cookie_store(&mut self, store: Arc<dyn CookieStore>) {
         self.cookie_store = store;
+    }
+
+    /// Set the display scale factor announced to newly
+    /// spawned renderers (M3-53); non-finite or
+    /// non-positive values fall back to 1.0.
+    pub fn set_viewport_scale(&mut self, scale: f32) {
+        self.viewport_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
     }
 
     /// The isolation class this host assigns to `url`.
@@ -785,6 +801,7 @@ impl RendererHost {
                 tab_id,
                 width,
                 height,
+                scale: self.viewport_scale,
             }))
             .await
         {

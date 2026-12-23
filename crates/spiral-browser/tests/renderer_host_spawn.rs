@@ -107,6 +107,7 @@ async fn expect_frame(host: &mut RendererHost, site: &str, tab_id: TabId, url: &
             width,
             height,
             rgba,
+            ..
         }) => {
             assert_eq!(got_tab, tab_id);
             assert_eq!(got_url, url);

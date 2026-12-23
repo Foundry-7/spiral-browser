@@ -63,6 +63,7 @@ fn handle_hello(registry: &mut TabRegistry, hello: HelloMessage) -> ProcessOutco
             tab_id: hello.tab_id,
             width: hello.viewport_width,
             height: hello.viewport_height,
+            scale: 1.0,
         },
     )])
 }
@@ -302,6 +303,8 @@ mod tests {
                 width: 1,
                 height: 1,
                 rgba: vec![0; 4],
+                page_height: 0.0,
+                scroll_y: 0.0,
             },
         );
     }
