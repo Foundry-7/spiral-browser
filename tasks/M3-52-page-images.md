@@ -98,10 +98,11 @@ tile for `background-image`. One fuzz target per decoder
 
 Commands run (in this worktree, macOS):
 
-- `cargo test -p spiral-imagedecoder --lib` — 13 passed
+- `cargo test -p spiral-imagedecoder --lib` — 15 passed
   (all seven formats decode 8x8 red fixtures; oversized
   PNG header refused at the dimension gate; garbage
-  refused).
+  refused; svgz bomb refused at the text cap; SVG local
+  `<image href>` not read).
 - `cargo test -p spiral-browser --test page_images` — 4
   passed, 1 ignored (screenshot capture, run explicitly
   and eyeballed: red body band from a linked image):
@@ -139,4 +140,22 @@ Deviations recorded: `README.md` touched beyond `owns:`
 (the stale "images are ignored" line needed the same
 correction the bot required for stylesheets in M3-51);
 `tasks/M3-65-image-srcset.md` created in this PR for the
-`srcset` leftover.
+`srcset` leftover. (`slice.rs` needed no deviation: it is
+in `owns:`; the review round noted it, corrected here.)
+
+Review round 1 (cross-vendor critical, Claude Sonnet via
+`wave.sh review`): REQUEST CHANGES with six blockers, all
+fixed: decoded-pixel memory is now shared (`Arc<[u8]>`
+through store/cache/display ops, one copy per distinct
+URL) and capped per page at 256 MiB decoded bytes
+(`RenderImages::insert_image`, unit-pinned); SVG gzip
+decompression is capped at 8 MiB before parsing and both
+usvg href resolvers refuse (no local-file reads, no
+nested raster decode; `raster-images` feature off);
+`background-image` URLs are absolutised against their
+owning sheet during expansion (subdir regression page);
+replaced sizing honours CSS `auto` over dimension
+attributes and keeps aspect ratio through min/max
+clamping (max-width and height:auto regression pages);
+`slice.rs` ownership clarified above. `just check`
+re-run green on the fixed head.

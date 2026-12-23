@@ -12,6 +12,7 @@ image.workspace = true
 zenjxl-decoder.workspace = true
 avif-rust.workspace = true
 resvg.workspace = true
+flate2.workspace = true
 log.workspace = true
 thiserror.workspace = true
 

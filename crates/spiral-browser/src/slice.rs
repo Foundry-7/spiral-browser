@@ -299,7 +299,16 @@ pub fn render_dom_frame_with_stylesheet(
 /// (in its sandbox, through the subresource loader); the
 /// default is no images, which renders `<img>` by its CSS
 /// size/attributes/`alt` only.
-#[derive(Debug, Clone, Default)]
+/// Per-page cap on decoded image bytes retained for one
+/// render (M3-52 review round 1): fetched bytes are already
+/// bounded by the loader, but decoding expands them (a
+/// small compressed file can declare megapixels), and one
+/// image referenced by many elements must not multiply
+/// that. Beyond the cap an image is skipped (its elements
+/// fall back to attributes/`alt`).
+pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
 pub struct RenderImages {
     /// Natural pixel sizes by `<img>` element node id.
     pub sizes: HashMap<spiral_dom::NodeId, (u32, u32)>,
@@ -307,6 +316,45 @@ pub struct RenderImages {
     pub store: ImageStore,
     /// Document URL for resolving relative references.
     pub base_url: String,
+    /// Decoded-byte budget for this render; see
+    /// [`MAX_DECODED_BYTES`].
+    pub decoded_cap: usize,
+    decoded_bytes: usize,
+}
+
+impl Default for RenderImages {
+    fn default() -> Self {
+        Self {
+            sizes: HashMap::new(),
+            store: ImageStore::new(),
+            base_url: String::new(),
+            decoded_cap: MAX_DECODED_BYTES,
+            decoded_bytes: 0,
+        }
+    }
+}
+
+impl RenderImages {
+    /// Store one decoded image under its resolved URL if
+    /// the decoded-byte budget allows; returns whether it
+    /// was stored. Re-inserting a stored URL replaces it
+    /// without double-charging.
+    pub fn insert_image(&mut self, url: String, image: spiral_paint::PaintImage) -> bool {
+        let replaced = self.store.get(&url).map_or(0, |old| old.rgba.len());
+        let net = image.rgba.len().saturating_sub(replaced);
+        if self.decoded_bytes + net > self.decoded_cap {
+            return false;
+        }
+        self.decoded_bytes += net;
+        self.store.insert(url, image);
+        true
+    }
+
+    /// Decoded bytes currently retained.
+    #[must_use]
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
+    }
 }
 
 /// Render an already-parsed DOM with a caller-supplied
@@ -440,5 +488,30 @@ mod tests {
     fn slice_config_defaults() {
         let cfg = slice_config();
         assert_eq!(cfg.homepage, "about:blank");
+    }
+
+    #[test]
+    fn decoded_byte_cap_refuses_further_images() {
+        fn image(bytes: usize) -> spiral_paint::PaintImage {
+            spiral_paint::PaintImage {
+                width: 1,
+                height: 1,
+                rgba: std::sync::Arc::from(vec![0u8; bytes]),
+            }
+        }
+        let mut images = RenderImages {
+            decoded_cap: 10,
+            ..Default::default()
+        };
+        assert!(images.insert_image("http://x/a.png".to_string(), image(8)));
+        assert_eq!(images.decoded_bytes(), 8);
+        // A second distinct image crosses the cap: refused
+        // and not retained.
+        assert!(!images.insert_image("http://x/b.png".to_string(), image(8)));
+        assert_eq!(images.store.len(), 1);
+        assert_eq!(images.decoded_bytes(), 8);
+        // Replacing a stored URL charges only the growth.
+        assert!(images.insert_image("http://x/a.png".to_string(), image(10)));
+        assert_eq!(images.decoded_bytes(), 10);
     }
 }

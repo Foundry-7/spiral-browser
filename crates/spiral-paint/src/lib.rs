@@ -62,13 +62,16 @@ pub enum RenderOp {
         font_size: f32,
         color: Color,
     },
-    /// Draw an image.
+    /// Draw an image. Pixel data is shared (`Arc`) so
+    /// many elements referencing one decoded image do not
+    /// each clone its buffer into the display list
+    /// (M3-52 review round 1).
     DrawImage {
         x: f32,
         y: f32,
         width: f32,
         height: f32,
-        data: Vec<u8>,
+        data: std::sync::Arc<[u8]>,
         img_width: u32,
         img_height: u32,
     },
@@ -573,8 +576,9 @@ pub struct PaintImage {
     pub width: u32,
     /// Natural height in pixels.
     pub height: u32,
-    /// Straight-alpha RGBA bytes, row-major.
-    pub rgba: Vec<u8>,
+    /// Straight-alpha RGBA bytes, row-major, shared so
+    /// repeated references to one image stay one buffer.
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 /// Images available to one paint pass, keyed by resolved
@@ -1380,5 +1384,51 @@ mod tests {
         region.mark(PaintRect::new(1.0, 1.0, 1.0, 1.0));
         region.clear();
         assert!(region.is_empty());
+    }
+
+    #[test]
+    fn img_paints_image_or_alt_text() {
+        let mut dom = Dom::new();
+        let body = dom.create_element("body");
+        dom.append_child(dom.root, body).unwrap();
+        let img = dom.create_element("img");
+        dom.append_child(body, img).unwrap();
+        dom.set_attribute(img, "src", "/red.png").unwrap();
+        let img2 = dom.create_element("img");
+        dom.append_child(body, img2).unwrap();
+        dom.set_attribute(img2, "src", "/missing.png").unwrap();
+        dom.set_attribute(img2, "alt", "Missing").unwrap();
+        let sheet = Stylesheet { rules: Vec::new() };
+        let mut sizes = std::collections::HashMap::new();
+        sizes.insert(img, (8, 8));
+        let layout = LayoutEngine::new(200.0, 100.0)
+            .layout_with_image_sizes(&dom, &sheet, &sizes)
+            .unwrap();
+        let mut store = ImageStore::new();
+        store.insert(
+            "http://x/red.png".to_string(),
+            PaintImage {
+                width: 8,
+                height: 8,
+                rgba: std::sync::Arc::from([255, 0, 0, 255].repeat(64)),
+            },
+        );
+        let list = PaintEngine::new()
+            .paint_with_images(&dom, &layout, &sheet, "http://x/", &store)
+            .unwrap();
+        assert!(
+            list.ops
+                .iter()
+                .any(|op| matches!(op, RenderOp::DrawImage { img_width: 8, .. })),
+            "loaded image paints: {:?}",
+            list.ops
+        );
+        assert!(
+            list.ops
+                .iter()
+                .any(|op| matches!(op, RenderOp::DrawText { text, .. } if text == "Missing")),
+            "missing image paints its alt text: {:?}",
+            list.ops
+        );
     }
 }

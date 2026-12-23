@@ -224,13 +224,20 @@ impl ImageDecoder {
             return Some(ImageFormat::WebP);
         }
 
-        // AVIF signature (ftyp box; major brand checked when present)
-        if data.get(4..8) == Some(b"ftyp")
-            && data
-                .get(8..12)
-                .is_none_or(|brand| brand == b"avif" || brand == b"avis")
-        {
-            return Some(ImageFormat::Avif);
+        // AVIF signature: an `ftyp` box whose major or
+        // compatible brands name AVIF (`avif` still, `avis`
+        // sequence) — many files are branded `mif1`/`miaf`
+        // with `avif` only in the compatible list.
+        if data.get(4..8) == Some(b"ftyp") {
+            let box_end = u32::from_be_bytes(data[0..4].try_into().expect("len checked")) as usize;
+            let limit = box_end.min(data.len());
+            let mut offset = 8;
+            while offset + 4 <= limit {
+                if matches!(&data[offset..offset + 4], b"avif" | b"avis") {
+                    return Some(ImageFormat::Avif);
+                }
+                offset += 4;
+            }
         }
 
         if looks_like_svg(data) {
@@ -330,10 +337,37 @@ impl ImageDecoder {
 
     /// SVG rasterised at its intrinsic size through
     /// `resvg` (ADR 0045): external resources are not
-    /// resolved, and the intrinsic dimensions pass the same
-    /// pre-allocation gate as raster formats.
+    /// resolved (both href resolvers refuse every href, so
+    /// an `<image href="/local/path">` in a web SVG cannot
+    /// read local files and nested rasters never decode),
+    /// gzip-compressed SVG (.svgz) is decompressed under
+    /// an 8 MiB cap before parsing, and the intrinsic
+    /// dimensions pass the same pre-allocation gate as
+    /// raster formats.
     fn decode_svg(&self, data: &[u8]) -> Result<DecodedImage> {
+        use std::io::Read as _;
         use std::sync::OnceLock;
+
+        /// Cap on (decompressed) SVG text size.
+        const MAX_SVG_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+        let decompressed: Vec<u8>;
+        let text_bytes: &[u8] = if data.starts_with(&[0x1f, 0x8b]) {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(data)
+                .take(MAX_SVG_TEXT_BYTES as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| parse_err(e.to_string()))?;
+            decompressed = out;
+            &decompressed
+        } else {
+            data
+        };
+        if text_bytes.len() > MAX_SVG_TEXT_BYTES {
+            return Err(parse_err(format!(
+                "SVG text exceeds the {MAX_SVG_TEXT_BYTES}-byte cap"
+            )));
+        }
 
         static FONTDB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
         let fontdb = FONTDB.get_or_init(|| {
@@ -343,9 +377,13 @@ impl ImageDecoder {
         });
         let options = resvg::usvg::Options {
             fontdb: std::sync::Arc::clone(fontdb),
+            image_href_resolver: resvg::usvg::ImageHrefResolver {
+                resolve_data: Box::new(|_, _, _| None),
+                resolve_string: Box::new(|_, _| None),
+            },
             ..Default::default()
         };
-        let tree = resvg::usvg::Tree::from_data(data, &options)
+        let tree = resvg::usvg::Tree::from_data(text_bytes, &options)
             .map_err(|e| parse_err(format!("SVG parse failed: {e}")))?;
         let size = tree.size().to_int_size();
         let (width, height) = check_dimensions(u64::from(size.width()), u64::from(size.height()))?;
@@ -511,6 +549,50 @@ mod tests {
         assert_eq!(image.format, ImageFormat::Svg);
         assert_eq!((image.width, image.height), (8, 8));
         assert_eq!(pixel(&image, 4, 4), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svgz_bomb_is_refused_at_the_text_cap() {
+        use std::io::Write as _;
+        // >8 MiB of SVG text (a long comment) gzip-compressed
+        // to almost nothing: decompression must stop at the
+        // cap instead of inflating unboundedly (review
+        // round 1: usvg's own gunzip had no output limit).
+        let mut text =
+            String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><!--");
+        text.push_str(&"x".repeat(9 * 1024 * 1024));
+        text.push_str("--></svg>");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(text.as_bytes()).expect("compress");
+        let bomb = encoder.finish().expect("finish");
+        assert!(
+            bomb.len() < 64 * 1024,
+            "fixture is actually small: {} bytes",
+            bomb.len()
+        );
+        let err = ImageDecoder::new().decode(&bomb).expect_err("refused");
+        assert!(err.to_string().contains("cap"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn svg_local_image_href_is_not_read() {
+        // A web SVG must not be able to make the renderer
+        // read local files through `<image href>` (review
+        // round 1): the href points at a real fixture file
+        // on this machine and must NOT be painted.
+        let href = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/red.png");
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">\
+             <image href=\"{href}\" width=\"8\" height=\"8\"/></svg>"
+        );
+        let image = ImageDecoder::new()
+            .decode(svg.as_bytes())
+            .expect("svg rasterises");
+        assert_eq!(
+            pixel(&image, 4, 4),
+            [0, 0, 0, 0],
+            "the local file was not read into the SVG"
+        );
     }
 
     #[test]

@@ -19,7 +19,8 @@
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 use crate::measure::{
     clamp_height, clamp_width, dimension_attr, horizontal_extras, is_img_element,
-    max_content_width, min_content_width, non_auto_length, specified_content_height,
+    max_content_width, max_height_content, max_width_content, min_content_width,
+    min_height_content, min_width_content, non_auto_length, specified_content_height,
     specified_content_width,
 };
 use crate::style::ResolvedStyle;
@@ -1234,11 +1235,23 @@ fn replaced_content_size(
         .get(&node_id)
         .map(|&(w, h)| (w as f32, h as f32))
         .filter(|(w, h)| *w > 0.0 && *h > 0.0);
-    let spec_w = specified_content_width(style, containing_width)
-        .or_else(|| dimension_attr(dom, node_id, "width"));
-    let spec_h = specified_content_height(style, containing_width, containing_height)
-        .or_else(|| dimension_attr(dom, node_id, "height"));
-    Some(match (spec_w, spec_h, natural) {
+    // A specified CSS `width`/`height` — including `auto`
+    // — overrides the presentational attribute; the
+    // attribute counts only when CSS says nothing (review
+    // round 1: `height:auto` must not fall back to the
+    // `height` attribute).
+    let spec_w = if style.width.is_some() {
+        specified_content_width(style, containing_width)
+    } else {
+        dimension_attr(dom, node_id, "width")
+    };
+    let spec_h = if style.height.is_some() {
+        specified_content_height(style, containing_width, containing_height)
+    } else {
+        dimension_attr(dom, node_id, "height")
+    };
+    let ratio = natural.map(|(nw, nh)| nw / nh);
+    let (mut width, mut height) = match (spec_w, spec_h, natural) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((nw, nh))) => (w, w * nh / nw),
         (None, Some(h), Some((nw, nh))) => (h * nw / nh, h),
@@ -1256,7 +1269,50 @@ fn replaced_content_size(
                 font_size * 1.25,
             )
         }
-    })
+    };
+    // Min/max clamping must preserve the aspect ratio when
+    // the clamped axis was not definite: `max-width:100%`
+    // on a wide image shrinks the height with it instead
+    // of leaving a distorted strip (review round 1).
+    if let Some(max_w) = max_width_content(style, containing_width) {
+        if width > max_w {
+            width = max_w;
+            if spec_h.is_none() {
+                if let Some(ratio) = ratio {
+                    height = width / ratio;
+                }
+            }
+        }
+    }
+    if let Some(max_h) = max_height_content(style, containing_width, containing_height) {
+        if height > max_h {
+            height = max_h;
+            if spec_w.is_none() {
+                if let Some(ratio) = ratio {
+                    width = height * ratio;
+                }
+            }
+        }
+    }
+    let min_w = min_width_content(style, containing_width);
+    if width < min_w {
+        width = min_w;
+        if spec_h.is_none() {
+            if let Some(ratio) = ratio {
+                height = width / ratio;
+            }
+        }
+    }
+    let min_h = min_height_content(style, containing_width, containing_height);
+    if height < min_h {
+        height = min_h;
+        if spec_w.is_none() {
+            if let Some(ratio) = ratio {
+                width = height * ratio;
+            }
+        }
+    }
+    Some((width.max(0.0), height.max(0.0)))
 }
 
 #[allow(clippy::too_many_arguments)]

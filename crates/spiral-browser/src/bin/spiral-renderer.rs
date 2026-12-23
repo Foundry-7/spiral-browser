@@ -681,6 +681,51 @@ fn decode_loaded_stylesheet(loaded: &spiral_browser::subresource::LoadedSubresou
     spiral_fmt::encoding::decode_text_bytes(&loaded.body, charset)
 }
 
+/// Rewrite quoted `url(…)` references in `background` /
+/// `background-image` declarations to absolute URLs against
+/// the owning sheet's base (M3-52 review round 1: CSS
+/// relative URLs resolve against the stylesheet, not the
+/// document; the concatenated sheet would otherwise lose
+/// which base each rule came from). Inline `style=""`
+/// attributes are untouched: they resolve against the
+/// document, as paint/collect already do.
+#[cfg(any(unix, windows))]
+fn absolutise_background_urls(rules: &mut [spiral_fmt::Rule], base: &Url) {
+    fn rewrite(value: &mut spiral_fmt::Value, base: &Url) {
+        match value {
+            spiral_fmt::Value::Function(name, args) if name == "url" => {
+                if let Some(spiral_fmt::Value::String(url)) = args.first_mut() {
+                    if let Ok(resolved) = Url::parse_with_base(url.trim(), base) {
+                        *url = resolved.as_str();
+                    }
+                }
+            }
+            spiral_fmt::Value::List(parts) => {
+                for part in parts {
+                    rewrite(part, base);
+                }
+            }
+            _ => {}
+        }
+    }
+    for rule in rules {
+        match rule {
+            spiral_fmt::Rule::Qualified(qualified) => {
+                for declaration in &mut qualified.declarations {
+                    if declaration.name == "background" || declaration.name == "background-image" {
+                        rewrite(&mut declaration.value, base);
+                    }
+                }
+            }
+            spiral_fmt::Rule::At(at_rule) => {
+                if let Some(block) = &mut at_rule.block {
+                    absolutise_background_urls(&mut block.rules, base);
+                }
+            }
+        }
+    }
+}
+
 /// Expand the frame stack into `sheet` (M3-51): frames are
 /// processed depth-first in document order, so an imported
 /// sheet's rules land exactly where its `@import` stood. An
@@ -766,7 +811,10 @@ async fn drain_sheet_frames<R: spiral_core::Resolver>(
             }
         }
         match spiral_fmt::parse_css(trimmed) {
-            Ok(parsed) => sheet.rules.extend(parsed.rules),
+            Ok(mut parsed) => {
+                absolutise_background_urls(&mut parsed.rules, &base);
+                sheet.rules.extend(parsed.rules);
+            }
             Err(err) => {
                 eprintln!("spiral-renderer: style rule skipped, not parseable: {err}")
             }
@@ -928,11 +976,13 @@ async fn load_page_images(
     stylesheet: &spiral_fmt::Stylesheet,
     loader: &mut spiral_browser::subresource::SubresourceLoader,
 ) -> spiral_browser::slice::RenderImages {
-    let mut images = spiral_browser::slice::RenderImages {
-        base_url: document.as_str(),
-        ..Default::default()
-    };
-    let mut decoded: std::collections::HashMap<String, Option<spiral_imagedecoder::DecodedImage>> =
+    let mut images = spiral_browser::slice::RenderImages::default();
+    images.base_url = document.as_str();
+    // One decoded buffer per distinct URL, shared (Arc)
+    // between the store, the cache and every display op
+    // that draws it; the store's decoded-byte cap bounds
+    // retention across the page (review round 1).
+    let mut decoded: std::collections::HashMap<String, Option<spiral_paint::PaintImage>> =
         std::collections::HashMap::new();
     for reference in collect_image_refs(dom, document, stylesheet) {
         let url = reference.url.clone();
@@ -948,15 +998,17 @@ async fn load_page_images(
             };
             match result {
                 Ok(image) => {
-                    images.store.insert(
-                        url.clone(),
-                        spiral_paint::PaintImage {
-                            width: image.width,
-                            height: image.height,
-                            rgba: image.data.clone(),
-                        },
-                    );
-                    decoded.insert(url.clone(), Some(image));
+                    let paint_image = spiral_paint::PaintImage {
+                        width: image.width,
+                        height: image.height,
+                        rgba: std::sync::Arc::from(image.data),
+                    };
+                    if images.insert_image(url.clone(), paint_image.clone()) {
+                        decoded.insert(url.clone(), Some(paint_image));
+                    } else {
+                        eprintln!("spiral-renderer: image {url} skipped: decoded byte cap reached");
+                        decoded.insert(url.clone(), None);
+                    }
                 }
                 Err(detail) => {
                     eprintln!("spiral-renderer: image {url} skipped: {detail}");

@@ -36,6 +36,7 @@ fn fixtures() -> HashMap<&'static str, (&'static str, Vec<u8>)> {
     map.insert("/red.jxl", ("image/jxl", load("red.jxl")));
     map.insert("/red.avif", ("image/avif", load("red.avif")));
     map.insert("/red.svg", ("image/svg+xml", load("red.svg")));
+    map.insert("/sub/bg.png", ("image/png", load("red.png")));
     map
 }
 
@@ -135,6 +136,51 @@ fn respond(
             img_page(
                 "",
                 "<img src=\"/red.png\" integrity=\"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\">",
+            ),
+        ),
+        "/sub/site.css" => (
+            ok,
+            "content-type: text/css\r\n".to_string(),
+            b"div { background-image: url(\"bg.png\"); width: 24px; height: 24px; }".to_vec(),
+        ),
+        "/evil.svg" => {
+            let href = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../spiral-imagedecoder/tests/fixtures/red.png"
+            );
+            (
+                ok,
+                "content-type: image/svg+xml\r\n".to_string(),
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">\
+                     <image href=\"{href}\" width=\"8\" height=\"8\"/></svg>"
+                )
+                .into_bytes(),
+            )
+        }
+        "/page-bg-subdir" => (
+            ok,
+            html,
+            img_page(
+                "<link rel=\"stylesheet\" href=\"/sub/site.css\">",
+                "<div></div>",
+            ),
+        ),
+        "/page-svg-external" => (ok, html, img_page("", "<img src=\"/evil.svg\">")),
+        "/page-maxwidth" => (
+            ok,
+            html,
+            img_page(
+                "<style>img { width: 2000px; height: auto; max-width: 100%; }</style>",
+                "<div style=\"width:100px\"><img src=\"/red.png\"></div>",
+            ),
+        ),
+        "/page-height-auto" => (
+            ok,
+            html,
+            img_page(
+                "",
+                "<img src=\"/red.png\" width=\"20\" height=\"30\" style=\"height:auto\">",
             ),
         ),
         "/page-oversized" => (
@@ -301,6 +347,33 @@ fn images_size_from_attributes_and_css() {
         "aspect ratio preserved (height follows), bbox height {}",
         y1 - y0 + 1
     );
+
+    // `max-width: 100%` clamps the 2000px-wide image to its
+    // 100px container AND scales the height with it
+    // (review round 1: independent clamping distorted).
+    open(&mut app, port, "/page-maxwidth");
+    let (x0, y0, x1, y1) = bbox_matching(&app, exact_red).expect("max-width image");
+    assert!(
+        (x1 - x0 + 1) >= 90 && (x1 - x0 + 1) <= 110,
+        "max-width clamps to the container, bbox width {}",
+        x1 - x0 + 1
+    );
+    assert!(
+        (y1 - y0 + 1) >= 90 && (y1 - y0 + 1) <= 110,
+        "height followed the clamped width (ratio kept), bbox height {}",
+        y1 - y0 + 1
+    );
+
+    // CSS `height: auto` overrides the height attribute:
+    // width attribute 20 + square natural size -> 20 tall,
+    // not the attribute's 30.
+    open(&mut app, port, "/page-height-auto");
+    let (_x0, y0, _x1, y1) = bbox_matching(&app, exact_red).expect("height-auto image");
+    assert!(
+        (y1 - y0 + 1) >= 16 && (y1 - y0 + 1) <= 24,
+        "height:auto follows the ratio, not the attribute, bbox height {}",
+        y1 - y0 + 1
+    );
 }
 
 #[test]
@@ -322,6 +395,15 @@ fn alt_text_and_background_images() {
     assert!(
         bbox_matching(&app, exact_red).is_none(),
         "a missing background image draws nothing"
+    );
+
+    // A relative background URL in an external sheet
+    // resolves against that sheet (`/sub/bg.png`), not the
+    // document (review round 1).
+    open(&mut app, port, "/page-bg-subdir");
+    assert!(
+        bbox_matching(&app, exact_red).is_some(),
+        "the subdir sheet's relative background resolves"
     );
 }
 
@@ -348,6 +430,14 @@ fn refused_images_do_not_draw() {
         "the oversized header draws no image"
     );
     assert!(has_dark_text(&app), "alt text draws instead");
+
+    // An SVG `<image href>` pointing at a local file path
+    // must not be read and painted (review round 1).
+    open(&mut app, port, "/page-svg-external");
+    assert!(
+        bbox_matching(&app, exact_red).is_none(),
+        "the SVG's local-file image href is not read"
+    );
 }
 
 /// Rendered-output evidence capture (as in `page_subresources`):

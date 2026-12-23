@@ -3395,6 +3395,21 @@ mod tests {
     }
 
     #[test]
+    fn background_image_url_is_extracted() {
+        // Quoted url() in the longhand (M3-52).
+        let (_, _, style) = styled("div { background-image: url(\"/x.png\"); }");
+        assert_eq!(style.background_image.as_deref(), Some("/x.png"));
+        // Quoted url() inside the `background` shorthand.
+        let (_, _, style) = styled("div { background: url(\"/y.png\") red; }");
+        assert_eq!(style.background_image.as_deref(), Some("/y.png"));
+        // `none` and absence extract nothing.
+        let (_, _, style) = styled("div { background-image: none; }");
+        assert_eq!(style.background_image, None);
+        let (_, _, style) = styled("div { color: red; }");
+        assert_eq!(style.background_image, None);
+    }
+
+    #[test]
     fn color_inherits_background_does_not() {
         let (dom, _, child, sheet) = two_elements(
             "div { color: red; background-color: blue; opacity: 0.25; }",
