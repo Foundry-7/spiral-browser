@@ -78,18 +78,40 @@ typing keeps its keys). Text metrics in
 `spiral-render` now scale with the transform, so 2x
 frames paint glyphs at device size.
 
+Review round 1 (cross-vendor) caught that the spawn
+`Resize` arrived before any session existed (scale
+never reached a fresh renderer), reused renderers
+kept stale viewports, cap-shrunk frames left
+background strips, trackpad pixel deltas were used
+as logical pixels, and back-to-back scrolls could
+regress the offset. Fixes: `--scale` spawn arg plus
+pending-viewport records applied at session
+creation (and `respond: false` announcements on
+spawn/reuse so no stray repaint precedes a
+navigation), shell-side coalescing (one view request
+outstanding, latest target per kind pending),
+physical→logical pixel-delta conversion, scaled
+blitting to the surface, and an explicit no-frame
+reply so a failed repaint cannot stall the worker.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_scroll` —
-  5 passed (1 ignored capture): wheel-equivalent
+  8 passed (1 ignored capture): wheel-equivalent
   programmatic scroll moves the visible band and
   clamps at both ends, page-down advances one
   viewport, resize relayouts to the new logical size,
   2x scale paints a device-pixel frame, `#fragment`
   opens scrolled to its target, find scrolls its
   match into view, and a 100,000px page still
-  presents a viewport-sized frame. Screenshot
-  evidence captured by the ignored
+  presents a viewport-sized frame. Review round 1
+  additions: scale set before the first navigation
+  reaches the renderer (spawn argv + pending
+  viewport), resize applies across a trusted-page
+  detour on a reused renderer, back-to-back scrolls
+  coalesce to the final offset, and cap-shrunk
+  frames scale to fill the surface (unit-tested
+  blit). Screenshot evidence captured by the ignored
   `capture_scrolled_screenshot` test (scrolled frame
   stored outside the repo; pixel assertions above
   are the proof).
@@ -108,7 +130,10 @@ Leftovers (each names its owner):
   touch gestures are not modelled → M3-54 input
   work when pointer input lands there.
 
-Deviations recorded: `docs/product-feature-map.md`
+Deviations recorded: `tasks/M3-54-links-and-history.md`
+gained goal 7 owning the two leftovers above (review
+round 1 asked for an owner — M3-54's window-input scope
+is the natural home); `docs/product-feature-map.md`
 shipped-cell update (the doc-drift audit names the line
 when this task flips to done — permitted exception);
 `crates/spiral-browser/src/event_loop.rs`,

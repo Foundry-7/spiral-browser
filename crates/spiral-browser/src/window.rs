@@ -206,6 +206,36 @@ pub fn blit_frame(
     }
 }
 
+/// Blit a frame scaled (nearest-neighbour) to fill the
+/// whole output buffer (M3-53 round 1): frames shrunk by
+/// the protocol byte cap still cover a large window
+/// instead of leaving background strips. Pure and
+/// headless-testable like [`blit_frame`].
+pub fn blit_frame_scaled(
+    frame: &[Rgba],
+    frame_w: u32,
+    frame_h: u32,
+    out: &mut [u32],
+    out_w: u32,
+    out_h: u32,
+    background: u32,
+) {
+    if frame_w == 0 || frame_h == 0 || out_w == 0 || out_h == 0 || frame.is_empty() {
+        out.fill(background);
+        return;
+    }
+    let out_stride = out_w as usize;
+    for y in 0..out_h as usize {
+        let src_y = (y * frame_h as usize) / out_h as usize;
+        let src_row = src_y * frame_w as usize;
+        let dst_row = y * out_stride;
+        for x in 0..out_w as usize {
+            let src_x = (x * frame_w as usize) / out_w as usize;
+            out[dst_row + x] = pack_pixel(frame[src_row + src_x]);
+        }
+    }
+}
+
 struct WindowSurface {
     window: Rc<Window>,
     // Kept alive for the surface's lifetime: softbuffer's
@@ -522,6 +552,7 @@ async fn host_command_loop(
                     width,
                     height,
                     scale,
+                    respond: true,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
                 let _ = frame_tx.send((VIEW_GENERATION, result));
@@ -645,18 +676,8 @@ async fn drive_view_frame(
                 .next_message(site)
                 .await
                 .map_err(|err| worker_error("renderer", &err))?;
-            if let IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
-                url,
-                title,
-                width,
-                height,
-                rgba,
-                page_height,
-                scroll_y,
-                ..
-            }) = incoming
-            {
-                return Ok(PresentedFrame {
+            match incoming {
+                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
                     url,
                     title,
                     width,
@@ -664,7 +685,27 @@ async fn drive_view_frame(
                     rgba,
                     page_height,
                     scroll_y,
-                });
+                    ..
+                }) => {
+                    return Ok(PresentedFrame {
+                        url,
+                        title,
+                        width,
+                        height,
+                        rgba,
+                        page_height,
+                        scroll_y,
+                    });
+                }
+                // The renderer's explicit no-frame reply
+                // (nothing retained to repaint): fail the
+                // view request now instead of timing out.
+                IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                    return Err(McpSessionError::Network(
+                        "renderer produced no repainted frame".to_string(),
+                    ));
+                }
+                _ => {}
             }
         }
     };
@@ -761,10 +802,18 @@ pub struct ShellApp {
     nav_generation: u64,
     /// Generation of the pending remote navigation, if any.
     pending_generation: Option<u64>,
-    /// Whether a scroll/resize repaint is awaiting its
-    /// frame (M3-53): keeps the event loop polling while
-    /// idle so the answer is presented promptly.
-    view_in_flight: bool,
+    /// Scroll/resize view requests currently outstanding
+    /// with the host worker (M3-53 round 1: at most one;
+    /// later targets wait in the pending slots below so a
+    /// burst of wheel events costs one repaint). Keeps
+    /// the event loop polling while idle.
+    view_outstanding: usize,
+    /// Latest scroll target waiting for the outstanding
+    /// view request to land.
+    pending_scroll: Option<f32>,
+    /// Latest resize waiting likewise (sent before any
+    /// pending scroll, which then applies to the new size).
+    pending_resize: Option<(f32, f32, f32)>,
     /// Logical viewport size `(width, height)` in pixels.
     viewport: (f32, f32),
     /// Display scale factor (device px per logical px).
@@ -999,7 +1048,9 @@ impl ShellApp {
             session_page_loads: 0,
             nav_generation: 0,
             pending_generation: None,
-            view_in_flight: false,
+            view_outstanding: 0,
+            pending_scroll: None,
+            pending_resize: None,
             viewport,
             scale_factor: 1.0,
             scroll_y: 0.0,
@@ -1242,7 +1293,7 @@ impl ShellApp {
             return;
         }
         self.scroll_y = target;
-        if self.kind == PageKind::Remote && !self.navigation_in_flight {
+        if self.kind == PageKind::Remote {
             self.send_view_command(HostCommand::Scroll { scroll_y: target });
         }
     }
@@ -1278,7 +1329,7 @@ impl ShellApp {
         self.viewport = (width, height);
         self.scale_factor = scale;
         self.scroll_y = self.clamp_scroll(self.scroll_y);
-        if self.kind == PageKind::Remote && !self.navigation_in_flight {
+        if self.kind == PageKind::Remote {
             self.send_view_command(HostCommand::Resize {
                 width,
                 height,
@@ -1287,15 +1338,55 @@ impl ShellApp {
         }
     }
 
+    /// Send a scroll/resize view command, coalescing
+    /// bursts (M3-53 round 1): while one request is
+    /// outstanding only the latest target per kind is
+    /// kept, and it is sent when the answer lands (see
+    /// `poll_frames`), so replies can never arrive out
+    /// of order against a newer optimistic offset.
     fn send_view_command(&mut self, cmd: HostCommand) {
+        if self.view_outstanding > 0 {
+            match &cmd {
+                HostCommand::Scroll { scroll_y } => self.pending_scroll = Some(*scroll_y),
+                HostCommand::Resize {
+                    width,
+                    height,
+                    scale,
+                } => self.pending_resize = Some((*width, *height, *scale)),
+                _ => {}
+            }
+            return;
+        }
+        self.dispatch_view_command(cmd);
+    }
+
+    fn dispatch_view_command(&mut self, cmd: HostCommand) {
         let sent = self
             .host_cmd
             .as_ref()
             .is_some_and(|cmd_tx| cmd_tx.send(cmd).is_ok());
         if sent {
-            self.view_in_flight = true;
+            self.view_outstanding += 1;
         } else {
             log::error!("view command: host worker unavailable");
+        }
+    }
+
+    /// Send the latest pending view target, if any and
+    /// nothing is outstanding (resize before scroll: the
+    /// scroll then applies to the new viewport).
+    fn flush_pending_view(&mut self) {
+        if self.view_outstanding > 0 {
+            return;
+        }
+        if let Some((width, height, scale)) = self.pending_resize.take() {
+            self.dispatch_view_command(HostCommand::Resize {
+                width,
+                height,
+                scale,
+            });
+        } else if let Some(scroll_y) = self.pending_scroll.take() {
+            self.dispatch_view_command(HostCommand::Scroll { scroll_y });
         }
     }
 
@@ -1349,7 +1440,7 @@ impl ShellApp {
         loop {
             match self.frame_rx.try_recv() {
                 Ok((generation, result)) if generation == VIEW_GENERATION => {
-                    self.view_in_flight = false;
+                    self.view_outstanding = self.view_outstanding.saturating_sub(1);
                     // A view frame landing mid-navigation is
                     // stale by definition: the navigation
                     // frame supersedes it.
@@ -1391,6 +1482,7 @@ impl ShellApp {
                 }
             }
         }
+        self.flush_pending_view();
         presented
     }
 
@@ -1933,7 +2025,15 @@ impl ShellApp {
         let pixels = self.frame.pixels().to_vec();
         let background = self.background;
         if let Ok(mut buffer) = state.surface.buffer_mut() {
-            blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            // Native-size blit when the frame matches the
+            // surface; scaled otherwise (a frame shrunk by
+            // the byte cap, or a window resized before its
+            // repaint lands) so the page always fills it.
+            if frame_w == w && frame_h == h {
+                blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            } else {
+                blit_frame_scaled(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
+            }
             if let Some(shown) = &self.shown_prompt {
                 // Over the page, full width, so no page content can
                 // sit beside it and pass for part of it.
@@ -2013,7 +2113,7 @@ impl ApplicationHandler for ShellApp {
         // frame, so poll on a short wait-until deadline while a
         // navigation or view repaint is in flight and block
         // indefinitely otherwise (no busy-wait at idle).
-        if self.navigation_in_flight || self.view_in_flight {
+        if self.navigation_in_flight || self.view_outstanding > 0 {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
             ));
@@ -2039,7 +2139,9 @@ impl ApplicationHandler for ShellApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => -(y * LINE_SCROLL),
-                    winit::event::MouseScrollDelta::PixelDelta(p) => -(p.y as f32),
+                    winit::event::MouseScrollDelta::PixelDelta(p) => {
+                        -(p.y as f32) / self.scale_factor.max(0.01)
+                    }
                 };
                 self.scroll_by(dy);
                 self.request_redraw();
@@ -2146,6 +2248,23 @@ mod tests {
         assert_eq!(out[1], pack_pixel([0, 255, 0, 255]));
         assert_eq!(out[2], 0xAABB_CCDD);
         assert_eq!(out[4], 0xAABB_CCDD);
+    }
+
+    #[test]
+    fn blit_frame_scaled_fills_the_surface() {
+        // A 2x1 frame scaled into 4x2 fills every pixel
+        // (M3-53 round 1: cap-shrunk frames cover large
+        // windows instead of leaving background strips).
+        let frame: Vec<Rgba> = vec![[255, 0, 0, 255], [0, 0, 255, 255]];
+        let mut out = vec![0u32; 8];
+        blit_frame_scaled(&frame, 2, 1, &mut out, 4, 2, 0);
+        let red = pack_pixel([255, 0, 0, 255]);
+        let blue = pack_pixel([0, 0, 255, 255]);
+        assert_eq!(out, vec![red, red, blue, blue, red, red, blue, blue]);
+        // Degenerate geometry fills background, never panics.
+        let mut tiny = vec![7u32; 4];
+        blit_frame_scaled(&frame, 0, 0, &mut tiny, 2, 2, 9);
+        assert_eq!(tiny, vec![9, 9, 9, 9]);
     }
 
     #[test]

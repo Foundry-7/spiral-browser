@@ -259,6 +259,51 @@ fn frames_stay_bounded_however_tall_the_page() {
     });
 }
 
+#[test]
+fn scale_set_before_first_navigation_reaches_the_renderer() {
+    // Round 1: a 2x display from the start must paint the
+    // first frame at device size, not only after a resize.
+    let port = start_server();
+    let mut app = shell();
+    app.resize_to(1024.0, 768.0, 2.0);
+    open(&mut app, &url(port, "/tall"));
+    assert_eq!(app.frame().width(), 2048);
+    assert_eq!(app.frame().height(), 1536);
+    assert_eq!(app.viewport_size(), (1024.0, 768.0, 2.0));
+}
+
+#[test]
+fn resize_applies_to_a_later_navigation_on_a_reused_renderer() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall"));
+    assert_eq!(app.frame().width(), 1024);
+    // Leave for a trusted page, resize, and return: the
+    // reused renderer must repaint at the new size.
+    open(&mut app, "about:blank");
+    app.resize_to(512.0, 384.0, 1.0);
+    open(&mut app, &url(port, "/tall"));
+    assert_eq!(app.frame().width(), 512);
+    assert_eq!(app.frame().height(), 384);
+}
+
+#[test]
+fn back_to_back_scrolls_present_the_final_offset() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall"));
+    app.scroll_to(100.0);
+    app.scroll_to(200.0);
+    app.scroll_to(300.0);
+    // The optimistic offset reads 300 immediately; wait
+    // for the repainted frame itself (band 5, blue, at top).
+    wait_view(&mut app, |app| {
+        (app.scroll_offset() - 300.0).abs() < 1.0 && pixel_at(app, 2, 2) == [0, 0, 255, 255]
+    });
+    // Band 5 (300/60) is blue (index 5 % 3 == 2).
+    assert_eq!(pixel_at(&app, 2, 2), [0, 0, 255, 255]);
+}
+
 /// Rendered-output evidence capture (as in `page_images`):
 /// writes the scrolled `/tall` frame as a PNG to
 /// `$SPIRAL_SCREENSHOT_OUT` for attaching to the PR.

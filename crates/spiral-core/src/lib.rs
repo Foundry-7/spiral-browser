@@ -466,6 +466,11 @@ pub enum BrowserToRenderer {
         /// pixel, M3-53): frames are painted at this scale
         /// so text stays sharp on HiDPI displays.
         scale: f32,
+        /// Repaint and answer with a `Frame` (a window
+        /// resize of the presented page), or only record
+        /// the viewport for the navigation that follows
+        /// (spawn/reuse announcement, M3-53 round 1).
+        respond: bool,
     },
     /// Scroll the laid-out page so `scroll_y` (logical
     /// pixels from the page top) is the viewport's top
@@ -1307,6 +1312,7 @@ mod tests {
             width: 1024.0,
             height: 768.5,
             scale: 2.0,
+            respond: true,
         });
         match round_trip(&msg) {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize { width, height, .. }) => {

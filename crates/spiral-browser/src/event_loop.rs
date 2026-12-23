@@ -64,6 +64,7 @@ fn handle_hello(registry: &mut TabRegistry, hello: HelloMessage) -> ProcessOutco
             width: hello.viewport_width,
             height: hello.viewport_height,
             scale: 1.0,
+            respond: false,
         },
     )])
 }

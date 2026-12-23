@@ -105,6 +105,7 @@ struct RendererArgs {
     tab_id: TabId,
     width: f32,
     height: f32,
+    scale: f32,
     profile_dir: Option<std::path::PathBuf>,
     broker: String,
     broker_token: String,
@@ -116,6 +117,7 @@ fn parse_args() -> Result<RendererArgs, String> {
     let mut tab_id: Option<u64> = None;
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
+    let mut scale: Option<f32> = None;
     let mut profile_dir: Option<std::path::PathBuf> = None;
     let mut broker: Option<String> = None;
     let mut broker_token: Option<String> = None;
@@ -149,6 +151,13 @@ fn parse_args() -> Result<RendererArgs, String> {
                         .map_err(|_| format!("--height value {value:?} is not a number"))?,
                 )
             }
+            "--scale" => {
+                scale = Some(
+                    value
+                        .parse::<f32>()
+                        .map_err(|_| format!("--scale value {value:?} is not a number"))?,
+                )
+            }
             "--profile-dir" => profile_dir = Some(std::path::PathBuf::from(value)),
             "--broker" => broker = Some(value.clone()),
             "--broker-token" => broker_token = Some(value.clone()),
@@ -161,6 +170,9 @@ fn parse_args() -> Result<RendererArgs, String> {
         tab_id: TabId(tab_id.ok_or("--tab is required")?),
         width: width.ok_or("--width is required")?,
         height: height.ok_or("--height is required")?,
+        scale: scale
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0),
         profile_dir,
         broker: broker.ok_or("--broker is required")?,
         broker_token: broker_token.ok_or("--broker-token is required")?,
@@ -1127,10 +1139,6 @@ async fn pump_page_timers(vortex: &mut Vortex, budget: std::time::Duration) {
     }
 }
 
-/// One tab's page state in this process: the filtered client
-/// (with its security-suite state), the parsed DOM, and find
-/// state over that DOM.
-#[cfg(any(unix, windows))]
 /// The last successfully painted page's render inputs,
 /// retained so scroll/resize/find can repaint the same
 /// page at a new viewport slice without refetching
@@ -1140,9 +1148,12 @@ struct RetainedPage {
     stylesheet: spiral_fmt::Stylesheet,
     images: spiral_browser::slice::RenderImages,
     layout: spiral_gyre::LayoutNode,
-    page_height: f32,
 }
 
+/// One tab's page state in this process: the filtered client
+/// (with its security-suite state), the parsed DOM, and find
+/// state over that DOM.
+#[cfg(any(unix, windows))]
 struct RendererSession {
     client: Client<BrokerOnlyResolver>,
     dom: Option<spiral_dom::Dom>,
@@ -1692,6 +1703,11 @@ impl RendererSession {
             std::mem::replace(&mut *arena, spiral_dom::Dom::new())
         };
         self.dom = Some(dom);
+        // The retained render inputs describe the previous
+        // page now; drop them so a later scroll/resize
+        // repaints nothing stale (M3-53 round 1).
+        self.retained = None;
+        self.scroll_y = 0.0;
         self.initiator = Some(previous_context.document_url.to_string());
         self.url = Some(target.to_string());
         self.final_url = Some(target.to_string());
@@ -1845,7 +1861,6 @@ impl RendererSession {
         self.scroll_y = rendered.scroll_y;
         if let Some(retained) = self.retained.as_mut() {
             retained.layout = rendered.layout.clone();
-            retained.page_height = rendered.page_height;
         }
         Some(rendered)
     }
@@ -1921,8 +1936,9 @@ fn make_session(
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
     tab_id: TabId,
-    viewport: (f32, f32),
+    viewport: (f32, f32, f32),
 ) -> Result<RendererSession, String> {
+    let (width, height, scale) = viewport;
     let mut client = Client::new(BrokerOnlyResolver);
     client.set_connector(Some(std::sync::Arc::new(BrokeredConnector::new(
         broker.clone(),
@@ -1942,8 +1958,8 @@ fn make_session(
         dom: None,
         url: None,
         final_url: None,
-        viewport,
-        scale: 1.0,
+        viewport: (width, height),
+        scale,
         scroll_y: 0.0,
         retained: None,
         initiator: None,
@@ -1986,7 +2002,7 @@ async fn serve_navigation(
     initiator: Option<&str>,
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
-    viewport: (f32, f32),
+    viewport: (f32, f32, f32),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::hash_map::Entry;
     let session = match sessions.entry(tab_id) {
@@ -2086,7 +2102,6 @@ async fn serve_navigation(
         stylesheet,
         images,
         layout: frame.layout.clone(),
-        page_height: frame.page_height,
     });
     let (width, height) = (frame.renderer.width(), frame.renderer.height());
     let mut rgba = Vec::with_capacity(frame.renderer.pixels().len() * 4);
@@ -2146,14 +2161,21 @@ async fn send_view_frame(
     let Some(session) = sessions.get_mut(&tab_id) else {
         return Ok(());
     };
-    let Some(rendered) = session.rerender() else {
-        return Ok(());
-    };
     let url = session
         .final_url
         .clone()
         .unwrap_or_else(|| session.url.clone().unwrap_or_default());
     let title = session.document_title();
+    let Some(rendered) = session.rerender() else {
+        // Explicit no-frame reply: the view exchange in
+        // the browser must not wait out its timeout.
+        transport
+            .send(&IPCMessage::RendererToBrowser(
+                RendererToBrowser::NavigateComplete { tab_id, url, title },
+            ))
+            .await?;
+        return Ok(());
+    };
     let (width, height) = (rendered.renderer.width(), rendered.renderer.height());
     let mut rgba = Vec::with_capacity(rendered.renderer.pixels().len() * 4);
     for pixel in rendered.renderer.pixels() {
@@ -2223,6 +2245,10 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
     // One page session per tab served by this process (a site
     // process may serve several tabs of the same site).
     let mut sessions: HashMap<TabId, RendererSession> = HashMap::new();
+    // Viewports announced before their session exists
+    // (the spawn-time Resize precedes the first Navigate):
+    // applied when the session is created (M3-53 round 1).
+    let mut pending_viewports: HashMap<TabId, (f32, f32, f32)> = HashMap::new();
     loop {
         let msg = match transport.recv().await {
             Ok(msg) => msg,
@@ -2234,6 +2260,11 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 url,
                 initiator,
             }) => {
+                let viewport = pending_viewports.remove(&tab_id).unwrap_or((
+                    args.width,
+                    args.height,
+                    args.scale,
+                ));
                 serve_navigation(
                     &mut transport,
                     &mut sessions,
@@ -2242,7 +2273,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     initiator.as_deref(),
                     &args.profile_dir,
                     &broker,
-                    (args.width, args.height),
+                    viewport,
                 )
                 .await?;
             }
@@ -2252,6 +2283,11 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|session| Some((session.url.clone()?, session.initiator.clone())));
                 match page {
                     Some((url, initiator)) => {
+                        let viewport = pending_viewports.remove(&tab_id).unwrap_or((
+                            args.width,
+                            args.height,
+                            args.scale,
+                        ));
                         serve_navigation(
                             &mut transport,
                             &mut sessions,
@@ -2260,7 +2296,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             initiator.as_deref(),
                             &args.profile_dir,
                             &broker,
-                            (args.width, args.height),
+                            viewport,
                         )
                         .await?;
                     }
@@ -2311,16 +2347,25 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 width,
                 height,
                 scale,
+                respond,
             }) => {
-                if let Some(session) = sessions.get_mut(&tab_id) {
-                    session.viewport = (width, height);
-                    session.scale = if scale.is_finite() && scale > 0.0 {
-                        scale
-                    } else {
-                        1.0
-                    };
+                let scale = if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                };
+                match sessions.get_mut(&tab_id) {
+                    Some(session) => {
+                        session.viewport = (width, height);
+                        session.scale = scale;
+                    }
+                    None => {
+                        pending_viewports.insert(tab_id, (width, height, scale));
+                    }
                 }
-                send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+                if respond {
+                    send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+                }
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindText {
                 tab_id,

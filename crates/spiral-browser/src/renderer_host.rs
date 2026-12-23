@@ -504,6 +504,20 @@ impl RendererHost {
             handle
                 .grants
                 .open(tab_id, initiator_url.as_ref(), target_url.as_ref());
+            // A reused renderer keeps its last viewport:
+            // announce the current one first so the new
+            // page paints at today's size/scale (M3-53
+            // round 1), exactly like the spawn path does.
+            handle
+                .transport
+                .send(&IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
+                    tab_id,
+                    width: viewport.0,
+                    height: viewport.1,
+                    scale: self.viewport_scale,
+                    respond: false,
+                }))
+                .await?;
             handle
                 .transport
                 .send(&IPCMessage::BrowserToRenderer(
@@ -682,6 +696,8 @@ impl RendererHost {
             viewport.0.to_string(),
             "--height".to_string(),
             viewport.1.to_string(),
+            "--scale".to_string(),
+            self.viewport_scale.to_string(),
             "--broker".to_string(),
             broker_arg.clone(),
             "--broker-token".to_string(),
@@ -802,6 +818,7 @@ impl RendererHost {
                 width,
                 height,
                 scale: self.viewport_scale,
+                respond: false,
             }))
             .await
         {

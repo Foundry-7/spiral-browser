@@ -825,6 +825,7 @@ mod tests {
                 width: 1920.0,
                 height: 1080.0,
                 scale: 1.0,
+                respond: true,
             }),
             IPCMessage::BrowserToRenderer(BrowserToRenderer::InputEvent {
                 tab_id: TAB,
@@ -1112,6 +1113,7 @@ mod tests {
                 width: 1280.0,
                 height: 720.0,
                 scale: 1.0,
+                respond: true,
             }))
             .await
             .unwrap();

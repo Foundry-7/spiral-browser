@@ -50,6 +50,10 @@ history is recorded (M3-02) and the renderer already accepts `Reload`.
    and `javascript:` links do nothing.
 6. Clicks reach the renderer with the element they hit. Running page
    listeners for them is M3-45.
+7. Trusted fixture/`about:` surfaces scroll and resize with the
+   window (their in-process session renders at the shell
+   viewport), and trackpad/momentum input is modelled on the
+   M3-53 scroll path (leftover from M3-53 review round 1).
 
 ## Integration sketch
 

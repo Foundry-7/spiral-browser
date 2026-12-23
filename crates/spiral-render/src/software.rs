@@ -360,7 +360,12 @@ impl SoftwareRenderer {
         let rgba = color_to_rgba(color);
         let (x0, y0) = xform.apply(x, y);
         let (x1, y1) = xform.apply(x + width, y + height);
-        self.stroke_rect(x0, y0, x1, y1, rgba, stroke_width, clip);
+        let sx = if xform.a.is_finite() && xform.a > 0.0 {
+            xform.a
+        } else {
+            1.0
+        };
+        self.stroke_rect(x0, y0, x1, y1, rgba, stroke_width * sx, clip);
     }
 
     #[allow(clippy::too_many_arguments)]
