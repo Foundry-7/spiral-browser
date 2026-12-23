@@ -114,7 +114,10 @@ M3-49),
 the vetted `psl` crate, HTTP/2 by ALPN through hyper,
 address-family racing, reserved-range egress classes,
 canonical filter hosts, `ws:` HSTS upgrade and automatic
-CORS preflight; M3-07).
+CORS preflight; M3-07),
+0044 one subresource loader (per-page count/byte/time
+limits, per-fetch CSP kind through the client, cross-origin
+stylesheets under CSP + broker purpose; M3-51).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

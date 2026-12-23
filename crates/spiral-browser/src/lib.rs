@@ -17,6 +17,7 @@ pub mod renderer_host;
 pub mod settings;
 pub mod shell;
 pub mod slice;
+pub mod subresource;
 pub mod tab;
 pub mod theme;
 pub mod window;
