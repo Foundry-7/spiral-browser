@@ -40,15 +40,22 @@ fn css_page(head: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// `(status, extra headers, body)` for a path.
-fn respond(path: &str) -> (&'static str, String, Vec<u8>) {
+/// `(status, extra headers, body)` for a path. `peer_port`
+/// is the second loopback origin's port, for the
+/// cross-origin cases.
+fn respond(path: &str, peer_port: u16) -> (&'static str, String, Vec<u8>) {
     let ok = "200 OK";
     let html = "content-type: text/html\r\n".to_string();
     let css = "content-type: text/css\r\n".to_string();
     match path {
-        "/basic.css" | "/red.css" | "/imported.css" | "/deep.css" | "/chain4.css" | "/slow.css" => {
-            (ok, css, RED_CSS.to_vec())
-        }
+        "/basic.css" | "/red.css" | "/imported.css" | "/deep.css" | "/chain4.css" | "/slow.css"
+        | "/x.css" | "/sub/deep.css" => (ok, css, RED_CSS.to_vec()),
+        "/redir.css" => (
+            "302 Found",
+            "location: /sub/real.css\r\n".to_string(),
+            Vec::new(),
+        ),
+        "/sub/real.css" => (ok, css, b"@import \"deep.css\";".to_vec()),
         "/blue.css" => (ok, css, BLUE_CSS.to_vec()),
         "/mid.css" => (ok, css, b"@import \"/deep.css\";".to_vec()),
         "/chain1.css" => (ok, css, b"@import \"/chain2.css\";".to_vec()),
@@ -156,6 +163,21 @@ fn respond(path: &str) -> (&'static str, String, Vec<u8>) {
             html,
             css_page("<link rel=\"stylesheet\" href=\"/slow.css\">"),
         ),
+        "/page-import-redirect" => (ok, html, css_page("<style>@import \"/redir.css\";</style>")),
+        "/page-cross-origin" => (
+            ok,
+            html,
+            css_page(&format!(
+                "<link rel=\"stylesheet\" href=\"http://127.0.0.1:{peer_port}/x.css\">"
+            )),
+        ),
+        "/page-cross-csp" => (
+            ok,
+            "content-type: text/html\r\ncontent-security-policy: style-src 'self'\r\n".to_string(),
+            css_page(&format!(
+                "<link rel=\"stylesheet\" href=\"http://127.0.0.1:{peer_port}/x.css\">"
+            )),
+        ),
         "/page-count" => {
             let links: String = (0..40)
                 .map(|i| format!("<link rel=\"stylesheet\" href=\"/count{i}.css\">"))
@@ -170,6 +192,13 @@ fn respond(path: &str) -> (&'static str, String, Vec<u8>) {
 struct Server {
     port: u16,
     paths: Arc<Mutex<Vec<String>>>,
+    peer: Arc<Mutex<u16>>,
+}
+
+impl Server {
+    fn set_peer(&self, peer_port: u16) {
+        *self.peer.lock().expect("peer lock") = peer_port;
+    }
 }
 
 fn start_server() -> Server {
@@ -177,6 +206,8 @@ fn start_server() -> Server {
     let port = listener.local_addr().expect("addr").port();
     let paths = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&paths);
+    let peer = Arc::new(Mutex::new(0u16));
+    let peer_in_thread = Arc::clone(&peer);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
@@ -198,7 +229,8 @@ fn start_server() -> Server {
                 // and the paint proceed without it.
                 std::thread::sleep(Duration::from_secs(10));
             }
-            let (status, headers, body) = respond(&path);
+            let peer_port = *peer_in_thread.lock().expect("peer lock");
+            let (status, headers, body) = respond(&path, peer_port);
             let head = format!(
                 "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
@@ -207,7 +239,7 @@ fn start_server() -> Server {
             let _ = stream.write_all(&body);
         }
     });
-    Server { port, paths }
+    Server { port, paths, peer }
 }
 
 fn url(port: u16, path: &str) -> String {
@@ -297,6 +329,35 @@ fn imports_apply_to_the_stated_depth_only() {
     assert!(
         !has_colour(&app, RED),
         "an @import after other rules is ignored"
+    );
+
+    // The import follows a redirect to /sub/real.css, whose
+    // own relative @import must resolve against that final
+    // URL (/sub/deep.css), not the redirecting one.
+    open(&mut app, server.port, "/page-import-redirect");
+    assert!(
+        has_colour(&app, RED),
+        "a redirected, relative @import applies"
+    );
+}
+
+#[test]
+fn cross_origin_sheets_follow_document_policy() {
+    // ADR 0044 decision 3: cross-origin stylesheets are
+    // allowed under the document CSP (judged per hop in the
+    // client), unlike classic scripts' same-origin subset.
+    let page_server = start_server();
+    let sheet_server = start_server();
+    page_server.set_peer(sheet_server.port);
+    let mut app = shell();
+
+    open(&mut app, page_server.port, "/page-cross-origin");
+    assert!(has_colour(&app, RED), "a cross-origin sheet applies");
+
+    open(&mut app, page_server.port, "/page-cross-csp");
+    assert!(
+        !has_colour(&app, RED),
+        "style-src 'self' refuses the cross-origin sheet"
     );
 }
 

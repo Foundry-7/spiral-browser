@@ -114,23 +114,27 @@ elements as well; proper stack behaviour is a leftover.
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test page_subresources`
-  — 4 passed: linked sheets apply in document order both
+  — 5 passed: linked sheets apply in document order both
   ways round `<style>` blocks, print-media and disabled
   links do not apply; `@import` applies, nested applies,
-  past-depth and late imports do not; SRI good applies,
-  CSP `style-src 'none'`, SRI mismatch, wrong content
-  type, `nosniff` without a type and 404 refuse (page
-  still renders), untyped without `nosniff` applies; a
-  40-link page fetches exactly the 32-fetch limit
-  (server-recorded) and a 10s-slow sheet is abandoned at
-  the 3s budget with the page rendered.
+  past-depth and late imports do not, and a redirected
+  import's relative child resolves against the final URL;
+  SRI good applies, CSP `style-src 'none'`, SRI mismatch,
+  wrong content type, `nosniff` without a type and 404
+  refuse (page still renders), untyped without `nosniff`
+  applies; a cross-origin sheet applies under no CSP and
+  is refused by `style-src 'self'`; a 40-link page fetches
+  exactly the 32-fetch limit (server-recorded) and a
+  10s-slow sheet is abandoned at the 3s budget with the
+  page rendered.
 - `cargo test -p spiral-browser --test page_styles` — 4
   passed (M3-50 regression: assembly rework preserves
   inline/CSP/script-style behaviour).
-- `cargo test -p spiral-browser --lib subresource` — 5
+- `cargo test -p spiral-browser --lib subresource` — 6
   passed (load through loader, zero-budget refusal,
-  count limit, per-fetch byte cap, mixed-content refusal
-  under an https document context).
+  count limit, per-fetch byte cap, total byte cap stops
+  further transfers, mixed-content refusal under an
+  https document context).
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports, doc-drift),
   re-run after the doc updates below.
@@ -145,3 +149,17 @@ Leftovers (each names its owner):
   charset also rides with M3-13's CSS depth work.
 - Parser void-element stack nesting in `<head>` (see
   above) → M3-58.
+
+Review round 1 (cross-vendor, DeepSeek via `wave.sh review`):
+REQUEST CHANGES on one defect — the total byte cap was
+checked only after each download, so refused bodies still
+transferred. Fixed: the cap refuses before issuing a fetch
+once spent, bounds each read by the remaining total, and
+charges every completed download (SRI failures included);
+a request-counting unit test pins that the transfer stops.
+The same round's suggestions are also in: cross-origin
+apply/refusal cases pinning ADR 0044 decision 3, a
+redirected-import relative-resolution case, empty-`@import`
+URL ignored, case/space-tolerant `charset=` parsing, and
+`rel="alternate stylesheet"` not applied. `just check`
+re-run green on the fixed head.

@@ -460,8 +460,14 @@ fn collect_stylesheet_items_into(
             let is_stylesheet = rel
                 .split_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+            // An alternate stylesheet is a named alternative
+            // set, not applied by default.
+            let is_alternate = rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("alternate"));
             let href = dom.get_attribute(child, "href").map(str::trim);
             if is_stylesheet
+                && !is_alternate
                 && dom.get_attribute(child, "disabled").is_none()
                 && css_type_applies(dom, child)
                 && style_media_applies(dom.get_attribute(child, "media"))
@@ -650,10 +656,10 @@ fn parse_import_chunk(chunk: &str) -> Option<(String, String)> {
 fn decode_loaded_stylesheet(loaded: &spiral_browser::subresource::LoadedSubresource) -> String {
     let charset = loaded.content_type.as_deref().and_then(|content_type| {
         content_type.split(';').skip(1).find_map(|parameter| {
-            parameter
-                .trim()
-                .strip_prefix("charset=")
-                .map(|value| value.trim().trim_matches(|c| c == '"' || c == '\''))
+            let (key, value) = parameter.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches(|c| c == '"' || c == '\''))
         })
     });
     spiral_fmt::encoding::decode_text_bytes(&loaded.body, charset)
@@ -697,6 +703,10 @@ async fn drain_sheet_frames<R: spiral_core::Resolver>(
         if let Some((raw_url, media)) = parse_import_chunk(trimmed) {
             if seen_non_import {
                 eprintln!("spiral-renderer: @import after other rules ignored: {chunk:?}");
+                continue;
+            }
+            if raw_url.is_empty() {
+                eprintln!("spiral-renderer: @import with an empty URL ignored");
                 continue;
             }
             if !style_media_applies(Some(&media)) {

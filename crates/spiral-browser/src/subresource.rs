@@ -172,6 +172,16 @@ impl SubresourceLoader {
         if self.fetches_used >= self.limits.max_fetches {
             return Err(SubresourceRefusal::FetchCountLimit(self.limits.max_fetches));
         }
+        // The total budget refuses before any transfer once
+        // it is spent, and bounds the read below by what
+        // remains, so the cap limits bytes actually moved —
+        // not just bytes accepted (review round 1).
+        if self.bytes_used >= self.limits.max_total_bytes {
+            return Err(SubresourceRefusal::TotalByteLimit(
+                self.limits.max_total_bytes,
+            ));
+        }
+        let total_remaining = self.limits.max_total_bytes - self.bytes_used;
         let started = *self.started.get_or_insert_with(Instant::now);
         let remaining = self
             .limits
@@ -182,21 +192,25 @@ impl SubresourceLoader {
         self.fetches_used += 1;
         let loaded = tokio::time::timeout(
             remaining,
-            fetch_stylesheet_within(client, url, self.limits.max_bytes_per_fetch),
+            fetch_stylesheet_within(
+                client,
+                url,
+                self.limits.max_bytes_per_fetch,
+                self.limits.max_total_bytes,
+                total_remaining,
+            ),
         )
         .await
         .map_err(|_| SubresourceRefusal::TimeLimit)??;
-        if self.bytes_used + loaded.body.len() > self.limits.max_total_bytes {
-            return Err(SubresourceRefusal::TotalByteLimit(
-                self.limits.max_total_bytes,
-            ));
-        }
+        // Charge every completed download to the total,
+        // including one the integrity check is about to
+        // refuse: the bytes were still transferred.
+        self.bytes_used += loaded.body.len();
         if let Some(integrity) = integrity.filter(|value| !value.trim().is_empty()) {
             if !sri_matches(integrity, &loaded.body) {
                 return Err(SubresourceRefusal::IntegrityFailed);
             }
         }
-        self.bytes_used += loaded.body.len();
         Ok(loaded)
     }
 }
@@ -207,7 +221,9 @@ impl SubresourceLoader {
 async fn fetch_stylesheet_within<R: Resolver>(
     client: &Client<R>,
     url: &str,
-    max_bytes: usize,
+    max_bytes_per_fetch: usize,
+    max_total_bytes: usize,
+    total_remaining: usize,
 ) -> Result<LoadedSubresource, SubresourceRefusal> {
     let mut response: StreamingResponse = client
         .get_streaming_for_kind(url, CspFetchKind::StyleElem)
@@ -249,8 +265,14 @@ async fn fetch_stylesheet_within<R: Resolver>(
             .await
             .map_err(|err| SubresourceRefusal::FetchFailed(err.to_string()))?;
         let Some(chunk) = chunk else { break };
-        if body.len() + chunk.len() > max_bytes {
-            return Err(SubresourceRefusal::PerFetchByteLimit(max_bytes));
+        // Bound the read by whichever budget is tighter,
+        // and blame the refusal on that budget.
+        if body.len() + chunk.len() > max_bytes_per_fetch.min(total_remaining) {
+            return Err(if total_remaining < max_bytes_per_fetch {
+                SubresourceRefusal::TotalByteLimit(max_total_bytes)
+            } else {
+                SubresourceRefusal::PerFetchByteLimit(max_bytes_per_fetch)
+            });
         }
         body.extend_from_slice(&chunk);
     }
@@ -276,8 +298,13 @@ mod tests {
     const CSS: &[u8] = b"body { background-color: #ff0000; }";
 
     /// One-shot loopback server answering every connection
-    /// with the same status/headers/body. Returns its port.
-    fn serve_once(status: &str, headers: &str, body: &[u8]) -> u16 {
+    /// with the same status/headers/body. Returns its port
+    /// and a counter of requests it has answered.
+    fn serve_once(
+        status: &str,
+        headers: &str,
+        body: &[u8],
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<usize>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let head = format!(
@@ -285,17 +312,20 @@ mod tests {
             body.len()
         );
         let body = body.to_vec();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let counted = std::sync::Arc::clone(&requests);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
+                *counted.lock().expect("counter lock") += 1;
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
             }
         });
-        port
+        (port, requests)
     }
 
     fn client() -> Client<DnsResolver> {
@@ -306,7 +336,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stylesheet_loads_through_the_loader() {
-        let port = serve_once("200 OK", "content-type: text/css\r\n", CSS);
+        let (port, _) = serve_once("200 OK", "content-type: text/css\r\n", CSS);
         let mut loader = SubresourceLoader::default();
         let loaded = loader
             .fetch_stylesheet(&client(), &format!("http://127.0.0.1:{port}/s.css"), None)
@@ -333,7 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_fetch_count_limit_is_enforced() {
-        let port = serve_once("200 OK", "content-type: text/css\r\n", CSS);
+        let (port, _) = serve_once("200 OK", "content-type: text/css\r\n", CSS);
         let url = format!("http://127.0.0.1:{port}/s.css");
         let limits = SubresourceLimits {
             max_fetches: 1,
@@ -354,7 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_per_fetch_byte_cap_is_enforced() {
-        let port = serve_once("200 OK", "content-type: text/css\r\n", CSS);
+        let (port, _) = serve_once("200 OK", "content-type: text/css\r\n", CSS);
         let limits = SubresourceLimits {
             max_bytes_per_fetch: 4,
             ..SubresourceLimits::default()
@@ -366,6 +396,36 @@ mod tests {
         assert!(
             matches!(refused, Err(SubresourceRefusal::PerFetchByteLimit(4))),
             "expected PerFetchByteLimit, got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_total_byte_cap_stops_further_transfers() {
+        // The total budget fits exactly one body: the
+        // second fetch must refuse before issuing another
+        // request (review round 1: the cap previously only
+        // applied after each full download).
+        let (port, requests) = serve_once("200 OK", "content-type: text/css\r\n", CSS);
+        let url = format!("http://127.0.0.1:{port}/s.css");
+        let limits = SubresourceLimits {
+            max_total_bytes: CSS.len(),
+            ..SubresourceLimits::default()
+        };
+        let mut loader = SubresourceLoader::new(limits);
+        let client = client();
+        loader
+            .fetch_stylesheet(&client, &url, None)
+            .await
+            .expect("first fetch fills the total budget exactly");
+        let refused = loader.fetch_stylesheet(&client, &url, None).await;
+        assert!(
+            matches!(refused, Err(SubresourceRefusal::TotalByteLimit(_))),
+            "expected TotalByteLimit, got {refused:?}"
+        );
+        assert_eq!(
+            *requests.lock().expect("counter lock"),
+            1,
+            "no second transfer was issued"
         );
     }
 
