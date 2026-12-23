@@ -396,47 +396,114 @@ fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
     scripts
 }
 
-/// One `<style>` element queued for the cascade (M3-50): its
-/// raw text and `nonce`, after the `type`/`media` gating in
-/// [`collect_page_styles`]. The document CSP verdict is taken
-/// when the sheet is assembled, against the same installed
-/// `SecurityContext` inline scripts are judged under.
+/// One author stylesheet source queued for the cascade, in
+/// document order (M3-50, M3-51): an inline `<style>` block
+/// (raw text and `nonce`; the document CSP inline verdict is
+/// taken when the sheet is assembled, against the same
+/// installed `SecurityContext` scripts are judged under), or
+/// an external `<link rel="stylesheet">` (resolved URL and
+/// `integrity`, fetched through the shared subresource
+/// loader, whose client-side per-hop checks include the CSP
+/// fetch verdict).
 #[cfg(any(unix, windows))]
-struct PageStyle {
-    text: String,
-    nonce: Option<String>,
+enum StylesheetItem {
+    Inline {
+        text: String,
+        nonce: Option<String>,
+    },
+    Linked {
+        url: String,
+        integrity: Option<String>,
+    },
 }
 
-/// Queue the document's `<style>` elements in document order
-/// (M3-50). Only CSS applies: a present `type` other than
-/// `text/css` is skipped, and a `media` attribute Gyre has no
-/// context to evaluate (anything beyond a bare `all`/`screen`
-/// token, e.g. `print` or a query) does not apply (M3-13
-/// evaluates media properly). Collection runs at render time,
-/// after page scripts, so styles they added or changed count.
+/// Queue the document's `<style>` elements and stylesheet
+/// links in document order (M3-50; links since M3-51). Only
+/// CSS applies: a present `type` other than `text/css` is
+/// skipped, and a `media` attribute Gyre has no context to
+/// evaluate (anything beyond a bare `all`/`screen` token,
+/// e.g. `print` or a query) does not apply (M3-13 evaluates
+/// media properly). A link applies only when its `rel`
+/// token list contains `stylesheet`, it is not `disabled`,
+/// and its `href` resolves against the document URL.
+/// Collection runs at render time, after page scripts, so
+/// styles they added or changed count.
 #[cfg(any(unix, windows))]
-fn collect_page_styles(dom: &spiral_dom::Dom) -> Vec<PageStyle> {
-    let mut styles = Vec::new();
-    for id in dom.descendants_by_tag(dom.root, "style") {
-        let ty = dom
-            .get_attribute(id, "type")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if !ty.is_empty() && ty != "text/css" {
-            continue;
+fn collect_stylesheet_items(dom: &spiral_dom::Dom, base: &Url) -> Vec<StylesheetItem> {
+    let mut items = Vec::new();
+    collect_stylesheet_items_into(dom, dom.root, base, &mut items);
+    items
+}
+
+#[cfg(any(unix, windows))]
+fn collect_stylesheet_items_into(
+    dom: &spiral_dom::Dom,
+    id: spiral_dom::NodeId,
+    base: &Url,
+    out: &mut Vec<StylesheetItem>,
+) {
+    for child in dom.get_children(id).unwrap_or_default() {
+        let tag = dom.get_tag(child).unwrap_or_default();
+        if tag.eq_ignore_ascii_case("style") {
+            if css_type_applies(dom, child)
+                && style_media_applies(dom.get_attribute(child, "media"))
+            {
+                let mut text = String::new();
+                collect_element_text(dom, child, &mut text);
+                out.push(StylesheetItem::Inline {
+                    text,
+                    nonce: dom.get_attribute(child, "nonce").map(str::to_string),
+                });
+            }
+        } else if tag.eq_ignore_ascii_case("link") {
+            let rel = dom.get_attribute(child, "rel").unwrap_or_default();
+            let is_stylesheet = rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+            // An alternate stylesheet is a named alternative
+            // set, not applied by default.
+            let is_alternate = rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("alternate"));
+            let href = dom.get_attribute(child, "href").map(str::trim);
+            if is_stylesheet
+                && !is_alternate
+                && dom.get_attribute(child, "disabled").is_none()
+                && css_type_applies(dom, child)
+                && style_media_applies(dom.get_attribute(child, "media"))
+                && href.is_some_and(|href| !href.is_empty())
+            {
+                match Url::parse_with_base(href.expect("checked non-empty"), base) {
+                    Ok(resolved) => out.push(StylesheetItem::Linked {
+                        url: resolved.as_str().to_string(),
+                        integrity: dom.get_attribute(child, "integrity").map(str::to_string),
+                    }),
+                    Err(err) => {
+                        eprintln!("spiral-renderer: unresolvable stylesheet href {href:?}: {err}");
+                    }
+                }
+            }
         }
-        if !style_media_applies(dom.get_attribute(id, "media")) {
-            continue;
-        }
-        let mut text = String::new();
-        collect_element_text(dom, id, &mut text);
-        styles.push(PageStyle {
-            text,
-            nonce: dom.get_attribute(id, "nonce").map(str::to_string),
-        });
+        // Recurse into every element, including `style` and
+        // `link`: the parser keeps void head elements (such
+        // as `link`) on its open-elements stack, so following
+        // siblings nest inside them in the DOM (M3-51 found
+        // this; the parser-side fix is M3-58's). Pre-order
+        // traversal still yields document order.
+        collect_stylesheet_items_into(dom, child, base, out);
     }
-    styles
+}
+
+/// Whether an element's `type` attribute allows CSS: absent
+/// or empty (the default), or `text/css`.
+#[cfg(any(unix, windows))]
+fn css_type_applies(dom: &spiral_dom::Dom, id: spiral_dom::NodeId) -> bool {
+    let ty = dom
+        .get_attribute(id, "type")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    ty.is_empty() || ty == "text/css"
 }
 
 /// Whether a `<style media>` value selects this (screen-like)
@@ -526,42 +593,247 @@ fn split_css_rules(css: &str) -> Vec<String> {
     chunks
 }
 
-/// The page's author stylesheet (M3-50): every collected
-/// `<style>` block in document order, concatenated into one
-/// sheet for layout and paint. A block the document CSP
-/// refuses (`style-src-elem` chain, judged like inline
-/// script) is skipped with a log line. Each surviving block
-/// is split into top-level rules and parsed rule by rule, so
-/// one rule the parser cannot handle is skipped alone rather
-/// than discarding the block's supported rules; `@media`
+/// One sheet being expanded into the page's author
+/// stylesheet (M3-51): its remaining top-level rule chunks,
+/// the URL its relative `@import`s resolve against, its
+/// `@import` depth (the document's own sheets are 0), and
+/// whether a non-`@import` rule has been seen (an `@import`
+/// after one is invalid and ignored, as in CSS).
+#[cfg(any(unix, windows))]
+struct SheetFrame {
+    chunks: std::collections::VecDeque<String>,
+    base: Url,
+    depth: usize,
+    seen_non_import: bool,
+}
+
+#[cfg(any(unix, windows))]
+fn sheet_frame(text: &str, base: Url, depth: usize) -> SheetFrame {
+    SheetFrame {
+        chunks: split_css_rules(text).into(),
+        base,
+        depth,
+        seen_non_import: false,
+    }
+}
+
+/// Strip leading whitespace and whole `/* … */` comments,
+/// so a licence header before `@import`/`@charset` does not
+/// hide the at-rule (bot review round 1). An unterminated
+/// comment swallows the rest.
+#[cfg(any(unix, windows))]
+fn strip_leading_css_comments(css: &str) -> &str {
+    let mut rest = css.trim_start();
+    while let Some(after_open) = rest.strip_prefix("/*") {
+        match after_open.find("*/") {
+            Some(close) => rest = after_open[close + 2..].trim_start(),
+            None => return "",
+        }
+    }
+    rest
+}
+
+/// Parse an `@import` chunk into its raw URL reference and
+/// trailing media list (`""` when absent), accepting both
+/// the `url(…)` and quoted-string forms. Anything else is
+/// not an import this loader understands.
+#[cfg(any(unix, windows))]
+fn parse_import_chunk(chunk: &str) -> Option<(String, String)> {
+    let trimmed = strip_leading_css_comments(chunk);
+    if !trimmed.get(..7)?.eq_ignore_ascii_case("@import") {
+        return None;
+    }
+    let rest = trimmed[7..].trim_start();
+    let (url, after) = if rest
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+    {
+        let inner = &rest[4..];
+        let close = inner.find(')')?;
+        let raw = inner[..close]
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        (raw.to_string(), &inner[close + 1..])
+    } else {
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let body = &rest[quote.len_utf8()..];
+        let close = body.find(quote)?;
+        (body[..close].to_string(), &body[close + quote.len_utf8()..])
+    };
+    let media = after.trim().trim_end_matches(';').trim();
+    Some((url, media.to_string()))
+}
+
+/// Decode a loaded stylesheet body with its declared
+/// charset, else UTF-8 lossily (the transport-charset
+/// handling `spiral_fmt::encoding` already provides for
+/// documents).
+#[cfg(any(unix, windows))]
+fn decode_loaded_stylesheet(loaded: &spiral_browser::subresource::LoadedSubresource) -> String {
+    let charset = loaded.content_type.as_deref().and_then(|content_type| {
+        content_type.split(';').skip(1).find_map(|parameter| {
+            let (key, value) = parameter.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches(|c| c == '"' || c == '\''))
+        })
+    });
+    spiral_fmt::encoding::decode_text_bytes(&loaded.body, charset)
+}
+
+/// Expand the frame stack into `sheet` (M3-51): frames are
+/// processed depth-first in document order, so an imported
+/// sheet's rules land exactly where its `@import` stood. An
+/// import is honoured only before any other rule in its
+/// sheet (`@charset` excepted), within the loader's depth
+/// limit and media gate, and through the shared loader —
+/// a refused import is logged and skipped like any other
+/// refused rule.
+#[cfg(any(unix, windows))]
+async fn drain_sheet_frames<R: spiral_core::Resolver>(
+    stack: &mut Vec<SheetFrame>,
+    loader: &mut spiral_browser::subresource::SubresourceLoader,
+    client: &Client<R>,
+    sheet: &mut spiral_fmt::Stylesheet,
+) {
+    while !stack.is_empty() {
+        let (chunk, depth, base, seen_non_import) = {
+            let frame = stack.last_mut().expect("stack checked non-empty");
+            match frame.chunks.pop_front() {
+                Some(chunk) => (
+                    chunk,
+                    frame.depth,
+                    frame.base.clone(),
+                    frame.seen_non_import,
+                ),
+                None => {
+                    stack.pop();
+                    continue;
+                }
+            }
+        };
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((raw_url, media)) = parse_import_chunk(trimmed) {
+            if seen_non_import {
+                eprintln!("spiral-renderer: @import after other rules ignored: {chunk:?}");
+                continue;
+            }
+            if raw_url.is_empty() {
+                eprintln!("spiral-renderer: @import with an empty URL ignored");
+                continue;
+            }
+            if !style_media_applies(Some(&media)) {
+                continue;
+            }
+            if depth + 1 > loader.limits().max_import_depth {
+                eprintln!(
+                    "spiral-renderer: @import {raw_url:?} exceeds the import depth limit; skipped"
+                );
+                continue;
+            }
+            let resolved = match Url::parse_with_base(&raw_url, &base) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    eprintln!("spiral-renderer: unresolvable @import {raw_url:?}: {err}");
+                    continue;
+                }
+            };
+            match loader
+                .fetch_stylesheet(client, &resolved.as_str(), None)
+                .await
+            {
+                Ok(loaded) => {
+                    let text = decode_loaded_stylesheet(&loaded);
+                    let child_base =
+                        Url::parse(&loaded.final_url).unwrap_or_else(|_| resolved.clone());
+                    stack.push(sheet_frame(&text, child_base, depth + 1));
+                }
+                Err(refusal) => {
+                    eprintln!("spiral-renderer: @import {resolved} skipped: {refusal}");
+                }
+            }
+            continue;
+        }
+        if !strip_leading_css_comments(trimmed)
+            .to_ascii_lowercase()
+            .starts_with("@charset")
+        {
+            if let Some(frame) = stack.last_mut() {
+                frame.seen_non_import = true;
+            }
+        }
+        match spiral_fmt::parse_css(trimmed) {
+            Ok(parsed) => sheet.rules.extend(parsed.rules),
+            Err(err) => {
+                eprintln!("spiral-renderer: style rule skipped, not parseable: {err}")
+            }
+        }
+    }
+}
+
+/// The page's author stylesheet (M3-50, links and `@import`
+/// since M3-51): every collected `<style>` block and
+/// stylesheet link in document order, concatenated into one
+/// sheet for layout and paint. An inline block the document
+/// CSP refuses (`style-src-elem` chain, judged like inline
+/// script) is skipped with a log line; a linked sheet goes
+/// through the shared subresource loader (per-hop document
+/// policy inside the client, limits and resource-kind
+/// judgements in the loader). Each sheet is split into
+/// top-level rules and parsed rule by rule, so one rule the
+/// parser cannot handle is skipped alone rather than
+/// discarding the block's supported rules; `@media`
 /// contents never apply because Gyre has no media context
 /// (its documented subset, M3-13).
 #[cfg(any(unix, windows))]
-fn page_stylesheet(
+async fn page_stylesheet(
+    session: &RendererSession,
     dom: &spiral_dom::Dom,
-    headers: Option<&ResponseSecurityHeaders>,
+    document: &Url,
 ) -> spiral_fmt::Stylesheet {
+    let context = session.client.security_context();
+    let headers = context.as_ref().map(|context| &context.document_headers);
+    let mut loader = spiral_browser::subresource::SubresourceLoader::default();
     let mut sheet = spiral_fmt::Stylesheet::default();
-    for style in collect_page_styles(dom) {
-        if let Some(headers) = headers {
-            let verdict = headers.csp_allows_inline(
-                CspFetchKind::StyleElem,
-                style.text.as_bytes(),
-                style.nonce.as_deref(),
-            );
-            if !verdict.is_allowed() {
-                eprintln!("spiral-renderer: style block blocked by CSP ({verdict:?})");
-                continue;
+    for item in collect_stylesheet_items(dom, document) {
+        let mut stack: Vec<SheetFrame> = Vec::new();
+        match item {
+            StylesheetItem::Inline { text, nonce } => {
+                if let Some(headers) = headers {
+                    let verdict = headers.csp_allows_inline(
+                        CspFetchKind::StyleElem,
+                        text.as_bytes(),
+                        nonce.as_deref(),
+                    );
+                    if !verdict.is_allowed() {
+                        eprintln!("spiral-renderer: style block blocked by CSP ({verdict:?})");
+                        continue;
+                    }
+                }
+                stack.push(sheet_frame(&text, document.clone(), 0));
             }
-        }
-        for chunk in split_css_rules(&style.text) {
-            match spiral_fmt::parse_css(&chunk) {
-                Ok(parsed) => sheet.rules.extend(parsed.rules),
-                Err(err) => {
-                    eprintln!("spiral-renderer: style rule skipped, not parseable: {err}")
+            StylesheetItem::Linked { url, integrity } => {
+                match loader
+                    .fetch_stylesheet(&session.client, &url, integrity.as_deref())
+                    .await
+                {
+                    Ok(loaded) => {
+                        let text = decode_loaded_stylesheet(&loaded);
+                        let base =
+                            Url::parse(&loaded.final_url).unwrap_or_else(|_| document.clone());
+                        stack.push(sheet_frame(&text, base, 0));
+                    }
+                    Err(refusal) => {
+                        eprintln!("spiral-renderer: stylesheet {url} skipped: {refusal}");
+                        continue;
+                    }
                 }
             }
         }
+        drain_sheet_frames(&mut stack, &mut loader, &session.client, &mut sheet).await;
     }
     sheet
 }
@@ -1465,11 +1737,13 @@ async fn serve_navigation(
         // changed before this first paint count (M3-50 goal
         // 4), and each block is judged by the document CSP
         // installed for this navigation.
-        let context = session.client.security_context();
-        let stylesheet = page_stylesheet(
-            dom,
-            context.as_ref().map(|context| &context.document_headers),
-        );
+        let stylesheet = match Url::parse(&final_url) {
+            Ok(document_url) => page_stylesheet(session, dom, &document_url).await,
+            Err(err) => {
+                eprintln!("spiral-renderer: bad final URL {final_url:?} ({err}); no page styles");
+                spiral_fmt::Stylesheet::default()
+            }
+        };
         spiral_browser::slice::render_dom_frame_with_stylesheet(dom, &stylesheet)
     };
     let frame = match rendered {

@@ -995,6 +995,20 @@ impl<R: Resolver> Client<R> {
     /// content, CSP) + egress(URL) + filter + cookie-context
     /// for one hop.
     fn prepare(&self, parsed: &ParsedUrl) -> Result<Prepared> {
+        self.prepare_inner(parsed, None)
+    }
+
+    /// [`Self::prepare`] with a per-fetch CSP kind override
+    /// (M3-51): subresource loads whose kind is not the
+    /// installed document context's declared kind (a
+    /// stylesheet fetch against a context installed for
+    /// scripts) are judged under the override instead, per
+    /// hop, exactly as the context kind would be.
+    fn prepare_inner(
+        &self,
+        parsed: &ParsedUrl,
+        csp_kind_override: Option<policy::CspFetchKind>,
+    ) -> Result<Prepared> {
         // HSTS rewrite happens before every other check so the
         // egress/filter/cookie surfaces all see the final URL.
         let rewritten = self.hsts_rewrite_url(&parsed.url);
@@ -1060,7 +1074,7 @@ impl<R: Resolver> Client<R> {
                 effective.canonical
             )));
         }
-        self.check_csp(&effective)?;
+        self.check_csp(&effective, csp_kind_override)?;
         if let Some(policy) = &self.egress_policy {
             policy
                 .check_url(&effective.url)
@@ -1134,7 +1148,11 @@ impl<R: Resolver> Client<R> {
     /// policies (intersection across headers) for the fetch
     /// kind the document context declares; navigations are
     /// never CSP-blocked by their own not-yet-known policies.
-    fn check_csp(&self, parsed: &ParsedUrl) -> Result<()> {
+    fn check_csp(
+        &self,
+        parsed: &ParsedUrl,
+        kind_override: Option<policy::CspFetchKind>,
+    ) -> Result<()> {
         let state = self
             .security
             .lock()
@@ -1146,7 +1164,7 @@ impl<R: Resolver> Client<R> {
             return Ok(());
         }
         let verdict = context.document_headers.csp_allows(
-            context.fetch_kind,
+            kind_override.unwrap_or(context.fetch_kind),
             &context.document_url,
             &parsed.url,
         );
@@ -1767,23 +1785,52 @@ impl<R: Resolver> Client<R> {
     /// consumed chunk by chunk via
     /// [`StreamingResponse::next_chunk`].
     pub async fn get_streaming(&self, url: &str) -> Result<StreamingResponse> {
-        timeout(REQUEST_TIMEOUT, self.get_streaming_inner(url))
-            .await
-            .map_err(|_| {
-                let host = parse_url(url).map(|parsed| parsed.host).unwrap_or_default();
-                load_error(
-                    LoadFailure::TimedOut,
-                    &host,
-                    format!("request to {url} timed out"),
-                )
-            })?
+        self.get_streaming_timed(url, None).await
     }
 
-    async fn get_streaming_inner(&self, url: &str) -> Result<StreamingResponse> {
+    /// Perform a `GET` with an explicit CSP fetch kind for the
+    /// per-hop document-policy verdict (M3-51), instead of the
+    /// installed document context's declared kind. Everything
+    /// else — HSTS, mixed content, filter, cookies, referrer,
+    /// broker purpose — follows the installed context exactly
+    /// as [`Self::get_streaming`].
+    pub async fn get_streaming_for_kind(
+        &self,
+        url: &str,
+        kind: policy::CspFetchKind,
+    ) -> Result<StreamingResponse> {
+        self.get_streaming_timed(url, Some(kind)).await
+    }
+
+    async fn get_streaming_timed(
+        &self,
+        url: &str,
+        kind_override: Option<policy::CspFetchKind>,
+    ) -> Result<StreamingResponse> {
+        timeout(
+            REQUEST_TIMEOUT,
+            self.get_streaming_inner_kind(url, kind_override),
+        )
+        .await
+        .map_err(|_| {
+            let host = parse_url(url).map(|parsed| parsed.host).unwrap_or_default();
+            load_error(
+                LoadFailure::TimedOut,
+                &host,
+                format!("request to {url} timed out"),
+            )
+        })?
+    }
+
+    async fn get_streaming_inner_kind(
+        &self,
+        url: &str,
+        kind_override: Option<policy::CspFetchKind>,
+    ) -> Result<StreamingResponse> {
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
         loop {
-            let prepared = self.prepare(&current)?;
+            let prepared = self.prepare_inner(&current, kind_override)?;
             let original = current.canonical.clone();
             // GET is always simple, so this is a no-op today; it
             // keeps the streaming entry point on the same
