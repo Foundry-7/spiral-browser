@@ -187,7 +187,7 @@ Dormant bot-workflow model pins are not live routing.
 | `bash scripts/wave.sh sweep` | One pass over the open PRs: reviews heads without a verdict, merges those labelled `owner:approved`; needs no agent |
 | `bash scripts/sweep-timer.sh status` | Hourly timer for the sweep on the owner's Mac (`install`/`uninstall`: ask the owner first) |
 | `bash scripts/wave.sh task <id>` | Run one task through review/fix/ship; prints one outcome line |
-| `node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/wave.test.mjs` | Dispatcher and wave test suites |
+| `node --test scripts/agent-runner.test.mjs scripts/agent-runner-loop.test.mjs scripts/agent-ship.test.mjs scripts/agent-spend.test.mjs scripts/agent-usage.test.mjs scripts/agent-review-tiers.test.mjs scripts/wave.test.mjs scripts/review-extract.test.mjs` | Dispatcher and wave test suites |
 
 ## 6. Rules
 
