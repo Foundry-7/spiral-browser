@@ -1106,9 +1106,21 @@ fn item_outer_measure(
     _columns: bool,
 ) -> f32 {
     if item.is_text {
-        return max_content_width(dom, ctx.stylesheet, item.node_id, container_width);
+        return max_content_width(
+            dom,
+            ctx.stylesheet,
+            item.node_id,
+            container_width,
+            ctx.image_sizes,
+        );
     }
-    let content = max_content_width(dom, ctx.stylesheet, item.node_id, container_width);
+    let content = max_content_width(
+        dom,
+        ctx.stylesheet,
+        item.node_id,
+        container_width,
+        ctx.image_sizes,
+    );
     content + item.border_padding_w + item.margin_left + item.margin_right
 }
 

@@ -179,6 +179,35 @@ fn looks_like_svg(data: &[u8]) -> bool {
             .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
 }
 
+/// Whether any `<pattern>` in the SVG text declares a tile
+/// over 1024px on a side or over the pixel cap (attributes
+/// are read crudely and conservatively: a false positive
+/// refuses the image, never admits an oversized tile).
+fn svg_pattern_too_large(text: &str) -> bool {
+    fn attr_number(tag: &str, name: &str) -> Option<f64> {
+        let after = tag.split(name).nth(1)?;
+        let after = after.trim_start().strip_prefix('=')?.trim_start();
+        let number: String = after
+            .trim_matches(|c| c == '"' || c == '\'')
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        number.parse().ok()
+    }
+    let mut rest = text;
+    while let Some(pos) = rest.find("<pattern") {
+        let tag = &rest[pos..];
+        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        if let (Some(w), Some(h)) = (attr_number(tag, "width"), attr_number(tag, "height")) {
+            if w > 1024.0 || h > 1024.0 || w * h > MAX_IMAGE_PIXELS as f64 {
+                return true;
+            }
+        }
+        rest = &rest[pos + "<pattern".len()..];
+    }
+    false
+}
+
 /// Image decoder.
 pub struct ImageDecoder;
 
@@ -368,6 +397,13 @@ impl ImageDecoder {
                 "SVG text exceeds the {MAX_SVG_TEXT_BYTES}-byte cap"
             )));
         }
+        // A second gzip layer would be inflated by usvg's
+        // own unbounded gunzip path: refuse outright
+        // (review round 2 — single-layer .svgz is the
+        // supported form).
+        if text_bytes.starts_with(&[0x1f, 0x8b]) {
+            return Err(parse_err("nested gzip SVG refused"));
+        }
 
         static FONTDB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
         let fontdb = FONTDB.get_or_init(|| {
@@ -385,6 +421,14 @@ impl ImageDecoder {
         };
         let tree = resvg::usvg::Tree::from_data(text_bytes, &options)
             .map_err(|e| parse_err(format!("SVG parse failed: {e}")))?;
+        // Pattern tiles are allocated at their declared
+        // size during rendering, outside the canvas gate;
+        // refuse oversized pattern declarations up front
+        // (review round 2 note).
+        let text = std::str::from_utf8(text_bytes).unwrap_or_default();
+        if svg_pattern_too_large(text) {
+            return Err(parse_err("SVG pattern tile exceeds image limits"));
+        }
         let size = tree.size().to_int_size();
         let (width, height) = check_dimensions(u64::from(size.width()), u64::from(size.height()))?;
         let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
@@ -592,6 +636,34 @@ mod tests {
             pixel(&image, 4, 4),
             [0, 0, 0, 0],
             "the local file was not read into the SVG"
+        );
+    }
+
+    #[test]
+    fn double_gzipped_svg_is_refused() {
+        use std::io::Write as _;
+        fn gz(data: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(data).expect("compress");
+            encoder.finish().expect("finish")
+        }
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ff0000"/></svg>"##;
+        let twice = gz(&gz(svg));
+        let err = ImageDecoder::new().decode(&twice).expect_err("refused");
+        assert!(
+            err.to_string().contains("nested gzip"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn oversized_svg_pattern_is_refused() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><pattern id="p" width="20000" height="20000" patternUnits="userSpaceOnUse"><rect width="20000" height="20000" fill="#ff0000"/></pattern></defs><rect width="8" height="8" fill="url(#p)"/></svg>"##;
+        let err = ImageDecoder::new().decode(svg).expect_err("refused");
+        assert!(
+            err.to_string().contains("pattern"),
+            "unexpected error: {err}"
         );
     }
 

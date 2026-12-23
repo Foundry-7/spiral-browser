@@ -1,6 +1,6 @@
 ---
 id: M3-64
-title: Gate style attributes by CSP, and page styles on every render path
+title: Gate style attributes by CSP, and page styles and images on every render path
 status: todo
 branch:
 agent:
@@ -12,19 +12,22 @@ owns:
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/tests/page_styles.rs
+  - crates/spiral-browser/tests/page_images.rs
   - tasks/M3-64-style-attr-csp-parity.md
   - CHANGELOG.md
 accept:
   - "cargo test -p spiral-browser --test page_styles"
+  - "cargo test -p spiral-browser --test page_images"
   - "just check"
 ---
 
-# M3-64 — Gate style attributes by CSP, and page styles on every render path
+# M3-64 — Gate style attributes by CSP, and page styles and images on every render path
 
 Found in M3-50's Result and its cross-vendor review round 1
 (PR #159). M3-50 applies a page's `<style>` blocks, judged by
-the document CSP, on the renderer path only. Two gaps stay at
-that same plumbing site.
+the document CSP, on the renderer path only. M3-52 added
+images on that same path only. Three gaps stay at that same
+plumbing site.
 
 ## Goal
 
@@ -43,6 +46,11 @@ that same plumbing site.
    path, instead of an empty author sheet. A collection
    helper in `slice.rs` (with the renderer's per-block CSP
    filtering kept on its path) is the natural shape.
+3. The same parity for images (found in M3-52): the
+   browser-process refresh path and the PNG slice load and
+   decode page images (through the shared loader and
+   `spiral-imagedecoder`, as the renderer does since
+   M3-52) instead of rendering with an empty image store.
 
 ## Integration sketch
 

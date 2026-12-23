@@ -183,6 +183,22 @@ fn respond(
                 "<img src=\"/red.png\" width=\"20\" height=\"30\" style=\"height:auto\">",
             ),
         ),
+        "/page-float-img" => (
+            ok,
+            html,
+            img_page(
+                "<style>img { max-width: 100%; }</style>",
+                "<div style=\"float:left\"><img src=\"/red.png\"></div>",
+            ),
+        ),
+        "/page-inline-block-img" => (
+            ok,
+            html,
+            img_page(
+                "<style>img { max-width: 100%; }</style>",
+                "<div style=\"display:inline-block\"><img src=\"/red.png\"></div>",
+            ),
+        ),
         "/page-oversized" => (
             ok,
             html,
@@ -374,6 +390,20 @@ fn images_size_from_attributes_and_css() {
         "height:auto follows the ratio, not the attribute, bbox height {}",
         y1 - y0 + 1
     );
+
+    // Shrink-to-fit wrappers (float, inline-block) must
+    // size around the image's natural size, not collapse
+    // to zero — with `max-width: 100%` of a zero-width
+    // wrapper the image would vanish entirely (review
+    // round 2).
+    for path in ["/page-float-img", "/page-inline-block-img"] {
+        open(&mut app, port, path);
+        let bounds = bbox_matching(&app, exact_red).expect(path);
+        assert!(
+            bounds.2 - bounds.0 >= 4 && bounds.3 - bounds.1 >= 4,
+            "{path}: the image drew at natural size, bbox {bounds:?}"
+        );
+    }
 }
 
 #[test]

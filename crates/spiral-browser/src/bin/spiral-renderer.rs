@@ -982,11 +982,16 @@ async fn load_page_images(
     // between the store, the cache and every display op
     // that draws it; the store's decoded-byte cap bounds
     // retention across the page (review round 1).
-    let mut decoded: std::collections::HashMap<String, Option<spiral_paint::PaintImage>> =
+    // Keyed by URL and integrity together: a later
+    // element's integrity must judge its own fetch, not
+    // inherit an earlier element's verdict for the same URL
+    // (review round 2 note).
+    let mut decoded: std::collections::HashMap<(String, String), Option<spiral_paint::PaintImage>> =
         std::collections::HashMap::new();
     for reference in collect_image_refs(dom, document, stylesheet) {
         let url = reference.url.clone();
-        if !decoded.contains_key(&url) {
+        let cache_key = (url.clone(), reference.integrity.clone().unwrap_or_default());
+        if !decoded.contains_key(&cache_key) {
             let result = match loader
                 .fetch_image(&session.client, &url, reference.integrity.as_deref())
                 .await
@@ -1004,19 +1009,19 @@ async fn load_page_images(
                         rgba: std::sync::Arc::from(image.data),
                     };
                     if images.insert_image(url.clone(), paint_image.clone()) {
-                        decoded.insert(url.clone(), Some(paint_image));
+                        decoded.insert(cache_key.clone(), Some(paint_image));
                     } else {
                         eprintln!("spiral-renderer: image {url} skipped: decoded byte cap reached");
-                        decoded.insert(url.clone(), None);
+                        decoded.insert(cache_key.clone(), None);
                     }
                 }
                 Err(detail) => {
                     eprintln!("spiral-renderer: image {url} skipped: {detail}");
-                    decoded.insert(url.clone(), None);
+                    decoded.insert(cache_key.clone(), None);
                 }
             }
         }
-        if let (Some(node), Some(Some(image))) = (reference.node, decoded.get(&url)) {
+        if let (Some(node), Some(Some(image))) = (reference.node, decoded.get(&cache_key)) {
             images.sizes.insert(node, (image.width, image.height));
         }
     }

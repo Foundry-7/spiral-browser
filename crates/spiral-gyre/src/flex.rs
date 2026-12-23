@@ -607,9 +607,21 @@ fn layout_row(
     // for cross sizes.
     for item in items.iter_mut() {
         if item.is_text {
-            let base = max_content_width(dom, ctx.stylesheet, item.node_id, content_width);
+            let base = max_content_width(
+                dom,
+                ctx.stylesheet,
+                item.node_id,
+                content_width,
+                ctx.image_sizes,
+            );
             item.base_main = base;
-            item.min_main = min_content_width(dom, ctx.stylesheet, item.node_id, content_width);
+            item.min_main = min_content_width(
+                dom,
+                ctx.stylesheet,
+                item.node_id,
+                content_width,
+                ctx.image_sizes,
+            );
             item.hypothetical_main = base.clamp(item.min_main, item.max_main);
             item.main_size = item.hypothetical_main;
             item.align_self = effective_align(container_style, &ResolvedStyle::default());
@@ -641,15 +653,27 @@ fn layout_row(
         );
         let basis = resolve_basis_content(&style, Some(content_width), item.border_padding_main);
         let specified = specified_content_width(&style, content_width);
-        let base = basis
-            .or(specified)
-            .unwrap_or_else(|| max_content_width(dom, ctx.stylesheet, item.node_id, content_width));
+        let base = basis.or(specified).unwrap_or_else(|| {
+            max_content_width(
+                dom,
+                ctx.stylesheet,
+                item.node_id,
+                content_width,
+                ctx.image_sizes,
+            )
+        });
         item.base_main = base;
         let auto_min = match &style.min_width {
             Some(min) if !is_auto_size(min) => min_width_content(&style, content_width),
             _ => {
                 if style.overflow_x == "visible" {
-                    content_min_content_width(dom, ctx.stylesheet, item.node_id, content_width)
+                    content_min_content_width(
+                        dom,
+                        ctx.stylesheet,
+                        item.node_id,
+                        content_width,
+                        ctx.image_sizes,
+                    )
                 } else {
                     0.0
                 }
@@ -921,7 +945,13 @@ fn layout_column(
 
     for item in items.iter_mut() {
         if item.is_text {
-            let metrics_w = max_content_width(dom, ctx.stylesheet, item.node_id, content_width);
+            let metrics_w = max_content_width(
+                dom,
+                ctx.stylesheet,
+                item.node_id,
+                content_width,
+                ctx.image_sizes,
+            );
             let align = effective_align(container_style, &ResolvedStyle::default());
             item.align_self = align.clone();
             let cross = if align == "stretch" || item.specified_cross.is_some() {
@@ -932,6 +962,7 @@ fn layout_column(
                     ctx.stylesheet,
                     item.node_id,
                     content_width,
+                    ctx.image_sizes,
                 ))
             };
             item.cross_forced_width = Some(cross);

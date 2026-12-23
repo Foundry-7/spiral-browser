@@ -579,7 +579,14 @@ fn layout_abspos(
                     - margins_w
                     - border_padding_w)
                     .max(0.0);
-                shrink_width(dom, ctx.stylesheet, node_id, style.clone(), available)
+                shrink_width(
+                    dom,
+                    ctx.stylesheet,
+                    node_id,
+                    style.clone(),
+                    available,
+                    ctx.image_sizes,
+                )
             }
         },
     };
@@ -666,9 +673,10 @@ fn shrink_width(
     node_id: NodeId,
     style: ResolvedStyle,
     available: f32,
+    image_sizes: &crate::measure::ImageSizes,
 ) -> f32 {
-    let max_c = max_content_width(dom, stylesheet, node_id, available);
-    let min_c = min_content_width(dom, stylesheet, node_id, available);
+    let max_c = max_content_width(dom, stylesheet, node_id, available, image_sizes);
+    let min_c = min_content_width(dom, stylesheet, node_id, available, image_sizes);
     let upper = max_c.max(min_c);
     let width = available.clamp(min_c.min(upper), upper);
     clamp_width(&style, available, width)
@@ -1349,6 +1357,7 @@ fn layout_element(
             node_id,
             style.clone(),
             available,
+            ctx.image_sizes,
         ))
     } else {
         None

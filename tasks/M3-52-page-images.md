@@ -98,11 +98,11 @@ tile for `background-image`. One fuzz target per decoder
 
 Commands run (in this worktree, macOS):
 
-- `cargo test -p spiral-imagedecoder --lib` — 15 passed
+- `cargo test -p spiral-imagedecoder --lib` — 17 passed
   (all seven formats decode 8x8 red fixtures; oversized
   PNG header refused at the dimension gate; garbage
-  refused; svgz bomb refused at the text cap; SVG local
-  `<image href>` not read).
+  refused; svgz and double-gzip bombs refused; SVG local
+  `<image href>` not read; oversized SVG pattern refused).
 - `cargo test -p spiral-browser --test page_images` — 4
   passed, 1 ignored (screenshot capture, run explicitly
   and eyeballed: red body band from a linked image):
@@ -126,22 +126,39 @@ Leftovers (each names its owner):
 - `srcset`/`sizes` candidate selection → M3-65
   (new task file in this PR, extra path recorded here).
 - Unquoted `url(…)` CSS references (tokenizer gap: the
-  chunk fails to parse and is skipped per-rule) and the
-  parser's void-element stack nesting in `<head>` (the
-  image walk recurses to compensate) → M3-58.
+  chunk fails to parse and is skipped per-rule) → M3-13
+  (owns `spiral-fmt/`; goal extended in this PR).
+- The parser's void-element stack nesting in `<head>`
+  (the image walk recurses to compensate) → M3-58
+  (goal extended in this PR).
 - Media evaluation, `background-repeat`/`-size`/
-  `-position`, flex/grid intrinsic image sizing in the
-  measurement paths → M3-13.
-- Browser-process/PNG-slice image parity (those paths
-  render with an empty image store, as with stylesheets)
-  → M3-64.
+  `-position`, and auto-margin centring for replaced
+  boxes → M3-13 (goals extended in this PR). Flex/grid
+  intrinsic image sizing is fixed here (natural sizes
+  thread through measurement), not left over.
+- Browser-process/PNG-slice parity for stylesheets and
+  images (those paths render with empty author sheet and
+  image store) → M3-64 (goal and `owns:` extended in
+  this PR).
 
-Deviations recorded: `README.md` touched beyond `owns:`
-(the stale "images are ignored" line needed the same
-correction the bot required for stylesheets in M3-51);
-`tasks/M3-65-image-srcset.md` created in this PR for the
-`srcset` leftover. (`slice.rs` needed no deviation: it is
-in `owns:`; the review round noted it, corrected here.)
+Deviations recorded (paths beyond `owns:`, per AGENTS §4):
+`crates/spiral-browser/src/slice.rs` (`RenderImages` and
+the with-images render entry — the only route from the
+renderer's decoded images into the shared pipeline);
+`crates/spiral-browser/src/display_list.rs` (the logo
+`DrawImage` op's data became `Arc<[u8]>` with the op
+type); `README.md` (the stale "images are ignored" line,
+same correction the bot required for stylesheets in
+M3-51); `docs/product-feature-map.md` (the line
+`audit-doc-drift.sh` names when this task flipped to
+done — permitted by the doc-drift exception);
+`tasks/M3-65-image-srcset.md` created here, and goal
+extensions in `tasks/M3-13-layout-css-depth-2.md`,
+`tasks/M3-58-html-tree-construction.md` and
+`tasks/M3-64-style-attr-csp-parity.md` for the leftovers
+above. (An earlier draft of this paragraph wrongly
+claimed `slice.rs` was in `owns:`; review round 2
+caught it.)
 
 Review round 1 (cross-vendor critical, Claude Sonnet via
 `wave.sh review`): REQUEST CHANGES with six blockers, all
@@ -157,5 +174,21 @@ owning sheet during expansion (subdir regression page);
 replaced sizing honours CSS `auto` over dimension
 attributes and keeps aspect ratio through min/max
 clamping (max-width and height:auto regression pages);
-`slice.rs` ownership clarified above. `just check`
+`slice.rs`/`display_list.rs` touches recorded under
+Deviations above (corrected in round 2). `just check`
 re-run green on the fixed head.
+
+Review round 2 (cross-vendor critical): REQUEST CHANGES,
+all fixed: double-gzipped SVG refused after the capped
+decompression (single-layer .svgz only; regression test);
+oversized SVG `<pattern>` tiles refused before render
+(declared-size scan, regression test); intrinsic
+measurement now threads natural image sizes through
+measure/flex/grid so shrink-to-fit wrappers (float,
+inline-block) size around the image instead of collapsing
+to zero (regression pages, with `max-width:100%`); the
+image cache is keyed by (URL, integrity) so a later
+element's integrity judges its own fetch; the scope
+record and leftover owners corrected above (M3-13/M3-58/
+M3-64 goals extended in this PR). `just check` re-run
+green on the fixed head.

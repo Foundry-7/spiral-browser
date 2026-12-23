@@ -38,6 +38,10 @@ fixed crashes only.
 4. A page that declares no encoding and is not valid UTF-8 falls back to
    an older encoding, as the standard suggests, rather than showing
    replacement marks (found in M3-59).
+5. Void elements in `<head>` (`link`, `meta`, `base`) must not stay on
+   the open-elements stack: following siblings currently nest inside
+   them in the DOM (found in M3-51/M3-52; the stylesheet and image
+   walks recurse to compensate).
 
 ## Reachability
 
