@@ -68,6 +68,27 @@ fn respond(path: &str) -> (&'static str, &'static str, Vec<u8>) {
             "content-type: text/html\r\ncontent-security-policy: style-src 'nonce-xyz'\r\n",
             styled("", red_rules()),
         ),
+        "/mixed-validity" => (
+            ok,
+            html,
+            b"<html><head><title>Styles</title>\
+              <style>@font-face { font-family: X; src: url(x.woff2); } \
+              body { background-color: #ff0000; } \
+              @keyframes fade { 0% { opacity: 0; } 100% { opacity: 1; } }</style></head>\
+              <body><p>Styled</p></body></html>"
+                .to_vec(),
+        ),
+        "/media-list" => (ok, html, styled(" media=\"print, screen\"", red_rules())),
+        "/type-plain" => (ok, html, styled(" type=\"text/plain\"", red_rules())),
+        "/meta-csp-none" => (
+            ok,
+            html,
+            b"<html><head><title>Styles</title>\
+              <meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'none'\">\
+              <style>body { background-color: #ff0000; }</style></head>\
+              <body><p>Styled</p></body></html>"
+                .to_vec(),
+        ),
         "/script-added" => (
             ok,
             html,
@@ -175,6 +196,24 @@ fn style_rules_apply_in_order_and_unevaluable_media_does_not() {
 
     open(&mut app, port, "/media-at-rule");
     assert!(!has_colour(&app, RED), "@media contents do not apply yet");
+
+    open(&mut app, port, "/media-list");
+    assert!(has_colour(&app, RED), "a media list with screen applies");
+
+    open(&mut app, port, "/type-plain");
+    assert!(!has_colour(&app, RED), "a non-CSS type does not apply");
+}
+
+#[test]
+fn supported_rules_survive_unsupported_neighbours() {
+    let port = start_server();
+    let mut app = shell();
+
+    // `@font-face` and `@keyframes` percentage selectors are
+    // constructs the CSS parser rejects; the supported body
+    // rule between them must still paint (review round 2).
+    open(&mut app, port, "/mixed-validity");
+    assert!(has_colour(&app, RED), "the supported rule applies");
 }
 
 #[test]
@@ -193,6 +232,9 @@ fn the_document_csp_decides_whether_a_style_block_applies() {
         !has_colour(&app, RED),
         "a nonce policy blocks a nonceless block"
     );
+
+    open(&mut app, port, "/meta-csp-none");
+    assert!(!has_colour(&app, RED), "a meta CSP policy blocks the block");
 }
 
 #[test]

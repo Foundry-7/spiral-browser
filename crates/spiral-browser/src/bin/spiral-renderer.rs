@@ -456,13 +456,86 @@ fn style_media_applies(media: Option<&str>) -> bool {
         .any(|token| matches!(token.trim().to_ascii_lowercase().as_str(), "all" | "screen"))
 }
 
+/// Split stylesheet text into top-level rule chunks
+/// (M3-50 review round 2): a chunk ends at a `}` that closes
+/// its block, or at a `;` outside any block. Braces and
+/// semicolons inside strings and comments do not split.
+/// Splitting is deliberately shallow — nesting is tracked
+/// only by depth — so one construct the parser cannot handle
+/// (an `@font-face` block, a `@keyframes` percentage
+/// selector) fails alone instead of discarding every other
+/// rule in its `<style>` block.
+#[cfg(any(unix, windows))]
+fn split_css_rules(css: &str) -> Vec<String> {
+    let bytes = css.as_bytes();
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_comment {
+            if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_comment = true;
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    chunks.push(css[start..=i].to_string());
+                    start = i + 1;
+                }
+            }
+            b';' if depth == 0 => {
+                chunks.push(css[start..=i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < bytes.len() && !css[start..].trim().is_empty() {
+        chunks.push(css[start..].to_string());
+    }
+    chunks
+}
+
 /// The page's author stylesheet (M3-50): every collected
 /// `<style>` block in document order, concatenated into one
 /// sheet for layout and paint. A block the document CSP
 /// refuses (`style-src-elem` chain, judged like inline
-/// script) and a block that fails to parse are skipped with a
-/// log line; `@media` contents never apply because Gyre has
-/// no media context (its documented subset, M3-13).
+/// script) is skipped with a log line. Each surviving block
+/// is split into top-level rules and parsed rule by rule, so
+/// one rule the parser cannot handle is skipped alone rather
+/// than discarding the block's supported rules; `@media`
+/// contents never apply because Gyre has no media context
+/// (its documented subset, M3-13).
 #[cfg(any(unix, windows))]
 fn page_stylesheet(
     dom: &spiral_dom::Dom,
@@ -481,9 +554,13 @@ fn page_stylesheet(
                 continue;
             }
         }
-        match spiral_fmt::parse_css(&style.text) {
-            Ok(parsed) => sheet.rules.extend(parsed.rules),
-            Err(err) => eprintln!("spiral-renderer: style block failed to parse: {err}"),
+        for chunk in split_css_rules(&style.text) {
+            match spiral_fmt::parse_css(&chunk) {
+                Ok(parsed) => sheet.rules.extend(parsed.rules),
+                Err(err) => {
+                    eprintln!("spiral-renderer: style rule skipped, not parseable: {err}")
+                }
+            }
         }
     }
     sheet

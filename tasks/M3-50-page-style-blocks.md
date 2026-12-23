@@ -70,8 +70,12 @@ block is judged by the installed document `SecurityContext`
 under the `style-src-elem` chain (`csp_allows_inline` with
 `CspFetchKind::StyleElem`, nonce/hash included, exactly as
 inline script is judged); refused blocks are logged and
-skipped. Surviving blocks are parsed and their rules
-concatenated into one author stylesheet, which
+skipped. Surviving blocks are split into top-level rules
+(string/comment-aware) and parsed rule by rule, so one
+construct the parser rejects (an `@font-face` block, a
+`@keyframes` percentage selector) is skipped alone instead
+of discarding the block's supported rules; the rules that
+parse are concatenated into one author stylesheet, which
 `serve_navigation` passes to the new
 `slice::render_dom_frame_with_stylesheet`, so the same
 rules reach both Gyre layout and paint through the existing
@@ -132,3 +136,11 @@ same PR corrects it per AGENTS §4), the stale `docs/architecture.md`
 "page stylesheets are not used" sentence now says `<style>`
 blocks apply, and the two leftovers above moved to the new
 M3-64. `just check` re-run green on the fixed head.
+
+Review round 2 found that one unparseable rule discarded
+its whole `<style>` block. Fixed by the per-rule splitting
+above, with a regression page (`@font-face` and `@keyframes`
+neighbours around a supported rule) and the reviewer's
+suggested pinning cases (media comma list, non-CSS `type`
+skip, meta-delivered CSP): 4 tests pass, `just check` re-run
+green on the fixed head.
