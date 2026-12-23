@@ -326,10 +326,10 @@ const PAGE_TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(
 #[cfg(any(unix, windows))]
 const MAX_SCRIPT_BYTES: usize = 10 * 1024 * 1024;
 
-/// Raw text of a `<script>` element (its text children,
-/// untrimmed — unlike the title/find walker above).
+/// Raw text of a `<script>` or `<style>` element (its text
+/// children, untrimmed — unlike the title/find walker above).
 #[cfg(any(unix, windows))]
-fn collect_script_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut String) {
+fn collect_element_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut String) {
     if dom.node_kind(id) == Some(spiral_dom::NodeKind::Text) {
         if let Some(text) = dom.get_text(id) {
             out.push_str(&text.content);
@@ -337,7 +337,7 @@ fn collect_script_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut 
         return;
     }
     for child in dom.get_children(id).unwrap_or_default() {
-        collect_script_text(dom, child, out);
+        collect_element_text(dom, child, out);
     }
 }
 
@@ -385,7 +385,7 @@ fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
             },
             None => {
                 let mut source = String::new();
-                collect_script_text(dom, id, &mut source);
+                collect_element_text(dom, id, &mut source);
                 scripts.push(PageScript::Inline {
                     source,
                     nonce: dom.get_attribute(id, "nonce").map(str::to_string),
@@ -394,6 +394,99 @@ fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
         }
     }
     scripts
+}
+
+/// One `<style>` element queued for the cascade (M3-50): its
+/// raw text and `nonce`, after the `type`/`media` gating in
+/// [`collect_page_styles`]. The document CSP verdict is taken
+/// when the sheet is assembled, against the same installed
+/// `SecurityContext` inline scripts are judged under.
+#[cfg(any(unix, windows))]
+struct PageStyle {
+    text: String,
+    nonce: Option<String>,
+}
+
+/// Queue the document's `<style>` elements in document order
+/// (M3-50). Only CSS applies: a present `type` other than
+/// `text/css` is skipped, and a `media` attribute Gyre has no
+/// context to evaluate (anything beyond a bare `all`/`screen`
+/// token, e.g. `print` or a query) does not apply (M3-13
+/// evaluates media properly). Collection runs at render time,
+/// after page scripts, so styles they added or changed count.
+#[cfg(any(unix, windows))]
+fn collect_page_styles(dom: &spiral_dom::Dom) -> Vec<PageStyle> {
+    let mut styles = Vec::new();
+    for id in dom.descendants_by_tag(dom.root, "style") {
+        let ty = dom
+            .get_attribute(id, "type")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !ty.is_empty() && ty != "text/css" {
+            continue;
+        }
+        if !style_media_applies(dom.get_attribute(id, "media")) {
+            continue;
+        }
+        let mut text = String::new();
+        collect_element_text(dom, id, &mut text);
+        styles.push(PageStyle {
+            text,
+            nonce: dom.get_attribute(id, "nonce").map(str::to_string),
+        });
+    }
+    styles
+}
+
+/// Whether a `<style media>` value selects this (screen-like)
+/// rendering: absent/empty, or a comma list containing a bare
+/// `all` or `screen` token. Anything Gyre cannot evaluate yet
+/// does not apply by accident (M3-50 goal 2; M3-13).
+#[cfg(any(unix, windows))]
+fn style_media_applies(media: Option<&str>) -> bool {
+    let Some(media) = media.map(str::trim) else {
+        return true;
+    };
+    if media.is_empty() {
+        return true;
+    }
+    media
+        .split(',')
+        .any(|token| matches!(token.trim().to_ascii_lowercase().as_str(), "all" | "screen"))
+}
+
+/// The page's author stylesheet (M3-50): every collected
+/// `<style>` block in document order, concatenated into one
+/// sheet for layout and paint. A block the document CSP
+/// refuses (`style-src-elem` chain, judged like inline
+/// script) and a block that fails to parse are skipped with a
+/// log line; `@media` contents never apply because Gyre has
+/// no media context (its documented subset, M3-13).
+#[cfg(any(unix, windows))]
+fn page_stylesheet(
+    dom: &spiral_dom::Dom,
+    headers: Option<&ResponseSecurityHeaders>,
+) -> spiral_fmt::Stylesheet {
+    let mut sheet = spiral_fmt::Stylesheet::default();
+    for style in collect_page_styles(dom) {
+        if let Some(headers) = headers {
+            let verdict = headers.csp_allows_inline(
+                CspFetchKind::StyleElem,
+                style.text.as_bytes(),
+                style.nonce.as_deref(),
+            );
+            if !verdict.is_allowed() {
+                eprintln!("spiral-renderer: style block blocked by CSP ({verdict:?})");
+                continue;
+            }
+        }
+        match spiral_fmt::parse_css(&style.text) {
+            Ok(parsed) => sheet.rules.extend(parsed.rules),
+            Err(err) => eprintln!("spiral-renderer: style block failed to parse: {err}"),
+        }
+    }
+    sheet
 }
 
 /// Same-origin test for the external-script subset
@@ -1290,7 +1383,17 @@ async fn serve_navigation(
         let Some(dom) = session.dom.as_ref() else {
             return send_bare_complete(transport, tab_id, url.to_string()).await;
         };
-        spiral_browser::render_dom_frame(dom)
+        // Page styles are collected here, after `navigate` has
+        // run the document's scripts, so styles they added or
+        // changed before this first paint count (M3-50 goal
+        // 4), and each block is judged by the document CSP
+        // installed for this navigation.
+        let context = session.client.security_context();
+        let stylesheet = page_stylesheet(
+            dom,
+            context.as_ref().map(|context| &context.document_headers),
+        );
+        spiral_browser::slice::render_dom_frame_with_stylesheet(dom, &stylesheet)
     };
     let frame = match rendered {
         Ok(frame) => frame,

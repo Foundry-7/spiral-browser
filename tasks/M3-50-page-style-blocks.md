@@ -1,7 +1,7 @@
 ---
 id: M3-50
 title: Apply the page's own `<style>` rules
-status: claimed
+status: done
 branch: task/M3-50
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -47,9 +47,79 @@ paint. Nothing crosses a process boundary.
 ## Reachability
 
 `main.rs --window` → `ShellApp::navigate_to` → renderer
-`serve_navigation` → `render_dom_frame`, for every page.
-`page_styles.rs` loads a loopback page and checks its pixels.
+`serve_navigation` → `page_stylesheet` (collected after
+`navigate_inner` has run the page's scripts, each block
+CSP-filtered) → `slice::render_dom_frame_with_stylesheet` →
+Gyre layout and paint, for every page loaded in a renderer.
+`page_styles.rs` loads loopback pages through real renderer
+processes and checks pixels. The browser-process refresh path
+(`window.rs` `refresh_frame`, trusted surfaces) and the PNG
+slice (`fetch_and_render`) still render with an empty author
+sheet; parity is a leftover owned by M3-51.
 
 ## Result
 
-_Not started._
+Done. The renderer collects the document's `<style>` blocks
+at render time — after `navigate_inner` has run the page's
+scripts, so styles a script added or changed before the
+first paint count — in document order
+(`collect_page_styles` in `spiral-renderer.rs`, reusing the
+raw-text walker the script collector uses). A present
+`type` other than `text/css` is skipped. Each remaining
+block is judged by the installed document `SecurityContext`
+under the `style-src-elem` chain (`csp_allows_inline` with
+`CspFetchKind::StyleElem`, nonce/hash included, exactly as
+inline script is judged); refused blocks are logged and
+skipped. Surviving blocks are parsed and their rules
+concatenated into one author stylesheet, which
+`serve_navigation` passes to the new
+`slice::render_dom_frame_with_stylesheet`, so the same
+rules reach both Gyre layout and paint through the existing
+single-stylesheet cascade (`LayoutEngine::layout` /
+`PaintEngine::paint` signatures unchanged, no Gyre or paint
+change needed). `render_dom_frame` keeps its empty-sheet
+behaviour for the browser-process and slice callers.
+
+Goal 2 needed no new code in Gyre: `@media` contents already
+never apply there (no media context; M2-08's documented
+subset, pinned by its `media_rules_are_not_evaluated`
+test). The `<style media>` gate is the renderer's: absent,
+empty, or a comma list containing a bare `all`/`screen`
+token applies; anything else (`print`, a query) does not
+apply by accident. Evaluating media properly is M3-13.
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-browser --test page_styles` — 3 passed
+  (`style_rules_apply_in_order_and_unevaluable_media_does_not`,
+  `the_document_csp_decides_whether_a_style_block_applies`,
+  `styles_added_or_changed_by_script_count`), through real
+  renderer processes against a loopback server: a plain
+  block applies, the later of two blocks wins,
+  `media="screen"` applies, `media="print"` and an `@media`
+  rule do not, `style-src 'none'` blocks, a matching nonce
+  allows and a missing nonce blocks, and script-created and
+  script-changed style elements apply.
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, full
+  workspace tests, build, orphan-exports and doc-drift
+  audits). Two rounds of fix-up on the way: needless-borrow
+  clippy errors in `slice.rs` and a useless-`format!` in the
+  new test, both fixed and the gate re-run green. (Cargo
+  prints pre-existing unused-dependency warnings for a few
+  manifests on this toolchain; the gate passes with them.)
+
+Leftovers (each names its owner):
+
+- External stylesheets (`<link rel=stylesheet>`) do not
+  load yet → M3-51. The browser-process refresh path
+  (`window.rs` `refresh_frame`) and the PNG slice
+  (`fetch_and_render`) also keep the empty author sheet;
+  parity at those call sites rides with M3-51's stylesheet
+  collection work.
+- Media evaluation (`media` queries and `@media` rules
+  actually matching) → M3-13.
+- `style="..."` attributes are not CSP-gated (`style-src-attr`
+  chain): Gyre reads the attribute inside the cascade, so
+  gating needs cascade plumbing rather than collection
+  filtering → M3-13. This task's goal 3 was scoped, per its
+  integration sketch, to collected `<style>` blocks.
