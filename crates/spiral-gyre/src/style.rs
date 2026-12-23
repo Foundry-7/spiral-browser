@@ -167,7 +167,7 @@ pub struct ResolvedStyle {
     /// quoted `url("…")` in the longhand or the `background`
     /// shorthand (M3-52). Not inherited. Unquoted `url(…)`
     /// references fail in the CSS parser and never reach
-    /// here (recorded subset, M3-58).
+    /// here (recorded subset, M3-13).
     pub background_image: Option<String>,
     /// `border-top-color` value. Not inherited; `None`
     /// initial is `currentColor`.
@@ -2210,8 +2210,18 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
     };
     style.background_image = match effective_folded(pool, "background-image", false) {
         EffectiveValue::Inherited => parent.background_image.clone(),
-        EffectiveValue::Concrete(value) => url_from_value(&value).or_else(|| from_shorthand(pool)),
-        EffectiveValue::Initial => from_shorthand(pool),
+        // A concrete longhand governs even when it extracts
+        // nothing (`none`): falling back to the shorthand
+        // would resurrect an image the author switched off
+        // (bot round 3).
+        EffectiveValue::Concrete(value) => url_from_value(&value),
+        EffectiveValue::Initial => {
+            if winning_entry(pool, "background-image", |_| true).is_some() {
+                None // explicit `initial`/`unset`: no shorthand rescue
+            } else {
+                from_shorthand(pool)
+            }
+        }
     };
     style.border_top_color = option_value(
         effective_folded(pool, "border-top-color", false),
@@ -2323,8 +2333,6 @@ fn extract_border_color(val: &Value) -> Value {
     Value::Keyword("currentColor".to_string())
 }
 
-/// Convert a CSS colour value to a painting colour.
-///
 /// Extract a `url("…")` reference from a declaration value
 /// (M3-52): a `url` function whose first argument is a
 /// string (or bare keyword), or the first such function
@@ -2342,6 +2350,7 @@ fn url_from_value(value: &Value) -> Option<String> {
     }
 }
 
+/// Convert a CSS colour value to a painting colour.
 /// Handles `Value::Color` (hex and named colours,
 /// resolved by the parser) and `rgb()`/`rgba()`
 /// functions whose components are numbers or
@@ -3404,6 +3413,10 @@ mod tests {
         assert_eq!(style.background_image.as_deref(), Some("/y.png"));
         // `none` and absence extract nothing.
         let (_, _, style) = styled("div { background-image: none; }");
+        assert_eq!(style.background_image, None);
+        // A concrete `none` longhand governs over the
+        // shorthand instead of falling back to its url.
+        let (_, _, style) = styled("div { background: url(\"/y.png\"); background-image: none; }");
         assert_eq!(style.background_image, None);
         let (_, _, style) = styled("div { color: red; }");
         assert_eq!(style.background_image, None);

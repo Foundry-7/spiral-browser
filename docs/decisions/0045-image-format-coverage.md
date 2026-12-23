@@ -49,11 +49,8 @@ means all seven formats.
    at the padding-box origin (repeat/size/position are
    M3-13's); only quoted `url("…")` references reach the
    cascade (unquoted `url(…)` fails in the CSS tokenizer
-   — M3-58); intrinsic measurement inside flex/grid
-   uses CSS/attribute sizes while `layout_element`
-   applies full replaced sizing (completion is M3-13);
-   SVG `<text>` depends on system fonts readable from
-   the sandbox.
+   — M3-13, which owns `spiral-fmt`); SVG `<text>`
+   depends on system fonts readable from the sandbox.
 
 ## Consequences
 

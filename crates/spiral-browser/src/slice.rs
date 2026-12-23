@@ -335,18 +335,24 @@ impl Default for RenderImages {
 }
 
 impl RenderImages {
-    /// Store one decoded image under its resolved URL if
-    /// the decoded-byte budget allows; returns whether it
-    /// was stored. Re-inserting a stored URL replaces it
-    /// without double-charging.
-    pub fn insert_image(&mut self, url: String, image: spiral_paint::PaintImage) -> bool {
-        let replaced = self.store.get(&url).map_or(0, |old| old.rgba.len());
+    /// Store one decoded image under its (resolved URL,
+    /// integrity) key if the decoded-byte budget allows;
+    /// returns whether it was stored. Re-inserting a
+    /// stored key replaces it without double-charging.
+    pub fn insert_image(
+        &mut self,
+        url: String,
+        integrity: String,
+        image: spiral_paint::PaintImage,
+    ) -> bool {
+        let key = (url, integrity);
+        let replaced = self.store.get(&key).map_or(0, |old| old.rgba.len());
         let net = image.rgba.len().saturating_sub(replaced);
         if self.decoded_bytes + net > self.decoded_cap {
             return false;
         }
         self.decoded_bytes += net;
-        self.store.insert(url, image);
+        self.store.insert(key, image);
         true
     }
 
@@ -503,15 +509,15 @@ mod tests {
             decoded_cap: 10,
             ..Default::default()
         };
-        assert!(images.insert_image("http://x/a.png".to_string(), image(8)));
+        assert!(images.insert_image("http://x/a.png".to_string(), String::new(), image(8)));
         assert_eq!(images.decoded_bytes(), 8);
         // A second distinct image crosses the cap: refused
         // and not retained.
-        assert!(!images.insert_image("http://x/b.png".to_string(), image(8)));
+        assert!(!images.insert_image("http://x/b.png".to_string(), String::new(), image(8)));
         assert_eq!(images.store.len(), 1);
         assert_eq!(images.decoded_bytes(), 8);
-        // Replacing a stored URL charges only the growth.
-        assert!(images.insert_image("http://x/a.png".to_string(), image(10)));
+        // Replacing a stored key charges only the growth.
+        assert!(images.insert_image("http://x/a.png".to_string(), String::new(), image(10)));
         assert_eq!(images.decoded_bytes(), 10);
     }
 }

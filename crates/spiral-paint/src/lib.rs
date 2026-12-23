@@ -581,12 +581,16 @@ pub struct PaintImage {
     pub rgba: std::sync::Arc<[u8]>,
 }
 
-/// Images available to one paint pass, keyed by resolved
-/// absolute URL: the caller (renderer) resolves `<img src>`
-/// and CSS `background-image` references against the
-/// document URL before fetching, and paint resolves the
-/// same way against the document base it is given.
-pub type ImageStore = std::collections::HashMap<String, PaintImage>;
+/// Images available to one paint pass, keyed by (resolved
+/// absolute URL, the referring element's `integrity`
+/// attribute verbatim, `""` for CSS backgrounds): the
+/// caller (renderer) resolves `<img src>` and CSS
+/// `background-image` references against the document URL
+/// before fetching, and paint resolves the same way against
+/// the document base it is given. Keying by integrity too
+/// keeps a bad-integrity element from drawing an image
+/// another element fetched cleanly (review round 2).
+pub type ImageStore = std::collections::HashMap<(String, String), PaintImage>;
 
 /// Paint engine that builds display lists from layout trees.
 pub struct PaintEngine;
@@ -744,7 +748,7 @@ impl PaintEngine {
         let Some(raw) = style.background_image.as_deref() else {
             return;
         };
-        let Some(image) = resolve_paint_image(raw, base_url, images) else {
+        let Some(image) = resolve_paint_image(raw, base_url, images, "") else {
             return;
         };
         if image.width == 0 || image.height == 0 {
@@ -798,7 +802,10 @@ impl PaintEngine {
         }
         let content = node.box_model.content;
         let src = dom.get_attribute(node.node_id, "src").unwrap_or_default();
-        if let Some(image) = resolve_paint_image(src, base_url, images) {
+        let integrity = dom
+            .get_attribute(node.node_id, "integrity")
+            .unwrap_or_default();
+        if let Some(image) = resolve_paint_image(src, base_url, images, integrity) {
             if content.width > 0.0 && content.height > 0.0 {
                 ops.push(RenderOp::DrawImage {
                     x: content.x,
@@ -893,6 +900,7 @@ fn resolve_paint_image<'a>(
     raw: &str,
     base_url: &str,
     images: &'a ImageStore,
+    integrity: &str,
 ) -> Option<&'a PaintImage> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -902,7 +910,7 @@ fn resolve_paint_image<'a>(
         Ok(base) => spiral_core::Url::parse_with_base(raw, &base).ok()?,
         Err(_) => spiral_core::Url::parse(raw).ok()?,
     };
-    images.get(&resolved.as_str())
+    images.get(&(resolved.as_str(), integrity.to_string()))
 }
 
 /// Border box of a laid-out box: the content box grown
@@ -1406,7 +1414,7 @@ mod tests {
             .unwrap();
         let mut store = ImageStore::new();
         store.insert(
-            "http://x/red.png".to_string(),
+            ("http://x/red.png".to_string(), String::new()),
             PaintImage {
                 width: 8,
                 height: 8,

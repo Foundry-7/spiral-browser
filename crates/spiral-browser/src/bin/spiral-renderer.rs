@@ -1008,7 +1008,11 @@ async fn load_page_images(
                         height: image.height,
                         rgba: std::sync::Arc::from(image.data),
                     };
-                    if images.insert_image(url.clone(), paint_image.clone()) {
+                    if images.insert_image(
+                        url.clone(),
+                        reference.integrity.clone().unwrap_or_default(),
+                        paint_image.clone(),
+                    ) {
                         decoded.insert(cache_key.clone(), Some(paint_image));
                     } else {
                         eprintln!("spiral-renderer: image {url} skipped: decoded byte cap reached");

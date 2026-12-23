@@ -184,22 +184,94 @@ fn looks_like_svg(data: &[u8]) -> bool {
 /// are read crudely and conservatively: a false positive
 /// refuses the image, never admits an oversized tile).
 fn svg_pattern_too_large(text: &str) -> bool {
-    fn attr_number(tag: &str, name: &str) -> Option<f64> {
-        let after = tag.split(name).nth(1)?;
-        let after = after.trim_start().strip_prefix('=')?.trim_start();
-        let number: String = after
-            .trim_matches(|c| c == '"' || c == '\'')
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        number.parse().ok()
+    /// Raw attribute value (quotes stripped), if the
+    /// attribute is present at a whitespace boundary.
+    fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let mut search_from = 0;
+        while let Some(pos) = tag[search_from..].find(name) {
+            let start = search_from + pos;
+            let boundary_ok = start == 0 || tag[..start].ends_with(|c: char| c.is_whitespace());
+            if boundary_ok {
+                let after = tag[start + name.len()..].trim_start();
+                if let Some(after_eq) = after.strip_prefix('=') {
+                    let v = after_eq.trim_start();
+                    let quote = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                    let body = &v[quote.len_utf8()..];
+                    let close = body.find(quote)?;
+                    return Some(&body[..close]);
+                }
+            }
+            search_from = start + name.len();
+        }
+        None
     }
+
+    /// Decode numeric XML character references (`&#123;`,
+    /// `&#x1F600;`); anything else passes through unchanged
+    /// (named entities cannot appear in a number).
+    fn decode_char_refs(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(pos) = rest.find("&#") {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 2..];
+            let (digits, radix, consumed) = if let Some(hex) = after.strip_prefix(['x', 'X']) {
+                let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+                (digits, 16, 2)
+            } else {
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                (digits, 10, 0)
+            };
+            let terminator = pos + 2 + consumed + digits.len();
+            if digits.is_empty() || !rest[terminator..].starts_with(';') {
+                out.push_str("&#");
+                rest = &rest[pos + 2..];
+                continue;
+            }
+            match u32::from_str_radix(&digits, radix)
+                .ok()
+                .and_then(char::from_u32)
+            {
+                Some(c) => out.push(c),
+                None => out.push_str(&rest[pos..=terminator]),
+            }
+            rest = &rest[terminator + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Parsed attribute number, distinguishing absent
+    /// (`None` outer) from present-but-unparsable
+    /// (`Some(None)`): the latter refuses (fail closed).
+    fn attr_number(tag: &str, name: &str) -> Option<Option<f64>> {
+        let raw = attr_value(tag, name)?;
+        let decoded = decode_char_refs(raw);
+        Some(decoded.trim().parse::<f64>().ok())
+    }
+
     let mut rest = text;
     while let Some(pos) = rest.find("<pattern") {
         let tag = &rest[pos..];
         let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
-        if let (Some(w), Some(h)) = (attr_number(tag, "width"), attr_number(tag, "height")) {
+        let width = attr_number(tag, "width");
+        let height = attr_number(tag, "height");
+        // Present but unparsable (character references,
+        // whitespace, exponents the old scan missed) must
+        // refuse, never admit (bot round 3).
+        if matches!(width, Some(None)) || matches!(height, Some(None)) {
+            return true;
+        }
+        if let (Some(Some(w)), Some(Some(h))) = (width, height) {
             if w > 1024.0 || h > 1024.0 || w * h > MAX_IMAGE_PIXELS as f64 {
+                return true;
+            }
+        } else if let Some(Some(w)) = width {
+            if w > 1024.0 {
+                return true;
+            }
+        } else if let Some(Some(h)) = height {
+            if h > 1024.0 {
                 return true;
             }
         }
@@ -665,6 +737,21 @@ mod tests {
             err.to_string().contains("pattern"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn svg_pattern_char_ref_and_exponent_sizes_are_refused() {
+        // `&#50;` is "2": the raw text scan must decode
+        // character references (and tolerate whitespace /
+        // scientific notation) instead of admitting values
+        // it cannot parse (bot round 3).
+        for svg in [
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><pattern id="p" width="&#50;0000" height="&#50;0000" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#ff0000"/></pattern></defs><rect width="8" height="8" fill="url(#p)"/></svg>"##.as_slice(),
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><pattern id="p" width=" 2e4" height="20000" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#ff0000"/></pattern></defs><rect width="8" height="8" fill="url(#p)"/></svg>"##.as_slice(),
+        ] {
+            let err = ImageDecoder::new().decode(svg).expect_err("refused");
+            assert!(err.to_string().contains("pattern"), "unexpected error: {err}");
+        }
     }
 
     #[test]
