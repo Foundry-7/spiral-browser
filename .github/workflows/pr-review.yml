@@ -557,9 +557,27 @@ jobs:
           Required reviewed HEAD: $REVIEW_HEAD_SHA" | tee "$output"
           review_status="${PIPESTATUS[0]}"
           set -e
+          # Extract the structured review message (M3-67): the agent's
+          # final text is not always the review, so search earlier
+          # messages too — but only under a strict shape (heading at
+          # the start, verdict marker naming this HEAD as the last
+          # non-blank line), never on mere mentions of the strings.
+          # The final message may carry a preamble before the heading
+          # (Post review strips it); a final message that attempts a
+          # review at all (heading or marker at a line start) always
+          # wins over earlier drafts, however its marker is spaced.
+          # With no structured message the last message is used so
+          # unstructured runs fail closed.
           jq -Rrs '[split("\n")[] | fromjson? | select(.type == "text")] as $texts
-            | ($texts | last | .part.messageID) as $message
-            | [$texts[] | select(.part.messageID == $message) | .part.text] | join("\n\n")' "$output" \
+            | (reduce $texts[] as $t ([]; if index($t.part.messageID) then . else . + [$t.part.messageID] end)) as $ids
+            | ([$ids[] as $id | [$texts[] | select(.part.messageID == $id) | .part.text] | join("\n\n")]) as $messages
+            | def marker_ok: ((split("\n") | map(select(test("\\S"))) | last // "") | test("^<!-- spiral-review-meta \\{\"head\":\"" + ($ENV.REVIEW_HEAD_SHA // "") + "\""));
+              def final_shape: ((split("\n") | any(. == "<h3>Spiral review</h3>")) and marker_ok);
+              def strict_shape: (startswith("<h3>Spiral review</h3>") and marker_ok);
+              def attempts_review: ((split("\n") | any(startswith("<h3>Spiral review</h3>"))) or (split("\n") | any(test("^\\s*<!-- spiral-review-meta "))));
+              (($messages | last) // "") as $final
+            | (if (($final | final_shape) or ($final | attempts_review)) then $final
+               else ([$messages[] | select(strict_shape)] | last) // $final end)' "$output" \
             > "$RUNNER_TEMP/review-message.md"
           review_duration="$(( $(date +%s) - review_started_epoch ))"
           echo "Review duration: ${review_duration}s"
