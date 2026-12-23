@@ -1,9 +1,9 @@
 ---
 id: M3-53
 title: Scroll pages and fit them to the window
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-53
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-19
   - M3-34
