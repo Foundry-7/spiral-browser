@@ -1,9 +1,9 @@
 ---
 id: M3-52
 title: Show images
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-52
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-51
 owns:
