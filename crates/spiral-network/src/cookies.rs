@@ -528,7 +528,7 @@ impl CookieJar {
     /// (seconds since the Unix epoch, nanoseconds), with
     /// expiry seconds `-1` for session cookies. The caller
     /// decides where the bytes live (the browser profile's
-    /// `cookies.postcard`, written atomically).
+    /// `cookies.bin`, written atomically).
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
         fn put_str(out: &mut Vec<u8>, value: &str) {

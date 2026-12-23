@@ -1122,7 +1122,13 @@ impl ShellApp {
         // The address the user went to, not one a renderer named.
         let url = self.current_url_or_pending();
         let html = if let McpSessionError::Download { filename, .. } = err {
-            let offer = DownloadOffer::new(&url, filename);
+            // The page current when the file navigation
+            // failed offered it (the pending address is the
+            // file itself): record it so the saved-file
+            // re-fetch is judged under that page's document
+            // context, not the file URL's (M3-56 round 2).
+            let offered_from = self.current_url().to_string();
+            let offer = DownloadOffer::new(&url, filename, &offered_from);
             let html = offer.page();
             self.download_offer = Some(offer);
             html
@@ -1456,9 +1462,16 @@ impl ShellApp {
             Some(offer) => offer.filename.clone(),
             None => suggested_filename(&url),
         });
+        // Judge the re-fetch under the offering page's
+        // context when this download came from an offer;
+        // a plain page download is its own document.
+        let page_url = match &offer {
+            Some(offer) if !offer.offered_from.is_empty() => offer.offered_from.clone(),
+            _ => url.clone(),
+        };
         let result = self
             .runtime
-            .block_on(self.downloads.download(&url, &dest, Some(&url)));
+            .block_on(self.downloads.download(&url, &dest, Some(&page_url)));
         if let Some(offer) = offer {
             let html = match &result {
                 Ok(record) => {

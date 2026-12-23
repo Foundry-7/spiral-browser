@@ -149,6 +149,7 @@ pub mod broker {
                 tab_id: TabId(2),
                 host: "example.com".into(),
                 port: 80,
+                scheme: "http".into(),
                 purpose: BrokerPurpose::Navigation,
             };
             let mut bytes = encode_request(&request).unwrap();

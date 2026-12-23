@@ -1479,18 +1479,20 @@ impl<R: Resolver> Client<R> {
         };
         let key = PoolKey::new(&parsed.scheme, &parsed.host, parsed.port);
 
-        // CORS preflights (`send_cookies == false`) carry no
-        // cookies, per Fetch §3.2.5.
-        let cookie_header = if options.send_cookies {
-            self.cookie_header_for(prepared, method).await
-        } else {
-            String::new()
-        };
-
         let pooled = self.pool.checkout(&key);
         let reused = pooled.is_some();
         let mut sender = pooled;
         let mut last_err: Option<Error> = None;
+        // CORS preflights (`send_cookies == false`) carry no
+        // cookies, per Fetch §3.2.5. The header is looked up
+        // after the connection is acquired (below): a
+        // brokered store decides from the dials the browser
+        // has recorded for this tab, and a fresh dial must
+        // precede the lookup or a redirect hop's cookies
+        // would be judged against the previous hop
+        // (M3-56 round 2). Pooled reuse needs no new dial —
+        // the browser's record of the original dial stands.
+        let mut cookie_header: Option<String> = None;
         for attempt in 0..2 {
             let mut active = match sender.take() {
                 Some(s) => s,
@@ -1500,6 +1502,7 @@ impl<R: Resolver> Client<R> {
                         let request = ConnectRequest {
                             host: parsed.host.clone(),
                             port: parsed.port,
+                            scheme: parsed.scheme.clone(),
                             purpose: ConnectPurpose::Fetch {
                                 top_level: prepared.purpose_top_level,
                             },
@@ -1512,6 +1515,14 @@ impl<R: Resolver> Client<R> {
                     }
                 },
             };
+            if cookie_header.is_none() {
+                cookie_header = Some(if options.send_cookies {
+                    self.cookie_header_for(prepared, method).await
+                } else {
+                    String::new()
+                });
+            }
+            let cookie_header = cookie_header.as_deref().unwrap_or_default();
             let version = if active.is_http2() {
                 Version::HTTP_2
             } else {
@@ -1522,7 +1533,7 @@ impl<R: Resolver> Client<R> {
                 method,
                 chunks,
                 &self.user_agent,
-                &cookie_header,
+                cookie_header,
                 prepared.referer.as_deref(),
                 RequestSpec {
                     content_type: options.content_type,
@@ -1960,6 +1971,7 @@ impl<R: Resolver> Client<R> {
             let request = ConnectRequest {
                 host: parsed.host.clone(),
                 port: parsed.port,
+                scheme: parsed.scheme.clone(),
                 purpose: ConnectPurpose::WebSocket,
             };
             let stream = connector

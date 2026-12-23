@@ -117,25 +117,55 @@ narrow platforms, renamed the snapshot `cookies.bin`
 the dead renderer-supplied `form` claim from
 `SendContext` and the broker protocol.
 
+Review round 2 (cross-vendor) fixed three more edges
+the first rounds missed: `Set-Cookie` binding is now
+the set of origins dialled per tab (a pooled connection
+reused after an interleaved dial no longer strands its
+cookies); cookie exchanges are cancel-safe spawned
+tasks like connects (a subresource-budget timeout can
+no longer desync the broker channel); and first-party
+and SameSite decisions follow the navigation chain the
+browser dialled — anchored on the recorded target or
+spawn site, then each redirect hop (broker connects now
+name the scheme, protocol v8; the client dials before
+it asks for cookies) — with subresources judged
+against the current document's site, not the spawn
+site, so a cross-site redirect cannot launder the
+origin's `Strict` cookies and redirect sign-ins
+(including scheme upgrades) keep working. Also from
+round 2: downloads re-fetch under the offering page's
+context, snapshot writes are locked and owner-only
+(0600), covering the browser-settings review notes.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test cookie_store` —
-  4 passed: sign-in cookie crosses ports (different
+  7 passed: sign-in cookie crosses ports (different
   renderer processes) and survives a restart on a
   persistent profile, ephemeral starts empty and writes
   no file; another site's renderer gets nothing;
   `HttpOnly` rides the wire but is not script-readable;
   downloads send the page's cookies (401 without, saved
   file bytes with); an agent session's cookie never
-  appears in the user's store.
+  appears in the user's store; a cross-host redirect
+  sign-in chain keeps each hop's cookie; a `Strict`
+  cookie is withheld from a subresource of a document
+  that arrived by cross-site redirect; a rotated cookie
+  over a pooled keep-alive connection (after an
+  interleaved second-host dial) is stored.
 - `cargo test -p spiral-network` — all suites pass
   (trait refactor: async prepare/store paths, snapshot
   round-trip unit test in `cookies.rs`).
 - `cargo test -p spiral-browser --lib broker::tests` —
-  5 passed, including the two review-round binding
-  tests (cross-site top-level claim gets nothing;
-  navigation-purpose store for a non-target host
-  partitions, recorded-target store lands first-party).
+  8 passed, including the review-round binding tests
+  (cross-site top-level claim gets nothing; unanchored
+  navigation store partitions, recorded-target store
+  lands first-party; redirect chain moves the document
+  site; scheme-upgrade hop keeps first-party cookies;
+  pooled reuse binds to any earlier dial).
+- `cargo test -p spiral-browser --test renderer_broker` —
+  10 passed, including an abandoned cookie query not
+  disturbing the next connect.
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports, doc-drift),
   re-run after the doc updates below.

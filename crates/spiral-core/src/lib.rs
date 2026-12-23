@@ -206,7 +206,14 @@ impl HelloMessage {
     /// ([`AgentErrorKind::Load`], [`AgentErrorKind::Download`]) and
     /// [`AgentAction::PageStatus`] joins the protocol. A version-6
     /// peer decodes none of them, so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 7;
+    ///
+    /// Version 8 (M3-56 round 2): [`BrokerRequest::Connect`]
+    /// names the URL scheme, so the browser can record the
+    /// dialled origin (scheme + host + port) of every hop —
+    /// including redirects — for cookie mediation. A version-7
+    /// peer's dials would record no scheme and misjudge
+    /// first-party partitions, so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 8;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -246,6 +253,10 @@ pub enum BrokerRequest {
         host: String,
         /// Port.
         port: u16,
+        /// The URL scheme (`http`/`https`/`ws`/`wss`): lets the
+        /// browser record the dialled origin for cookie
+        /// mediation (M3-56 round 2).
+        scheme: String,
         /// What the connection is for.
         purpose: BrokerPurpose,
     },
@@ -1092,6 +1103,7 @@ mod tests {
             tab_id: TabId(3),
             host: "example.com".to_string(),
             port: 443,
+            scheme: "https".to_string(),
             purpose: BrokerPurpose::Navigation,
         };
         let bytes = postcard::to_allocvec(&request).unwrap();

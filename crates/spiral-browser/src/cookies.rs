@@ -25,6 +25,11 @@ use spiral_network::{CookieStore, SendContext, StorageKey};
 pub struct PersistentCookieStore {
     jar: Arc<Mutex<CookieJar>>,
     path: Option<PathBuf>,
+    /// Serialises snapshot writes: the host thread and a
+    /// UI-thread download can store cookies concurrently,
+    /// and one shared temp path without a lock would let
+    /// them interleave into a corrupt or stale snapshot.
+    save_lock: Mutex<()>,
 }
 
 impl PersistentCookieStore {
@@ -51,6 +56,7 @@ impl PersistentCookieStore {
         Self {
             jar: Arc::new(Mutex::new(jar)),
             path,
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -61,13 +67,26 @@ impl PersistentCookieStore {
         let Some(path) = &self.path else {
             return;
         };
+        let _guard = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes = self
             .jar
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot();
-        let tmp = path.with_extension("postcard.tmp");
-        let result = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path));
+        let tmp = path.with_extension("bin.tmp");
+        let write_tmp = |bytes: &[u8]| -> std::io::Result<()> {
+            std::fs::write(&tmp, bytes)?;
+            // The snapshot holds session and HttpOnly
+            // values: keep it owner-only regardless of the
+            // process umask (round 2 suggestion).
+            #[cfg(unix)]
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            Ok(())
+        };
+        let result = write_tmp(&bytes).and_then(|()| std::fs::rename(&tmp, path));
         if let Err(err) = result {
             log::warn!("cookie snapshot write failed {path:?}: {err}");
         }

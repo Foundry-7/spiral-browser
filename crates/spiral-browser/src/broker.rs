@@ -253,10 +253,60 @@ fn ipc(context: &str, err: impl std::fmt::Display) -> Error {
     Error::Ipc(format!("broker {context}: {err}"))
 }
 
-/// Last dialled (host, port, purpose) per tab: the
-/// binding `Set-Cookie` hand-offs are checked against
-/// (M3-56).
-type LastDial = Arc<Mutex<HashMap<TabId, (String, u16, BrokerPurpose)>>>;
+/// What the browser has actually dialled for one tab
+/// (M3-56 round 2): every (scheme, host, port) it
+/// connected, with the purposes it dialled them for, so
+/// `Set-Cookie` hand-offs bind to the *set* of dialled
+/// origins — a pooled connection reused after an
+/// interleaved dial to another host still has its
+/// original dial recorded. `navigation_sites` holds the
+/// sites of the current navigation chain: the recorded
+/// target's site first, then each redirect hop the
+/// browser dialled after it. `current_site` is the site
+/// of the most recent in-chain navigation dial — the
+/// current document's site, which subresource partitions
+/// are judged against (never merely the spawn site).
+#[derive(Debug, Clone, Default)]
+pub struct TabDials {
+    dialled: HashMap<(String, String, u16), Vec<BrokerPurpose>>,
+    navigation_sites: HashSet<Origin>,
+    /// Whether this tab's chain has dialled its anchor
+    /// (the recorded target's site, or the spawn site
+    /// when no target is recorded) yet. Persistent for
+    /// the tab's life in this renderer: a later
+    /// navigation may reuse a pooled connection and dial
+    /// nothing for its first hop, and a redirect hop may
+    /// dial a host whose connection is fresh while the
+    /// chain already anchored on an earlier navigation.
+    chain_anchored: bool,
+    current_site: Option<Origin>,
+}
+
+fn bare_host(host: &str) -> String {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+impl TabDials {
+    /// Purposes this tab has dialled `(scheme, host, port)`
+    /// for, if the browser ever connected there.
+    fn purposes(&self, scheme: &str, host: &str, port: u16) -> Option<&[BrokerPurpose]> {
+        self.dialled
+            .get(&(scheme.to_ascii_lowercase(), bare_host(host), port))
+            .map(Vec::as_slice)
+    }
+
+    /// Whether `(scheme, host, port)` was dialled as a
+    /// navigation hop of the current chain.
+    fn navigation_dialled(&self, scheme: &str, host: &str, port: u16) -> bool {
+        self.purposes(scheme, host, port)
+            .is_some_and(|purposes| purposes.contains(&BrokerPurpose::Navigation))
+    }
+}
+
+/// Per-tab dial records for one renderer (M3-56).
+pub type TabDialsMap = Arc<Mutex<HashMap<TabId, TabDials>>>;
 
 /// What one renderer's connects are decided on.
 #[derive(Clone)]
@@ -275,13 +325,95 @@ pub struct BrokerPolicy {
     /// its site key; `None` for the per-tab fallback key
     /// (no usable host), where cookie mediation refuses.
     pub site: Option<Origin>,
-    /// Last host/port/purpose dialled per tab, so
-    /// `Set-Cookie` hand-offs bind to connections the
-    /// browser actually made (M3-56).
-    pub last_dial: LastDial,
+    /// Every origin dialled per tab, so `Set-Cookie`
+    /// hand-offs bind to connections the browser actually
+    /// made and first-party treatment follows the
+    /// navigation chain the browser dialled (M3-56).
+    pub dials: TabDialsMap,
 }
 
 impl BrokerPolicy {
+    /// A snapshot of what the browser has dialled for
+    /// `tab_id` (empty when it dialled nothing here).
+    fn dials_for(&self, tab_id: TabId) -> TabDials {
+        self.dials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Record one successful dial in the browser's own
+    /// per-tab record (M3-56 round 2). A navigation dial
+    /// joins the current chain only once the chain has
+    /// anchored — dialled the recorded target's site (or
+    /// the spawn site when no target is recorded) — so a
+    /// renderer cannot bootstrap first-party rights for
+    /// an arbitrary site by dialling it mid-navigation;
+    /// redirect hops dialled after the anchor are the
+    /// chain. The anchor and chain persist for the tab's
+    /// life in this renderer (pooling may skip dials).
+    fn record_dial(
+        &self,
+        tab_id: TabId,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        purpose: BrokerPurpose,
+    ) {
+        let target = self.grants.target(tab_id);
+        let anchor_site = target
+            .as_ref()
+            .and_then(|url| Origin::parse(&url.as_str()))
+            .map(|origin| spiral_network::psl::site_for_origin(&origin))
+            .or_else(|| self.site.as_ref().map(spiral_network::psl::site_for_origin));
+        let dial_origin = {
+            let host_text = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            Origin::parse(&format!("{scheme}://{host_text}:{port}"))
+        };
+        let mut dials = self
+            .dials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = dials.entry(tab_id).or_default();
+        let key = (scheme.to_ascii_lowercase(), bare_host(host), port);
+        let purposes = record.dialled.entry(key).or_default();
+        if !purposes.contains(&purpose) {
+            purposes.push(purpose);
+        }
+        if purpose != BrokerPurpose::Navigation {
+            return;
+        }
+        let Some(dial_origin) = dial_origin else {
+            return;
+        };
+        let dial_site = spiral_network::psl::site_for_origin(&dial_origin);
+        let spawn_site = self.site.as_ref().map(spiral_network::psl::site_for_origin);
+        if anchor_site.as_ref() == Some(&dial_site) || spawn_site.as_ref() == Some(&dial_site) {
+            record.chain_anchored = true;
+        }
+        if record.chain_anchored {
+            record.navigation_sites.insert(dial_site.clone());
+            record.current_site = Some(dial_site);
+        }
+    }
+
+    /// The site cookie mediation judges subresources
+    /// against for `tab_id`: the current document's site
+    /// (the most recent in-chain navigation dial), else
+    /// the recorded target's, else the spawn site.
+    fn document_site(&self, tab_id: TabId, target_site: &Option<Origin>) -> Option<Origin> {
+        self.dials_for(tab_id)
+            .current_site
+            .or_else(|| target_site.clone())
+            .or_else(|| self.site.as_ref().map(spiral_network::psl::site_for_origin))
+    }
+
     /// Decide and, if allowed, dial one connect.
     async fn connect<R: Resolver>(
         &self,
@@ -289,6 +421,7 @@ impl BrokerPolicy {
         tab_id: TabId,
         host: &str,
         port: u16,
+        scheme: &str,
         purpose: BrokerPurpose,
     ) -> std::result::Result<tokio::net::TcpStream, (BrokerFailure, String)> {
         let failed = |err: ConnectError| (failure_kind(err.kind), err.to_string());
@@ -329,12 +462,9 @@ impl BrokerPolicy {
         }
         let stream = direct.dial_first(&addresses, port).await.map_err(failed)?;
         // The browser's own record of what it connected,
-        // for binding later cookie stores to this dial
-        // (M3-56); recorded before hand-off.
-        self.last_dial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(tab_id, (host.to_string(), port, purpose));
+        // for binding later cookie hand-offs to these
+        // dials (M3-56); recorded before hand-off.
+        self.record_dial(tab_id, scheme, host, port, purpose);
         if purpose == BrokerPurpose::Navigation {
             let peer = stream
                 .peer_addr()
@@ -373,20 +503,30 @@ impl BrokerPolicy {
             .target(tab_id)
             .and_then(|target| Origin::parse(&target.as_str()))
             .map(|target_origin| spiral_network::psl::site_for_origin(&target_origin));
+        let dials = self.dials_for(tab_id);
+        let in_chain_hop = dials.navigation_sites.contains(&origin_site)
+            && dials.navigation_dialled(
+                parsed.scheme(),
+                &parsed.host_str().unwrap_or_default(),
+                parsed.port_or_known_default().unwrap_or(0),
+            );
         let (key, same_site) = if top_level {
             // First-party answers are bound to browser
             // records: the claimed origin's site must be this
-            // renderer's spawn site or the site of the
-            // navigation the browser recorded for this tab
-            // (review round 1: without the check a renderer
-            // spawned for one site could claim a top-level
-            // query for any other site and be handed its
-            // first-party, HttpOnly and Strict cookies).
-            // Redirect hops to further sites answer empty
-            // here (fail closed); their cookies store
-            // partitioned on the store path below.
-            let eligible =
-                origin_site == renderer_site || target_site.as_ref() == Some(&origin_site);
+            // renderer's spawn site, the site of the
+            // navigation the browser recorded for this tab,
+            // or a hop of the navigation chain the browser
+            // itself dialled after anchoring on that target
+            // (redirects, scheme upgrades — the client dials
+            // before it asks, so the hop is already recorded;
+            // review rounds 1–2: without the check a renderer
+            // spawned for one site could claim any other
+            // site's first-party, HttpOnly and Strict cookies,
+            // and with only spawn/target a legitimate
+            // redirect sign-in lost its cookies).
+            let eligible = origin_site == renderer_site
+                || target_site.as_ref() == Some(&origin_site)
+                || in_chain_hop;
             if !eligible {
                 return String::new();
             }
@@ -400,10 +540,22 @@ impl BrokerPolicy {
                 .initiator(tab_id)
                 .is_none_or(|initiator| spiral_network::policy::is_same_site(&initiator, &parsed));
             (StorageKey::first_party(origin), same)
-        } else if origin_site == renderer_site {
-            (StorageKey::first_party(origin), true)
         } else {
-            (StorageKey::partitioned(origin, renderer_site), false)
+            // Subresources are judged against the current
+            // document's site — the chain's most recent hop
+            // — not the spawn site: a document that arrived
+            // by cross-site redirect keeps the origin
+            // renderer's spawn site neither as its top site
+            // nor as a first-party back door to the origin's
+            // Strict cookies (round 2).
+            let document_site = self
+                .document_site(tab_id, &target_site)
+                .unwrap_or_else(|| renderer_site.clone());
+            if origin_site == document_site {
+                (StorageKey::first_party(origin), true)
+            } else {
+                (StorageKey::partitioned(origin, document_site), false)
+            }
         };
         let context = SendContext {
             same_site,
@@ -422,11 +574,11 @@ impl BrokerPolicy {
     }
 
     /// Store `Set-Cookie` values handed back by a renderer
-    /// (M3-56): accepted only for the host:port this tab
-    /// most recently dialled through this broker, under a
-    /// key recomputed here (navigation dials are
-    /// first-party for their origin; subresource dials
-    /// partition by the renderer site).
+    /// (M3-56): accepted only for an origin this tab has
+    /// dialled through this broker (any earlier dial, so
+    /// pooled reuse after interleaved dials still binds),
+    /// under a key recomputed here from the browser's
+    /// records.
     async fn cookie_store(&self, tab_id: TabId, url: &str, headers: &[String]) {
         if !self.grants.serves(tab_id) || headers.is_empty() {
             return;
@@ -436,46 +588,46 @@ impl BrokerPolicy {
         else {
             return;
         };
-        let dialled = self
-            .last_dial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&tab_id)
-            .cloned();
-        let Some((dial_host, dial_port, purpose)) = dialled else {
-            return;
-        };
         let url_host = parsed.host_str().unwrap_or_default();
         let url_port = parsed.port_or_known_default().unwrap_or(0);
-        let dial_bare = dial_host.trim_start_matches('[').trim_end_matches(']');
-        let url_bare = url_host.trim_start_matches('[').trim_end_matches(']');
-        if !dial_bare.eq_ignore_ascii_case(url_bare) || dial_port != url_port {
+        let dials = self.dials_for(tab_id);
+        let Some(purposes) = dials.purposes(parsed.scheme(), &url_host, url_port) else {
             warn!(
-                "broker: cookie store for tab {tab_id} refused: {url} does not match last dial {dial_host}:{dial_port}"
+                "broker: cookie store for tab {tab_id} refused: {url} was never dialled for this tab"
             );
             return;
-        }
+        };
         let renderer_site = spiral_network::psl::site_for_origin(site);
         let origin_site = spiral_network::psl::site_for_origin(&origin);
-        // First-party storage is bound like the query path:
-        // the origin's site must be this renderer's spawn
-        // site or the recorded navigation target's site
-        // (review round 1: a navigation-dialled host alone
-        // must not let a renderer plant first-party cookies
-        // for a site the browser never navigated this tab
-        // to). Anything else partitions under the renderer
-        // site, invisible to a future first-party visit.
         let target_site = self
             .grants
             .target(tab_id)
             .and_then(|target| Origin::parse(&target.as_str()))
             .map(|target_origin| spiral_network::psl::site_for_origin(&target_origin));
+        let document_site = self
+            .document_site(tab_id, &target_site)
+            .unwrap_or_else(|| renderer_site.clone());
+        // First-party storage is bound like the query path:
+        // the spawn site, the recorded target's site, the
+        // current document's site, or an in-chain
+        // navigation hop (the browser dialled this exact
+        // origin as a navigation dial after anchoring the
+        // chain on the recorded target). A lone
+        // navigation-purpose dial to an unanchored site
+        // (review round 1's session-fixation plant) does
+        // not qualify. Anything else partitions under the
+        // current document site, invisible to a future
+        // first-party visit.
+        let in_chain_hop = purposes.contains(&BrokerPurpose::Navigation)
+            && dials.navigation_sites.contains(&origin_site);
         let eligible_first = origin_site == renderer_site
-            || (purpose == BrokerPurpose::Navigation && target_site.as_ref() == Some(&origin_site));
+            || target_site.as_ref() == Some(&origin_site)
+            || origin_site == document_site
+            || in_chain_hop;
         let key = if eligible_first {
             StorageKey::first_party(origin)
         } else {
-            StorageKey::partitioned(origin, renderer_site)
+            StorageKey::partitioned(origin, document_site)
         };
         let rejected = self
             .cookies
@@ -561,10 +713,11 @@ pub async fn serve_broker<R: Resolver>(
                 tab_id,
                 host,
                 port,
+                scheme,
                 purpose,
             } => {
                 let connected = policy
-                    .connect(&direct, tab_id, &host, port, purpose)
+                    .connect(&direct, tab_id, &host, port, &scheme, purpose)
                     .await
                     .and_then(|stream| {
                         let peer = stream.peer_addr();
@@ -648,11 +801,18 @@ impl BrokerClient {
         };
         let other = |e: Error| ConnectError::new(ConnectErrorKind::Other, e.to_string());
         loop {
-            let (client, host, port) = (Arc::clone(self), request.host.clone(), request.port);
+            let (client, host, port, scheme) = (
+                Arc::clone(self),
+                request.host.clone(),
+                request.port,
+                request.scheme.clone(),
+            );
             // Its own task: a caller that gives up mid-exchange must
             // not leave a half-read reply for the next request.
             let exchange =
-                tokio::spawn(async move { client.exchange(tab_id, host, port, purpose).await });
+                tokio::spawn(
+                    async move { client.exchange(tab_id, host, port, scheme, purpose).await },
+                );
             match exchange
                 .await
                 .map_err(|e| other(ipc("exchange", e)))?
@@ -674,6 +834,7 @@ impl BrokerClient {
         tab_id: TabId,
         host: String,
         port: u16,
+        scheme: String,
         purpose: BrokerPurpose,
     ) -> Result<std::result::Result<tokio::net::TcpStream, (BrokerFailure, String)>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -682,6 +843,7 @@ impl BrokerClient {
             tab_id,
             host,
             port,
+            scheme,
             purpose,
         })?;
         let mut channel = self.channel.lock().await;
@@ -714,8 +876,31 @@ impl BrokerClient {
     /// Ask the browser-owned cookie store for the `Cookie`
     /// header value for `url` (M3-56, ADR 0046). Any
     /// channel failure answers empty (no cookies sent),
-    /// never an error the request must die on.
+    /// never an error the request must die on. The
+    /// exchange runs in its own task (like `connect`): a
+    /// caller that times out and gives up must not leave
+    /// the reply unread for the next request to trip over
+    /// (round 2 — the subresource loader's budget timeout
+    /// wraps the whole fetch, cookie calls included).
     pub async fn cookie_query(
+        self: &Arc<Self>,
+        tab_id: TabId,
+        url: &str,
+        top_level: bool,
+        method_is_get: bool,
+    ) -> String {
+        let client = Arc::clone(self);
+        let url = url.to_string();
+        tokio::spawn(async move {
+            client
+                .cookie_query_exchange(tab_id, &url, top_level, method_is_get)
+                .await
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn cookie_query_exchange(
         &self,
         tab_id: TabId,
         url: &str,
@@ -748,8 +933,18 @@ impl BrokerClient {
     /// Hand `Set-Cookie` values from a response to `url`
     /// back to the browser-owned store (M3-56). Fire and
     /// acknowledge: storage failures are the browser's to
-    /// log, never the response's failure.
-    pub async fn cookie_store(&self, tab_id: TabId, url: &str, headers: &[String]) {
+    /// log, never the response's failure. Cancel-safe like
+    /// `cookie_query`: the exchange runs in its own task
+    /// so an abandoned caller cannot desync the channel.
+    pub async fn cookie_store(self: &Arc<Self>, tab_id: TabId, url: &str, headers: &[String]) {
+        let client = Arc::clone(self);
+        let (url, headers) = (url.to_string(), headers.to_vec());
+        let _ =
+            tokio::spawn(async move { client.cookie_store_exchange(tab_id, &url, &headers).await })
+                .await;
+    }
+
+    async fn cookie_store_exchange(&self, tab_id: TabId, url: &str, headers: &[String]) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let Ok(payload) = encode_request(&BrokerRequest::CookieStore {
             id,
@@ -905,7 +1100,7 @@ mod tests {
             local_network: LocalNetworkAccess::interactive(None),
             cookies,
             site: Origin::parse(site_url),
-            last_dial: Default::default(),
+            dials: Default::default(),
         }
     }
 
@@ -972,16 +1167,17 @@ mod tests {
         let evil_target = Url::parse("https://evil.example/").unwrap();
         evil.grants.open(TabId(1), None, Some(&evil_target));
         // Even with a navigation-purpose dial to bank.example
-        // recorded, the tab's recorded target is evil.example,
-        // so the store cannot land first-party (session
-        // fixation, review round 1).
-        evil.last_dial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                TabId(1),
-                ("bank.example".to_string(), 443, BrokerPurpose::Navigation),
-            );
+        // recorded, the tab's recorded target is evil.example
+        // and the chain never anchored on it, so the store
+        // cannot land first-party (session fixation, review
+        // round 1).
+        evil.record_dial(
+            TabId(1),
+            "https",
+            "bank.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
         evil.cookie_store(
             TabId(1),
             "https://bank.example/",
@@ -1009,13 +1205,13 @@ mod tests {
         // A store for the recorded navigation target does land
         // first-party.
         evil.grants.open(TabId(2), None, Some(&bank_target));
-        evil.last_dial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                TabId(2),
-                ("bank.example".to_string(), 443, BrokerPurpose::Navigation),
-            );
+        evil.record_dial(
+            TabId(2),
+            "https",
+            "bank.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
         evil.cookie_store(
             TabId(2),
             "https://bank.example/",
@@ -1027,6 +1223,150 @@ mod tests {
             .await;
         assert!(header.contains("legit=1"), "target store landed: {header}");
         assert!(!header.contains("sid=chosen"), "partition kept apart");
+    }
+
+    #[tokio::test]
+    async fn redirect_chain_moves_the_document_site() {
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let bank = cookie_policy("https://bank.example", Arc::clone(&cookies));
+        store_first_party(
+            &bank,
+            "https://bank.example/",
+            "sid=strict; Path=/; SameSite=Strict",
+        )
+        .await;
+        store_first_party(&bank, "https://evil.example/", "ev=1; Path=/").await;
+        let target = Url::parse("https://bank.example/out").unwrap();
+        bank.grants.open(TabId(1), None, Some(&target));
+        // Anchor on the recorded target, then the redirect
+        // hop the browser dialled (round 2).
+        bank.record_dial(
+            TabId(1),
+            "https",
+            "bank.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
+        bank.record_dial(
+            TabId(1),
+            "https",
+            "evil.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
+        // The evil document's subresource request back to
+        // bank.example is partitioned under evil.example —
+        // the Strict cookie is withheld.
+        assert_eq!(
+            bank.cookie_query(TabId(1), "https://bank.example/", false, true)
+                .await,
+            ""
+        );
+        // Its own origin is first-party for the document.
+        assert!(bank
+            .cookie_query(TabId(1), "https://evil.example/", false, true)
+            .await
+            .contains("ev=1"));
+        // The hop itself (dialled before it asked) reads and
+        // stores first-party evil cookies.
+        assert!(bank
+            .cookie_query(TabId(1), "https://evil.example/", true, true)
+            .await
+            .contains("ev=1"));
+        bank.cookie_store(
+            TabId(1),
+            "https://evil.example/",
+            &["hop=1; Path=/".to_string()],
+        )
+        .await;
+        let evil = cookie_policy("https://evil.example", Arc::clone(&cookies));
+        let evil_target = Url::parse("https://evil.example/").unwrap();
+        evil.grants.open(TabId(9), None, Some(&evil_target));
+        let header = evil
+            .cookie_query(TabId(9), "https://evil.example/", true, true)
+            .await;
+        assert!(header.contains("hop=1"), "hop store landed: {header}");
+    }
+
+    #[tokio::test]
+    async fn scheme_upgrade_hop_keeps_first_party_cookies() {
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let http_bank = cookie_policy("http://bank.example", Arc::clone(&cookies));
+        store_first_party(&http_bank, "https://bank.example/", "sid=upgraded; Path=/").await;
+        let target = Url::parse("http://bank.example/start").unwrap();
+        http_bank.grants.open(TabId(1), None, Some(&target));
+        http_bank.record_dial(
+            TabId(1),
+            "http",
+            "bank.example",
+            80,
+            BrokerPurpose::Navigation,
+        );
+        http_bank.record_dial(
+            TabId(1),
+            "https",
+            "bank.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
+        assert!(http_bank
+            .cookie_query(TabId(1), "https://bank.example/", true, true)
+            .await
+            .contains("sid=upgraded"));
+    }
+
+    #[tokio::test]
+    async fn pooled_reuse_binds_to_any_earlier_dial() {
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let app = cookie_policy("https://a.example", Arc::clone(&cookies));
+        let target = Url::parse("https://a.example/").unwrap();
+        app.grants.open(TabId(1), None, Some(&target));
+        app.record_dial(
+            TabId(1),
+            "https",
+            "a.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
+        // An interleaved subresource dial must not strand
+        // the next response on the pooled a.example
+        // connection (round 2, keep-alive).
+        app.record_dial(
+            TabId(1),
+            "https",
+            "cdn.example",
+            443,
+            BrokerPurpose::Subresource,
+        );
+        app.cookie_store(
+            TabId(1),
+            "https://a.example/",
+            &["pooled=1; Path=/".to_string()],
+        )
+        .await;
+        assert!(app
+            .cookie_query(TabId(1), "https://a.example/", true, true)
+            .await
+            .contains("pooled=1"));
+        // An origin never dialled for this tab is refused
+        // outright, not even partitioned.
+        app.cookie_store(
+            TabId(1),
+            "https://never.example/",
+            &["x=1; Domain=never.example; Path=/; Secure; SameSite=None; Partitioned".to_string()],
+        )
+        .await;
+        assert_eq!(
+            app.cookie_query(TabId(1), "https://never.example/", false, true)
+                .await,
+            ""
+        );
     }
 
     #[test]

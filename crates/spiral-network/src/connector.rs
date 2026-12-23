@@ -44,6 +44,10 @@ pub struct ConnectRequest {
     pub host: String,
     /// Destination port.
     pub port: u16,
+    /// The URL scheme (`http`/`https`/`ws`/`wss`): a connector
+    /// that brokers the dial (the renderer's) forwards it so
+    /// the browser can record the dialled origin.
+    pub scheme: String,
     /// What the connection is for.
     pub purpose: ConnectPurpose,
 }

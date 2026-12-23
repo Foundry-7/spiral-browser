@@ -96,7 +96,7 @@ async fn harness(egress: Option<EgressPolicy>, present: Option<&str>) -> Harness
             spiral_network::CookieJar::new(),
         )),
         site: spiral_network::Origin::parse("https://app.example"),
-        last_dial: Default::default(),
+        dials: Default::default(),
     };
     let token = new_token().unwrap();
     let (browser, renderer) = channel_pair();
@@ -121,6 +121,7 @@ fn request(port: u16, purpose: ConnectPurpose) -> ConnectRequest {
     ConnectRequest {
         host: "fixture.test".to_string(),
         port,
+        scheme: "https".to_string(),
         purpose,
     }
 }
@@ -303,6 +304,7 @@ async fn a_tab_that_left_raises_no_question() {
     let slow = ConnectRequest {
         host: "slow.test".to_string(),
         port,
+        scheme: "wss".to_string(),
         purpose: ConnectPurpose::WebSocket,
     };
     let (result, ()) = tokio::join!(connector.connect(&slow), async {
@@ -324,11 +326,37 @@ async fn an_abandoned_connect_does_not_disturb_the_next() {
     let slow = ConnectRequest {
         host: "slow.test".to_string(),
         port,
+        scheme: "https".to_string(),
         purpose: NAV,
     };
     tokio::time::timeout(Duration::from_millis(50), connector.connect(&slow))
         .await
         .expect_err("abandoned while the browser resolves");
+    let mut stream = connector.connect(&request(port, NAV)).await.unwrap();
+    let mut greeting = [0u8; 1];
+    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut greeting)
+        .await
+        .unwrap();
+}
+
+/// A caller that abandons a cookie exchange (the
+/// subresource loader's budget timeout does exactly
+/// this) must not leave its reply queued for the next
+/// request: the exchange runs in its own task and drains
+/// the reply, so the following connect stays in step
+/// (M3-56 round 2).
+#[tokio::test]
+async fn an_abandoned_cookie_query_does_not_disturb_the_next_connect() {
+    let (port, _) = greeter();
+    let h = harness(None, None).await;
+    h.grants.open(TabId(1), None, None);
+    let _ = tokio::time::timeout(
+        Duration::ZERO,
+        h.client
+            .cookie_query(TabId(1), "https://app.example/", true, true),
+    )
+    .await;
+    let connector = BrokeredConnector::new(Arc::clone(&h.client), TabId(1));
     let mut stream = connector.connect(&request(port, NAV)).await.unwrap();
     let mut greeting = [0u8; 1];
     tokio::io::AsyncReadExt::read_exact(&mut stream, &mut greeting)

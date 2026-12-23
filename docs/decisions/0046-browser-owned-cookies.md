@@ -43,24 +43,33 @@ failed to save (found in M3-59).
    sending context from its own records — the site this
    renderer process was spawned for, the per-tab
    navigation initiator and target it recorded when it
-   granted the navigation (M3-49), and the purpose of the
-   connection it actually dialled — never from the
+   granted the navigation (M3-49), and every origin
+   (scheme, host, port — protocol v8, round 2) it
+   actually dialled for that tab — never from the
    renderer's claims alone. First-party treatment is
    bound to those records: a top-level query answers
-   first-party only for the renderer's spawn site or the
-   recorded navigation target's site, and a navigation
-   store lands first-party only for the recorded
-   target. Cross-site subresource queries get a
-   partitioned key under the renderer site, so only
-   CHIPS cookies can flow there. `Set-Cookie` storage is
-   also bound to the last host the browser dialled for
-   that tab: a renderer cannot plant cookies for origins
-   it never connected to, and a navigation dial alone
-   (without the recorded target) cannot plant
-   first-party cookies either — those partition instead.
-   A query or store from a tab this renderer does not
-   serve is refused (empty header / ignored store),
-   fail-closed.
+   first-party only for the spawn site, the recorded
+   navigation target's site, or a hop of the navigation
+   chain the browser dialled after anchoring on that
+   target (redirects and scheme upgrades included; the
+   client dials before it asks, so the hop is recorded
+   first), and a navigation store lands first-party
+   only for those sites. Cross-site subresource queries
+   get a partitioned key under the *current document's*
+   site — the chain's most recent hop — not the spawn
+   site, so a document that arrived by cross-site
+   redirect cannot reach the origin's Strict cookies.
+   `Set-Cookie` storage is bound to the set of origins
+   the browser dialled for the tab (pooling may reuse a
+   connection after interleaved dials): a renderer
+   cannot plant cookies for origins never dialled, and
+   a lone navigation dial that never anchored the chain
+   cannot plant first-party cookies either — those
+   partition instead. Cookie exchanges run cancel-safe
+   in their own tasks like connects, so a caller timeout
+   cannot desync the broker channel. A query or store
+   from a tab this renderer does not serve is refused
+   (empty header / ignored store), fail-closed.
 3. **`HttpOnly` custody.** While the renderer writes TLS
    and HTTP itself (ADR 0039), `HttpOnly` values pass
    through renderer memory transiently as header text —

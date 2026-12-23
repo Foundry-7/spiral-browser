@@ -199,12 +199,18 @@ pub(crate) struct DownloadOffer {
     pub url: String,
     /// Safe file name, the one shown and the one saved.
     pub filename: String,
+    /// The page that offered the file (the current page
+    /// when the file navigation failed): the download is
+    /// re-fetched under this page's document context, so a
+    /// file reached from a cross-site link does not ride
+    /// in with first-party Strict cookies (M3-56 round 2).
+    pub offered_from: String,
 }
 
 impl DownloadOffer {
     /// Offer the file at `url`, called `given` by the server (empty
-    /// when it gave no name).
-    pub(crate) fn new(url: &str, given: &str) -> Self {
+    /// when it gave no name), reached from `offered_from`.
+    pub(crate) fn new(url: &str, given: &str, offered_from: &str) -> Self {
         Self {
             url: url.to_string(),
             filename: if given.is_empty() {
@@ -212,6 +218,7 @@ impl DownloadOffer {
             } else {
                 safe_filename(given)
             },
+            offered_from: offered_from.to_string(),
         }
     }
 
@@ -302,14 +309,18 @@ mod tests {
         assert!(page.contains("&lt;script"), "{page}");
         assert!(page.contains(".evil.example refused"), "{page}");
         assert!(page.len() < 1000, "{}", page.len());
-        let offer = DownloadOffer::new("https://a.example/x", "../<b>.exe");
+        let offer = DownloadOffer::new("https://a.example/x", "../<b>.exe", "https://a.example/");
         assert_eq!(offer.filename, "_b_.exe");
         assert!(!offer.page().contains("<b>"));
     }
 
     #[test]
     fn an_offer_uses_the_address_when_the_server_gives_no_name() {
-        let offer = DownloadOffer::new("https://a.example/files/r.pdf?v=2", "");
+        let offer = DownloadOffer::new(
+            "https://a.example/files/r.pdf?v=2",
+            "",
+            "https://a.example/",
+        );
         assert_eq!(offer.filename, "r.pdf");
     }
 }

@@ -705,7 +705,7 @@ impl RendererHost {
                 local_network: self.local_network.clone(),
                 cookies: self.cookie_store.clone(),
                 site: spiral_network::Origin::parse(&site),
-                last_dial: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                dials: Arc::new(std::sync::Mutex::new(HashMap::new())),
             };
             let pid = confined.pid;
             tokio::spawn(async move {
