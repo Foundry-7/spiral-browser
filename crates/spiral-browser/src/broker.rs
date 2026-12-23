@@ -48,14 +48,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use log::{info, warn};
-use spiral_core::{BrokerFailure, BrokerPurpose, BrokerReply, BrokerRequest, Error, Result, TabId};
+use spiral_core::{
+    BrokerFailure, BrokerPurpose, BrokerReply, BrokerRequest, Error, Result, TabId, Url,
+};
 use spiral_ipc::broker::{decode_reply, decode_request, encode_reply, encode_request};
 use spiral_net::Resolver;
+use spiral_network::cookies::RequestInfo;
 use spiral_network::{
     ConnectError, ConnectErrorKind, ConnectFuture, ConnectPurpose, ConnectRequest, Connector,
-    DirectConnector, DEFAULT_MAX_REDIRECTS,
+    CookieStore, DirectConnector, SendContext, DEFAULT_MAX_REDIRECTS,
 };
+use spiral_network::{Origin, StorageKey};
 use spiral_socket_handoff::HandoffChannel;
+use std::pin::Pin;
+use std::time::SystemTime;
 
 use crate::local_network::{Access, Initiator, LocalNetworkAccess};
 
@@ -92,6 +98,11 @@ struct GrantState {
     in_flight: HashMap<TabId, Grant>,
     /// Tabs this renderer serves: navigated here and not revoked.
     tabs: HashSet<TabId>,
+    /// The page that started each tab's in-flight navigation
+    /// (M3-56: the browser's own record, used to judge
+    /// SameSite for cookie mediation; never the renderer's
+    /// claim). `None` is a typed/bookmarked navigation.
+    initiators: HashMap<TabId, Option<Url>>,
 }
 
 impl NavigationGrants {
@@ -104,10 +115,12 @@ impl NavigationGrants {
     }
 
     /// The host sent a navigation for `tab_id`: one more in flight,
-    /// with its own [`NAVIGATION_CONNECT_BUDGET`].
-    pub fn open(&self, tab_id: TabId) {
+    /// with its own [`NAVIGATION_CONNECT_BUDGET`]. `initiator`
+    /// is the browser-recorded page that started it (M3-56).
+    pub fn open(&self, tab_id: TabId, initiator: Option<&Url>) {
         let mut state = self.state();
         state.tabs.insert(tab_id);
+        state.initiators.insert(tab_id, initiator.cloned());
         let grant = state.in_flight.entry(tab_id).or_insert(Grant {
             pending: 0,
             left: 0,
@@ -116,17 +129,36 @@ impl NavigationGrants {
         grant.left = grant.left.saturating_add(NAVIGATION_CONNECT_BUDGET);
     }
 
+    /// The recorded initiator page for `tab_id`'s in-flight
+    /// navigation, if any (browser-side record, M3-56).
+    pub fn initiator(&self, tab_id: TabId) -> Option<Url> {
+        self.state().initiators.get(&tab_id).cloned().flatten()
+    }
+
     /// One of `tab_id`'s navigations completed. The budget left
     /// never exceeds what the remaining navigations were granted.
     pub fn complete(&self, tab_id: TabId) {
-        let map = &mut self.state().in_flight;
-        if let Some(grant) = map.get_mut(&tab_id) {
-            grant.pending = grant.pending.saturating_sub(1);
-            if grant.pending == 0 {
-                map.remove(&tab_id);
-            } else {
-                grant.left = grant.left.min(grant.pending * NAVIGATION_CONNECT_BUDGET);
+        let mut state = self.state();
+        let finished = match state.in_flight.get_mut(&tab_id) {
+            Some(grant) => {
+                grant.pending = grant.pending.saturating_sub(1);
+                if grant.pending == 0 {
+                    true
+                } else {
+                    grant.left = grant.left.min(grant.pending * NAVIGATION_CONNECT_BUDGET);
+                    false
+                }
             }
+            None => false,
+        };
+        if finished {
+            state.in_flight.remove(&tab_id);
+            // The initiator record deliberately survives
+            // completion: a reload of this navigation (which
+            // carries no initiator of its own) must judge
+            // SameSite against the page that started it
+            // (M3-49/M3-56). It is replaced at the next
+            // open() and dropped at revoke().
         }
     }
 
@@ -136,6 +168,7 @@ impl NavigationGrants {
         let mut state = self.state();
         state.in_flight.remove(&tab_id);
         state.tabs.remove(&tab_id);
+        state.initiators.remove(&tab_id);
     }
 
     /// Whether this renderer serves `tab_id`.
@@ -208,6 +241,11 @@ fn ipc(context: &str, err: impl std::fmt::Display) -> Error {
     Error::Ipc(format!("broker {context}: {err}"))
 }
 
+/// Last dialled (host, port, purpose) per tab: the
+/// binding `Set-Cookie` hand-offs are checked against
+/// (M3-56).
+type LastDial = Arc<Mutex<HashMap<TabId, (String, u16, BrokerPurpose)>>>;
+
 /// What one renderer's connects are decided on.
 #[derive(Clone)]
 pub struct BrokerPolicy {
@@ -217,6 +255,18 @@ pub struct BrokerPolicy {
     pub initiator: Initiator,
     /// The profile's Local Network Access permissions.
     pub local_network: LocalNetworkAccess,
+    /// The browser-owned cookie store for this renderer
+    /// (M3-56, ADR 0046): queries and stores are decided
+    /// against it here, in the browser process.
+    pub cookies: Arc<dyn CookieStore>,
+    /// The site this renderer was spawned for, parsed from
+    /// its site key; `None` for the per-tab fallback key
+    /// (no usable host), where cookie mediation refuses.
+    pub site: Option<Origin>,
+    /// Last host/port/purpose dialled per tab, so
+    /// `Set-Cookie` hand-offs bind to connections the
+    /// browser actually made (M3-56).
+    pub last_dial: LastDial,
 }
 
 impl BrokerPolicy {
@@ -266,6 +316,13 @@ impl BrokerPolicy {
             }
         }
         let stream = direct.dial_first(&addresses, port).await.map_err(failed)?;
+        // The browser's own record of what it connected,
+        // for binding later cookie stores to this dial
+        // (M3-56); recorded before hand-off.
+        self.last_dial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tab_id, (host.to_string(), port, purpose));
         if purpose == BrokerPurpose::Navigation {
             let peer = stream
                 .peer_addr()
@@ -273,6 +330,127 @@ impl BrokerPolicy {
             self.initiator.record_navigation(host, port, peer.ip());
         }
         Ok(stream)
+    }
+
+    /// Answer a renderer's cookie query from the browser's
+    /// own records (M3-56, ADR 0046): the storage key and
+    /// SameSite context are recomputed here — the site this
+    /// renderer was spawned for, the recorded navigation
+    /// initiator — never from the renderer's claims alone.
+    /// Anything unparseable or for a tab this renderer does
+    /// not serve answers with no cookies (fail closed).
+    async fn cookie_query(
+        &self,
+        tab_id: TabId,
+        url: &str,
+        top_level: bool,
+        method_is_get: bool,
+        form: bool,
+    ) -> String {
+        if !self.grants.serves(tab_id) {
+            return String::new();
+        }
+        let (Some(parsed), Some(origin), Some(site)) =
+            (Url::parse(url).ok(), Origin::parse(url), self.site.as_ref())
+        else {
+            return String::new();
+        };
+        let renderer_site = spiral_network::psl::site_for_origin(site);
+        let origin_site = spiral_network::psl::site_for_origin(&origin);
+        let (key, same_site) = if top_level {
+            // Mirrors the client's navigation branch: the
+            // recorded initiator page decides same-site (a
+            // reload retains the initiator that started the
+            // navigation, so a cross-site form's reload still
+            // withholds Strict cookies — M3-49). The `form`
+            // claim cannot widen this: with no recorded
+            // initiator the answer is same-site either way.
+            let _ = form;
+            let same = self
+                .grants
+                .initiator(tab_id)
+                .is_none_or(|initiator| spiral_network::policy::is_same_site(&initiator, &parsed));
+            (StorageKey::first_party(origin), same)
+        } else if origin_site == renderer_site {
+            (StorageKey::first_party(origin), true)
+        } else {
+            (StorageKey::partitioned(origin, renderer_site), false)
+        };
+        let context = SendContext {
+            same_site,
+            top_level,
+            method_is_get,
+            form,
+        };
+        self.cookies
+            .cookie_header(
+                url,
+                &RequestInfo::from_url(&parsed),
+                &key,
+                context,
+                SystemTime::now(),
+            )
+            .await
+    }
+
+    /// Store `Set-Cookie` values handed back by a renderer
+    /// (M3-56): accepted only for the host:port this tab
+    /// most recently dialled through this broker, under a
+    /// key recomputed here (navigation dials are
+    /// first-party for their origin; subresource dials
+    /// partition by the renderer site).
+    async fn cookie_store(&self, tab_id: TabId, url: &str, headers: &[String]) {
+        if !self.grants.serves(tab_id) || headers.is_empty() {
+            return;
+        }
+        let (Some(parsed), Some(origin), Some(site)) =
+            (Url::parse(url).ok(), Origin::parse(url), self.site.as_ref())
+        else {
+            return;
+        };
+        let dialled = self
+            .last_dial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tab_id)
+            .cloned();
+        let Some((dial_host, dial_port, purpose)) = dialled else {
+            return;
+        };
+        let url_host = parsed.host_str().unwrap_or_default();
+        let url_port = parsed.port_or_known_default().unwrap_or(0);
+        let dial_bare = dial_host.trim_start_matches('[').trim_end_matches(']');
+        let url_bare = url_host.trim_start_matches('[').trim_end_matches(']');
+        if !dial_bare.eq_ignore_ascii_case(url_bare) || dial_port != url_port {
+            warn!(
+                "broker: cookie store for tab {tab_id} refused: {url} does not match last dial {dial_host}:{dial_port}"
+            );
+            return;
+        }
+        let renderer_site = spiral_network::psl::site_for_origin(site);
+        let origin_site = spiral_network::psl::site_for_origin(&origin);
+        let key = if purpose == BrokerPurpose::Navigation || origin_site == renderer_site {
+            StorageKey::first_party(origin)
+        } else {
+            StorageKey::partitioned(origin, renderer_site)
+        };
+        let rejected = self
+            .cookies
+            .store_response_cookies(
+                url,
+                headers,
+                &RequestInfo::from_url(&parsed),
+                &key,
+                SystemTime::now(),
+            )
+            .await;
+        if !rejected.is_empty() {
+            // Counts only: cookie values never reach logs.
+            log::debug!(
+                "broker: tab {tab_id} cookie store rejected {} value(s) for {url}",
+                rejected.len()
+            );
+        }
     }
 }
 
@@ -304,52 +482,85 @@ pub async fn serve_broker<R: Resolver>(
         if frame.socket.is_some() {
             return Err(ipc("recv", "renderer sent a socket"));
         }
-        let BrokerRequest::Connect {
-            id,
-            tab_id,
-            host,
-            port,
-            purpose,
-        } = decode_request(&frame.payload)?
-        else {
-            return Err(ipc("recv", "second hello"));
-        };
-        let connected = policy
-            .connect(&direct, tab_id, &host, port, purpose)
-            .await
-            .and_then(|stream| {
-                let peer = stream.peer_addr();
-                let socket = stream
-                    .into_std()
-                    .map_err(|e| (BrokerFailure::Other, format!("socket: {e}")))?;
-                Ok((socket, peer))
-            });
-        // The channel keeps its own duplicate of a sent socket until
-        // the renderer acknowledges; ours closes here.
-        let reply = match connected {
-            Ok((socket, peer)) => {
-                let peer = peer.map_or_else(|_| "?".to_string(), |a| a.to_string());
-                info!("broker: tab {tab_id} {host}:{port} {purpose:?} connected to {peer}");
-                channel
-                    .send(
-                        &encode_reply(&BrokerReply::Connected { id })?,
-                        Some(&socket),
-                    )
-                    .await
+        match decode_request(&frame.payload)? {
+            BrokerRequest::Hello { .. } => {
+                return Err(ipc("recv", "second hello"));
             }
-            Err((kind, message)) => {
-                if kind != BrokerFailure::PermissionPending {
-                    warn!("broker: tab {tab_id} {host}:{port} {purpose:?} {kind:?}: {message}");
-                }
+            BrokerRequest::CookieQuery {
+                id,
+                tab_id,
+                url,
+                top_level,
+                method_is_get,
+                form,
+            } => {
+                let header = policy
+                    .cookie_query(tab_id, &url, top_level, method_is_get, form)
+                    .await;
                 channel
-                    .send(
-                        &encode_reply(&BrokerReply::Failed { id, kind, message })?,
-                        None,
-                    )
+                    .send(&encode_reply(&BrokerReply::Cookies { id, header })?, None)
                     .await
+                    .map_err(|e| ipc("send", e))?;
             }
-        };
-        reply.map_err(|e| ipc("send", e))?;
+            BrokerRequest::CookieStore {
+                id,
+                tab_id,
+                url,
+                headers,
+            } => {
+                policy.cookie_store(tab_id, &url, &headers).await;
+                channel
+                    .send(&encode_reply(&BrokerReply::CookieStored { id })?, None)
+                    .await
+                    .map_err(|e| ipc("send", e))?;
+            }
+            BrokerRequest::Connect {
+                id,
+                tab_id,
+                host,
+                port,
+                purpose,
+            } => {
+                let connected = policy
+                    .connect(&direct, tab_id, &host, port, purpose)
+                    .await
+                    .and_then(|stream| {
+                        let peer = stream.peer_addr();
+                        let socket = stream
+                            .into_std()
+                            .map_err(|e| (BrokerFailure::Other, format!("socket: {e}")))?;
+                        Ok((socket, peer))
+                    });
+                // The channel keeps its own duplicate of a sent socket until
+                // the renderer acknowledges; ours closes here.
+                let reply = match connected {
+                    Ok((socket, peer)) => {
+                        let peer = peer.map_or_else(|_| "?".to_string(), |a| a.to_string());
+                        info!("broker: tab {tab_id} {host}:{port} {purpose:?} connected to {peer}");
+                        channel
+                            .send(
+                                &encode_reply(&BrokerReply::Connected { id })?,
+                                Some(&socket),
+                            )
+                            .await
+                    }
+                    Err((kind, message)) => {
+                        if kind != BrokerFailure::PermissionPending {
+                            warn!(
+                                "broker: tab {tab_id} {host}:{port} {purpose:?} {kind:?}: {message}"
+                            );
+                        }
+                        channel
+                            .send(
+                                &encode_reply(&BrokerReply::Failed { id, kind, message })?,
+                                None,
+                            )
+                            .await
+                    }
+                };
+                reply.map_err(|e| ipc("send", e))?;
+            }
+        }
     }
     Ok(())
 }
@@ -457,6 +668,124 @@ impl BrokerClient {
             _ => Err(ipc("reply", "out of step with the request")),
         }
     }
+
+    /// Ask the browser-owned cookie store for the `Cookie`
+    /// header value for `url` (M3-56, ADR 0046). Any
+    /// channel failure answers empty (no cookies sent),
+    /// never an error the request must die on.
+    pub async fn cookie_query(
+        &self,
+        tab_id: TabId,
+        url: &str,
+        top_level: bool,
+        method_is_get: bool,
+        form: bool,
+    ) -> String {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let Ok(payload) = encode_request(&BrokerRequest::CookieQuery {
+            id,
+            tab_id,
+            url: url.to_string(),
+            top_level,
+            method_is_get,
+            form,
+        }) else {
+            return String::new();
+        };
+        let mut channel = self.channel.lock().await;
+        if channel.send(&payload, None).await.is_err() {
+            return String::new();
+        }
+        match channel.recv().await {
+            Ok(Some(frame)) => match decode_reply(&frame.payload) {
+                Ok(BrokerReply::Cookies { id: got, header }) if got == id => header,
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// Hand `Set-Cookie` values from a response to `url`
+    /// back to the browser-owned store (M3-56). Fire and
+    /// acknowledge: storage failures are the browser's to
+    /// log, never the response's failure.
+    pub async fn cookie_store(&self, tab_id: TabId, url: &str, headers: &[String]) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let Ok(payload) = encode_request(&BrokerRequest::CookieStore {
+            id,
+            tab_id,
+            url: url.to_string(),
+            headers: headers.to_vec(),
+        }) else {
+            return;
+        };
+        let mut channel = self.channel.lock().await;
+        if channel.send(&payload, None).await.is_err() {
+            return;
+        }
+        let _ = channel.recv().await;
+    }
+}
+
+/// The renderer's [`CookieStore`]: every lookup and store
+/// is mediated by the browser over the broker channel
+/// (M3-56, ADR 0046), so no cookie values are retained in
+/// this process beyond the header text of the request
+/// being written.
+pub struct BrokerCookieStore {
+    client: Arc<BrokerClient>,
+    tab_id: TabId,
+}
+
+impl BrokerCookieStore {
+    /// Mediate cookies for `tab_id` through `client`.
+    #[must_use]
+    pub fn new(client: Arc<BrokerClient>, tab_id: TabId) -> Self {
+        Self { client, tab_id }
+    }
+}
+
+impl CookieStore for BrokerCookieStore {
+    fn cookie_header<'a>(
+        &'a self,
+        url: &'a str,
+        _request: &'a RequestInfo,
+        _key: &'a StorageKey,
+        context: SendContext,
+        _now: SystemTime,
+    ) -> Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+        Box::pin(async move {
+            self.client
+                .cookie_query(
+                    self.tab_id,
+                    url,
+                    context.top_level,
+                    context.method_is_get,
+                    context.form,
+                )
+                .await
+        })
+    }
+
+    fn store_response_cookies<'a>(
+        &'a self,
+        url: &'a str,
+        headers: &'a [String],
+        _request: &'a RequestInfo,
+        _key: &'a StorageKey,
+        _now: SystemTime,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<Output = Vec<spiral_network::cookies::CookieReject>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.client.cookie_store(self.tab_id, url, headers).await;
+            Vec::new()
+        })
+    }
 }
 
 /// A tab's [`Connector`]: every dial goes through the broker.
@@ -502,7 +831,7 @@ mod tests {
     fn grants_are_per_tab_and_budgeted() {
         let grants = NavigationGrants::default();
         assert!(!grants.spend(TabId(1)), "nothing in flight");
-        grants.open(TabId(1));
+        grants.open(TabId(1), None);
         for _ in 0..NAVIGATION_CONNECT_BUDGET {
             assert!(grants.spend(TabId(1)));
         }
@@ -515,8 +844,8 @@ mod tests {
     #[test]
     fn queued_navigations_keep_their_own_grants() {
         let grants = NavigationGrants::default();
-        grants.open(TabId(1));
-        grants.open(TabId(1));
+        grants.open(TabId(1), None);
+        grants.open(TabId(1), None);
         assert_eq!(
             grants.remaining(TabId(1)),
             Some(2 * NAVIGATION_CONNECT_BUDGET)
@@ -529,8 +858,8 @@ mod tests {
         grants.complete(TabId(1));
         assert_eq!(grants.remaining(TabId(1)), None);
         // Revoke drops everything at once.
-        grants.open(TabId(1));
-        grants.open(TabId(1));
+        grants.open(TabId(1), None);
+        grants.open(TabId(1), None);
         grants.revoke(TabId(1));
         assert!(!grants.spend(TabId(1)));
     }

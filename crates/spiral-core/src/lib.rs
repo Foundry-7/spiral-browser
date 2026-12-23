@@ -249,6 +249,39 @@ pub enum BrokerRequest {
         /// What the connection is for.
         purpose: BrokerPurpose,
     },
+    /// Ask for the `Cookie` header value for a request to
+    /// `url` (M3-56, ADR 0046): the browser-owned cookie
+    /// store answers from its own records (renderer site,
+    /// recorded initiator, dialled purpose), never from
+    /// renderer claims alone.
+    CookieQuery {
+        /// Request id, echoed in the reply.
+        id: u64,
+        /// The tab the request serves.
+        tab_id: TabId,
+        /// The request URL the client is about to dial.
+        url: String,
+        /// The hop is a top-level navigation/fetch.
+        top_level: bool,
+        /// The request method is GET.
+        method_is_get: bool,
+        /// The request is a form submission.
+        form: bool,
+    },
+    /// Hand `Set-Cookie` header values from a response to
+    /// `url` to the browser-owned store (M3-56): accepted
+    /// only when the browser dialled that host/port for
+    /// this tab most recently.
+    CookieStore {
+        /// Request id, echoed in the reply.
+        id: u64,
+        /// The tab the response serves.
+        tab_id: TabId,
+        /// The URL the response came from.
+        url: String,
+        /// Raw `Set-Cookie` header values.
+        headers: Vec<String>,
+    },
 }
 
 /// Why the browser did not hand over a connection.
@@ -292,6 +325,19 @@ pub enum BrokerReply {
         kind: BrokerFailure,
         /// Human-readable detail.
         message: String,
+    },
+    /// Answer to a `CookieQuery`: the `Cookie` header value
+    /// to send (empty when nothing may be sent).
+    Cookies {
+        /// The request id.
+        id: u64,
+        /// The header value (never logged by either side).
+        header: String,
+    },
+    /// Acknowledgement of a `CookieStore` hand-off.
+    CookieStored {
+        /// The request id.
+        id: u64,
     },
 }
 

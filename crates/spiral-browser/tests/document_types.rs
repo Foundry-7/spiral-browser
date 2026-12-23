@@ -143,6 +143,7 @@ fn agent(port: u16, closed_port: u16) -> AgentPageSession {
         program: located_renderer_program(),
         runtime_dir: std::env::temp_dir().join(format!("spiral-agent-doc-{}", std::process::id())),
         profile_dir: None,
+        cookie_store: None,
         broker_egress: Some(
             EgressPolicy::confined()
                 .with_allowed_hosts(["127.0.0.1"])

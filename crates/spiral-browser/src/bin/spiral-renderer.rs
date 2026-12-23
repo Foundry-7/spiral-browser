@@ -1858,6 +1858,11 @@ fn make_session(
         tab_id,
     ))));
     client.set_filter(Some(Box::new(spiral_filter::Filter::with_default_policy())));
+    // Cookies live in the browser process (M3-56, ADR
+    // 0046): this client's jar is mediated over the broker.
+    client.set_cookie_store(std::sync::Arc::new(
+        spiral_browser::broker::BrokerCookieStore::new(broker.clone(), tab_id),
+    ));
     if let Some(dir) = profile_dir {
         client.install_hsts_store(load_hsts_store(dir));
     }

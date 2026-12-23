@@ -61,6 +61,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 #[cfg(any(unix, windows))]
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(any(unix, windows))]
@@ -72,6 +73,7 @@ use spiral_core::{Error, IPCMessage, Result, TabId, Url};
 #[cfg(any(unix, windows))]
 use spiral_ipc::IpcTransport;
 use spiral_net::EgressPolicy;
+use spiral_network::{CookieJar, CookieStore, LocalCookieStore};
 #[cfg(any(unix, windows))]
 use spiral_sandbox::confinement::spawn::spawn_confined_child;
 #[cfg(any(unix, windows))]
@@ -330,6 +332,11 @@ pub struct RendererHost {
     /// Local Network Access permissions every renderer's broker
     /// consults. The default has no user to ask and refuses.
     local_network: LocalNetworkAccess,
+    /// Browser-owned cookie store every renderer's broker
+    /// mediates through (M3-56, ADR 0046). Defaults to a
+    /// private in-memory jar; the shell installs the
+    /// profile's persistent store.
+    cookie_store: Arc<dyn CookieStore>,
     #[cfg(any(unix, windows))]
     state: HostState,
 }
@@ -367,6 +374,7 @@ impl RendererHost {
             trusted_hosts,
             broker_egress: None,
             local_network: LocalNetworkAccess::default(),
+            cookie_store: Arc::new(LocalCookieStore::new(CookieJar::new())),
             #[cfg(any(unix, windows))]
             state,
         })
@@ -382,6 +390,12 @@ impl RendererHost {
     /// spawned from now on.
     pub fn set_local_network_access(&mut self, permissions: LocalNetworkAccess) {
         self.local_network = permissions;
+    }
+
+    /// Use `store` as the browser-owned cookie store every
+    /// renderer's broker mediates through (M3-56).
+    pub fn set_cookie_store(&mut self, store: Arc<dyn CookieStore>) {
+        self.cookie_store = store;
     }
 
     /// The isolation class this host assigns to `url`.
@@ -469,7 +483,8 @@ impl RendererHost {
         // The document that asked is on its way out.
         self.local_network.withdraw(tab_id);
         if let Some(handle) = self.state.renderers.get_mut(&site) {
-            handle.grants.open(tab_id);
+            let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
+            handle.grants.open(tab_id, initiator_url.as_ref());
             handle
                 .transport
                 .send(&IPCMessage::BrowserToRenderer(
@@ -685,6 +700,9 @@ impl RendererHost {
                 grants: grants.clone(),
                 initiator: Initiator::new(&site),
                 local_network: self.local_network.clone(),
+                cookies: self.cookie_store.clone(),
+                site: spiral_network::Origin::parse(&site),
+                last_dial: Arc::new(std::sync::Mutex::new(HashMap::new())),
             };
             let pid = confined.pid;
             tokio::spawn(async move {
@@ -710,7 +728,8 @@ impl RendererHost {
             })
         };
         // The initial navigation is in flight from here.
-        grants.open(tab_id);
+        let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
+        grants.open(tab_id, initiator_url.as_ref());
 
         let transport = match self
             .finish_spawn(&listener, &mut child, tab_id, url, initiator)
@@ -917,11 +936,31 @@ impl RendererHost {
             .ok_or_else(|| Error::Ipc(format!("no renderer for site {site:?}")))?;
         let mut sent = 0usize;
         while let Some(msg) = handle.queued.pop_front() {
-            if let IPCMessage::BrowserToRenderer(
-                BrowserToRenderer::Navigate { tab_id, .. } | BrowserToRenderer::Reload { tab_id },
-            ) = &msg
-            {
-                handle.grants.open(*tab_id);
+            // Queued navigations open a grant carrying their
+            // initiator (reloads record none: the browser
+            // sent no initiator for them, matching the typed
+            // case in the renderer).
+            let queued_nav = match &msg {
+                IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
+                    tab_id,
+                    initiator,
+                    ..
+                }) => Some((
+                    *tab_id,
+                    initiator
+                        .as_deref()
+                        .and_then(|value| Url::parse(value).ok()),
+                )),
+                IPCMessage::BrowserToRenderer(BrowserToRenderer::Reload { tab_id }) => {
+                    // Keep the recorded initiator: a reload
+                    // re-runs the navigation that started the
+                    // current page (M3-49/M3-56).
+                    Some((*tab_id, handle.grants.initiator(*tab_id)))
+                }
+                _ => None,
+            };
+            if let Some((tab_id, initiator)) = queued_nav {
+                handle.grants.open(tab_id, initiator.as_ref());
             }
             match handle.transport.send(&msg).await {
                 Ok(()) => sent += 1,

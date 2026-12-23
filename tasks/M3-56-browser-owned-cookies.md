@@ -1,7 +1,7 @@
 ---
 id: M3-56
 title: Keep cookies in the browser process and across restarts
-status: claimed
+status: done
 branch: task/M3-56
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -65,4 +65,74 @@ restart, and shows another site's renderer cannot get it.
 
 ## Result
 
-_Not started._
+Done (ADR 0046). One cookie store per profile now lives
+in the browser process (`PersistentCookieStore`,
+`cookies.postcard` in the profile directory, atomic
+rename on every accepted store batch; `--ephemeral`
+keeps it in memory only). Renderers mediate every lookup
+and store through the broker: the client reaches cookies
+via the new async `CookieStore` trait in
+`spiral-network`, and the renderer's implementation asks
+the browser over the existing broker channel
+(`CookieQuery`/`CookieStore` in `spiral-core`). The
+browser recomputes the storage key and SameSite context
+from its own records — spawn site, recorded navigation
+initiator, and the purpose/host of the connection it
+actually dialled for that tab — so a renderer cannot
+fetch another site's cookies by claiming a URL, and
+`Set-Cookie` only lands for the host the browser
+connected. `HttpOnly` values transit the renderer only
+as header text for the request it writes (ADR 0046
+decision 3); they are never stored there and page script
+has no cookie API to read them. Agent sessions get a
+separate memory-only store (configurable via
+`AgentRendererConfig::cookie_store`), and downloads
+share the user/agent stores respectively under a
+document context for the offering page, so a file behind
+sign-in saves with the page's cookies (goal 6).
+
+One pre-existing jar flaw surfaced by the reachability
+test and fixed here: first-party partitions were keyed
+by the full origin (incl. port), so `Domain=` cookies
+could not cross ports or hosts of the same site. Jar
+partitions are now normalised to site level (first-party
+by registrable domain; CHIPS by site pair), with
+per-cookie domain/host-only rules unchanged.
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-browser --test cookie_store` —
+  4 passed: sign-in cookie crosses ports (different
+  renderer processes) and survives a restart on a
+  persistent profile, ephemeral starts empty and writes
+  no file; another site's renderer gets nothing;
+  `HttpOnly` rides the wire but is not script-readable;
+  downloads send the page's cookies (401 without, saved
+  file bytes with); an agent session's cookie never
+  appears in the user's store.
+- `cargo test -p spiral-network` — all suites pass
+  (trait refactor: async prepare/store paths, snapshot
+  round-trip unit test in `cookies.rs`).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`,
+  workspace tests, build, orphan-exports, doc-drift),
+  re-run after the doc updates below.
+
+Leftovers (each names its owner):
+
+- WebSocket cookie sending remains absent (the ws dial
+  path attaches no cookies today, as before) → M3-45
+  (page fetch/WebSocket depth in the renderer).
+- `document.cookie` script API does not exist in Vortex
+  yet; when it lands it must read through the same
+  browser mediation (script-visible, non-HttpOnly only)
+  → M3-45.
+- Several workspace stores per profile (workspaces) stay
+  unbuilt by design (ADR 0046 decision 1) → feature map
+  §3 workspaces row when that work is ticketed.
+
+Deviations recorded: `docs/product-feature-map.md`
+shipped-cell update (the doc-drift audit names the line
+when this task flips to done — permitted exception);
+six pre-existing test files gained `cookie_store: None`
+for the new `AgentRendererConfig` field (mechanical,
+no behaviour change).
