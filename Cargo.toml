@@ -179,6 +179,10 @@ png = "0.18"
 zune-jpeg = "0.5"
 webp = "0.3"
 ravif = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+zenjxl-decoder = "0.4"
+avif-rust = "0.3"
+resvg = "0.45"
 
 # Sandbox
 rustix = { version = "1.1", features = ["process", "thread", "time"] }

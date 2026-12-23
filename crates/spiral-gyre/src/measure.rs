@@ -200,6 +200,30 @@ pub fn is_auto_size(val: &Value) -> bool {
     matches!(val, Value::Keyword(kw) if kw.eq_ignore_ascii_case("auto") || kw.eq_ignore_ascii_case("none"))
 }
 
+/// Whether the node is an `<img>` element (M3-52 replaced
+/// sizing).
+pub(crate) fn is_img_element(dom: &Dom, node_id: NodeId) -> bool {
+    dom.get_tag(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+}
+
+/// An HTML dimension attribute (`width`/`height` on
+/// `<img>`) as a pixel length: the leading numeric prefix,
+/// when positive and finite. Percentage dimensions are out
+/// of the subset and read as absent (M3-52).
+pub(crate) fn dimension_attr(dom: &Dom, node_id: NodeId, name: &str) -> Option<f32> {
+    let raw = dom.get_attribute(node_id, name)?.trim();
+    if raw.ends_with('%') {
+        return None;
+    }
+    let prefix: String = raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let value: f32 = prefix.parse().ok()?;
+    (value > 0.0 && value.is_finite()).then_some(value)
+}
+
 /// Content-box width from a specified CSS `width`, honouring
 /// `box-sizing`. `None` when `width` is `auto` or unsupported.
 /// Percentages resolve against `containing_width`.
@@ -492,6 +516,16 @@ fn intrinsic_width_inner(
             if !ignore_specified_here {
                 if let Some(specified) = specified_content_width(&style, available) {
                     return clamp_width(&style, available, specified);
+                }
+                // Replaced `<img>` without a CSS width: the
+                // `width` attribute is its specified size.
+                // Natural size needs the layout context's
+                // image map, which intrinsic measurement
+                // does not carry; `layout_element` applies
+                // the full replaced sizing there (M3-52).
+                if is_img_element(dom, node_id) {
+                    let attr = dimension_attr(dom, node_id, "width").unwrap_or(0.0);
+                    return clamp_width(&style, available, attr);
                 }
             }
             let children = dom.get_children(node_id).unwrap_or_default();

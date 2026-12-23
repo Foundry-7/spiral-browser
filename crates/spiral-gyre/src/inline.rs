@@ -219,7 +219,12 @@ impl<'a> Collector<'a> {
                     });
                     return Ok(());
                 }
-                if style.display == "inline" {
+                // `<img>` is replaced (M3-52): even at
+                // `display: inline` it lays out as an atomic
+                // box sized by its image, not as a container
+                // for its (non-existent) contents.
+                let is_img = crate::measure::is_img_element(self.dom, node_id);
+                if style.display == "inline" && !is_img {
                     self.inline_elements.push((node_id, style.clone()));
                     let align = if style.vertical_align != "baseline" {
                         style.vertical_align.clone()
@@ -589,7 +594,10 @@ fn build_inline_node(
             if style.display == "none" || style.is_out_of_flow() {
                 return None;
             }
-            if style.display != "inline" {
+            // `<img>` resolves `display: inline` like any
+            // element, but it laid out as an atomic replaced
+            // box (M3-52); take its placed subtree the same way.
+            if style.display != "inline" || crate::measure::is_img_element(dom, node_id) {
                 // Atomic box: take its placed subtree.
                 for (i, leaf) in leaves.iter_mut().enumerate() {
                     if leaf.owner == node_id {
@@ -701,6 +709,7 @@ mod tests {
         let text = dom.create_text(words);
         dom.append_child(div, text).unwrap();
         let sheet = spiral_fmt::parse_css("div { width: 1000px; }").expect("css parse");
+        let no_images = std::collections::HashMap::new();
         let ctx = LayoutCtx {
             stylesheet: &sheet,
             viewport: LayoutDimensions {
@@ -709,6 +718,7 @@ mod tests {
                 width: 1000.0,
                 height: 600.0,
             },
+            image_sizes: &no_images,
         };
         let style = ResolvedStyle::resolve(&dom, div, &sheet);
         layout_inline_run(InlineInput {

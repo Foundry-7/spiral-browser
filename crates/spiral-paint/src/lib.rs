@@ -565,6 +565,25 @@ struct TextStyle {
     color: Option<Color>,
 }
 
+/// One decoded page image available to paint (M3-52):
+/// straight-alpha RGBA pixels at natural size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintImage {
+    /// Natural width in pixels.
+    pub width: u32,
+    /// Natural height in pixels.
+    pub height: u32,
+    /// Straight-alpha RGBA bytes, row-major.
+    pub rgba: Vec<u8>,
+}
+
+/// Images available to one paint pass, keyed by resolved
+/// absolute URL: the caller (renderer) resolves `<img src>`
+/// and CSS `background-image` references against the
+/// document URL before fetching, and paint resolves the
+/// same way against the document base it is given.
+pub type ImageStore = std::collections::HashMap<String, PaintImage>;
+
 /// Paint engine that builds display lists from layout trees.
 pub struct PaintEngine;
 
@@ -589,17 +608,46 @@ impl PaintEngine {
         layout: &LayoutNode,
         stylesheet: &Stylesheet,
     ) -> Result<DisplayList> {
+        self.paint_with_images(dom, layout, stylesheet, "", &ImageStore::new())
+    }
+
+    /// Like [`Self::paint`], with decoded page images
+    /// available for `<img>` content and CSS
+    /// `background-image` (M3-52). `base_url` is the
+    /// document URL relative references resolve against;
+    /// `images` is keyed by resolved absolute URL. With an
+    /// empty store this paints exactly as [`Self::paint`]
+    /// (alt text still draws for `<img>`).
+    pub fn paint_with_images(
+        &self,
+        dom: &Dom,
+        layout: &LayoutNode,
+        stylesheet: &Stylesheet,
+        base_url: &str,
+        images: &ImageStore,
+    ) -> Result<DisplayList> {
         let mut ops = Vec::new();
-        self.paint_node(dom, layout, stylesheet, TextStyle::default(), &mut ops);
+        self.paint_node(
+            dom,
+            layout,
+            stylesheet,
+            TextStyle::default(),
+            base_url,
+            images,
+            &mut ops,
+        );
         Ok(DisplayList { ops })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_node(
         &self,
         dom: &Dom,
         node: &LayoutNode,
         stylesheet: &Stylesheet,
         inherited: TextStyle,
+        base_url: &str,
+        images: &ImageStore,
         ops: &mut Vec<RenderOp>,
     ) {
         match dom.get_node(node.node_id) {
@@ -631,10 +679,12 @@ impl PaintEngine {
                     });
                 }
                 self.paint_background(&node.box_model, &style, ops);
+                self.paint_background_image(&node.box_model, &style, base_url, images, ops);
                 self.paint_borders(&node.box_model, &style, effective, ops);
+                self.paint_replaced_content(dom, node, &style, effective, base_url, images, ops);
                 let child_style = TextStyle { color: text_color };
                 for child in &node.children {
-                    self.paint_node(dom, child, stylesheet, child_style, ops);
+                    self.paint_node(dom, child, stylesheet, child_style, base_url, images, ops);
                 }
                 if layer {
                     ops.push(RenderOp::PopLayer);
@@ -645,7 +695,7 @@ impl PaintEngine {
                 // nodes paint nothing themselves; their
                 // laid-out children still paint.
                 for child in &node.children {
-                    self.paint_node(dom, child, stylesheet, inherited, ops);
+                    self.paint_node(dom, child, stylesheet, inherited, base_url, images, ops);
                 }
             }
         }
@@ -674,6 +724,100 @@ impl PaintEngine {
             height: rect.height,
             color,
         });
+    }
+
+    /// `background-image` (M3-52): one tile at natural
+    /// size from the padding-box origin, clipped to the
+    /// padding box. Repeat/size/position land with M3-13.
+    fn paint_background_image(
+        &self,
+        bm: &spiral_gyre::BoxModel,
+        style: &ResolvedStyle,
+        base_url: &str,
+        images: &ImageStore,
+        ops: &mut Vec<RenderOp>,
+    ) {
+        let Some(raw) = style.background_image.as_deref() else {
+            return;
+        };
+        let Some(image) = resolve_paint_image(raw, base_url, images) else {
+            return;
+        };
+        if image.width == 0 || image.height == 0 {
+            return;
+        }
+        let rect = PaintRect::new(
+            bm.content.x - bm.padding.left,
+            bm.content.y - bm.padding.top,
+            bm.content.width + bm.padding.left + bm.padding.right,
+            bm.content.height + bm.padding.top + bm.padding.bottom,
+        );
+        if rect.is_empty() {
+            return;
+        }
+        ops.push(RenderOp::Clip {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            ops: vec![RenderOp::DrawImage {
+                x: rect.x,
+                y: rect.y,
+                width: image.width as f32,
+                height: image.height as f32,
+                data: image.rgba.clone(),
+                img_width: image.width,
+                img_height: image.height,
+            }],
+        });
+    }
+
+    /// Replaced `<img>` content (M3-52): the image scaled
+    /// into the content box, or its `alt` text when no
+    /// image is available for its `src`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_replaced_content(
+        &self,
+        dom: &Dom,
+        node: &LayoutNode,
+        style: &ResolvedStyle,
+        effective: Color,
+        base_url: &str,
+        images: &ImageStore,
+        ops: &mut Vec<RenderOp>,
+    ) {
+        if !dom
+            .get_tag(node.node_id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+        {
+            return;
+        }
+        let content = node.box_model.content;
+        let src = dom.get_attribute(node.node_id, "src").unwrap_or_default();
+        if let Some(image) = resolve_paint_image(src, base_url, images) {
+            if content.width > 0.0 && content.height > 0.0 {
+                ops.push(RenderOp::DrawImage {
+                    x: content.x,
+                    y: content.y,
+                    width: content.width,
+                    height: content.height,
+                    data: image.rgba.clone(),
+                    img_width: image.width,
+                    img_height: image.height,
+                });
+            }
+            return;
+        }
+        let alt = dom.get_attribute(node.node_id, "alt").unwrap_or_default();
+        if !alt.trim().is_empty() && effective.a > 0.0 {
+            ops.push(RenderOp::DrawText {
+                x: content.x,
+                y: content.y,
+                text: alt.to_string(),
+                font_size: style.font_size_px(),
+                color: effective,
+            });
+        }
     }
 
     fn paint_borders(
@@ -736,6 +880,25 @@ impl PaintEngine {
             ops,
         );
     }
+}
+
+/// Look up a page image by resolving a possibly-relative
+/// reference against the document base URL — the same
+/// resolution the fetcher applied, so keys match.
+fn resolve_paint_image<'a>(
+    raw: &str,
+    base_url: &str,
+    images: &'a ImageStore,
+) -> Option<&'a PaintImage> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let resolved = match spiral_core::Url::parse(base_url) {
+        Ok(base) => spiral_core::Url::parse_with_base(raw, &base).ok()?,
+        Err(_) => spiral_core::Url::parse(raw).ok()?,
+    };
+    images.get(&resolved.as_str())
 }
 
 /// Border box of a laid-out box: the content box grown

@@ -73,6 +73,21 @@ impl LayoutEngine {
 
     /// Compute layout for the DOM tree.
     pub fn layout(&self, dom: &Dom, stylesheet: &Stylesheet) -> Result<LayoutNode> {
+        let no_images = std::collections::HashMap::new();
+        self.layout_with_image_sizes(dom, stylesheet, &no_images)
+    }
+
+    /// Compute layout with natural sizes for loaded
+    /// `<img>` elements (M3-52): keys are element node ids,
+    /// values are natural pixel dimensions. Images not in
+    /// the map (failed or not yet loaded) size from CSS,
+    /// attributes and `alt` text instead.
+    pub fn layout_with_image_sizes(
+        &self,
+        dom: &Dom,
+        stylesheet: &Stylesheet,
+        image_sizes: &std::collections::HashMap<spiral_dom::NodeId, (u32, u32)>,
+    ) -> Result<LayoutNode> {
         let ctx = block::LayoutCtx {
             stylesheet,
             viewport: LayoutDimensions {
@@ -81,6 +96,7 @@ impl LayoutEngine {
                 width: self.viewport_width,
                 height: self.viewport_height,
             },
+            image_sizes,
         };
         let mut placed = block::layout_root(&ctx, dom, dom.root, 0.0, 0.0, self.viewport_width)?;
         let pending = std::mem::take(&mut placed.pending);

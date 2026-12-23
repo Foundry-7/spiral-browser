@@ -793,10 +793,10 @@ async fn page_stylesheet(
     session: &RendererSession,
     dom: &spiral_dom::Dom,
     document: &Url,
+    loader: &mut spiral_browser::subresource::SubresourceLoader,
 ) -> spiral_fmt::Stylesheet {
     let context = session.client.security_context();
     let headers = context.as_ref().map(|context| &context.document_headers);
-    let mut loader = spiral_browser::subresource::SubresourceLoader::default();
     let mut sheet = spiral_fmt::Stylesheet::default();
     for item in collect_stylesheet_items(dom, document) {
         let mut stack: Vec<SheetFrame> = Vec::new();
@@ -833,9 +833,142 @@ async fn page_stylesheet(
                 }
             }
         }
-        drain_sheet_frames(&mut stack, &mut loader, &session.client, &mut sheet).await;
+        drain_sheet_frames(&mut stack, loader, &session.client, &mut sheet).await;
     }
     sheet
+}
+
+/// One image reference collected for loading (M3-52):
+/// an `<img>` element's `src` (with its node id for layout
+/// sizing and its `integrity`), or a CSS `background-image`
+/// URL found by resolving styles against the page sheet.
+#[cfg(any(unix, windows))]
+struct ImageRef {
+    node: Option<spiral_dom::NodeId>,
+    url: String,
+    integrity: Option<String>,
+}
+
+#[cfg(any(unix, windows))]
+fn collect_image_refs(
+    dom: &spiral_dom::Dom,
+    document: &Url,
+    stylesheet: &spiral_fmt::Stylesheet,
+) -> Vec<ImageRef> {
+    fn walk(
+        dom: &spiral_dom::Dom,
+        id: spiral_dom::NodeId,
+        document: &Url,
+        stylesheet: &spiral_fmt::Stylesheet,
+        out: &mut Vec<ImageRef>,
+    ) {
+        for child in dom.get_children(id).unwrap_or_default() {
+            let img_src = if dom
+                .get_tag(child)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+            {
+                dom.get_attribute(child, "src")
+                    .map(str::trim)
+                    .filter(|src| !src.is_empty())
+            } else {
+                None
+            };
+            if let Some(src) = img_src {
+                match Url::parse_with_base(src, document) {
+                    Ok(resolved) => out.push(ImageRef {
+                        node: Some(child),
+                        url: resolved.as_str(),
+                        integrity: dom.get_attribute(child, "integrity").map(str::to_string),
+                    }),
+                    Err(err) => {
+                        eprintln!("spiral-renderer: unresolvable img src {src:?}: {err}");
+                    }
+                }
+            }
+            let style = spiral_gyre::ResolvedStyle::resolve(dom, child, stylesheet);
+            let raw = style
+                .background_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty());
+            if let Some(raw) = raw {
+                match Url::parse_with_base(raw, document) {
+                    Ok(resolved) => out.push(ImageRef {
+                        node: None,
+                        url: resolved.as_str(),
+                        integrity: None,
+                    }),
+                    Err(err) => {
+                        eprintln!("spiral-renderer: unresolvable background-image {raw:?}: {err}");
+                    }
+                }
+            }
+            walk(dom, child, document, stylesheet, out);
+        }
+    }
+    let mut refs = Vec::new();
+    walk(dom, dom.root, document, stylesheet, &mut refs);
+    refs
+}
+
+/// Load and decode the page's images (M3-52), through the
+/// same loader instance the stylesheets used so the
+/// per-page limits cover the whole navigation. Each
+/// distinct resolved URL fetches and decodes once; failures
+/// are logged and skipped (the `<img>` then sizes and
+/// paints from its attributes/`alt` instead). Decoding
+/// happens here, inside the sandboxed renderer — image
+/// bytes never reach the browser process as pixels to
+/// decode there.
+#[cfg(any(unix, windows))]
+async fn load_page_images(
+    session: &RendererSession,
+    dom: &spiral_dom::Dom,
+    document: &Url,
+    stylesheet: &spiral_fmt::Stylesheet,
+    loader: &mut spiral_browser::subresource::SubresourceLoader,
+) -> spiral_browser::slice::RenderImages {
+    let mut images = spiral_browser::slice::RenderImages {
+        base_url: document.as_str(),
+        ..Default::default()
+    };
+    let mut decoded: std::collections::HashMap<String, Option<spiral_imagedecoder::DecodedImage>> =
+        std::collections::HashMap::new();
+    for reference in collect_image_refs(dom, document, stylesheet) {
+        let url = reference.url.clone();
+        if !decoded.contains_key(&url) {
+            let result = match loader
+                .fetch_image(&session.client, &url, reference.integrity.as_deref())
+                .await
+            {
+                Ok(loaded) => spiral_imagedecoder::ImageDecoder::new()
+                    .decode(&loaded.body)
+                    .map_err(|err| err.to_string()),
+                Err(refusal) => Err(refusal.to_string()),
+            };
+            match result {
+                Ok(image) => {
+                    images.store.insert(
+                        url.clone(),
+                        spiral_paint::PaintImage {
+                            width: image.width,
+                            height: image.height,
+                            rgba: image.data.clone(),
+                        },
+                    );
+                    decoded.insert(url.clone(), Some(image));
+                }
+                Err(detail) => {
+                    eprintln!("spiral-renderer: image {url} skipped: {detail}");
+                    decoded.insert(url.clone(), None);
+                }
+            }
+        }
+        if let (Some(node), Some(Some(image))) = (reference.node, decoded.get(&url)) {
+            images.sizes.insert(node, (image.width, image.height));
+        }
+    }
+    images
 }
 
 /// Same-origin test for the external-script subset
@@ -1737,14 +1870,23 @@ async fn serve_navigation(
         // changed before this first paint count (M3-50 goal
         // 4), and each block is judged by the document CSP
         // installed for this navigation.
-        let stylesheet = match Url::parse(&final_url) {
-            Ok(document_url) => page_stylesheet(session, dom, &document_url).await,
+        let mut loader = spiral_browser::subresource::SubresourceLoader::default();
+        let (stylesheet, images) = match Url::parse(&final_url) {
+            Ok(document_url) => {
+                let stylesheet = page_stylesheet(session, dom, &document_url, &mut loader).await;
+                let images =
+                    load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await;
+                (stylesheet, images)
+            }
             Err(err) => {
                 eprintln!("spiral-renderer: bad final URL {final_url:?} ({err}); no page styles");
-                spiral_fmt::Stylesheet::default()
+                (
+                    spiral_fmt::Stylesheet::default(),
+                    spiral_browser::slice::RenderImages::default(),
+                )
             }
         };
-        spiral_browser::slice::render_dom_frame_with_stylesheet(dom, &stylesheet)
+        spiral_browser::slice::render_dom_frame_with_images(dom, &stylesheet, &images)
     };
     let frame = match rendered {
         Ok(frame) => frame,

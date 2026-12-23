@@ -1,7 +1,7 @@
 ---
 id: M3-52
 title: Show images
-status: claimed
+status: done
 branch: task/M3-52
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -51,8 +51,92 @@ is decoded in the browser process.
 
 ## Reachability
 
-`main.rs --window` → renderer → any page with an image.
+`main.rs --window` → `ShellApp::navigate_to` → renderer
+`serve_navigation` → `load_page_images` (shared loader,
+`img-src` judged per hop in the client) → `spiral_imagedecoder`
+decode in the renderer → Gyre replaced sizing
+(`layout_with_image_sizes`) → paint `DrawImage` → frame,
+for every renderer-loaded page. `page_images.rs` covers
+all seven formats, sizing, `alt`, backgrounds and refusals
+through real renderer processes.
 
 ## Result
 
-_Not started._
+Done (ADR 0045, including the owner's 2026-12-23 direction
+to match or exceed other browsers, which pulled AVIF and
+SVG from no-go/gap into shipped scope and JPEG XL in
+alongside). Format coverage: PNG/JPEG/WebP/GIF (first
+frame) via the `image` crate, JPEG XL via
+`zenjxl-decoder`, AVIF via `avif-rust`, SVG via `resvg`
+0.45 rasterisation — every decoder behind the same
+pre-allocation gate (16384px/side, 16,777,216 pixels,
+checked from headers: `image` dimensions, JXL
+`read_header`, AVIF container `ispe`, SVG tree size) plus
+matching allocator limits. The `zenavif` route was
+rejected on licence (AGPL-3.0-only/commercial vs the
+repo's MPL-2.0 gate; ADR 0045 records the reasoning).
+
+Renderer: `load_page_images` collects `<img src>` refs
+(integrity included) and CSS `background-image` URLs
+(resolved styles against the assembled sheet) in document
+order, fetches each distinct URL once through the shared
+M3-51 loader (`load_page_images` shares the navigation's
+loader instance; CSP kind `Img`, SRI, `nosniff` type rule,
+count/byte/time accounting), decodes in the renderer, and
+hands `slice::RenderImages` (sizes by node id, pixels by
+resolved URL, document base) to layout and paint. Gyre
+gained replaced sizing for `<img>` (CSS → attributes →
+natural size with aspect ratio → alt-text box), atomic
+inline layout for `display:inline` images (including the
+`build_inline_node` subtree fix), a `background-image`
+resolved-style field (quoted `url(…)` from the longhand
+or the `background` shorthand), and attribute-width
+intrinsic sizing. Paint emits `DrawImage` for `<img>`
+content (else `alt` text) and one clipped natural-size
+tile for `background-image`. One fuzz target per decoder
+(7) added under `crates/spiral-fmt/fuzz/`.
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-imagedecoder --lib` — 13 passed
+  (all seven formats decode 8x8 red fixtures; oversized
+  PNG header refused at the dimension gate; garbage
+  refused).
+- `cargo test -p spiral-browser --test page_images` — 4
+  passed, 1 ignored (screenshot capture, run explicitly
+  and eyeballed: red body band from a linked image):
+  every format draws, attribute/CSS sizing with aspect
+  ratio, alt text, background tile, CSP/SRI/oversized
+  refusals.
+- `cargo test -p spiral-browser --lib subresource` — 9
+  passed (loader limits plus image fetch and `nosniff`
+  image-type refusal).
+- `cargo +nightly check --manifest-path crates/spiral-fmt/fuzz/Cargo.toml`
+  — fuzz workspace builds (10 targets).
+- `cargo deny check` — advisories/bans/licences/sources
+  ok (BSD-3-Clause zenjxl tree allowed; the AGPL
+  `zenavif` route never landed).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`,
+  workspace tests, build, orphan-exports, doc-drift),
+  re-run after the doc updates below.
+
+Leftovers (each names its owner):
+
+- `srcset`/`sizes` candidate selection → M3-65
+  (new task file in this PR, extra path recorded here).
+- Unquoted `url(…)` CSS references (tokenizer gap: the
+  chunk fails to parse and is skipped per-rule) and the
+  parser's void-element stack nesting in `<head>` (the
+  image walk recurses to compensate) → M3-58.
+- Media evaluation, `background-repeat`/`-size`/
+  `-position`, flex/grid intrinsic image sizing in the
+  measurement paths → M3-13.
+- Browser-process/PNG-slice image parity (those paths
+  render with an empty image store, as with stylesheets)
+  → M3-64.
+
+Deviations recorded: `README.md` touched beyond `owns:`
+(the stale "images are ignored" line needed the same
+correction the bot required for stylesheets in M3-51);
+`tasks/M3-65-image-srcset.md` created in this PR for the
+`srcset` leftover.

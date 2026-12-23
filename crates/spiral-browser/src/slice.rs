@@ -34,7 +34,7 @@ use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
 use spiral_network::{Client, StreamingResponse};
-use spiral_paint::{DirtyRegion, PaintEngine, PaintRect};
+use spiral_paint::{DirtyRegion, ImageStore, PaintEngine, PaintRect};
 use spiral_render::{encode_png, TileCache};
 
 use crate::tab::TabState;
@@ -104,7 +104,11 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
             DocumentError::File { .. } => SliceError::NotAPage(url.to_string()),
         },
     )?;
-    let (renderer, op_count) = render_dom_core(&dom, &spiral_fmt::Stylesheet::default())?;
+    let (renderer, op_count) = render_dom_core(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &RenderImages::default(),
+    )?;
     Ok(SliceOutput {
         png: encode_png(&renderer).map_err(SliceError::Png)?,
         status: response.status,
@@ -285,7 +289,37 @@ pub fn render_dom_frame_with_stylesheet(
     dom: &spiral_dom::Dom,
     stylesheet: &spiral_fmt::Stylesheet,
 ) -> SliceResult<spiral_render::SoftwareRenderer> {
-    Ok(render_dom_core(dom, stylesheet)?.0)
+    render_dom_frame_with_images(dom, stylesheet, &RenderImages::default())
+}
+
+/// Decoded page images for one render (M3-52): natural
+/// sizes by `<img>` node id for layout, pixels by resolved
+/// URL for paint, and the document URL relative references
+/// resolve against. The renderer fetches and decodes them
+/// (in its sandbox, through the subresource loader); the
+/// default is no images, which renders `<img>` by its CSS
+/// size/attributes/`alt` only.
+#[derive(Debug, Clone, Default)]
+pub struct RenderImages {
+    /// Natural pixel sizes by `<img>` element node id.
+    pub sizes: HashMap<spiral_dom::NodeId, (u32, u32)>,
+    /// Decoded images by resolved absolute URL.
+    pub store: ImageStore,
+    /// Document URL for resolving relative references.
+    pub base_url: String,
+}
+
+/// Render an already-parsed DOM with a caller-supplied
+/// author stylesheet and decoded page images (M3-52): the
+/// renderer's path, where `<img>` elements size from their
+/// loaded images and paint their pixels, and
+/// `background-image` layers draw from the same store.
+pub fn render_dom_frame_with_images(
+    dom: &spiral_dom::Dom,
+    stylesheet: &spiral_fmt::Stylesheet,
+    images: &RenderImages,
+) -> SliceResult<spiral_render::SoftwareRenderer> {
+    Ok(render_dom_core(dom, stylesheet, images)?.0)
 }
 
 /// One rendered frame plus the display-list op count that produced
@@ -296,20 +330,27 @@ fn render_html_core(
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let dom = spiral_fmt::parse_html(html)
         .map_err(|e| SliceError::Parse(format!("HTML parse failed for {html:?}: {e}")))?;
-    render_dom_core(&dom, &spiral_fmt::Stylesheet::default())
+    render_dom_core(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &RenderImages::default(),
+    )
 }
 
 fn render_dom_core(
     dom: &spiral_dom::Dom,
     stylesheet: &spiral_fmt::Stylesheet,
+    images: &RenderImages,
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let (vw, vh) = TabState::DEFAULT_VIEWPORT;
     let engine = LayoutEngine::new(vw, vh);
-    let layout = engine.layout(dom, stylesheet).map_err(SliceError::Layout)?;
+    let layout = engine
+        .layout_with_image_sizes(dom, stylesheet, &images.sizes)
+        .map_err(SliceError::Layout)?;
 
     let paint = PaintEngine::new();
     let list = paint
-        .paint(dom, &layout, stylesheet)
+        .paint_with_images(dom, &layout, stylesheet, &images.base_url, &images.store)
         .map_err(SliceError::Paint)?;
 
     let bg = spiral_core::Color {
