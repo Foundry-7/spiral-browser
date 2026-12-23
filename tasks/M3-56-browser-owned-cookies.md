@@ -36,7 +36,9 @@ session makes its own `Client` with its own cookie jar:
 ## Goal
 
 1. One cookie store per profile, in the browser process, saved to disk.
-   `--ephemeral` keeps it in memory only.
+   `--ephemeral` keeps it in memory only. The ADR leaves room for
+   several stores in one profile, for later workspaces (feature map
+   §3), without building them.
 2. A renderer gets only the cookies its request may carry, and can set
    cookies only for its own site.
 3. `HttpOnly` cookies are never readable by page script. The ADR says

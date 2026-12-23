@@ -87,6 +87,25 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   session, mark unclean shutdown), tab discarding/freezing UI over
   the lifecycle work (Bet 4 stays spike-only, ADR 0011). _Exit:_
   kill -9 mid-session, relaunch restores the tab set.
+- **Tab handling.** With basic tabs: reopen a closed tab, duplicate
+  a tab, drag to reorder or into another window, and a vertical tab
+  list as well as the horizontal strip (design the strip for both
+  from the start). Later: hover previews, tabs side by side, and a
+  sidebar for bookmarks, history and downloads. Muting a tab and
+  media controls on it wait for sound, which needs the M3-04 media
+  decision first.
+- **Where a tab came from.** Each tab records whether the user, a
+  page or an agent opened it, and which page or agent. The browser
+  sets this, never the renderer. The December audit dropped the tab
+  view of this and kept only ledger data; the owner brought it back
+  on 2026-12-23. _Exit sketch:_ a tab opened by a page or an agent
+  never shows as opened by the user.
+- **Workspaces with separate sign-ins.** Named tab sets inside one
+  profile, each with its own cookies and site storage, so two
+  accounts on one site work side by side. History, bookmarks and
+  settings stay shared, unlike profiles. Builds on the browser-owned
+  cookie store (M3-56). _Exit sketch:_ two workspaces signed in to
+  one site never see each other's cookies or storage.
 - **Omnibox.** Local suggestions from history/bookmarks/open tabs
   only; user-selectable search engines (keyword triggers); invalid
   URL vs search disambiguation. No network suggestions, ever.
@@ -157,7 +176,8 @@ The policy engine exists (M2-11); the user surface does not.
   HSTS state), and a per-site override path for TLS, mixed content
   and CSP refusals that is explicit and recorded — never a silent
   downgrade. _Moved to M3:_ the page shown when a connection or
-  certificate fails, with no override (M3-59).
+  certificate fails, with no override, saying what went wrong and
+  what the user can do about it (M3-59).
 - **Certificate Transparency enforcement** (candidate, sequenced
   after the viewer above): CT log inclusion checks in the policy
   layer (M2-11 family), measured before any claim; the viewer
@@ -170,6 +190,13 @@ The policy engine exists (M2-11); the user surface does not.
   per site; third-party cookie toggles over the partitioned jar
   (M2-10); storage usage view per origin (soft-budget data from
   Pillar 2, displayed honestly as accounting, ADR 0011).
+- **What a site has stored about you.** One page per site listing
+  its cookies, storage, cache, permissions and history entries, with
+  delete for each and for all. It covers what is on this device and
+  says so: it cannot show what the site keeps on its own servers.
+- **Forget a site on close.** A per-site choice, off by default, that
+  deletes the site's cookies, storage and cache when its last tab
+  closes. A crash must not skip it: the next start finishes the job.
 - **Filter UI.** Blocked-count per site, allowlist, list
   management (signed lists from user-configured sources) — shipped
   only through the M3-11 gate; default stays OFF until then.

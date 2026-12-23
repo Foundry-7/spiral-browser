@@ -48,8 +48,10 @@ By reading the same function (`navigate_inner`):
    name safely.
 3. The encoding comes from the header, byte-order mark or `<meta>`.
 4. A server's error page is shown. A failed connection, name lookup or
-   certificate shows a built-in page saying what went wrong, with a way
-   to retry. No way around a certificate error is offered.
+   certificate shows a built-in page saying what went wrong in plain
+   words (such as "this site's certificate expired yesterday"), what
+   the user can do about it, and a way to retry. No way around a
+   certificate error is offered.
 5. Agent sessions follow the same rules, and the PNG slice
    (`slice.rs`) follows 1 and 3.
 
