@@ -1,9 +1,9 @@
 ---
 id: M3-51
 title: Load external stylesheets
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-51
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-34
   - M3-50
