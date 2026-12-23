@@ -67,6 +67,11 @@ Done 2026-12-23.
   repeats its original initiator.
 - A page cannot open a shared-trusted URL: no renderer would apply the
   initiator there, so the host refuses instead of dropping it.
+- `RequestNavigate`, which nothing sends yet, names the page last
+  drawn in the tab. It used the tab's address, which already points at
+  the destination after a first request or a failed load, so a repeat
+  would have sent Strict cookies. With no known page, or for a
+  shared-trusted URL, the request is refused.
 - An agent calling the `navigate` tool counts as a typed address,
   even if a page suggested the URL.
 - The in-process `PageSession` is unchanged: it serves only the
