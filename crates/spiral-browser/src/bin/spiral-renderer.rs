@@ -617,13 +617,29 @@ fn sheet_frame(text: &str, base: Url, depth: usize) -> SheetFrame {
     }
 }
 
+/// Strip leading whitespace and whole `/* … */` comments,
+/// so a licence header before `@import`/`@charset` does not
+/// hide the at-rule (bot review round 1). An unterminated
+/// comment swallows the rest.
+#[cfg(any(unix, windows))]
+fn strip_leading_css_comments(css: &str) -> &str {
+    let mut rest = css.trim_start();
+    while let Some(after_open) = rest.strip_prefix("/*") {
+        match after_open.find("*/") {
+            Some(close) => rest = after_open[close + 2..].trim_start(),
+            None => return "",
+        }
+    }
+    rest
+}
+
 /// Parse an `@import` chunk into its raw URL reference and
 /// trailing media list (`""` when absent), accepting both
 /// the `url(…)` and quoted-string forms. Anything else is
 /// not an import this loader understands.
 #[cfg(any(unix, windows))]
 fn parse_import_chunk(chunk: &str) -> Option<(String, String)> {
-    let trimmed = chunk.trim();
+    let trimmed = strip_leading_css_comments(chunk);
     if !trimmed.get(..7)?.eq_ignore_ascii_case("@import") {
         return None;
     }
@@ -741,7 +757,10 @@ async fn drain_sheet_frames<R: spiral_core::Resolver>(
             }
             continue;
         }
-        if !trimmed.to_ascii_lowercase().starts_with("@charset") {
+        if !strip_leading_css_comments(trimmed)
+            .to_ascii_lowercase()
+            .starts_with("@charset")
+        {
             if let Some(frame) = stack.last_mut() {
                 frame.seen_non_import = true;
             }

@@ -53,7 +53,7 @@ This is a pre-alpha engine, not a daily driver:
 - **Windowed shell (macOS first):** a winit window with a URL bar, find-in-page, history and downloads. It loads pages over HTTPS with real DNS.
 - **Isolation (in the window):** each site is fetched, parsed and drawn in its own sandboxed process on macOS, Linux and Windows. Those processes cannot open network connections; the browser connects on their behalf.
 
-Not yet: page stylesheets (even `<style>` blocks) and images are ignored, and the window can't scroll, follow links or take form input (M3-50 to M3-55). (Page JavaScript runs in the renderer process — M3-24; agent/MCP page sessions run there too — M3-27; the snapshot real-site corpus publishes 8/8 — M3-06, with live fetching deferred to M3-46.) [`SECURITY.md`](SECURITY.md) lists exactly what is and isn't enforced, [`gates/M3.md`](gates/M3.md) what this phase still needs, and [`docs/architecture.md`](docs/architecture.md) how the pieces fit.
+Not yet: images are ignored, and the window can't scroll, follow links or take form input (M3-52 to M3-55); page stylesheets apply (`<style>` blocks M3-50, external sheets M3-51). (Page JavaScript runs in the renderer process — M3-24; agent/MCP page sessions run there too — M3-27; the snapshot real-site corpus publishes 8/8 — M3-06, with live fetching deferred to M3-46.) [`SECURITY.md`](SECURITY.md) lists exactly what is and isn't enforced, [`gates/M3.md`](gates/M3.md) what this phase still needs, and [`docs/architecture.md`](docs/architecture.md) how the pieces fit.
 
 ## Try it
 

@@ -163,6 +163,17 @@ fn respond(path: &str, peer_port: u16) -> (&'static str, String, Vec<u8>) {
             html,
             css_page("<link rel=\"stylesheet\" href=\"/slow.css\">"),
         ),
+        "/commented.css" => (ok, css, b"/* licence */ @import \"/deep.css\";".to_vec()),
+        "/page-import-comment" => (
+            ok,
+            html,
+            css_page("<style>/* licence */ @import \"/red.css\";</style>"),
+        ),
+        "/page-import-comment-nested" => (
+            ok,
+            html,
+            css_page("<style>@import \"/commented.css\";</style>"),
+        ),
         "/page-import-redirect" => (ok, html, css_page("<style>@import \"/redir.css\";</style>")),
         "/page-cross-origin" => (
             ok,
@@ -339,6 +350,17 @@ fn imports_apply_to_the_stated_depth_only() {
         has_colour(&app, RED),
         "a redirected, relative @import applies"
     );
+
+    // A leading licence comment must not hide the @import
+    // (bot review round 1), inline or in a fetched sheet.
+    open(&mut app, server.port, "/page-import-comment");
+    assert!(has_colour(&app, RED), "a comment-led @import applies");
+
+    open(&mut app, server.port, "/page-import-comment-nested");
+    assert!(
+        has_colour(&app, RED),
+        "a comment-led nested @import applies"
+    );
 }
 
 #[test]
@@ -432,4 +454,27 @@ fn limits_bound_fetch_count_and_time() {
         1,
         "the page itself still renders"
     );
+}
+
+/// Rendered-output evidence capture (bot review round 1):
+/// writes the `/page-basic` frame (red body via a linked
+/// stylesheet) as a PNG to `$SPIRAL_SCREENSHOT_OUT`, for
+/// attaching to the PR. Ignored in normal runs; the pixel
+/// assertions above are the regression proof.
+///
+/// ```sh
+/// SPIRAL_SCREENSHOT_OUT=/path/page-styles-basic.png \
+///   cargo test -p spiral-browser --test page_subresources \
+///   capture_linked_stylesheet_screenshot -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "evidence capture only; run explicitly with SPIRAL_SCREENSHOT_OUT set"]
+fn capture_linked_stylesheet_screenshot() {
+    let server = start_server();
+    let mut app = shell();
+    open(&mut app, server.port, "/page-basic");
+    assert!(has_colour(&app, RED), "the linked sheet applied");
+    let out = std::env::var("SPIRAL_SCREENSHOT_OUT").expect("SPIRAL_SCREENSHOT_OUT set");
+    let png = spiral_render::encode_png(app.frame()).expect("PNG encodes");
+    std::fs::write(&out, png).expect("screenshot written");
 }

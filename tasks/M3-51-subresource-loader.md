@@ -175,3 +175,19 @@ when blaming a refusal), pinned by a unit test where an
 8-byte total and an oversized body refuse the second
 fetch before any transfer. `just check` re-run green on
 the fixed head.
+
+Bot review (`spiral-bot`): round 1 BLOCKED on the same
+byte-total defect (fixed via the wave rounds above) plus
+non-blockers since fixed — leading CSS comments hid
+`@import`/`@charset` probes (comment-stripping helper,
+comment-led import tests added), and the stale README line
+claiming page stylesheets are ignored (corrected in this
+PR as a recorded extra path beyond `owns:`). Rendered
+evidence: the ignored `capture_linked_stylesheet_screenshot`
+test writes the `/page-basic` frame (red body via a linked
+sheet) to `$SPIRAL_SCREENSHOT_OUT`; the PNG was generated
+and shown to the owner from the workspace — agents cannot
+upload GitHub image attachments from here and no
+`pr-evidence` script exists in-tree, so the in-repo proof
+is the pixel assertions above. `just check` re-run green
+on the fixed head.
