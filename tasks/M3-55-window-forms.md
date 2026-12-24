@@ -1,7 +1,7 @@
 ---
 id: M3-55
 title: Type into forms and submit them in the window
-status: claimed
+status: done
 branch: task/M3-55
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -53,4 +53,78 @@ may be sent, as in ADR 0042.
 
 ## Result
 
-_Not started._
+Done (IPC protocol 11). The window drives form fields
+in the renderer over new `FieldClick`/`FieldText`/
+`FieldKey` messages answered by `FieldAck`: the renderer
+hit-tests controls (deepest box, then ancestors), holds
+live field state (`spiral_paint::FormState`: values,
+checkedness, selections, focus, caret -- reset on every
+adopted page, kept in step by agent `type_text`), and
+collects successful controls for submission plans
+(named, enabled; checkbox/radio only when checked with
+`value` or `on`; select's selected option; textarea
+content; the activator submit button), applying the
+document's `form-action` verdicts before any fetch. The
+browser checks the plan (http/https only, never
+shared-trusted, initiator from its own presented-page
+record via the M3-54 derivation), drives GETs as trusted
+navigations with the query replaced, and POSTs round-trip
+through the renderer's existing form fetch (policy
+context swapped to the `Form` kind, response adopted and
+presented with `Frame` + `NavigateComplete`). Gyre sizes
+controls as replaced boxes (`size`/`cols`/`rows`,
+selects from their widest option, checkbox/radio a
+font-size square); paint draws field surfaces, masked
+passwords, caret, checked/radio glyphs, select label
+with arrow, wrapped textarea lines, input-button labels
+and the focus ring. Typing uses winit logical keys plus
+IME commits (IME enabled exactly while a field or chrome
+editor is active) and Cmd/Ctrl+V paste via arboard, in
+fields and in the address/find bars alike; physical-key
+mapping remains only as a fallback. Subsets recorded:
+click caret is prefix-width fit, selects cycle on
+click/Space/arrows (no popup menu), textarea content
+past the visible rows is not scrolled to, `multiple`
+selects submit the first selected option, readonly
+fields focus but do not edit, and IME composition
+previews are not painted (commits land whole).
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-browser --test window_forms` —
+  3 passed (1 ignored capture): typed GET submission
+  (`q=hello+world`) via Enter; Tab focus order through
+  user/password/checkbox/radio with Space toggles,
+  masked-password ink proof, and click-submit POST body
+  (`user=alice`, `pw=secret`, `agree=yes`, `choice=a`,
+  `color=g`, `note=hello`, `go=Send` — radio A replacing
+  B); select cycling plus textarea caret append verified
+  in the POST body. Screenshot evidence in
+  `crates/spiral-browser/tests/fixtures/page-forms.png`
+  (ignored `capture_forms_screenshot`): alice typed,
+  `••••••` masked, checkbox checked with focus ring.
+- `cargo test -p spiral-browser` (full suite) and
+  `cargo test -p spiral-gyre -p spiral-paint -p spiral-render`
+  — green after the protocol and paint changes.
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`,
+  workspace tests, build, orphan-exports, doc-drift),
+  re-run after the record edits below.
+
+Deviations recorded: `crates/spiral-browser/src/slice.rs`
+(`RenderImages` gains the `forms` field paint threads,
+mirroring M3-52's images threading through the same
+struct), `crates/spiral-browser/src/event_loop.rs` (one
+`FieldAck` arm in its exhaustive renderer-message match),
+and `crates/spiral-browser/Cargo.toml` (`arboard` for
+paste; no clipboard capability existed in the tree). The
+capture PNG is committed at
+`crates/spiral-browser/tests/fixtures/page-forms.png`
+beside the owned test. The bundle subset gained
+U+25A0–25FF (geometric shapes for select/radio paint;
+hashes in the assets README updated).
+
+Leftovers (each names its owner):
+
+- IME composition previews, text selection/clipboard
+  editing operations, real select popup menus, textarea
+  scrolling → M3-70 (created in this PR).

@@ -33,7 +33,7 @@ fonttools 4.60.2 (`pyftsubset` equivalent:
 ```
 --unicodes=U+0020-02FF,U+0300-036F,U+0370-03FF,U+0400-052F,
   U+2000-206F,U+2070-209F,U+20A0-20CF,U+2100-214F,
-  U+2190-21FF,U+2200-22FF,U+FFFD
+  U+2190-21FF,U+2200-22FF,U+25A0-25FF,U+FFFD
 --layout-features='*' --no-hinting --notdef-glyph
 --notdef-outline --name-IDs='0,1,2,4,6,13,14'
 ```

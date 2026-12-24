@@ -28,6 +28,9 @@
 //! changed since a previous list, and [`DirtyRegion`]
 //! accumulates invalidation rectangles between frames.
 
+pub mod forms;
+
+pub use forms::FormState;
 pub use spiral_core::Color;
 
 use spiral_core::Result;
@@ -654,6 +657,30 @@ impl PaintEngine {
         base_url: &str,
         images: &ImageStore,
     ) -> Result<DisplayList> {
+        self.paint_with_images_and_forms(
+            dom,
+            layout,
+            stylesheet,
+            base_url,
+            images,
+            &FormState::default(),
+        )
+    }
+
+    /// Like [`Self::paint_with_images`], with live form
+    /// state (M3-55): edited values, checkedness,
+    /// selections, focus and caret for form controls.
+    /// The default state paints initial DOM values with
+    /// nothing focused.
+    pub fn paint_with_images_and_forms(
+        &self,
+        dom: &Dom,
+        layout: &LayoutNode,
+        stylesheet: &Stylesheet,
+        base_url: &str,
+        images: &ImageStore,
+        forms: &FormState,
+    ) -> Result<DisplayList> {
         let mut ops = Vec::new();
         self.paint_node(
             dom,
@@ -662,6 +689,7 @@ impl PaintEngine {
             TextStyle::default(),
             base_url,
             images,
+            forms,
             &mut ops,
         );
         Ok(DisplayList { ops })
@@ -676,6 +704,7 @@ impl PaintEngine {
         inherited: TextStyle,
         base_url: &str,
         images: &ImageStore,
+        forms: &FormState,
         ops: &mut Vec<RenderOp>,
     ) {
         match dom.get_node(node.node_id) {
@@ -716,12 +745,32 @@ impl PaintEngine {
                 self.paint_background_image(&node.box_model, &style, base_url, images, ops);
                 self.paint_borders(&node.box_model, &style, effective, ops);
                 self.paint_replaced_content(dom, node, &style, effective, base_url, images, ops);
+                self.paint_form_control(dom, node, &style, effective, forms, ops);
                 let child_style = TextStyle {
                     color: text_color,
                     font: Some(style.text_font()),
                 };
-                for child in &node.children {
-                    self.paint_node(dom, child, stylesheet, child_style, base_url, images, ops);
+                // Input/select/textarea contents are painted
+                // by paint_form_control from live state, never
+                // as laid-out children (M3-55).
+                let skip_children = dom.get_tag(node.node_id).is_some_and(|tag| {
+                    ["input", "select", "textarea"]
+                        .iter()
+                        .any(|t| tag.eq_ignore_ascii_case(t))
+                });
+                if !skip_children {
+                    for child in &node.children {
+                        self.paint_node(
+                            dom,
+                            child,
+                            stylesheet,
+                            child_style,
+                            base_url,
+                            images,
+                            forms,
+                            ops,
+                        );
+                    }
                 }
                 if layer {
                     ops.push(RenderOp::PopLayer);
@@ -732,7 +781,9 @@ impl PaintEngine {
                 // nodes paint nothing themselves; their
                 // laid-out children still paint.
                 for child in &node.children {
-                    self.paint_node(dom, child, stylesheet, inherited, base_url, images, ops);
+                    self.paint_node(
+                        dom, child, stylesheet, inherited, base_url, images, forms, ops,
+                    );
                 }
             }
         }
@@ -861,6 +912,252 @@ impl PaintEngine {
         }
     }
 
+    /// Form controls (M3-55): fields draw their live
+    /// [`FormState`] value (passwords masked), checkboxes
+    /// and radios their checkedness, selects their
+    /// selected label, textareas wrapped lines, input
+    /// buttons their labels, and the focused control a
+    /// focus ring. `<button>` labels come from its
+    /// laid-out children as ordinary text.
+    fn paint_form_control(
+        &self,
+        dom: &Dom,
+        node: &LayoutNode,
+        style: &ResolvedStyle,
+        effective: Color,
+        forms: &FormState,
+        ops: &mut Vec<RenderOp>,
+    ) {
+        let Some(kind) = spiral_gyre::control_kind(dom, node.node_id) else {
+            return;
+        };
+        if kind == spiral_gyre::ControlKind::Hidden {
+            return;
+        }
+        let bm = &node.box_model;
+        let rect = border_box(bm);
+        if rect.is_empty() {
+            return;
+        }
+        let font = style.text_font();
+        let font_size = style.font_size_px();
+        let focused = forms.focused == Some(node.node_id);
+        let is_input = dom
+            .get_tag(node.node_id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("input"));
+        // Opaque surface when the author gave none (the
+        // usual field look); author borders/backgrounds
+        // were already painted by the generic steps.
+        let style_bg = style
+            .background_color
+            .as_ref()
+            .and_then(css_color)
+            .filter(|c| c.a > 0.0);
+        if style_bg.is_none() {
+            let bg = if matches!(
+                kind,
+                spiral_gyre::ControlKind::Submit | spiral_gyre::ControlKind::Button
+            ) {
+                Color {
+                    r: 239,
+                    g: 239,
+                    b: 239,
+                    a: 1.0,
+                }
+            } else {
+                Color {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 1.0,
+                }
+            };
+            ops.push(RenderOp::FillRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                color: bg,
+            });
+        }
+        if bm.border.top <= 0.0
+            && bm.border.right <= 0.0
+            && bm.border.bottom <= 0.0
+            && bm.border.left <= 0.0
+        {
+            ops.push(RenderOp::StrokeRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                color: Color {
+                    r: 118,
+                    g: 118,
+                    b: 118,
+                    a: 1.0,
+                },
+                stroke_width: 1.0,
+            });
+        }
+        let content = bm.content;
+        let text_y = content.y + ((content.height - font_size) / 2.0).max(0.0);
+        let draw_text = |ops: &mut Vec<RenderOp>, x: f32, y: f32, text: &str, size: f32| {
+            if !text.is_empty() && effective.a > 0.0 {
+                ops.push(RenderOp::DrawText {
+                    x,
+                    y,
+                    text: text.to_string(),
+                    font_size: size,
+                    font,
+                    color: effective,
+                });
+            }
+        };
+        match kind {
+            spiral_gyre::ControlKind::Text | spiral_gyre::ControlKind::Password => {
+                let value = forms.value(dom, node.node_id);
+                let display = if kind == spiral_gyre::ControlKind::Password {
+                    "•".repeat(value.chars().count())
+                } else {
+                    value.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+                };
+                draw_text(ops, content.x, text_y, &display, font_size);
+                if focused {
+                    let prefix: String = display.chars().take(forms.caret).collect();
+                    let caret_x =
+                        content.x + spiral_gyre::fonts::shaped_width_px(&prefix, font, font_size);
+                    ops.push(RenderOp::FillRect {
+                        x: caret_x,
+                        y: text_y,
+                        width: (font_size * 0.08).max(1.0),
+                        height: font_size,
+                        color: effective,
+                    });
+                }
+            }
+            spiral_gyre::ControlKind::Textarea => {
+                let value = forms.value(dom, node.node_id);
+                let line_height = font_size * 1.25;
+                let lines = wrap_control_lines(&value, font, font_size, content.width);
+                let visible = ((content.height / line_height).floor() as usize).max(1);
+                for (row, line) in lines.iter().take(visible).enumerate() {
+                    // Suppress the line the caret sits on
+                    // past the visible rows (subset: no
+                    // textarea scrolling).
+                    draw_text(
+                        ops,
+                        content.x,
+                        content.y + row as f32 * line_height + (line_height - font_size) / 2.0,
+                        line,
+                        font_size,
+                    );
+                }
+                if focused {
+                    let caret = caret_line_offset(
+                        &value,
+                        forms.caret,
+                        font,
+                        font_size,
+                        content.width,
+                        visible,
+                    );
+                    if let Some((row, offset)) = caret {
+                        let row_y =
+                            content.y + row as f32 * line_height + (line_height - font_size) / 2.0;
+                        ops.push(RenderOp::FillRect {
+                            x: content.x + offset,
+                            y: row_y,
+                            width: (font_size * 0.08).max(1.0),
+                            height: font_size,
+                            color: effective,
+                        });
+                    }
+                }
+            }
+            spiral_gyre::ControlKind::Checkbox => {
+                if forms.is_checked(dom, node.node_id) {
+                    let tick = "×";
+                    let tick_w = spiral_gyre::fonts::shaped_width_px(tick, font, font_size);
+                    draw_text(
+                        ops,
+                        rect.x + (rect.width - tick_w) / 2.0,
+                        rect.y + (rect.height - font_size) / 2.0,
+                        tick,
+                        font_size,
+                    );
+                }
+            }
+            spiral_gyre::ControlKind::Radio => {
+                let ring_size = font_size * 1.3;
+                let ring_w = spiral_gyre::fonts::shaped_width_px("○", font, ring_size);
+                draw_text(
+                    ops,
+                    rect.x + (rect.width - ring_w) / 2.0,
+                    rect.y + (rect.height - ring_size) / 2.0,
+                    "○",
+                    ring_size,
+                );
+                if forms.is_checked(dom, node.node_id) {
+                    let dot_size = font_size * 0.7;
+                    let dot_w = spiral_gyre::fonts::shaped_width_px("●", font, dot_size);
+                    draw_text(
+                        ops,
+                        rect.x + (rect.width - dot_w) / 2.0,
+                        rect.y + (rect.height - dot_size) / 2.0,
+                        "●",
+                        dot_size,
+                    );
+                }
+            }
+            spiral_gyre::ControlKind::Select => {
+                let label = forms.selected_label(dom, node.node_id);
+                draw_text(ops, content.x, text_y, &label, font_size);
+                let arrow_w = spiral_gyre::fonts::shaped_width_px("▾", font, font_size);
+                draw_text(
+                    ops,
+                    rect.x + rect.width - arrow_w - 2.0,
+                    text_y,
+                    "▾",
+                    font_size,
+                );
+            }
+            spiral_gyre::ControlKind::Submit | spiral_gyre::ControlKind::Button => {
+                // Input buttons carry their label in `value`;
+                // `<button>` labels paint as ordinary children.
+                if is_input {
+                    let mut label = forms.value(dom, node.node_id);
+                    if label.is_empty() && kind == spiral_gyre::ControlKind::Submit {
+                        label = "Submit".to_string();
+                    }
+                    let label_w = spiral_gyre::fonts::shaped_width_px(&label, font, font_size);
+                    draw_text(
+                        ops,
+                        rect.x + ((rect.width - label_w) / 2.0).max(0.0),
+                        text_y,
+                        &label,
+                        font_size,
+                    );
+                }
+            }
+            spiral_gyre::ControlKind::Hidden => {}
+        }
+        if focused {
+            ops.push(RenderOp::StrokeRect {
+                x: rect.x - 2.0,
+                y: rect.y - 2.0,
+                width: rect.width + 4.0,
+                height: rect.height + 4.0,
+                color: Color {
+                    r: 0,
+                    g: 90,
+                    b: 200,
+                    a: 1.0,
+                },
+                stroke_width: 2.0,
+            });
+        }
+    }
+
     fn paint_borders(
         &self,
         bm: &spiral_gyre::BoxModel,
@@ -941,6 +1238,71 @@ fn resolve_paint_image<'a>(
         Err(_) => spiral_core::Url::parse(raw).ok()?,
     };
     images.get(&(resolved.as_str(), integrity.to_string()))
+}
+
+/// Greedy word wrap for `<textarea>` painting (M3-55):
+/// shaped widths from Gyre's bundled faces, paragraphs
+/// split on `\n`, runs of whitespace collapsed to single
+/// spaces (the layout engine's collapsing subset).
+fn wrap_control_lines(
+    text: &str,
+    font: spiral_gyre::TextFont,
+    font_size: f32,
+    width: f32,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let words: Vec<&str> = paragraph.split_whitespace().collect();
+        if words.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in words {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if !current.is_empty()
+                && spiral_gyre::fonts::shaped_width_px(&candidate, font, font_size) > width
+            {
+                lines.push(current);
+                current = word.to_string();
+            } else {
+                current = candidate;
+            }
+        }
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Caret (row, x offset) for `caret` (a char index) in a
+/// wrapped textarea value, if the caret's row is visible.
+fn caret_line_offset(
+    value: &str,
+    caret: usize,
+    font: spiral_gyre::TextFont,
+    font_size: f32,
+    width: f32,
+    visible_rows: usize,
+) -> Option<(usize, f32)> {
+    let byte = value
+        .char_indices()
+        .nth(caret)
+        .map(|(index, _)| index)
+        .unwrap_or(value.len());
+    let lines = wrap_control_lines(&value[..byte], font, font_size, width);
+    let row = lines.len() - 1;
+    if row >= visible_rows {
+        return None;
+    }
+    let offset = spiral_gyre::fonts::shaped_width_px(&lines[row], font, font_size);
+    Some((row, offset))
 }
 
 /// Border box of a laid-out box: the content box grown

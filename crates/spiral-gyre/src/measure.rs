@@ -229,6 +229,243 @@ pub(crate) fn is_img_element(dom: &Dom, node_id: NodeId) -> bool {
         .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
 }
 
+/// A form control's kind (M3-55): drives replaced sizing
+/// here, painting in `spiral-paint`, and field interaction
+/// in the renderer. Unknown input types are text, per HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    /// Single-line text input (also search/email/url/tel/…).
+    Text,
+    /// Password input (value masked when painted).
+    Password,
+    /// `type=hidden`: carries a value, never laid out.
+    Hidden,
+    /// Checkbox.
+    Checkbox,
+    /// Radio button.
+    Radio,
+    /// `<textarea>`.
+    Textarea,
+    /// `<select>`.
+    Select,
+    /// Submit button (`input[type=submit]`, or a `<button>`
+    /// whose type is submit/default inside a form).
+    Submit,
+    /// Push/reset button (never submits successfully).
+    Button,
+}
+
+/// The form-control kind of `node_id`, if it is one.
+#[must_use]
+pub fn control_kind(dom: &Dom, node_id: NodeId) -> Option<ControlKind> {
+    let tag = dom.get_tag(node_id)?;
+    match tag.to_ascii_lowercase().as_str() {
+        "input" => {
+            let kind = dom
+                .get_attribute(node_id, "type")
+                .unwrap_or("text")
+                .trim()
+                .to_ascii_lowercase();
+            Some(match kind.as_str() {
+                "checkbox" => ControlKind::Checkbox,
+                "radio" => ControlKind::Radio,
+                "hidden" => ControlKind::Hidden,
+                "password" => ControlKind::Password,
+                "submit" => ControlKind::Submit,
+                "button" | "reset" => ControlKind::Button,
+                _ => ControlKind::Text,
+            })
+        }
+        "textarea" => Some(ControlKind::Textarea),
+        "select" => Some(ControlKind::Select),
+        "button" => {
+            let kind = dom
+                .get_attribute(node_id, "type")
+                .unwrap_or("submit")
+                .trim()
+                .to_ascii_lowercase();
+            Some(if kind == "button" || kind == "reset" {
+                ControlKind::Button
+            } else {
+                ControlKind::Submit
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether the node is a form control (M3-55).
+#[must_use]
+pub fn is_form_control(dom: &Dom, node_id: NodeId) -> bool {
+    control_kind(dom, node_id).is_some()
+}
+
+fn collect_text_content(dom: &Dom, node_id: NodeId, out: &mut String) {
+    if let Some(Node::Text(text)) = dom.get_node(node_id) {
+        out.push_str(&text.content);
+    }
+    for child in dom.child_node_list(node_id).resolve(dom) {
+        collect_text_content(dom, child, out);
+    }
+}
+
+fn collect_elements(dom: &Dom, node_id: NodeId, out: &mut Vec<NodeId>) {
+    if matches!(dom.get_node(node_id), Some(Node::Element(_))) {
+        out.push(node_id);
+    }
+    for child in dom.child_node_list(node_id).resolve(dom) {
+        collect_elements(dom, child, out);
+    }
+}
+
+/// `(value, label)` of a `<select>`'s options in document
+/// order (M3-55): value is the `value` attribute or the
+/// trimmed label text.
+#[must_use]
+pub fn select_options(dom: &Dom, node_id: NodeId) -> Vec<(String, String)> {
+    let mut descendants = Vec::new();
+    collect_elements(dom, node_id, &mut descendants);
+    descendants
+        .into_iter()
+        .filter(|id| {
+            dom.get_tag(*id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("option"))
+        })
+        .map(|id| {
+            let mut label = String::new();
+            collect_text_content(dom, id, &mut label);
+            let label = label.trim().to_string();
+            let value = dom
+                .get_attribute(id, "value")
+                .map(str::to_string)
+                .unwrap_or_else(|| label.clone());
+            (value, label)
+        })
+        .collect()
+}
+
+/// The selected option's value: the first option with a
+/// `selected` attribute, else the first option, else empty.
+#[must_use]
+pub fn selected_option_value(dom: &Dom, node_id: NodeId) -> String {
+    let mut descendants = Vec::new();
+    collect_elements(dom, node_id, &mut descendants);
+    let options: Vec<NodeId> = descendants
+        .into_iter()
+        .filter(|id| {
+            dom.get_tag(*id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("option"))
+        })
+        .collect();
+    let chosen = options
+        .iter()
+        .find(|id| dom.get_attribute(**id, "selected").is_some())
+        .or_else(|| options.first());
+    match chosen {
+        Some(id) => {
+            if let Some(value) = dom.get_attribute(*id, "value") {
+                value.to_string()
+            } else {
+                let mut label = String::new();
+                collect_text_content(dom, *id, &mut label);
+                label.trim().to_string()
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// A control's initial value from the DOM (M3-55): the
+/// `value` attribute for inputs/buttons, text content for
+/// `<textarea>`, the selected option's value for `<select>`.
+#[must_use]
+pub fn initial_control_value(dom: &Dom, node_id: NodeId) -> String {
+    match control_kind(dom, node_id) {
+        Some(ControlKind::Textarea) => {
+            let mut text = String::new();
+            collect_text_content(dom, node_id, &mut text);
+            text
+        }
+        Some(ControlKind::Select) => selected_option_value(dom, node_id),
+        Some(_) => dom
+            .get_attribute(node_id, "value")
+            .map(str::to_string)
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+fn positive_attr(dom: &Dom, node_id: NodeId, name: &str, default: f32) -> f32 {
+    dom.get_attribute(node_id, name)
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|value| *value > 0.0 && value.is_finite())
+        .unwrap_or(default)
+}
+
+/// Replaced content size of a form control (M3-55):
+/// specified CSS sizes win; otherwise the kind's natural
+/// size (text fields from `size`, textareas from
+/// `cols`/`rows`, selects from their widest option,
+/// checkbox/radio a font-size square). `<button>` returns
+/// `None` (sized by its contents like any element).
+pub(crate) fn control_content_size(
+    dom: &Dom,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    style: &ResolvedStyle,
+    containing_width: f32,
+    containing_height: Option<f32>,
+) -> Option<(f32, f32)> {
+    let kind = control_kind(dom, node_id)?;
+    // `<button>` elements size from their contents (like
+    // any element); only input-type buttons are replaced.
+    if dom
+        .get_tag(node_id)
+        .is_some_and(|t| t.eq_ignore_ascii_case("button"))
+    {
+        return None;
+    }
+    let metrics = text_metrics_for(dom, node_id, stylesheet);
+    let avg_char = crate::fonts::shaped_width_px("x", metrics.font, metrics.font_size);
+    let intrinsic = match kind {
+        ControlKind::Hidden => (0.0, 0.0),
+        ControlKind::Checkbox | ControlKind::Radio => (metrics.font_size, metrics.font_size),
+        ControlKind::Textarea => {
+            let cols = positive_attr(dom, node_id, "cols", 20.0);
+            let rows = positive_attr(dom, node_id, "rows", 2.0);
+            (cols * avg_char, rows * metrics.line_height)
+        }
+        ControlKind::Select => {
+            let widest = select_options(dom, node_id)
+                .iter()
+                .map(|(_, label)| {
+                    crate::fonts::shaped_width_px(label, metrics.font, metrics.font_size)
+                })
+                .fold(0.0f32, f32::max);
+            (widest + 3.0 * avg_char, metrics.line_height)
+        }
+        ControlKind::Submit => {
+            let label = initial_control_value(dom, node_id);
+            let label = if label.is_empty() {
+                "Submit".to_string()
+            } else {
+                label
+            };
+            let width = crate::fonts::shaped_width_px(&label, metrics.font, metrics.font_size)
+                + 2.0 * avg_char;
+            (width, metrics.line_height)
+        }
+        ControlKind::Text | ControlKind::Password | ControlKind::Button => {
+            let size = positive_attr(dom, node_id, "size", 20.0);
+            (size * avg_char, metrics.line_height)
+        }
+    };
+    let width = specified_content_width(style, containing_width).unwrap_or(intrinsic.0);
+    let height =
+        specified_content_height(style, containing_width, containing_height).unwrap_or(intrinsic.1);
+    Some((width.max(0.0), height.max(0.0)))
+}
+
 /// An HTML dimension attribute (`width`/`height` on
 /// `<img>`) as a pixel length: the leading numeric prefix,
 /// when positive and finite. Percentage dimensions are out
@@ -584,6 +821,16 @@ fn intrinsic_width_inner(
                     let natural = image_sizes.get(&node_id).map(|&(w, _)| w as f32);
                     let width = attr.or(natural).unwrap_or(0.0);
                     return clamp_width(&style, available, width);
+                }
+                // Form controls are replaced boxes (M3-55):
+                // intrinsic width is their natural control
+                // width, not their (hidden) contents.
+                if is_form_control(dom, node_id) {
+                    if let Some((width, _)) =
+                        control_content_size(dom, stylesheet, node_id, &style, available, None)
+                    {
+                        return clamp_width(&style, available, width);
+                    }
                 }
             }
             let children = dom.get_children(node_id).unwrap_or_default();

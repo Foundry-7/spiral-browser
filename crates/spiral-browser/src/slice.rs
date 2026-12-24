@@ -320,6 +320,9 @@ pub struct RenderImages {
     /// [`MAX_DECODED_BYTES`].
     pub decoded_cap: usize,
     decoded_bytes: usize,
+    /// Live form state for paint (M3-55): the renderer's
+    /// edited values/focus ride along with the images.
+    pub forms: spiral_paint::FormState,
 }
 
 impl Default for RenderImages {
@@ -330,6 +333,7 @@ impl Default for RenderImages {
             base_url: String::new(),
             decoded_cap: MAX_DECODED_BYTES,
             decoded_bytes: 0,
+            forms: spiral_paint::FormState::default(),
         }
     }
 }
@@ -514,7 +518,14 @@ fn render_dom_core_view(
 
     let paint = PaintEngine::new();
     let list = paint
-        .paint_with_images(dom, &layout, stylesheet, &images.base_url, &images.store)
+        .paint_with_images_and_forms(
+            dom,
+            &layout,
+            stylesheet,
+            &images.base_url,
+            &images.store,
+            &images.forms,
+        )
         .map_err(SliceError::Paint)?;
     let op_count = list.ops.len();
 

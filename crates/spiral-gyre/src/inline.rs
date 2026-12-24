@@ -223,7 +223,10 @@ impl<'a> Collector<'a> {
                 // `display: inline` it lays out as an atomic
                 // box sized by its image, not as a container
                 // for its (non-existent) contents.
-                let is_img = crate::measure::is_img_element(self.dom, node_id);
+                // `<img>` and form controls (M3-55) are
+                // replaced: atomic even at `display: inline`.
+                let is_img = crate::measure::is_img_element(self.dom, node_id)
+                    || crate::measure::is_form_control(self.dom, node_id);
                 if style.display == "inline" && !is_img {
                     self.inline_elements.push((node_id, style.clone()));
                     let align = if style.vertical_align != "baseline" {
@@ -597,7 +600,10 @@ fn build_inline_node(
             // `<img>` resolves `display: inline` like any
             // element, but it laid out as an atomic replaced
             // box (M3-52); take its placed subtree the same way.
-            if style.display != "inline" || crate::measure::is_img_element(dom, node_id) {
+            if style.display != "inline"
+                || crate::measure::is_img_element(dom, node_id)
+                || crate::measure::is_form_control(dom, node_id)
+            {
                 // Atomic box: take its placed subtree.
                 for (i, leaf) in leaves.iter_mut().enumerate() {
                     if leaf.owner == node_id {
