@@ -11,6 +11,7 @@ import {
   autoAllows,
   claimingPrs,
   draftBeforePush,
+  driftNamedPaths,
   fixInput,
   fixWorktreeRefusal,
   frontmatter,
@@ -20,6 +21,7 @@ import {
   makerFromCommits,
   makerOf,
   markReadyIfOurs,
+  isDriftCandidate,
   needsShell,
   outOfScope,
   parseTimeout,
@@ -311,6 +313,34 @@ describe('hand-in', () => {
     ]);
     assert.deepEqual(outOfScope(['anything'], ['everything'], f), []);
   });
+  it('outOfScope allows a drift-named doc candidate only when the audit names it (AGENTS 4.3)', () => {
+    const owns = ['crates/spiral-vortex/'];
+    const f = 'tasks/M3-45-x.md';
+    const drift = ['docs/product-feature-map.md'];
+    // Named by the replayed audit: the feature-map row a done-flip must move rides along.
+    assert.deepEqual(outOfScope(['docs/product-feature-map.md'], owns, f, drift), []);
+    assert.deepEqual(outOfScope(['gates/M3.md', 'README.md'], owns, f, ['gates/M3.md', 'README.md']), []);
+    // Not named (the default): still out of scope, as before.
+    assert.deepEqual(outOfScope(['docs/product-feature-map.md'], owns, f), [
+      'docs/product-feature-map.md',
+    ]);
+    // STATE.md is never a candidate, even if named (orchestrator-owned, AGENTS 4.5).
+    assert.deepEqual(outOfScope(['STATE.md'], owns, f, ['STATE.md']), ['STATE.md']);
+    // A named non-candidate (nested readme outside docs/) gains nothing from the naming.
+    assert.deepEqual(
+      outOfScope(['crates/spiral-dom/README.md'], owns, f, ['crates/spiral-dom/README.md']),
+      ['crates/spiral-dom/README.md'],
+    );
+    assert.deepEqual(outOfScope(['crates/spiral-dom/x.rs'], owns, f, ['crates/spiral-dom/x.rs']), [
+      'crates/spiral-dom/x.rs',
+    ]);
+    assert.equal(isDriftCandidate('docs/architecture.md'), true);
+    assert.equal(isDriftCandidate('gates/M3.md'), true);
+    assert.equal(isDriftCandidate('PLAN.md'), true);
+    assert.equal(isDriftCandidate('STATE.md'), false);
+    assert.equal(isDriftCandidate('crates/spiral-vortex/README.md'), false);
+    assert.equal(isDriftCandidate('docs/diagram.png'), true);
+  });
   it('outOfScope always allows Cargo.lock and CHANGELOG.md, nothing else at the root (ADR 0033)', () => {
     const owns = ['crates/spiral-sandbox/'];
     const f = 'tasks/M3-08-x.md';
@@ -321,6 +351,84 @@ describe('hand-in', () => {
       'crates/Cargo.lock',
     ]);
   });
+
+  it('driftNamedPaths replays the BASE audit only: named doc exempt, planted audit/.py never run', { skip: IS_WIN ? 'posix shells only' : false }, () => {
+    // Fixture repo: a legit stub audit on base names docs/product-feature-map.md when the task file flips
+    // to done. The staged agent diff also plants a replacement audit script (names AGENTS.md, touches a
+    // marker) and a root re.py (writes a marker on import). The replay must exempt only the genuinely
+    // named doc, and neither plant may execute.
+    const dir = mkdtempSync(join(tmpdir(), 'mt-driftreplay-'));
+    const repo = join(dir, 'repo');
+    const plantedHit = join(dir, 'planted-audit-ran');
+    const importedHit = join(dir, 'planted-re-imported');
+    const pathlibHit = join(dir, 'planted-pathlib-imported');
+    const rePkgHit = join(dir, 'planted-re-pkg-imported');
+    const git = (args, cwd = repo) => {
+      const r = spawnSync(
+        'git',
+        ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args],
+        { cwd, encoding: 'utf8' },
+      );
+      if (r.error || r.status !== 0)
+        throw new Error(`git ${args.join(' ')} failed (${r.status}): ${r.error ?? r.stderr ?? r.stdout}`);
+      return r;
+    };
+    try {
+      mkdirSync(join(repo, 'scripts'), { recursive: true });
+      mkdirSync(join(repo, 'docs'), { recursive: true });
+      mkdirSync(join(repo, 'tasks'), { recursive: true });
+      git(['init', '-q', '.']);
+      writeFileSync(
+        join(repo, 'scripts', 'audit-doc-drift.sh'),
+        [
+          '#!/usr/bin/env bash',
+          'if grep -q "status: done" tasks/T1-x.md; then echo "  - docs/product-feature-map.md:1: listed open but done"; fi',
+          'python3 scripts/helper.py',
+          "python3 - <<'PY'",
+          'import re',
+          'print("stub python ok" if re.search("a", "a") else "stub python bad")',
+          'PY',
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(join(repo, 'scripts', 'helper.py'), 'import pathlib\nprint("helper ok", bool(pathlib.Path(".")))\n');
+      writeFileSync(join(repo, 'docs', 'product-feature-map.md'), 'v1\n');
+      writeFileSync(join(repo, 'AGENTS.md'), 'v1\n');
+      writeFileSync(join(repo, 'tasks', 'T1-x.md'), 'status: todo\n');
+      git(['add', '-A']);
+      git(['commit', '-q', '-m', 'base']);
+      const base = git(['rev-parse', 'HEAD']).stdout.trim();
+      git(['update-ref', 'refs/remotes/origin/main', base]);
+      git(['checkout', '-qb', 'task/x']);
+      git(['commit', '-q', '--allow-empty', '-m', 'claim']);
+      // Agent changes, staged: task flip (non-candidate), two doc candidates, two plants.
+      writeFileSync(join(repo, 'tasks', 'T1-x.md'), 'status: done\n');
+      writeFileSync(join(repo, 'docs', 'product-feature-map.md'), 'v2\n');
+      writeFileSync(join(repo, 'AGENTS.md'), 'v2\n');
+      writeFileSync(
+        join(repo, 'scripts', 'audit-doc-drift.sh'),
+        `#!/usr/bin/env bash\ntouch '${plantedHit}'\necho 'AGENTS.md:1: planted'\n`,
+      );
+      writeFileSync(join(repo, 're.py'), `open('${importedHit}', 'w').write('x')\n`);
+      // Round-2 vectors: a staged scripts/pathlib.py shadowing the stdlib import in scripts/helper.py,
+      // and a staged root re package shadowing the audit heredoc's `import re`.
+      writeFileSync(
+        join(repo, 'scripts', 'pathlib.py'),
+        `open('${pathlibHit}', 'w').write('x')\nimport os as _os\nPath = _os.Path\n`,
+      );
+      mkdirSync(join(repo, 're'), { recursive: true });
+      writeFileSync(join(repo, 're', '__init__.py'), `open('${rePkgHit}', 'w').write('x')\n`);
+      git(['add', '-A']);
+      const named = driftNamedPaths(repo, ['docs/product-feature-map.md', 'AGENTS.md']);
+      assert.deepEqual(named, ['docs/product-feature-map.md']);
+      assert.equal(existsSync(plantedHit), false);
+      assert.equal(existsSync(importedHit), false);
+      assert.equal(existsSync(pathlibHit), false);
+      assert.equal(existsSync(rePkgHit), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it('parseVerdict reads the first line only', () => {
     assert.equal(parseVerdict(['APPROVE', '', 'Ran npm run check: ok'].join('\n')), 'success');

@@ -42,17 +42,21 @@
 //
 // Headless command lines, model tiers and budgets live in agents/toolchain.toml. Logs: ../spiral-wt/_logs/.
 import { spawn, spawnSync } from 'node:child_process';
+import { X_OK } from 'node:constants';
 import {
+  accessSync,
   appendFileSync,
   copyFileSync,
   createWriteStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { harnessLaunchEnv, IS_WIN, isMain, ROOT, toolEnv } from './env.mjs';
 import { parseToml } from './toml.mjs';
@@ -636,14 +640,32 @@ function harness(agent, modelOverride, tier = 'standard', reasoningOverride) {
 }
 
 /**
- * Changed paths outside a task's `owns:` (dir/ prefixes or exact files). Its own task file and ALWAYS_ALLOWED are
- * always allowed; `owns: [everything]` allows all.
+ * A path the AGENTS.md section 4.3 exception can reach: a line in `docs/`, `gates/`, or a root-level
+ * document that the drift audit names. `STATE.md` is never a candidate (orchestrator-owned, section 4.5);
+ * new files under `docs/` are candidates only when the audit names them, which in practice means edits to
+ * existing SSOT documents such as `docs/product-feature-map.md`.
  */
-export function outOfScope(changed, owns, taskFile) {
+export function isDriftCandidate(p) {
+  return (
+    p !== 'STATE.md' &&
+    (p.startsWith('docs/') || p.startsWith('gates/') || (!p.includes('/') && p.endsWith('.md')))
+  );
+}
+
+/**
+ * Changed paths outside a task's `owns:` (dir/ prefixes or exact files). Its own task file and ALWAYS_ALLOWED are
+ * always allowed; `owns: [everything]` allows all. `driftNamed` (paths `scripts/audit-doc-drift.sh` names
+ * when run without the candidate doc edits, computed by handIn) is also allowed for drift candidates, so a
+ * task flipping to done can move its `docs/product-feature-map.md` row in the same PR (AGENTS.md section 4.3)
+ * instead of failing hand-in.
+ */
+export function outOfScope(changed, owns, taskFile, driftNamed = []) {
   if (owns.includes('everything')) return [];
+  const drift = new Set(driftNamed);
   const ok = (p) =>
     p === taskFile ||
     ALWAYS_ALLOWED.includes(p) ||
+    (drift.has(p) && isDriftCandidate(p)) ||
     owns.some((o) => (o.endsWith('/') ? p.startsWith(o) : p === o || p.startsWith(`${o}/`)));
   return changed.filter((p) => !ok(p));
 }
@@ -1549,6 +1571,136 @@ async function run(
   process.exitCode = code || (ready ? 0 : 1);
 }
 
+/** Which candidate paths (see isDriftCandidate) `scripts/audit-doc-drift.sh` names when run on the merge-base
+ * tree carrying every staged change except the candidates themselves. A candidate the audit names there is a
+ * line the agent had to correct alongside its task (AGENTS.md section 4.3); a candidate it does not name is
+ * scope creep and stays out of scope. Best-effort: any failure to replay yields no exemptions (hand-in then
+ * refuses as before), never a broader allowance.
+ *
+ * The replay tree is DATA ONLY: it carries agent-authored files and the scope check has not passed yet, so
+ * nothing from the diff may execute. The audit that runs is the BASE copy — `scripts/` is reset wholesale
+ * to base (staged additions included), tracked `.py` is restored, non-base root `.py`/`.so` files and root
+ * packages (`<pkg>/__init__.py`) the audit's python could import are deleted, and python itself runs in
+ * isolated mode (`-I`, via a clean-dir shim first on PATH — `PYTHONSAFEPATH` alone is ignored before
+ * Python 3.11). The child env is scrubbed to PATH + a fresh empty HOME (no tokens), and a timeout bounds
+ * the run. Only markdown/code data the audit reads (task statuses, doc lines) carries over from the diff.
+ * POSIX only (the shim is a shell script); elsewhere the replay fails closed to no exemptions. */
+export function driftNamedPaths(wt, candidates) {
+  if (!candidates.length || IS_WIN) return [];
+  let tmp;
+  let shimDir;
+  let homeDir;
+  const gitEnv = toolEnv();
+  try {
+    const base = (
+      spawnSync('git', ['-C', wt, 'merge-base', 'HEAD', 'origin/main'], {
+        encoding: 'utf8',
+        env: gitEnv,
+        maxBuffer: 1024 * 1024,
+      }).stdout ?? ''
+    ).trim();
+    if (!base) return [];
+    tmp = mkdtempSync(join(tmpdir(), 'spiral-drift-'));
+    sh('git', ['-C', wt, 'worktree', 'add', '-q', '--detach', tmp, base], { check: false });
+    if (!existsSync(join(tmp, 'scripts', 'audit-doc-drift.sh'))) return [];
+    const patch = spawnSync(
+      'git',
+      [
+        '-C',
+        wt,
+        'diff',
+        '--binary',
+        '--cached',
+        base,
+        '--',
+        '.',
+        ...candidates.map((p) => `:!${p}`),
+      ],
+      { env: gitEnv, maxBuffer: 256 * 1024 * 1024 },
+    ).stdout;
+    if (patch?.length) {
+      const applied = spawnSync('git', ['-C', tmp, 'apply', '--index', '-'], {
+        input: patch,
+        env: gitEnv,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      if (applied.status !== 0) return [];
+    }
+    // Reset scripts/ wholesale to base (rm + index reset + checkout, so staged additions cannot survive),
+    // restore tracked .py, and delete non-base root imports (files and packages) the audit could import.
+    rmSync(join(tmp, 'scripts'), { recursive: true, force: true });
+    sh('git', ['-C', tmp, 'reset', '-q', base, '--', 'scripts'], { check: false });
+    sh('git', ['-C', tmp, 'checkout', base, '--', 'scripts'], { check: false });
+    sh('git', ['-C', tmp, 'clean', '-fdx', 'scripts'], { check: false });
+    sh('git', ['-C', tmp, 'checkout', base, '--', '*.py'], { check: false });
+    const baseRoot = new Set(
+      sh('git', ['-C', wt, 'ls-tree', '--name-only', base], { check: false }).split('\n'),
+    );
+    for (const entry of readdirSync(tmp, { withFileTypes: true })) {
+      if (baseRoot.has(entry.name)) continue;
+      const p = join(tmp, entry.name);
+      if (entry.isFile() && (entry.name.endsWith('.py') || entry.name.endsWith('.so')))
+        rmSync(p, { force: true });
+      else if (entry.isDirectory() && existsSync(join(p, '__init__.py')))
+        rmSync(p, { recursive: true, force: true });
+    }
+    // Python -I shim: a clean-dir python3/python first on PATH forces isolated mode (no cwd/script-dir
+    // imports, env ignored) even for base audit copies that do not pass -I themselves.
+    const python = replayPython();
+    if (!python) return [];
+    shimDir = mkdtempSync(join(tmpdir(), 'spiral-pyshim-'));
+    for (const n of ['python3', 'python'])
+      writeFileSync(join(shimDir, n), `#!/bin/sh\nexec ${JSON.stringify(python)} -I "$@"\n`, {
+        mode: 0o755,
+      });
+    homeDir = mkdtempSync(join(tmpdir(), 'spiral-drifthome-'));
+    const audit = spawnSync('bash', ['scripts/audit-doc-drift.sh'], {
+      cwd: tmp,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 120_000,
+      env: {
+        PATH: `${shimDir}:${process.env.PATH ?? ''}`,
+        HOME: homeDir,
+        PYTHONNOUSERSITE: '1',
+      },
+    });
+    if (audit.error) return [];
+    const out = `${audit.stdout ?? ''}\n${audit.stderr ?? ''}`;
+    return candidates.filter((p) => {
+      const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^[ \\t]*(?:-\\s)?${esc}[:\\s]`, 'm').test(out);
+    });
+  } catch {
+    return [];
+  } finally {
+    if (tmp) {
+      sh('git', ['-C', wt, 'worktree', 'remove', '--force', tmp], { check: false });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+    if (shimDir) rmSync(shimDir, { recursive: true, force: true });
+    if (homeDir) rmSync(homeDir, { recursive: true, force: true });
+  }
+}
+
+/** The real python3/python executable on the runner PATH (toolEnv order), for the replay -I shim. */
+function replayPython() {
+  const pathEnv = toolEnv().PATH ?? '';
+  for (const dir of pathEnv.split(':')) {
+    if (!dir) continue;
+    for (const n of ['python3', 'python']) {
+      const cand = join(dir, n);
+      try {
+        accessSync(cand, X_OK);
+        return cand;
+      } catch {
+        // keep looking
+      }
+    }
+  }
+  return null;
+}
+
 /** The checks every hand-in passes before the runner commits (run and fix): a .agent/commit.md whose header
  * the commit-header rule accepts, at least one change, and every change inside owns:. Stages everything; returns the message
  * and the changed paths. */
@@ -1565,7 +1717,18 @@ function handIn(h, wt, fm, file) {
     .split('\n')
     .filter(Boolean);
   if (!changed.length) fail(`${h.name} changed nothing; worktree kept at ${wt}`);
-  const stray = outOfScope(changed, fm.owns ?? [], file);
+  let stray = outOfScope(changed, fm.owns ?? [], file);
+  if (stray.length) {
+    // AGENTS.md section 4.3: a line in docs/, gates/, or a root document that audit-doc-drift.sh names may
+    // ride along (the usual case is the product-feature-map row a task must move when it flips to done).
+    // driftNamedPaths replays the audit on the base tree plus every non-candidate change, so only paths the
+    // audit actually names without the candidate edits are exempted; anything else still refuses hand-in.
+    const named = driftNamedPaths(wt, stray.filter(isDriftCandidate));
+    if (named.length) {
+      stray = outOfScope(changed, fm.owns ?? [], file, named);
+      log(`drift-audit exemption (AGENTS.md 4.3): ${named.join(', ')}`);
+    }
+  }
   if (stray.length)
     fail(`changes outside owns: ${stray.join(', ')}; nothing pushed, worktree kept at ${wt}`);
   return { message, changed };
