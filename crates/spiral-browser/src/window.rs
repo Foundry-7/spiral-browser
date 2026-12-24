@@ -3375,9 +3375,10 @@ mod tests {
     /// Screenshot gate (M3-01): every corpus fixture renders
     /// byte-identical PNG to the committed fixture, so a
     /// rendering regression fails here instead of shipping
-    /// silently. The committed PNGs were last regenerated at M3-40,
-    /// which stacked blocks in `body`. A deliberate rendering
-    /// change must regenerate them deliberately.
+    /// silently. The committed PNGs were last regenerated at M3-57,
+    /// when page text moved to bundled outline fonts (ADR 0047);
+    /// before that at M3-40, which stacked blocks in `body`. A
+    /// deliberate rendering change must regenerate them deliberately.
     #[test]
     fn screenshot_gate_matches_committed_fixtures() {
         for fixture in FIXTURE_CORPUS {

@@ -4,10 +4,11 @@
 //!
 //! ## What this module is (and is not)
 //!
-//! Gyre's inline formatter still measures with the engine's fixed
-//! model (`char_width = font_size * 0.5`, see [`crate::measure`]);
-//! this module supplies the *break structure* and *width units*
-//! that model lacks:
+//! Gyre's inline formatter measures word widths by shaping
+//! them in the node's bundled font (M3-57, see
+//! [`crate::fonts`] and [`crate::measure`]); this module
+//! supplies the *break structure* and *width classes*
+//! around that measurement:
 //!
 //! - [`normalize_nfc`] — text is NFC-normalised before
 //!   segmentation and shaping (UAX #15 via ICU4X), so a decomposed
@@ -20,10 +21,10 @@
 //!   advance units (ICU4X properties): wide/fullwidth characters
 //!   occupy two columns, halfwidth and narrow one, ambiguous one
 //!   under the non-East-Asian assumption this engine uses
-//!   (`width` metric has no East Asian context). `word_width`
-//!   stays `chars * char_width` for the scripts it measured
-//!   correctly before; CJK runs now measure double-width via
-//!   columns instead.
+//!   (`width` metric has no East Asian context). Width
+//!   measurement itself is shaped advances (M3-57); these
+//!   units remain for the segmentation helpers and tests
+//!   that think in columns.
 //! - [`bidi_levels`] — UAX #9 embedding levels (unicode-bidi,
 //!   embedded Unicode 16.0.0 — verified at pin time; ICU4X 2.4
 //!   carries Unicode 18, so bidi class data lags properties by
@@ -34,9 +35,9 @@
 //!   fonts with script-aware fallback across a font collection:
 //!   each run picks the first font whose charmap covers it, and
 //!   uncovered text shapes with the first font (`.notdef`
-//!   glyphs) — never an error, never a panic. Shaping is wired
-//!   for consumers that hand Gyre real fonts; with no font
-//!   supplied, measurement falls back to the fixed model above.
+//!   glyphs) — never an error, never a panic. Gyre's own
+//!   measurement supplies the bundled faces from
+//!   [`crate::fonts`]; an empty font list shapes to nothing.
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::{props::EastAsianWidth, CodePointMapDataBorrowed};
@@ -111,6 +112,10 @@ pub fn break_segments(text: &str) -> Vec<String> {
 pub struct ShapedGlyph {
     /// Glyph id in the shaping font.
     pub glyph_id: u32,
+    /// Index of the shaping font in the `fonts` slice
+    /// handed to [`shape`] (M3-57): the rasteriser draws
+    /// each glyph from the face that shaped it.
+    pub font_index: usize,
     /// Byte offset of the source cluster in the input text.
     pub cluster: usize,
     /// Advance in scaled font units (see the struct docs);
@@ -227,6 +232,7 @@ fn shape_run(
     for (info, pos) in infos.iter().zip(positions.iter()) {
         out.push(ShapedGlyph {
             glyph_id: info.glyph_id,
+            font_index,
             cluster: info.cluster as usize,
             advance_x: pos.x_advance,
         });

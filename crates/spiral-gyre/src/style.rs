@@ -150,6 +150,15 @@ pub struct ResolvedStyle {
     pub grid_row_start: Option<Value>,
     pub grid_row_end: Option<Value>,
     pub font_size: Option<Value>,
+    /// `font-family` value (M3-57): inherited, `None`
+    /// initial resolves to the default sans-serif face.
+    pub font_family: Option<Value>,
+    /// `font-weight` value (M3-57): inherited, `None`
+    /// initial is the regular face.
+    pub font_weight: Option<Value>,
+    /// `font-style` value (M3-57): inherited, `None`
+    /// initial is the upright face.
+    pub font_style: Option<Value>,
     pub line_height: Option<Value>,
     /// `text-align` keyword, empty when not specified on this element
     /// or inherited from an ancestor (see `resolve`).
@@ -241,6 +250,9 @@ impl Default for ResolvedStyle {
             grid_row_start: None,
             grid_row_end: None,
             font_size: None,
+            font_family: None,
+            font_weight: None,
+            font_style: None,
             line_height: None,
             text_align: String::new(),
             vertical_align: "baseline".to_string(),
@@ -325,6 +337,19 @@ impl ResolvedStyle {
     #[must_use]
     pub fn font_size_px(&self) -> f32 {
         font_size_px(self.font_size.as_ref())
+    }
+
+    /// Resolved bundled font for text under this style
+    /// (M3-57): family, weight and style folded from the
+    /// cascaded values (already inherited during
+    /// resolution) onto the default sans-serif face.
+    #[must_use]
+    pub fn text_font(&self) -> crate::fonts::TextFont {
+        crate::fonts::TextFont::from_values(
+            self.font_family.as_ref(),
+            self.font_weight.as_ref(),
+            self.font_style.as_ref(),
+        )
     }
 
     /// Resolve style for a given DOM node against a single author
@@ -412,8 +437,9 @@ const HIDDEN_TAGS: &[&str] = &[
 
 /// The built-in UA stylesheet: the default `display` of each
 /// tag, expressed as rules so author and user sheets override
-/// it through the ordinary cascade. No other UA defaults are
-/// applied.
+/// it through the ordinary cascade. Font weight/style
+/// defaults for emphasis and code elements (M3-57) ride
+/// along as ordinary UA rules.
 fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
     UA.get_or_init(|| {
@@ -421,6 +447,14 @@ fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
             "* {{ display: inline; }}\n{} {{ display: block; }}\n{} {{ display: none; }}",
             BLOCK_TAGS.join(", "),
             HIDDEN_TAGS.join(", "),
+        );
+        // M3-57 UA text defaults (overridable like any UA
+        // rule): emphasis and headings are bold/italic,
+        // code elements monospace.
+        let css = format!(
+            "{css} strong, b, h1, h2, h3, h4, h5, h6 {{ font-weight: bold; }} \
+             em, i, dfn, cite, var {{ font-style: italic; }} \
+             code, kbd, samp, pre, tt {{ font-family: monospace; }}"
         );
         spiral_fmt::parse_css(&css).expect("built-in UA stylesheet must parse")
     })
@@ -2176,6 +2210,24 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
         }
         EffectiveValue::Concrete(value) => Some(value),
     };
+    // `font-family`, `font-weight` and `font-style`
+    // inherit (M3-57); resolution onto bundled faces
+    // happens in `ResolvedStyle::text_font`.
+    style.font_family = option_value(
+        effective_folded(pool, "font-family", true),
+        parent.font_family.clone(),
+        None,
+    );
+    style.font_weight = option_value(
+        effective_folded(pool, "font-weight", true),
+        parent.font_weight.clone(),
+        None,
+    );
+    style.font_style = option_value(
+        effective_folded(pool, "font-style", true),
+        parent.font_style.clone(),
+        None,
+    );
     style.text_align = keyword_value(
         effective_folded(pool, "text-align", true),
         parent.text_align.clone(),

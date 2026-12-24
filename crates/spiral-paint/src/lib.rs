@@ -54,12 +54,14 @@ pub enum RenderOp {
         color: Color,
         stroke_width: f32,
     },
-    /// Draw text at a position.
+    /// Draw text at a position, in the resolved bundled
+    /// font layout measured it in (M3-57).
     DrawText {
         x: f32,
         y: f32,
         text: String,
         font_size: f32,
+        font: spiral_gyre::TextFont,
         color: Color,
     },
     /// Draw an image. Pixel data is shared (`Arc`) so
@@ -101,11 +103,12 @@ impl RenderOp {
     ///
     /// Bounds are conservative where the paint engine
     /// cannot know exact coverage: text assumes every
-    /// byte advances a full `font_size` (the software
-    /// renderer's bitmap advance is `6/7` of that) plus
-    /// a pixel of slack, and strokes expand by half
-    /// their width, matching how the renderer draws
-    /// them centred on the path.
+    /// byte advances a full `font_size`, covers the
+    /// face's ascent-plus-descent extent (outline ink
+    /// reaches past the 1em band in both directions;
+    /// M3-57 review round 1) plus italic-overhang slack,
+    /// and strokes expand by half their width, matching
+    /// how the renderer draws them centred on the path.
     #[must_use]
     pub fn bounds(&self) -> Option<PaintRect> {
         fn non_empty(rect: PaintRect) -> Option<PaintRect> {
@@ -156,14 +159,30 @@ impl RenderOp {
                 y,
                 text,
                 font_size,
+                font,
                 ..
             } => {
                 let size = font_size.max(0.0);
+                let (ascent, descent) = spiral_gyre::fonts::ascent_descent_em(*font);
+                // Width: a full em per byte (an
+                // overestimate for narrow glyphs and
+                // multi-byte chars), plus 1.25em of left
+                // slack for negative left bearings (J/j
+                // and italic faces ink left of the pen;
+                // round 2) and half an em of right
+                // overhang. Height: the face's ascent +
+                // descent extent with 0.35em above and
+                // 0.25em below slack (some glyphs ink
+                // past the nominal descent at large
+                // sizes; round 2) — bounds must contain
+                // every inked pixel or tile filtering
+                // clips ink at tile edges.
+                let left_slack = size * 1.25;
                 non_empty(PaintRect::new(
-                    *x,
-                    *y,
-                    text.len() as f32 * size + 1.0,
-                    size + 1.0,
+                    *x - left_slack,
+                    *y - size * 0.35,
+                    text.len() as f32 * size + size * 0.5 + left_slack + 1.0,
+                    (ascent + descent) * size + size * 0.6 + 1.0,
                 ))
             }
             RenderOp::DrawImage {
@@ -566,6 +585,7 @@ impl DirtyRegion {
 #[derive(Debug, Clone, Copy, Default)]
 struct TextStyle {
     color: Option<Color>,
+    font: Option<spiral_gyre::TextFont>,
 }
 
 /// One decoded page image available to paint (M3-52):
@@ -669,6 +689,12 @@ impl PaintEngine {
                     y: line.y,
                     text: line.text.clone(),
                     font_size: line.font_size,
+                    // The element walk's resolved font is
+                    // authoritative (it folds the cascade
+                    // through styled ancestors); the line's
+                    // measured font covers text with no
+                    // styled ancestor.
+                    font: inherited.font.unwrap_or(line.font),
                     color,
                 }));
             }
@@ -690,7 +716,10 @@ impl PaintEngine {
                 self.paint_background_image(&node.box_model, &style, base_url, images, ops);
                 self.paint_borders(&node.box_model, &style, effective, ops);
                 self.paint_replaced_content(dom, node, &style, effective, base_url, images, ops);
-                let child_style = TextStyle { color: text_color };
+                let child_style = TextStyle {
+                    color: text_color,
+                    font: Some(style.text_font()),
+                };
                 for child in &node.children {
                     self.paint_node(dom, child, stylesheet, child_style, base_url, images, ops);
                 }
@@ -826,6 +855,7 @@ impl PaintEngine {
                 y: content.y,
                 text: alt.to_string(),
                 font_size: style.font_size_px(),
+                font: style.text_font(),
                 color: effective,
             });
         }
@@ -986,6 +1016,7 @@ mod tests {
                             x: text_box.content.x,
                             y: text_box.content.y,
                             font_size: 16.0,
+                            font: spiral_gyre::TextFont::default(),
                             text: text.to_string(),
                         })
                         .into_iter()
@@ -1065,6 +1096,7 @@ mod tests {
                 y: 9.0,
                 text: "Hi".to_string(),
                 font_size: 16.0,
+                font: spiral_gyre::TextFont::default(),
                 color: Color {
                     r: 0,
                     g: 0,
@@ -1208,6 +1240,7 @@ mod tests {
             y,
             text: text.to_string(),
             font_size: 20.0,
+            font: spiral_gyre::TextFont::default(),
             color: Color::BLACK,
         };
         assert_eq!(list.ops, [line(2.5, "Hello"), line(27.5, "paint")]);
@@ -1270,10 +1303,39 @@ mod tests {
             y: 0.0,
             text: "abc".to_string(),
             font_size: 10.0,
+            font: spiral_gyre::TextFont::default(),
             color: Color::BLACK,
         };
         let b = text.bounds().unwrap();
         assert!(b.width >= 3.0 * 6.0 / 7.0 * 10.0, "width {b:?}");
+        // Outline extent (M3-57 review rounds 1-2): bounds
+        // must cover ascent+descent past the 1em band and
+        // negative left bearings, or tile filtering clips
+        // descenders and J-hooks at tile boundaries.
+        assert!(
+            b.height > 12.0 && b.y < 0.0 && b.x < 0.0,
+            "text bounds must exceed the old 1em box on every side: {b:?}"
+        );
+        // At 100px the mono bounds bottom must clear the
+        // measured ink bottom of deep glyphs (Ģ/˰ ink to
+        // ~121px at 100px in round 2's scan; old bounds
+        // ended at 117.4).
+        let deep = RenderOp::DrawText {
+            x: 0.0,
+            y: 0.0,
+            text: "abc".to_string(),
+            font_size: 100.0,
+            font: spiral_gyre::TextFont {
+                family: spiral_gyre::GenericFamily::Mono,
+                ..spiral_gyre::TextFont::default()
+            },
+            color: Color::BLACK,
+        };
+        let db = deep.bounds().expect("deep text bounds");
+        assert!(
+            db.bottom() >= 122.0 && db.x <= -100.0,
+            "100px mono bounds must cover ink extent and left bearings: {db:?}"
+        );
         let moved = RenderOp::Transform {
             matrix: [1.0, 0.0, 0.0, 1.0, 100.0, 50.0],
             ops: vec![fill(0.0, 0.0, 10.0, 10.0, 1)],

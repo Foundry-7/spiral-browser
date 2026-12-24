@@ -42,6 +42,7 @@ fn paint_surface_wiring() {
                     x: 0.0,
                     y: 0.0,
                     font_size: 16.0,
+                    font: spiral_gyre::TextFont::default(),
                     text: "Painted".to_string(),
                 }],
             }],
@@ -64,9 +65,11 @@ fn paint_surface_wiring() {
     )));
     // Text bounds are conservative estimates (see
     // `RenderOp::bounds`), so the union can exceed the
-    // div's box; the origin and coverage are what matter.
+    // div's box on every side (left-bearing slack puts
+    // the text left edge at −1.25em × 16px = −20);
+    // coverage is what matters.
     let bounds: PaintRect = list.bounds().expect("painted bounds");
-    assert_eq!(bounds.x, 0.0);
+    assert_eq!(bounds.x, -20.0);
     assert!(bounds.width >= 100.0, "bounds {bounds:?}");
 
     // The retained-list value constructors stay usable.
