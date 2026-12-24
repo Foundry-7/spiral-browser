@@ -735,6 +735,22 @@ pub enum RendererToBrowser {
         /// Submission to drive, if activated.
         submit: Option<WindowSubmitPlan>,
     },
+    /// A window form POST stopped at a cross-site redirect
+    /// (M3-55 round 2): the destination renderer did not
+    /// follow it (per-site isolation); the browser validates
+    /// the target and drives the next hop (POST replay in
+    /// the new destination renderer, or a GET navigation).
+    FormRedirect {
+        /// Tab the submission belongs to.
+        tab_id: TabId,
+        /// Redirect target URL (renderer-resolved).
+        url: String,
+        /// Replay as POST (307/308) with `body`; otherwise
+        /// the browser navigates GET.
+        post_replay: bool,
+        /// Body to replay (empty for GET).
+        body: String,
+    },
     /// Find-in-page status answering a `FindText`/`FindAdvance`
     /// request: `current` is 1-based (0 when there are no
     /// matches), `total` the match count, both as computed by

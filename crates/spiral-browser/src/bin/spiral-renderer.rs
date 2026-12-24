@@ -1217,6 +1217,23 @@ fn agent_error_from_session(err: McpSessionError) -> AgentError {
     }
 }
 
+/// Outcome of a window POST (M3-55 round 2): adopted in
+/// this renderer, or stopped at a cross-site redirect for
+/// the browser to drive onward.
+enum WindowPostOutcome {
+    Adopted,
+    Redirect {
+        url: String,
+        post_replay: bool,
+        body: String,
+    },
+}
+
+fn site_of(url: &Url) -> Option<spiral_network::Origin> {
+    spiral_network::Origin::parse(&url.to_string())
+        .map(|origin| spiral_network::psl::site_for_origin(&origin))
+}
+
 impl RendererSession {
     /// Fetch and parse `url` under the security-policy suite
     /// (M3-22): a navigation context first (HSTS/filter per
@@ -1653,7 +1670,7 @@ impl RendererSession {
         target: &str,
         encoded: &str,
     ) -> Result<(String, String, String), McpSessionError> {
-        self.submit_post_core(target, encoded, None).await
+        self.submit_post_core(target, encoded).await
     }
 
     /// Shared POST-and-adopt core for agent and window
@@ -1664,76 +1681,70 @@ impl RendererSession {
         &mut self,
         target: &str,
         encoded: &str,
-        source: Option<&WindowSubmitPlan>,
     ) -> Result<(String, String, String), McpSessionError> {
         let target_url = Url::parse(target).map_err(|e| McpSessionError::Network(e.to_string()))?;
         // Swap the installed document context's fetch kind
         // to Form for the POST: the client then applies the
         // `form-action` chain (not `script-src`) and reports
         // a subresource purpose to the broker. The previous
-        // context is restored on any failure below. Window
-        // submissions run in the destination renderer
-        // (round 2), which has no submitting-document context
-        // installed: the plan carries one (source URL + CSP
-        // header values) and it is synthesized here instead.
-        let previous_context = self.client.security_context();
-        let (mut form_context, initiator_url) = match source {
-            Some(plan) => {
-                let document_url = Url::parse(&plan.source_url)
-                    .map_err(|e| McpSessionError::Network(e.to_string()))?;
-                let mut headers: Vec<(String, String)> = plan
-                    .csp_policies
-                    .iter()
-                    .map(|value| ("content-security-policy".to_string(), value.clone()))
-                    .collect();
-                if let Some(referrer) = &plan.referrer_policy {
-                    headers.push(("referrer-policy".to_string(), referrer.clone()));
-                }
-                let bundle = ResponseSecurityHeaders::collect(&headers);
-                let mut context =
-                    spiral_network::document_security_context(&document_url, &bundle, &[], None);
-                context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
-                (context, plan.source_url.clone())
-            }
-            None => {
-                let mut previous = previous_context.clone().ok_or(McpSessionError::NoPage)?;
-                let initiator = previous.document_url.to_string();
-                previous.fetch_kind = spiral_network::policy::CspFetchKind::Form;
-                (previous, initiator)
-            }
-        };
+        // context is restored on any failure below.
+        let previous_context = self
+            .client
+            .security_context()
+            .ok_or(McpSessionError::NoPage)?;
+        let initiator_url = previous_context.document_url.to_string();
+        let mut form_context = previous_context.clone();
         form_context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
         self.client.set_security_context(Some(form_context));
         let response = match self.client.post(target, encoded.as_bytes()).await {
             Ok(response) => response,
             Err(err) => {
-                self.client.set_security_context(previous_context.clone());
+                self.client.set_security_context(Some(previous_context));
                 return Err(err.into());
             }
         };
+        match self
+            .adopt_post_response(target, &target_url, response, initiator_url)
+            .await
+        {
+            Ok(adopted) => Ok(adopted),
+            Err(err) => {
+                self.client.set_security_context(Some(previous_context));
+                Err(err)
+            }
+        }
+    }
+
+    /// Adopt a POST response as the current page (shared by
+    /// agent and window submissions): parse, install its
+    /// document context, run its scripts, replace the DOM.
+    /// On a document error nothing is adopted (the caller
+    /// restores the previous context).
+    async fn adopt_post_response(
+        &mut self,
+        target: &str,
+        target_url: &Url,
+        response: spiral_core::HttpResponse,
+        initiator_url: String,
+    ) -> Result<(String, String, String), McpSessionError> {
         let headers: Vec<(String, String)> = response
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let dom = match document_from_response(response.status, &response.headers, &response.body) {
-            Ok(dom) => dom,
-            Err(err) => {
-                self.client.set_security_context(previous_context.clone());
-                return Err(McpSessionError::from_document(target, err));
-            }
-        };
+        let dom = document_from_response(response.status, &response.headers, &response.body)
+            .map_err(|err| McpSessionError::from_document(target, err))?;
         let bundle = ResponseSecurityHeaders::collect(&headers);
         let meta = spiral_fmt::extract_meta_policies(&dom);
         self.client
             .set_security_context(Some(document_security_context(
-                &target_url,
+                target_url,
                 &bundle,
                 &meta.csp_policies,
                 meta.referrer_policy.as_deref(),
             )));
         let dom_handle = Rc::new(RefCell::new(dom));
-        self.run_page_scripts(&dom_handle, &target_url).await;
+        self.run_page_scripts(&dom_handle, target_url).await;
         let dom = {
             let mut arena = dom_handle.borrow_mut();
             std::mem::replace(&mut *arena, spiral_dom::Dom::new())
@@ -1756,6 +1767,126 @@ impl RendererSession {
             target.to_string(),
             self.document_title(),
         ))
+    }
+
+    /// Window POST submission in the destination renderer
+    /// (M3-55 round 2): navigation-purpose fetch under the
+    /// submitting document's policy context (carried by the
+    /// plan), redirects handled manually so same-site hops
+    /// stay in this renderer with truthful final URLs and
+    /// cross-site hops hand back to the browser.
+    async fn window_submit_post_core(
+        &mut self,
+        plan: &WindowSubmitPlan,
+    ) -> Result<WindowPostOutcome, McpSessionError> {
+        let source_doc =
+            Url::parse(&plan.source_url).map_err(|e| McpSessionError::Network(e.to_string()))?;
+        let previous_context = self.client.security_context();
+        let previous_redirects = self.client.max_redirects();
+        let mut headers: Vec<(String, String)> = plan
+            .csp_policies
+            .iter()
+            .map(|value| ("content-security-policy".to_string(), value.clone()))
+            .collect();
+        if let Some(referrer) = &plan.referrer_policy {
+            headers.push(("referrer-policy".to_string(), referrer.clone()));
+        }
+        let bundle = ResponseSecurityHeaders::collect(&headers);
+        let mut context = document_security_context(&source_doc, &bundle, &[], None);
+        // Navigation purpose (broker LNA/chain semantics of a
+        // top-level POST, tracker recorded from the actual
+        // destination dial — no seeding) with the submitting
+        // page as initiator for SameSite judging. Mixed
+        // content and form-action are checked per hop below
+        // (a navigation context skips the client's own).
+        context.is_navigation = true;
+        context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
+        context.navigation_initiator = Some(source_doc.clone());
+        self.client.set_security_context(Some(context));
+        self.client.set_max_redirects(0);
+        let outcome = self.window_post_loop(plan, &source_doc).await;
+        self.client.set_max_redirects(previous_redirects);
+        match &outcome {
+            Ok(WindowPostOutcome::Adopted) => outcome,
+            _ => {
+                self.client.set_security_context(previous_context);
+                outcome
+            }
+        }
+    }
+
+    async fn window_post_loop(
+        &mut self,
+        plan: &WindowSubmitPlan,
+        source_doc: &Url,
+    ) -> Result<WindowPostOutcome, McpSessionError> {
+        let mut current =
+            Url::parse(&plan.url).map_err(|e| McpSessionError::Network(e.to_string()))?;
+        let mut post_body: Option<String> = Some(plan.body.clone());
+        let mut redirects = 0usize;
+        loop {
+            if spiral_network::policy::mixed_content_decision(source_doc, &current).is_blocked() {
+                return Err(McpSessionError::Network(format!(
+                    "blocked as mixed content: {current}"
+                )));
+            }
+            for raw in &plan.csp_policies {
+                let policy = spiral_network::policy::CspPolicy::parse(raw);
+                if !spiral_network::policy::csp_allows_form_action(&policy, source_doc, &current) {
+                    return Err(McpSessionError::Network(format!(
+                        "blocked by Content-Security-Policy (form-action): {current}"
+                    )));
+                }
+            }
+            let url_str = current.to_string();
+            let response = match &post_body {
+                Some(body) => self.client.post(&url_str, body.as_bytes()).await,
+                None => self.client.get(&url_str).await,
+            }
+            .map_err(McpSessionError::from)?;
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                let location = response
+                    .headers
+                    .get("location")
+                    .or_else(|| response.headers.get("Location"))
+                    .cloned();
+                if let Some(location) = location {
+                    let next = Url::parse_with_base(&location, &current)
+                        .map_err(|e| McpSessionError::Network(e.to_string()))?;
+                    let same_site = site_of(&next) == site_of(&current);
+                    if !same_site {
+                        let replay = post_body.is_some() && matches!(response.status, 307 | 308);
+                        return Ok(WindowPostOutcome::Redirect {
+                            url: next.to_string(),
+                            post_replay: replay,
+                            body: if replay {
+                                post_body.unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
+                        });
+                    }
+                    redirects += 1;
+                    if redirects > 5 {
+                        return Err(McpSessionError::Network(format!(
+                            "too many redirects (max 5) for {current}"
+                        )));
+                    }
+                    if matches!(response.status, 303)
+                        || (matches!(response.status, 301 | 302) && post_body.is_some())
+                    {
+                        post_body = None;
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            let adopted = self
+                .adopt_post_response(&url_str, &current, response, plan.source_url.clone())
+                .await?;
+            let _ = adopted;
+            return Ok(WindowPostOutcome::Adopted);
+        }
     }
 
     /// Run one agent action over this session's DOM and
@@ -3360,9 +3491,27 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 };
-                let submitted = session.submit_post_core(&url, &body, Some(&plan)).await;
+                session.refresh_hsts(&args.profile_dir);
+                let submitted = session.window_submit_post_core(&plan).await;
+                session.persist_hsts(&args.profile_dir);
                 match submitted {
-                    Ok(_) => {
+                    Ok(WindowPostOutcome::Redirect {
+                        url: next_url,
+                        post_replay,
+                        body: next_body,
+                    }) => {
+                        transport
+                            .send(&IPCMessage::RendererToBrowser(
+                                RendererToBrowser::FormRedirect {
+                                    tab_id,
+                                    url: next_url,
+                                    post_replay,
+                                    body: next_body,
+                                },
+                            ))
+                            .await?;
+                    }
+                    Ok(WindowPostOutcome::Adopted) => {
                         let presented = match sessions.get_mut(&tab_id) {
                             Some(session) => {
                                 present_adopted_page(&mut transport, session, tab_id, &url).await
@@ -3370,29 +3519,46 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             None => Err("no session to present".to_string()),
                         };
                         if let Err(err) = presented {
-                            if let (Some(session), Some(snap)) =
-                                (sessions.get_mut(&tab_id), snapshot.clone())
-                            {
-                                let (
-                                    dom,
-                                    page_url,
-                                    final_url,
-                                    initiator,
-                                    retained,
-                                    scroll_y,
-                                    status,
-                                    context,
-                                    forms,
-                                ) = snap;
-                                session.dom = dom;
-                                session.url = page_url;
-                                session.final_url = final_url;
-                                session.initiator = initiator;
-                                session.retained = retained;
-                                session.scroll_y = scroll_y;
-                                session.status = status;
-                                session.client.set_security_context(context);
-                                session.forms = forms;
+                            if let Some(session) = sessions.get_mut(&tab_id) {
+                                match snapshot.clone() {
+                                    Some(snap) => {
+                                        let (
+                                            dom,
+                                            page_url,
+                                            final_url,
+                                            initiator,
+                                            retained,
+                                            scroll_y,
+                                            status,
+                                            context,
+                                            forms,
+                                        ) = snap;
+                                        session.dom = dom;
+                                        session.url = page_url;
+                                        session.final_url = final_url;
+                                        session.initiator = initiator;
+                                        session.retained = retained;
+                                        session.scroll_y = scroll_y;
+                                        session.status = status;
+                                        session.client.set_security_context(context);
+                                        session.forms = forms;
+                                    }
+                                    None => {
+                                        // Fresh destination session (round 2):
+                                        // drop the unpresented adoption
+                                        // entirely rather than leaving a
+                                        // DOM/context nobody presented.
+                                        session.dom = None;
+                                        session.url = None;
+                                        session.final_url = None;
+                                        session.initiator = None;
+                                        session.retained = None;
+                                        session.scroll_y = 0.0;
+                                        session.status = 0;
+                                        session.client.set_security_context(None);
+                                        session.forms = spiral_paint::FormState::default();
+                                    }
+                                }
                                 session.last_navigation_error =
                                     Some(McpSessionError::Network(err.clone()));
                             }

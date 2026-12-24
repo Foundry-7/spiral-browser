@@ -250,9 +250,6 @@ struct RendererHandle {
     queued: VecDeque<IPCMessage>,
     /// Navigations this renderer may dial for (M3-34).
     grants: NavigationGrants,
-    /// LNA initiator tracker shared with this renderer's
-    /// broker policy (M3-55 round 2: submit seeding).
-    initiator: Initiator,
     /// The task serving this renderer's socket broker channel;
     /// aborted on teardown.
     broker: tokio::task::JoinHandle<()>,
@@ -610,14 +607,6 @@ impl RendererHost {
             handle
                 .grants
                 .open(tab_id, initiator_url.as_ref(), target_url.as_ref());
-            if !send_navigate {
-                // Submit path (round 2): seed the LNA tracker
-                // from the submitting document so the POST
-                // dial is judged from its space.
-                if let Some(initiator_url) = initiator {
-                    handle.initiator.seed_document(initiator_url);
-                }
-            }
             // A reused renderer keeps its last viewport:
             // announce the current one first so the new
             // page paints at today's size/scale (M3-53
@@ -847,11 +836,10 @@ impl RendererHost {
         };
         let mut child = confined.child;
         let grants = NavigationGrants::default();
-        let initiator_tracker = Initiator::new(&site);
         let broker = {
             let policy = BrokerPolicy {
                 grants: grants.clone(),
-                initiator: initiator_tracker.clone(),
+                initiator: Initiator::new(&site),
                 local_network: self.local_network.clone(),
                 cookies: self.cookie_store.clone(),
                 site: spiral_network::Origin::parse(&site),
@@ -908,19 +896,11 @@ impl RendererHost {
                 transport,
                 queued: VecDeque::new(),
                 grants,
-                initiator: initiator_tracker,
                 broker,
                 #[cfg(unix)]
                 broker_path,
             },
         );
-        if !send_navigate {
-            if let Some(initiator_url) = initiator {
-                if let Some(handle) = self.state.renderers.get_mut(&site) {
-                    handle.initiator.seed_document(initiator_url);
-                }
-            }
-        }
         Ok(EnsureOutcome::Spawned { site, tab_id })
     }
 

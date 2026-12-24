@@ -86,7 +86,9 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         RendererToBrowser::LinkHover { .. } => ProcessOutcome::Idle,
         // Field acknowledgements are consumed by the window
         // shell's worker exchange (M3-55), never here.
-        RendererToBrowser::FieldAck { .. } => ProcessOutcome::Idle,
+        RendererToBrowser::FieldAck { .. } | RendererToBrowser::FormRedirect { .. } => {
+            ProcessOutcome::Idle
+        }
         RendererToBrowser::RendererReady { tab_id } => {
             info!("renderer ready for tab {tab_id}");
             ProcessOutcome::Idle

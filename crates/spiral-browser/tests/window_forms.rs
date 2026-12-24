@@ -166,6 +166,73 @@ fn respond(
             )
         }
         ("GET", "/echo-after") => ("200 OK".into(), html, html_page("<p>after-ok</p>")),
+        ("GET", "/post-redir-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"/echo-post-redir\" method=\"post\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"user\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"GoR\">"),
+            )),
+        ),
+        ("POST", "/echo-post-redir") => (
+            "307 Temporary Redirect".into(),
+            format!("{html}location: http://localhost:{port}/echo-after\r\n"),
+            Vec::new(),
+        ),
+        ("POST", "/echo-after") => {
+            *hits.last_post_body.lock().expect("hits lock") = body.to_string();
+            (
+                "200 OK".into(),
+                format!("{html}set-cookie: loc=1; Path=/; SameSite=Strict\r\n"),
+                html_page(
+                    "<a href=\"/echo-final\" style=\"display:block;height:60px;\
+                     background-color:#00aa00\">final</a>",
+                ),
+            )
+        }
+        ("GET", "/echo-final") => ("200 OK".into(), html, html_page("<p>final-ok</p>")),
+        ("GET", "/post303-form") => (
+            "200 OK".into(),
+            html,
+            html_page(
+                "<form style=\"display:block\" action=\"/echo-post303\" method=\"post\">\
+                 <div style=\"height:60px\"><input type=\"submit\" name=\"go\" value=\"Go303\"></div>\
+                 </form>",
+            ),
+        ),
+        ("POST", "/echo-post303") => (
+            "303 See Other".into(),
+            format!("{html}location: /echo-get\r\n"),
+            b"redirecting".to_vec(),
+        ),
+        ("GET", "/xsite-get-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"http://localhost:{port}/echo-get\" method=\"get\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"q\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"Go\">"),
+            )),
+        ),
+        ("GET", "/get-fail-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"http://127.0.0.1:{dead_port}/echo-get\" method=\"get\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"q\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"Go\">"),
+            )),
+        ),
         _ => ("404 Not Found".into(), html, Vec::new()),
     }
 }
@@ -550,6 +617,107 @@ fn select_click_cycles_and_textarea_edits() {
         body.contains("note=hello%21"),
         "textarea edit must append at the caret: {body:?}"
     );
+}
+
+#[test]
+fn cross_site_post_redirect_replays_in_destination_renderer() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    // Plant the 127.0.0.1 Strict cookie, then open the
+    // redirecting form on the same origin.
+    open(&mut app, &url(port, "/post-form"));
+    open(&mut app, &url(port, "/post-redir-form"));
+    let before = app.renderer_count();
+
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("carol");
+    let (sx, sy) = line_point(1.0, 20.0);
+    app.click_at(sx, sy);
+
+    // 307 cross-site: replayed as POST in localhost's
+    // renderer, body intact, no 127 Strict cookie attached.
+    let target_prefix = format!("http://localhost:{port}/echo-after");
+    wait_until(&mut app, |app| {
+        app.current_url().starts_with(&target_prefix)
+    });
+    let body = hits.last_post_body.lock().expect("hits lock").clone();
+    assert!(
+        body.contains("user=carol"),
+        "307 must replay the body: {body:?}"
+    );
+    let cookie = recorded_cookie(&hits, "/echo-after").unwrap_or_default();
+    assert!(
+        !cookie.contains("strict=1"),
+        "redirected POST must not carry the source origin's Strict cookie: {cookie:?}"
+    );
+    assert!(
+        app.renderer_count() > before,
+        "cross-site redirect must spawn the destination renderer"
+    );
+    // Follow-up link on the adopted page: loc (stored
+    // first-party on localhost) sends; the 127 Strict
+    // cookie still stays home (fail-closed chain).
+    app.click_at(30.0, 38.0);
+    let final_prefix = format!("http://localhost:{port}/echo-final");
+    wait_until(&mut app, |app| app.current_url().starts_with(&final_prefix));
+    let cookie = recorded_cookie(&hits, "/echo-final").unwrap_or_default();
+    assert!(
+        cookie.contains("loc=1"),
+        "loc must send same-site afterwards: {cookie:?}"
+    );
+    assert!(
+        !cookie.contains("strict=1"),
+        "Strict must stay home: {cookie:?}"
+    );
+}
+
+#[test]
+fn same_site_post_redirect_303_lands_on_get() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/post303-form"));
+    let (sx, sy) = line_point(0.0, 20.0);
+    app.click_at(sx, sy);
+    let landed = url(port, "/echo-get");
+    wait_until(&mut app, |app| app.current_url() == landed);
+    let gets = hits.gets.lock().expect("hits lock").clone();
+    assert!(
+        gets.iter().any(|path| path == "/echo-get"),
+        "303 must land as a bare GET: {gets:?}"
+    );
+}
+
+#[test]
+fn cross_site_get_withholds_strict_and_failed_get_surfaces() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/post-form"));
+    open(&mut app, &url(port, "/xsite-get-form"));
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("findme");
+    app.press_field_key(FieldKey::Enter);
+    let target_prefix = format!("http://localhost:{port}/echo-get");
+    wait_until(&mut app, |app| {
+        app.current_url().starts_with(&target_prefix)
+    });
+    let cookie = recorded_cookie(&hits, "/echo-get").unwrap_or_default();
+    assert!(
+        !cookie.contains("strict=1"),
+        "cross-site GET form must withhold Strict cookies: {cookie:?}"
+    );
+
+    // Failed GET (dead port) surfaces an error, not silence.
+    open(&mut app, &url(port, "/get-fail-form"));
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("x");
+    app.press_field_key(FieldKey::Enter);
+    wait_until(&mut app, |app| app.navigation_error().is_some());
 }
 
 /// Rendered-output evidence capture (as in `window_links`):

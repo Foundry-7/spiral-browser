@@ -68,10 +68,15 @@ document's `form-action` verdicts before any fetch. The
 browser checks the plan (http/https only, never
 shared-trusted, initiator from its own presented-page
 record via the M3-54 derivation), drives GETs as trusted
-navigations with the query replaced, and POSTs round-trip
-through the renderer's existing form fetch (policy
-context swapped to the `Form` kind, response adopted and
-presented with `Frame` + `NavigateComplete`). Gyre sizes
+navigations with the query replaced, and POSTs run in
+the destination site's renderer (grants opened
+browser-side, submitting document's policy context
+carried in the plan, navigation-purpose fetch with
+manual per-hop mixed-content/form-action checks and
+redirect handling: same-site hops stay in-process with
+truthful final URLs, cross-site hops hand back to the
+browser to re-drive). Failures surface through the
+click-failure path (failure page / download offer). Gyre sizes
 controls as replaced boxes (`size`/`cols`/`rows`,
 selects from their widest option, checkbox/radio a
 font-size square); paint draws field surfaces, masked
@@ -92,14 +97,18 @@ previews are not painted (commits land whole).
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_forms` —
-  3 passed (1 ignored capture): typed GET submission
+  9 passed (1 ignored capture): typed GET submission
   (`q=hello+world`) via Enter; Tab focus order through
   user/password/checkbox/radio with Space toggles,
   masked-password ink proof, and click-submit POST body
   (`user=alice`, `pw=secret`, `agree=yes`, `choice=a`,
   `color=g`, `note=hello`, `go=Send` — radio A replacing
   B); select cycling plus textarea caret append verified
-  in the POST body. Screenshot evidence in
+  in the POST body; Strict same-site/cross-site POST and
+  GET cookie tests, cross-site 307 replay in the
+  destination renderer, same-site 303-to-GET landing,
+  `form-action 'none'` blocking, and failed GET/POST
+  surfacing. Screenshot evidence in
   `crates/spiral-browser/tests/fixtures/page-forms.png`
   (ignored `capture_forms_screenshot`): alice typed,
   `••••••` masked, checkbox checked with focus ring.
@@ -142,16 +151,25 @@ IME sync) on every navigation, fixture load and
 built-in page. Also fixed: dead-key fallback skipped,
 blur repaints, Enter on push/reset buttons activates
 instead of submitting, chrome paste strips newlines, and
-the assets README hashes regenerated. Round-2 addenda
-in this round: `BrokerPolicy` records the adopted POST
-document (`NavigationGrants::note_document`) so the next
-click's initiator chain establishes, and the destination
-renderer's LNA tracker seeds from the submitting
-document (`Initiator::seed_document`) — both in
-`broker.rs`/`local_network.rs`, outside `owns:` for the
-reasons above. Mixed-content verdicts ride the same
-client Form-kind path the agent POST uses (existing
-`spiral-network` coverage); `Client::post`'s
+the assets README hashes regenerated.
+
+Review round 2 (cross-vendor, REQUEST CHANGES) replaced
+the LNA tracker seeding (which poisoned destination
+renderers' address-space state) with navigation-purpose
+POST fetches: the destination dial itself records the
+tracker's space from the destination's real peer, and
+`BrokerPolicy` records the adopted POST document
+(`NavigationGrants::note_document`, in `broker.rs`
+outside `owns:`) so the next click's initiator chain
+establishes. Redirects are handled manually with
+per-hop mixed-content/form-action checks against the
+submitting document (same-site hops stay in-process
+with truthful final URLs; cross-site hops hand back to
+the browser as `FormRedirect` and re-drive in the new
+destination renderer, Strict judged against the
+original presented page). The browser overwrites the
+plan's source URL with its own presented record before
+sending it onward. `Client::post`'s
 `application/octet-stream` content type (also the agent
 path's) is pre-existing network-crate behaviour →
 M3-47.
