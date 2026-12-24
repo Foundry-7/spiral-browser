@@ -581,6 +581,43 @@ fn pooled_bounce_second_visit_still_fails_closed() {
 }
 
 #[test]
+fn trusted_history_traversal_does_not_duplicate_entries() {
+    // Round 4 regression: back/forward/reload involving
+    // trusted (fixture) pages commit in place instead of
+    // pushing duplicates that corrupt the stack.
+    let (port, _) = start_server();
+    let mut app = shell();
+    assert!(!app.can_go_back(), "initial fixture is the first entry");
+    app.reload().expect("reload fixture");
+    assert!(
+        !app.can_go_back(),
+        "reload must not duplicate the fixture entry"
+    );
+
+    open(&mut app, &url(port, "/target"));
+    assert!(app.can_go_back());
+
+    assert!(app.go_back());
+    settle_nav(&mut app);
+    assert_eq!(app.current_url(), "spiral-fixture://alpha/");
+    assert!(!app.can_go_back(), "back landed on the first entry");
+    assert!(app.can_go_forward());
+
+    app.reload().expect("reload fixture after back");
+    assert!(!app.can_go_back(), "fixture reload duplicated an entry");
+    assert!(
+        app.can_go_forward(),
+        "fixture reload dropped the forward entry"
+    );
+
+    assert!(app.go_forward());
+    settle_nav(&mut app);
+    assert_eq!(app.current_url(), url(port, "/target"));
+    assert!(app.can_go_back());
+    assert!(!app.can_go_forward());
+}
+
+#[test]
 fn trusted_fixture_surface_scrolls_and_resizes() {
     let mut app = shell();
     // The alpha fixture presents at the default viewport;

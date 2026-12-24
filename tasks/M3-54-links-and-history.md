@@ -139,10 +139,19 @@ failure/download/retry paths — a refused `file:` or
 `about:` link followed by Reload stays on the current
 page (regression-tested with hover-then-click).
 
+Review round 4 (cross-vendor bot): trusted
+back/forward/reload duplicated history entries
+(the trusted supersede cleared the transactional
+flags mid-load). Trusted loads now distinguish a
+history load (matching pending entry URL: commit in
+place) from a superseding one (clear + push), and
+fresh trusted loads reset scroll. Regression test
+covers fixture traversal/reload duplication.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_links` —
-  13 passed (1 ignored capture): hover shows the
+  14 passed (1 ignored capture): hover shows the
   resolved target and click navigates; `javascript:`,
   `file:` and `about:` links do nothing; back/forward
   restore page and scroll (600px, then 300px); reload

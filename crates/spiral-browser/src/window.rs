@@ -1538,6 +1538,24 @@ impl ShellApp {
         self.navigation_error.as_deref()
     }
 
+    /// Trusted-load history bookkeeping (M3-54 round 4):
+    /// a trusted load that IS the pending history load
+    /// (matching pending entry URL) keeps the transactional
+    /// flags so `record_navigation_entry` commits in place;
+    /// any other trusted load supersedes it (flags cleared,
+    /// fresh entry pushed). Fresh trusted loads also reset
+    /// scroll; history loads keep theirs.
+    fn trusted_load_bookkeeping(&mut self, loading_url: &str) {
+        if self.pending_entry_url.as_deref() != Some(loading_url) {
+            self.loading_history = false;
+            self.pending_history_index = None;
+            self.pending_history_scroll = None;
+        }
+        if self.pending_history_scroll.is_none() {
+            self.scroll_y = 0.0;
+        }
+    }
+
     /// Load a corpus fixture as the current page (no fetch),
     /// record it in history, and present its frame.
     fn open_fixture(&mut self, fixture: &'static FixturePage) -> WindowResult<()> {
@@ -1553,9 +1571,8 @@ impl ShellApp {
         self.pending_scroll = None;
         self.pending_resize = None;
         self.failure_shown = false;
-        self.loading_history = false;
-        self.pending_history_index = None;
-        self.pending_history_scroll = None;
+        let load_url = fixture.url.to_string();
+        self.trusted_load_bookkeeping(&load_url);
         self.leave_remote_page();
         self.download_offer = None;
         self.fixture = fixture;
@@ -1619,9 +1636,7 @@ impl ShellApp {
             self.pending_scroll = None;
             self.pending_resize = None;
             self.failure_shown = false;
-            self.loading_history = false;
-            self.pending_history_index = None;
-            self.pending_history_scroll = None;
+            self.trusted_load_bookkeeping(url);
             self.save_history_scroll();
             self.leave_remote_page();
             self.download_offer = None;
@@ -1761,6 +1776,7 @@ impl ShellApp {
             return false;
         }
         self.save_history_scroll();
+        self.pending_entry_url = Some(entry.url.clone());
         self.loading_history = true;
         self.pending_history_index = Some(index);
         self.pending_history_scroll = Some(entry.scroll_y);
@@ -2462,6 +2478,7 @@ impl ShellApp {
         if self.history_index.is_some() && !self.failure_shown {
             self.loading_history = true;
             self.pending_history_index = self.history_index;
+            self.pending_entry_url = Some(url.clone());
         }
         self.pending_history_scroll = None;
         self.navigate_to_initiated(&url, initiator)
