@@ -1,9 +1,9 @@
 ---
 id: M3-55
 title: Type into forms and submit them in the window
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-55
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-54
   - M3-56
