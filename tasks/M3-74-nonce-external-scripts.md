@@ -36,8 +36,8 @@ the nonce path is the missing half.
    under `SecurityContext` exactly as a host/source match
    would be, per hop (redirects re-judged with the same
    nonce).
-2. Nonce comparison is constant-time (the `spiral-crypto`
-   helper the policy module already uses for hashes), and
+2. Nonce comparison is constant-time (the policy module's
+   own `constant_time_eq` helper), and
    a missing or mismatched nonce changes nothing: the
    fetch is refused before dialling, as today.
 3. Module scripts follow the same rule (`script-src-elem`

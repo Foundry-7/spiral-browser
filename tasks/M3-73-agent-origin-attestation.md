@@ -6,10 +6,14 @@ branch:
 agent:
 depends_on:
   - M3-27
+  - M3-61
 owns:
   - crates/spiral-browser/src/broker.rs
   - crates/spiral-browser/src/mcp.rs
   - crates/spiral-browser/src/renderer_host.rs
+  - crates/spiral-browser/src/main.rs
+  - crates/spiral-browser/src/window.rs
+  - crates/spiral-browser/src/settings.rs
   - crates/spiral-browser/src/agent.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/tests/agent_origin_attestation.rs
@@ -49,9 +53,14 @@ page controls.
 
 ## Integration sketch
 
-`mcp.rs` session bind (`AgentPageSession`, whose
-`current_origin()` today feeds `McpBridge` trust
-classification) → attested origin derived browser-side
+`main.rs`/`window.rs` startup (M3-61 starts the MCP
+server from the browser and owns the shell profile dir
+plumbing) passes the profile dir through
+`AgentRendererConfig` into `mcp.rs` session bind
+(`AgentPageSession`, whose `current_origin()` today feeds
+`McpBridge` trust classification; `AgentPageSession::new`
+hard-codes `profile_dir: None` until this wiring) →
+attested origin derived browser-side
 from `RendererHost::navigation_document` and the broker
 records (`broker.rs` per-spawn token, spawn/target sites,
 M3-56 dial records) → the attested origin, not
