@@ -45,7 +45,7 @@ fallback, and an ADR deciding bundled versus system fonts.
    `crates/spiral-gyre/assets/fonts/README.md`), subsetted
    at vendoring time to Latin, Latin Extended, Greek,
    Cyrillic, combining marks and common
-   punctuation/symbols. Subsetting takes the bundle from
+   punctuation/symbols/geometric shapes. Subsetting takes the bundle from
    ~4.9 MB to ~2.0 MB. Noto was chosen over DejaVu (the
    first candidate, ~1.6 MB subsetted) at the owner's
    direction: DejaVu's wide Vera-era letterforms read as

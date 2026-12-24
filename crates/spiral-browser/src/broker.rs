@@ -134,6 +134,17 @@ impl NavigationGrants {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Record `url` as `tab_id`'s current navigation
+    /// document (M3-55 round 2): a form POST adopted in the
+    /// destination renderer dials as a subresource, so no
+    /// navigation dial ever records its document — without
+    /// this the next click's initiator derivation fails
+    /// closed forever. Called by the host worker only with
+    /// the URL of a frame it has validated and adopted.
+    pub fn note_document(&self, tab_id: TabId, url: &Url) {
+        self.state().documents.insert(tab_id, url.clone());
+    }
+
     /// The shared per-tab dial records (M3-56 cookie
     /// mediation): the broker policy reads and writes
     /// them here so `revoke` drops a tab's record too.

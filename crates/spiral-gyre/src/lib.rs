@@ -33,6 +33,10 @@ pub use spiral_fmt::Stylesheet;
 
 pub use box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 pub use fonts::{GenericFamily, TextFont};
+pub use measure::{
+    control_kind, initial_control_value, is_form_control, select_options, selected_option_value,
+    ControlKind,
+};
 pub use style::{css_color, BorderSide, CascadeStylesheets, ResolvedStyle};
 
 /// Layout node.

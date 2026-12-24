@@ -20,6 +20,10 @@ spiral-theme.workspace = true
 # behind that seam for M3-12.
 winit = "0.30"
 softbuffer = "0.4"
+# M3-55: system clipboard for paste into fields/chrome editors
+# (deviation from M3-55 owns:, recorded in the task Result --
+# no clipboard capability exists in the tree today).
+arboard = "3"
 spiral-paint.workspace = true
 spiral-render.workspace = true
 spiral-imagedecoder.workspace = true

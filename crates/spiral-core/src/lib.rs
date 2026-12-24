@@ -231,7 +231,17 @@ impl HelloMessage {
     /// and the scroll offset it was painted at. A version-8
     /// peer renders a fixed viewport at scale 1 with no
     /// scrolling, so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 10;
+    ///
+    /// Version 11 (M3-55): window form interaction —
+    /// [`BrowserToRenderer::FieldClick`], `FieldText` and
+    /// `FieldKey` drive the focused field in the renderer,
+    /// answered by [`RendererToBrowser::FieldAck`] (with an
+    /// optional [`WindowSubmitPlan`]);
+    /// [`BrowserToRenderer::WindowSubmitPost`] submits a
+    /// prepared POST body in the renderer and adopts the
+    /// response there. A version-10 peer has no field path,
+    /// so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 11;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -505,6 +515,59 @@ pub enum BrowserToRenderer {
         /// Viewport-relative y in logical pixels.
         y: f32,
     },
+    /// A pointer click at viewport-logical `(x, y)` on a
+    /// form control (M3-55): the renderer focuses/activates
+    /// the hit control and answers `FieldAck`. Sent before
+    /// `Click` so link handling stays untouched when no
+    /// control is hit.
+    FieldClick {
+        /// Tab receiving the click.
+        tab_id: TabId,
+        /// Viewport-relative x in logical pixels.
+        x: f32,
+        /// Viewport-relative y in logical pixels.
+        y: f32,
+    },
+    /// Committed text input (system IME commit, paste, or a
+    /// logical-key character) for the focused field
+    /// (M3-55). Answered by `FieldAck`.
+    FieldText {
+        /// Tab receiving the text.
+        tab_id: TabId,
+        /// Text to insert at the caret.
+        text: String,
+    },
+    /// A named key press for the focused field (M3-55):
+    /// Tab focus movement, Enter submission, editing and
+    /// caret keys. Answered by `FieldAck`.
+    FieldKey {
+        /// Tab receiving the key.
+        tab_id: TabId,
+        /// The key.
+        key: FieldKey,
+    },
+    /// POST a prepared window form body in this renderer
+    /// and adopt the response as the current page (M3-55),
+    /// answered with the usual `Frame` + `NavigateComplete`
+    /// navigation pair. The browser validated the plan
+    /// (scheme, initiator, trusted hosts) before sending.
+    WindowSubmitPost {
+        /// Tab submitting.
+        tab_id: TabId,
+        /// Submission target URL (validated by the browser).
+        url: String,
+        /// Form-encoded body.
+        body: String,
+        /// Submitting document URL (the page that started
+        /// the submission; its policies travel with the plan
+        /// so the destination renderer judges the fetch
+        /// under them — round 2).
+        source_url: String,
+        /// Submitting document's CSP header values.
+        csp_policies: Vec<String>,
+        /// Submitting document's Referrer-Policy, if any.
+        referrer_policy: Option<String>,
+    },
     /// Scroll the laid-out page so `scroll_y` (logical
     /// pixels from the page top) is the viewport's top
     /// (M3-53). Answered with a fresh `Frame` painted at
@@ -656,6 +719,38 @@ pub enum RendererToBrowser {
         /// Resolved link target, if any.
         url: Option<String>,
     },
+    /// Answer to a field interaction (M3-55): whether the
+    /// focused field handled it, whether any field holds
+    /// focus now (the browser routes keys by this), and a
+    /// submission plan when the interaction activated one
+    /// (Enter in a field, submit-button click). The
+    /// browser checks the plan before fetching anything.
+    FieldAck {
+        /// Tab the interaction belonged to.
+        tab_id: TabId,
+        /// The field handled the input.
+        handled: bool,
+        /// A field holds focus after the interaction.
+        focused: bool,
+        /// Submission to drive, if activated.
+        submit: Option<WindowSubmitPlan>,
+    },
+    /// A window form POST stopped at a cross-site redirect
+    /// (M3-55 round 2): the destination renderer did not
+    /// follow it (per-site isolation); the browser validates
+    /// the target and drives the next hop (POST replay in
+    /// the new destination renderer, or a GET navigation).
+    FormRedirect {
+        /// Tab the submission belongs to.
+        tab_id: TabId,
+        /// Redirect target URL (renderer-resolved).
+        url: String,
+        /// Replay as POST (307/308) with `body`; otherwise
+        /// the browser navigates GET.
+        post_replay: bool,
+        /// Body to replay (empty for GET).
+        body: String,
+    },
     /// Find-in-page status answering a `FindText`/`FindAdvance`
     /// request: `current` is 1-based (0 when there are no
     /// matches), `total` the match count, both as computed by
@@ -713,6 +808,63 @@ pub enum RendererToBrowser {
         /// Opaque request id to correlate the eventual ack / response.
         request_id: u64,
     },
+}
+
+/// A named key for a focused form field (M3-55), sent by
+/// the window when a field holds focus (or Tab is pressed
+/// with none focused, to enter the page's tab order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FieldKey {
+    /// Move focus to the next (or previous, with Shift)
+    /// focusable control in document order.
+    Tab {
+        /// Shift held: move backwards.
+        reverse: bool,
+    },
+    /// Activate the focused control / submit its form.
+    Enter,
+    /// Delete the char before the caret.
+    Backspace,
+    /// Delete the char at the caret.
+    Delete,
+    /// Caret left / previous select option is `ArrowUp`.
+    ArrowLeft,
+    /// Caret right.
+    ArrowRight,
+    /// Previous select option (selects only).
+    ArrowUp,
+    /// Next select option (selects only).
+    ArrowDown,
+    /// Caret to the start of the value.
+    Home,
+    /// Caret to the end of the value.
+    End,
+    /// Space: toggles checkboxes/radios, activates buttons.
+    Space,
+    /// Leave the field (Escape in the window).
+    Blur,
+}
+
+/// A prepared window form submission (M3-55): resolved by
+/// the renderer from live field state (its `form-action`
+/// verdicts already applied), checked by the browser
+/// (scheme, initiator, trusted hosts) before any fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSubmitPlan {
+    /// `"get"` or `"post"` (lowercase).
+    pub method: String,
+    /// Resolved absolute submission URL (query not yet
+    /// applied for GET).
+    pub url: String,
+    /// Form-encoded successful-control fields.
+    pub body: String,
+    /// Submitting document URL (for POST policy context in
+    /// the destination renderer; round 2).
+    pub source_url: String,
+    /// Submitting document's CSP header values.
+    pub csp_policies: Vec<String>,
+    /// Submitting document's Referrer-Policy, if any.
+    pub referrer_policy: Option<String>,
 }
 
 /// One agent/MCP tool effect over a renderer's parsed DOM

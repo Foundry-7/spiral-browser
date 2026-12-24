@@ -63,7 +63,8 @@ use spiral_browser::FindSession;
 #[cfg(any(unix, windows))]
 use spiral_core::{
     validate_frame_rgba, AgentAction, AgentError, AgentErrorKind, AgentFormSignal, AgentOutcome,
-    AgentPageSignals, BrowserToRenderer, HelloMessage, IPCMessage, RendererToBrowser, TabId, Url,
+    AgentPageSignals, BrowserToRenderer, FieldKey, HelloMessage, IPCMessage, RendererToBrowser,
+    TabId, Url, WindowSubmitPlan,
 };
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeTransport;
@@ -210,8 +211,39 @@ async fn connect_broker(
 }
 
 #[cfg(any(unix, windows))]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Layout/paint/decode recursion runs deep on this
+    // thread: Windows gives the main thread a 1 MiB stack
+    // (macOS 8 MiB), which the AVIF page already overflowed
+    // (M3-55 round 2 Windows CI). Run the runtime on an
+    // explicit 8 MiB thread stack, matching dev platforms.
+    let spawned = std::thread::Builder::new()
+        .name("spiral-renderer".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("spiral-renderer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(run_main())
+        });
+    match spawned {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(err) => {
+            eprintln!("spiral-renderer: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn run_main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
@@ -1177,6 +1209,11 @@ struct RendererSession {
     /// a bare `NavigateComplete` carries no detail, so the
     /// agent worker asks for this after a failed drive.
     last_navigation_error: Option<McpSessionError>,
+    /// Live window form state (M3-55): edited values,
+    /// checkedness, selections, focus and caret. Reset on
+    /// every adopted page; agent `type_text` also writes
+    /// here so paint and window edits agree.
+    forms: spiral_paint::FormState,
 }
 
 /// Map a session error to its wire form (M3-27) so the
@@ -1209,6 +1246,23 @@ fn agent_error_from_session(err: McpSessionError) -> AgentError {
         url,
         detail,
     }
+}
+
+/// Outcome of a window POST (M3-55 round 2): adopted in
+/// this renderer, or stopped at a cross-site redirect for
+/// the browser to drive onward.
+enum WindowPostOutcome {
+    Adopted,
+    Redirect {
+        url: String,
+        post_replay: bool,
+        body: String,
+    },
+}
+
+fn site_of(url: &Url) -> Option<spiral_network::Origin> {
+    spiral_network::Origin::parse(&url.to_string())
+        .map(|origin| spiral_network::psl::site_for_origin(&origin))
 }
 
 impl RendererSession {
@@ -1296,6 +1350,7 @@ impl RendererSession {
         self.initiator = initiator.map(str::to_string);
         self.status = response.status();
         self.find.clear();
+        self.forms = spiral_paint::FormState::default();
         Ok(document.bytes)
     }
 
@@ -1574,7 +1629,13 @@ impl RendererSession {
             find_first(dom, selector)?
         };
         let dom = self.dom.as_mut().expect("dom checked above");
-        apply_type(dom, id, selector, text)
+        let result = apply_type(dom, id, selector, text);
+        if result.is_ok() {
+            // Keep live form state in step (M3-55) so paint
+            // shows the agent-typed value as an edit.
+            self.forms.values.insert(id, text.to_string());
+        }
+        result
     }
 
     /// Resolve a form's submission plan without fetching
@@ -1615,22 +1676,7 @@ impl RendererSession {
         // plus `<meta>` policy in the installed context —
         // are judged here before any fetch. POSTs re-check
         // identically through the client's Form fetch kind.
-        if let Some(context) = self.client.security_context() {
-            let target_url =
-                Url::parse(&target).map_err(|e| McpSessionError::Network(e.to_string()))?;
-            for policy in context.document_headers.csp_policies() {
-                let allowed = spiral_network::policy::csp_allows_form_action(
-                    &policy,
-                    &context.document_url,
-                    &target_url,
-                );
-                if !allowed {
-                    return Err(McpSessionError::Network(format!(
-                        "blocked by Content-Security-Policy (form-action): {target}"
-                    )));
-                }
-            }
-        }
+        self.check_form_action(&target)?;
         Ok((method, target, form_encode(&fields)))
     }
 
@@ -1655,6 +1701,18 @@ impl RendererSession {
         target: &str,
         encoded: &str,
     ) -> Result<(String, String, String), McpSessionError> {
+        self.submit_post_core(target, encoded).await
+    }
+
+    /// Shared POST-and-adopt core for agent and window
+    /// submissions (M3-55): fetch, parse, run scripts, and
+    /// adopt the response as the current page (retained
+    /// render inputs dropped; the caller repaints).
+    async fn submit_post_core(
+        &mut self,
+        target: &str,
+        encoded: &str,
+    ) -> Result<(String, String, String), McpSessionError> {
         let target_url = Url::parse(target).map_err(|e| McpSessionError::Network(e.to_string()))?;
         // Swap the installed document context's fetch kind
         // to Form for the POST: the client then applies the
@@ -1665,6 +1723,7 @@ impl RendererSession {
             .client
             .security_context()
             .ok_or(McpSessionError::NoPage)?;
+        let initiator_url = previous_context.document_url.to_string();
         let mut form_context = previous_context.clone();
         form_context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
         self.client.set_security_context(Some(form_context));
@@ -1675,29 +1734,48 @@ impl RendererSession {
                 return Err(err.into());
             }
         };
+        match self
+            .adopt_post_response(target, &target_url, response, initiator_url)
+            .await
+        {
+            Ok(adopted) => Ok(adopted),
+            Err(err) => {
+                self.client.set_security_context(Some(previous_context));
+                Err(err)
+            }
+        }
+    }
+
+    /// Adopt a POST response as the current page (shared by
+    /// agent and window submissions): parse, install its
+    /// document context, run its scripts, replace the DOM.
+    /// On a document error nothing is adopted (the caller
+    /// restores the previous context).
+    async fn adopt_post_response(
+        &mut self,
+        target: &str,
+        target_url: &Url,
+        response: spiral_core::HttpResponse,
+        initiator_url: String,
+    ) -> Result<(String, String, String), McpSessionError> {
         let headers: Vec<(String, String)> = response
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let dom = match document_from_response(response.status, &response.headers, &response.body) {
-            Ok(dom) => dom,
-            Err(err) => {
-                self.client.set_security_context(Some(previous_context));
-                return Err(McpSessionError::from_document(target, err));
-            }
-        };
+        let dom = document_from_response(response.status, &response.headers, &response.body)
+            .map_err(|err| McpSessionError::from_document(target, err))?;
         let bundle = ResponseSecurityHeaders::collect(&headers);
         let meta = spiral_fmt::extract_meta_policies(&dom);
         self.client
             .set_security_context(Some(document_security_context(
-                &target_url,
+                target_url,
                 &bundle,
                 &meta.csp_policies,
                 meta.referrer_policy.as_deref(),
             )));
         let dom_handle = Rc::new(RefCell::new(dom));
-        self.run_page_scripts(&dom_handle, &target_url).await;
+        self.run_page_scripts(&dom_handle, target_url).await;
         let dom = {
             let mut arena = dom_handle.borrow_mut();
             std::mem::replace(&mut *arena, spiral_dom::Dom::new())
@@ -1708,7 +1786,9 @@ impl RendererSession {
         // repaints nothing stale (M3-53 round 1).
         self.retained = None;
         self.scroll_y = 0.0;
-        self.initiator = Some(previous_context.document_url.to_string());
+        self.forms = spiral_paint::FormState::default();
+        self.last_navigation_error = None;
+        self.initiator = Some(initiator_url);
         self.url = Some(target.to_string());
         self.final_url = Some(target.to_string());
         self.status = response.status;
@@ -1718,6 +1798,126 @@ impl RendererSession {
             target.to_string(),
             self.document_title(),
         ))
+    }
+
+    /// Window POST submission in the destination renderer
+    /// (M3-55 round 2): navigation-purpose fetch under the
+    /// submitting document's policy context (carried by the
+    /// plan), redirects handled manually so same-site hops
+    /// stay in this renderer with truthful final URLs and
+    /// cross-site hops hand back to the browser.
+    async fn window_submit_post_core(
+        &mut self,
+        plan: &WindowSubmitPlan,
+    ) -> Result<WindowPostOutcome, McpSessionError> {
+        let source_doc =
+            Url::parse(&plan.source_url).map_err(|e| McpSessionError::Network(e.to_string()))?;
+        let previous_context = self.client.security_context();
+        let previous_redirects = self.client.max_redirects();
+        let mut headers: Vec<(String, String)> = plan
+            .csp_policies
+            .iter()
+            .map(|value| ("content-security-policy".to_string(), value.clone()))
+            .collect();
+        if let Some(referrer) = &plan.referrer_policy {
+            headers.push(("referrer-policy".to_string(), referrer.clone()));
+        }
+        let bundle = ResponseSecurityHeaders::collect(&headers);
+        let mut context = document_security_context(&source_doc, &bundle, &[], None);
+        // Navigation purpose (broker LNA/chain semantics of a
+        // top-level POST, tracker recorded from the actual
+        // destination dial — no seeding) with the submitting
+        // page as initiator for SameSite judging. Mixed
+        // content and form-action are checked per hop below
+        // (a navigation context skips the client's own).
+        context.is_navigation = true;
+        context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
+        context.navigation_initiator = Some(source_doc.clone());
+        self.client.set_security_context(Some(context));
+        self.client.set_max_redirects(0);
+        let outcome = self.window_post_loop(plan, &source_doc).await;
+        self.client.set_max_redirects(previous_redirects);
+        match &outcome {
+            Ok(WindowPostOutcome::Adopted) => outcome,
+            _ => {
+                self.client.set_security_context(previous_context);
+                outcome
+            }
+        }
+    }
+
+    async fn window_post_loop(
+        &mut self,
+        plan: &WindowSubmitPlan,
+        source_doc: &Url,
+    ) -> Result<WindowPostOutcome, McpSessionError> {
+        let mut current =
+            Url::parse(&plan.url).map_err(|e| McpSessionError::Network(e.to_string()))?;
+        let mut post_body: Option<String> = Some(plan.body.clone());
+        let mut redirects = 0usize;
+        loop {
+            if spiral_network::policy::mixed_content_decision(source_doc, &current).is_blocked() {
+                return Err(McpSessionError::Network(format!(
+                    "blocked as mixed content: {current}"
+                )));
+            }
+            for raw in &plan.csp_policies {
+                let policy = spiral_network::policy::CspPolicy::parse(raw);
+                if !spiral_network::policy::csp_allows_form_action(&policy, source_doc, &current) {
+                    return Err(McpSessionError::Network(format!(
+                        "blocked by Content-Security-Policy (form-action): {current}"
+                    )));
+                }
+            }
+            let url_str = current.to_string();
+            let response = match &post_body {
+                Some(body) => self.client.post(&url_str, body.as_bytes()).await,
+                None => self.client.get(&url_str).await,
+            }
+            .map_err(McpSessionError::from)?;
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                let location = response
+                    .headers
+                    .get("location")
+                    .or_else(|| response.headers.get("Location"))
+                    .cloned();
+                if let Some(location) = location {
+                    let next = Url::parse_with_base(&location, &current)
+                        .map_err(|e| McpSessionError::Network(e.to_string()))?;
+                    let same_site = site_of(&next) == site_of(&current);
+                    if !same_site {
+                        let replay = post_body.is_some() && matches!(response.status, 307 | 308);
+                        return Ok(WindowPostOutcome::Redirect {
+                            url: next.to_string(),
+                            post_replay: replay,
+                            body: if replay {
+                                post_body.unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
+                        });
+                    }
+                    redirects += 1;
+                    if redirects > 5 {
+                        return Err(McpSessionError::Network(format!(
+                            "too many redirects (max 5) for {current}"
+                        )));
+                    }
+                    if matches!(response.status, 303)
+                        || (matches!(response.status, 301 | 302) && post_body.is_some())
+                    {
+                        post_body = None;
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            let adopted = self
+                .adopt_post_response(&url_str, &current, response, plan.source_url.clone())
+                .await?;
+            let _ = adopted;
+            return Ok(WindowPostOutcome::Adopted);
+        }
     }
 
     /// Run one agent action over this session's DOM and
@@ -1851,13 +2051,11 @@ impl RendererSession {
             scale: self.scale,
             fragment: None,
         };
-        let rendered = spiral_browser::slice::render_dom_frame_view(
-            dom,
-            &retained.stylesheet,
-            &retained.images,
-            &view,
-        )
-        .ok()?;
+        let mut images = retained.images.clone();
+        images.forms = self.forms.clone();
+        let rendered =
+            spiral_browser::slice::render_dom_frame_view(dom, &retained.stylesheet, &images, &view)
+                .ok()?;
         self.scroll_y = rendered.scroll_y;
         if let Some(retained) = self.retained.as_mut() {
             retained.layout = rendered.layout.clone();
@@ -1885,14 +2083,9 @@ impl RendererSession {
         }
     }
 
-    /// The link target at viewport-logical `(x, y)`
-    /// (M3-54): deepest laid-out box under the point,
-    /// walking DOM ancestors to an `<a href>`, resolved
-    /// against the final URL. `javascript:` targets are
-    /// no link (they do nothing); other schemes are
-    /// returned for the browser to refuse or allow.
-    fn hit_test_link(&self, x: f32, y: f32) -> Option<String> {
-        let dom = self.dom.as_ref()?;
+    /// Deepest laid-out node at page-logical `(x, y)`
+    /// (M3-55: shared by link and form hit-testing).
+    fn deepest_at(&self, page_x: f32, page_y: f32) -> Option<spiral_dom::NodeId> {
         let retained = self.retained.as_ref()?;
         fn contains(node: &spiral_gyre::LayoutNode, x: f32, y: f32) -> bool {
             let model = &node.box_model;
@@ -1915,9 +2108,18 @@ impl RendererSession {
             }
             Some(node.node_id)
         }
-        let page_x = x;
-        let page_y = y + self.scroll_y;
-        let mut current = deepest(&retained.layout, page_x, page_y);
+        deepest(&retained.layout, page_x, page_y)
+    }
+
+    /// The link target at viewport-logical `(x, y)`
+    /// (M3-54): deepest laid-out box under the point,
+    /// walking DOM ancestors to an `<a href>`, resolved
+    /// against the final URL. `javascript:` targets are
+    /// no link (they do nothing); other schemes are
+    /// returned for the browser to refuse or allow.
+    fn hit_test_link(&self, x: f32, y: f32) -> Option<String> {
+        let dom = self.dom.as_ref()?;
+        let mut current = self.deepest_at(x, y + self.scroll_y);
         while let Some(id) = current {
             if dom
                 .get_tag(id)
@@ -1939,6 +2141,598 @@ impl RendererSession {
             current = dom.get_parent(id);
         }
         None
+    }
+
+    /// Layout node for `id` in the retained page, if present.
+    fn layout_node_by_id(
+        node: &spiral_gyre::LayoutNode,
+        id: spiral_dom::NodeId,
+    ) -> Option<&spiral_gyre::LayoutNode> {
+        if node.node_id == id {
+            return Some(node);
+        }
+        node.children
+            .iter()
+            .find_map(|child| Self::layout_node_by_id(child, id))
+    }
+
+    fn enclosing_form(
+        dom: &spiral_dom::Dom,
+        mut id: spiral_dom::NodeId,
+    ) -> Option<spiral_dom::NodeId> {
+        while let Some(current) = dom.get_parent(id) {
+            id = current;
+            if dom
+                .get_tag(id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("form"))
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn focusable_controls(dom: &spiral_dom::Dom) -> Vec<spiral_dom::NodeId> {
+        let mut all = Vec::new();
+        spiral_browser::mcp::collect_elements(dom, dom.root, &mut all);
+        all.into_iter()
+            .filter(|id| {
+                matches!(
+                    spiral_gyre::control_kind(dom, *id),
+                    Some(
+                        spiral_gyre::ControlKind::Text
+                            | spiral_gyre::ControlKind::Password
+                            | spiral_gyre::ControlKind::Checkbox
+                            | spiral_gyre::ControlKind::Radio
+                            | spiral_gyre::ControlKind::Textarea
+                            | spiral_gyre::ControlKind::Select
+                            | spiral_gyre::ControlKind::Submit
+                            | spiral_gyre::ControlKind::Button
+                    )
+                ) && dom.get_attribute(*id, "disabled").is_none()
+            })
+            .collect()
+    }
+
+    fn set_focus(&mut self, id: spiral_dom::NodeId) {
+        self.forms.focused = Some(id);
+        self.forms.caret = match self.dom.as_ref() {
+            Some(dom) => self.forms.value(dom, id).chars().count(),
+            None => 0,
+        };
+    }
+
+    /// Successful-control fields of `form_id` (M3-55): named,
+    /// enabled controls in document order from live field
+    /// state; `activator` is the submit button used, if any.
+    fn successful_fields(
+        dom: &spiral_dom::Dom,
+        forms: &spiral_paint::FormState,
+        form_id: spiral_dom::NodeId,
+        activator: Option<spiral_dom::NodeId>,
+    ) -> Vec<(String, String)> {
+        let mut descendants = Vec::new();
+        spiral_browser::mcp::collect_elements(dom, form_id, &mut descendants);
+        let mut fields = Vec::new();
+        for id in descendants {
+            let Some(kind) = spiral_gyre::control_kind(dom, id) else {
+                continue;
+            };
+            if dom.get_attribute(id, "disabled").is_some() {
+                continue;
+            }
+            let Some(name) = dom.get_attribute(id, "name").filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let name = name.to_string();
+            match kind {
+                spiral_gyre::ControlKind::Text
+                | spiral_gyre::ControlKind::Password
+                | spiral_gyre::ControlKind::Hidden
+                | spiral_gyre::ControlKind::Textarea => {
+                    fields.push((name, forms.value(dom, id)));
+                }
+                spiral_gyre::ControlKind::Checkbox | spiral_gyre::ControlKind::Radio => {
+                    if forms.is_checked(dom, id) {
+                        let value = dom
+                            .get_attribute(id, "value")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "on".to_string());
+                        fields.push((name, value));
+                    }
+                }
+                spiral_gyre::ControlKind::Select => {
+                    fields.push((name, forms.selected_value(dom, id)));
+                }
+                spiral_gyre::ControlKind::Submit => {
+                    if activator == Some(id) {
+                        fields.push((name, spiral_gyre::initial_control_value(dom, id)));
+                    }
+                }
+                spiral_gyre::ControlKind::Button => {}
+            }
+        }
+        fields
+    }
+
+    fn default_submit_button(
+        dom: &spiral_dom::Dom,
+        form_id: spiral_dom::NodeId,
+    ) -> Option<spiral_dom::NodeId> {
+        let mut descendants = Vec::new();
+        spiral_browser::mcp::collect_elements(dom, form_id, &mut descendants);
+        descendants.into_iter().find(|id| {
+            spiral_gyre::control_kind(dom, *id) == Some(spiral_gyre::ControlKind::Submit)
+                && dom.get_attribute(*id, "disabled").is_none()
+        })
+    }
+
+    /// The document's `form-action` verdicts for `target`
+    /// (shared by agent and window submission plans).
+    fn check_form_action(&self, target: &str) -> Result<(), McpSessionError> {
+        if let Some(context) = self.client.security_context() {
+            let target_url =
+                Url::parse(target).map_err(|e| McpSessionError::Network(e.to_string()))?;
+            for policy in context.document_headers.csp_policies() {
+                if !spiral_network::policy::csp_allows_form_action(
+                    &policy,
+                    &context.document_url,
+                    &target_url,
+                ) {
+                    return Err(McpSessionError::Network(format!(
+                        "blocked by Content-Security-Policy (form-action): {target}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a window submission plan for `form_id` from
+    /// live field state (M3-55). `None` when there is no
+    /// form or `form-action` refuses (logged, stays put).
+    fn window_submit_plan(
+        &self,
+        form_id: spiral_dom::NodeId,
+        activator: Option<spiral_dom::NodeId>,
+    ) -> Option<WindowSubmitPlan> {
+        let (method, target, encoded) = {
+            let dom = self.dom.as_ref()?;
+            let action_raw = dom
+                .get_attribute(form_id, "action")
+                .map(str::to_string)
+                .unwrap_or_default();
+            let method = dom
+                .get_attribute(form_id, "method")
+                .unwrap_or("get")
+                .trim()
+                .to_ascii_lowercase();
+            let fields = Self::successful_fields(dom, &self.forms, form_id, activator);
+            let current = self.final_url.as_deref().or(self.url.as_deref())?;
+            let target = resolve_url(current, &action_raw).ok()?;
+            (method, target, form_encode(&fields))
+        };
+        if self.check_form_action(&target).is_err() {
+            eprintln!("spiral-renderer: window form blocked by form-action: {target}");
+            return None;
+        }
+        let (source_url, csp_policies, referrer_policy) = match self.client.security_context() {
+            Some(context) => (
+                context.document_url.to_string(),
+                context.document_headers.content_security_policies.clone(),
+                context.document_headers.referrer_policy.clone(),
+            ),
+            None => (target.clone(), Vec::new(), None),
+        };
+        Some(WindowSubmitPlan {
+            method: if method == "post" {
+                "post".to_string()
+            } else {
+                "get".to_string()
+            },
+            url: target,
+            body: encoded,
+            source_url,
+            csp_policies,
+            referrer_policy,
+        })
+    }
+
+    /// Activate a control (click/Enter/Space semantics,
+    /// M3-55): toggles, checks, cycles, resets, or returns
+    /// a submission plan. Focus is the caller's job except
+    /// where activation itself moves it (radio groups).
+    fn activate_control(&mut self, id: spiral_dom::NodeId) -> (bool, Option<WindowSubmitPlan>) {
+        let Some(dom) = self.dom.as_ref() else {
+            return (false, None);
+        };
+        let Some(kind) = spiral_gyre::control_kind(dom, id) else {
+            return (false, None);
+        };
+        match kind {
+            spiral_gyre::ControlKind::Checkbox => {
+                let now = !self.forms.is_checked(dom, id);
+                self.forms.checked.insert(id, now);
+                (true, None)
+            }
+            spiral_gyre::ControlKind::Radio => {
+                self.forms.checked.insert(id, true);
+                if let Some(form_id) = Self::enclosing_form(dom, id) {
+                    let name = dom
+                        .get_attribute(id, "name")
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut descendants = Vec::new();
+                    spiral_browser::mcp::collect_elements(dom, form_id, &mut descendants);
+                    for other in descendants {
+                        if other != id
+                            && spiral_gyre::control_kind(dom, other)
+                                == Some(spiral_gyre::ControlKind::Radio)
+                            && dom.get_attribute(other, "name").unwrap_or_default() == name
+                        {
+                            self.forms.checked.insert(other, false);
+                        }
+                    }
+                }
+                (true, None)
+            }
+            spiral_gyre::ControlKind::Select => {
+                let options = spiral_gyre::select_options(dom, id);
+                if options.is_empty() {
+                    return (true, None);
+                }
+                let current = self.forms.selected_value(dom, id);
+                let index = options
+                    .iter()
+                    .position(|(value, _)| *value == current)
+                    .unwrap_or(0);
+                let next = &options[(index + 1) % options.len()];
+                self.forms.selected.insert(id, next.0.clone());
+                (true, None)
+            }
+            spiral_gyre::ControlKind::Submit => {
+                let plan = Self::enclosing_form(dom, id)
+                    .and_then(|form_id| self.window_submit_plan(form_id, Some(id)));
+                (true, plan)
+            }
+            spiral_gyre::ControlKind::Button => {
+                let type_attr = dom
+                    .get_attribute(id, "type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if type_attr == "reset" {
+                    if let Some(form_id) = Self::enclosing_form(dom, id) {
+                        let mut descendants = Vec::new();
+                        spiral_browser::mcp::collect_elements(dom, form_id, &mut descendants);
+                        for other in descendants {
+                            self.forms.values.remove(&other);
+                            self.forms.checked.remove(&other);
+                            self.forms.selected.remove(&other);
+                        }
+                    }
+                }
+                (true, None)
+            }
+            _ => (true, None),
+        }
+    }
+
+    /// Caret char index for a click at page-x `page_x` in a
+    /// text-like control (prefix-width fit, subset).
+    fn caret_at_x(&self, id: spiral_dom::NodeId, page_x: f32) -> usize {
+        let (Some(dom), Some(retained)) = (self.dom.as_ref(), self.retained.as_ref()) else {
+            return 0;
+        };
+        let Some(node) = Self::layout_node_by_id(&retained.layout, id) else {
+            return 0;
+        };
+        let style = spiral_gyre::ResolvedStyle::resolve(dom, id, &retained.stylesheet);
+        let font = style.text_font();
+        let font_size = style.font_size_px();
+        let value = self.forms.value(dom, id);
+        let masked = spiral_gyre::control_kind(dom, id) == Some(spiral_gyre::ControlKind::Password);
+        let display: Vec<char> = if masked {
+            vec!['•'; value.chars().count()]
+        } else {
+            value.chars().collect()
+        };
+        let offset = page_x - node.box_model.content.x;
+        let mut caret = 0;
+        let mut prefix = String::new();
+        for (index, ch) in display.iter().enumerate() {
+            prefix.push(*ch);
+            if spiral_gyre::fonts::shaped_width_px(&prefix, font, font_size) <= offset {
+                caret = index + 1;
+            } else {
+                break;
+            }
+        }
+        caret
+    }
+
+    /// Handle a window pointer click for form purposes
+    /// (M3-55): returns `(handled, focused, submit)`.
+    /// A link encountered before any control is not
+    /// handled, so the existing `Click` link path runs.
+    fn field_click(&mut self, x: f32, y: f32) -> (bool, bool, Option<WindowSubmitPlan>) {
+        let page_x = x;
+        let page_y = y + self.scroll_y;
+        // Immutable walk first (collect the decision), then
+        // mutate: the DOM borrow cannot live across calls.
+        let found = self.deepest_at(page_x, page_y).and_then(|start| {
+            let dom = self.dom.as_ref()?;
+            let mut current = start;
+            loop {
+                if let Some(kind) = spiral_gyre::control_kind(dom, current) {
+                    let disabled = dom.get_attribute(current, "disabled").is_some();
+                    return Some((current, kind, disabled, false));
+                }
+                if dom
+                    .get_tag(current)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("a"))
+                    && dom.get_attribute(current, "href").is_some()
+                {
+                    return Some((current, spiral_gyre::ControlKind::Button, false, true));
+                }
+                current = dom.get_parent(current)?;
+            }
+        });
+        let Some((id, kind, disabled, is_link)) = found else {
+            self.forms.focused = None;
+            return (false, false, None);
+        };
+        if is_link {
+            self.forms.focused = None;
+            return (false, false, None);
+        }
+        if disabled {
+            self.forms.focused = None;
+            return (true, false, None);
+        }
+        self.set_focus(id);
+        if matches!(
+            kind,
+            spiral_gyre::ControlKind::Text
+                | spiral_gyre::ControlKind::Password
+                | spiral_gyre::ControlKind::Textarea
+        ) {
+            self.forms.caret = self.caret_at_x(id, page_x);
+            return (true, true, None);
+        }
+        let (handled, plan) = self.activate_control(id);
+        (handled, self.forms.focused.is_some(), plan)
+    }
+
+    /// Insert committed text at the focused field's caret.
+    fn field_text(&mut self, text: &str) -> (bool, bool) {
+        let Some(id) = self.forms.focused else {
+            return (false, false);
+        };
+        let Some(dom) = self.dom.as_ref() else {
+            return (false, false);
+        };
+        let Some(kind) = spiral_gyre::control_kind(dom, id) else {
+            return (false, false);
+        };
+        if !matches!(
+            kind,
+            spiral_gyre::ControlKind::Text
+                | spiral_gyre::ControlKind::Password
+                | spiral_gyre::ControlKind::Textarea
+        ) || dom.get_attribute(id, "readonly").is_some()
+        {
+            return (false, true);
+        }
+        let insert: String = text
+            .chars()
+            .filter(|c| *c != '\r' && (*c != '\n' || kind == spiral_gyre::ControlKind::Textarea))
+            .collect();
+        if insert.is_empty() {
+            return (true, true);
+        }
+        let mut value = self.forms.value(dom, id);
+        let byte_at = |value: &str, caret: usize| -> usize {
+            value
+                .char_indices()
+                .nth(caret)
+                .map(|(index, _)| index)
+                .unwrap_or(value.len())
+        };
+        let at = byte_at(&value, self.forms.caret.min(value.chars().count()));
+        let added = insert.chars().count();
+        value.insert_str(at, &insert);
+        self.forms.caret += added;
+        self.forms.values.insert(id, value);
+        (true, true)
+    }
+
+    /// Handle a named key in the focused field (M3-55).
+    fn field_key(&mut self, key: FieldKey) -> (bool, bool, Option<WindowSubmitPlan>) {
+        if matches!(key, FieldKey::Tab { .. }) {
+            let reverse = matches!(key, FieldKey::Tab { reverse: true });
+            let Some(dom) = self.dom.as_ref() else {
+                return (false, false, None);
+            };
+            let focusables = Self::focusable_controls(dom);
+            if focusables.is_empty() {
+                return (false, false, None);
+            }
+            let next = match self
+                .forms
+                .focused
+                .and_then(|id| focusables.iter().position(|f| *f == id))
+            {
+                Some(index) => {
+                    if reverse {
+                        focusables[(index + focusables.len() - 1) % focusables.len()]
+                    } else {
+                        focusables[(index + 1) % focusables.len()]
+                    }
+                }
+                None => {
+                    if reverse {
+                        *focusables.last().expect("non-empty")
+                    } else {
+                        focusables[0]
+                    }
+                }
+            };
+            self.set_focus(next);
+            return (true, true, None);
+        }
+        let Some(id) = self.forms.focused else {
+            return (false, false, None);
+        };
+        let Some(kind) = self
+            .dom
+            .as_ref()
+            .and_then(|dom| spiral_gyre::control_kind(dom, id))
+        else {
+            return (false, true, None);
+        };
+        let editable = matches!(
+            kind,
+            spiral_gyre::ControlKind::Text
+                | spiral_gyre::ControlKind::Password
+                | spiral_gyre::ControlKind::Textarea
+        ) && self
+            .dom
+            .as_ref()
+            .and_then(|dom| dom.get_attribute(id, "readonly"))
+            .is_none();
+        match key {
+            FieldKey::Blur => {
+                self.forms.focused = None;
+                (true, false, None)
+            }
+            FieldKey::Tab { .. } => unreachable!("handled above"),
+            FieldKey::Enter => {
+                if kind == spiral_gyre::ControlKind::Textarea && editable {
+                    let (handled, focused) = self.field_text("\n");
+                    return (handled, focused, None);
+                }
+                if kind == spiral_gyre::ControlKind::Submit
+                    || kind == spiral_gyre::ControlKind::Button
+                {
+                    // Enter activates buttons (submit, push,
+                    // reset) rather than implicitly submitting.
+                    let (_, plan) = self.activate_control(id);
+                    return (true, true, plan);
+                }
+                // Implicit submission: the enclosing form's
+                // default (first) submit button is the activator.
+                let plan = {
+                    let dom = self.dom.as_ref().expect("dom checked above");
+                    Self::enclosing_form(dom, id).and_then(|form_id| {
+                        let activator = Self::default_submit_button(dom, form_id);
+                        self.window_submit_plan(form_id, activator)
+                    })
+                };
+                (true, true, plan)
+            }
+            FieldKey::Space => {
+                if editable {
+                    let (handled, focused) = self.field_text(" ");
+                    (handled, focused, None)
+                } else {
+                    let (_, plan) = self.activate_control(id);
+                    (true, true, plan)
+                }
+            }
+            FieldKey::Backspace | FieldKey::Delete => {
+                if !editable {
+                    return (true, true, None);
+                }
+                let Some(dom) = self.dom.as_ref() else {
+                    return (false, false, None);
+                };
+                let mut value = self.forms.value(dom, id);
+                let count = value.chars().count();
+                let caret = self.forms.caret.min(count);
+                let at = if key == FieldKey::Backspace {
+                    if caret == 0 {
+                        return (true, true, None);
+                    }
+                    value
+                        .char_indices()
+                        .nth(caret - 1)
+                        .map(|(index, _)| index)
+                        .unwrap_or(value.len())
+                } else if caret >= count {
+                    return (true, true, None);
+                } else {
+                    value
+                        .char_indices()
+                        .nth(caret)
+                        .map(|(index, _)| index)
+                        .unwrap_or(value.len())
+                };
+                let remove_len = value[at..].chars().next().map(char::len_utf8).unwrap_or(0);
+                value.replace_range(at..at + remove_len, "");
+                if key == FieldKey::Backspace {
+                    self.forms.caret -= 1;
+                }
+                self.forms.values.insert(id, value);
+                (true, true, None)
+            }
+            FieldKey::ArrowLeft => {
+                if editable {
+                    self.forms.caret = self.forms.caret.saturating_sub(1);
+                }
+                (true, true, None)
+            }
+            FieldKey::ArrowRight => {
+                if editable {
+                    let count = self
+                        .dom
+                        .as_ref()
+                        .map(|dom| self.forms.value(dom, id).chars().count())
+                        .unwrap_or(0);
+                    self.forms.caret = (self.forms.caret + 1).min(count);
+                }
+                (true, true, None)
+            }
+            FieldKey::Home => {
+                if editable {
+                    self.forms.caret = 0;
+                }
+                (true, true, None)
+            }
+            FieldKey::End => {
+                if editable {
+                    self.forms.caret = self
+                        .dom
+                        .as_ref()
+                        .map(|dom| self.forms.value(dom, id).chars().count())
+                        .unwrap_or(0);
+                }
+                (true, true, None)
+            }
+            FieldKey::ArrowUp | FieldKey::ArrowDown => {
+                if kind == spiral_gyre::ControlKind::Select {
+                    let Some(dom) = self.dom.as_ref() else {
+                        return (false, false, None);
+                    };
+                    let options = spiral_gyre::select_options(dom, id);
+                    if !options.is_empty() {
+                        let current = self.forms.selected_value(dom, id);
+                        let index = options
+                            .iter()
+                            .position(|(value, _)| *value == current)
+                            .unwrap_or(0);
+                        let next_index = if key == FieldKey::ArrowUp {
+                            (index + options.len() - 1) % options.len()
+                        } else {
+                            (index + 1) % options.len()
+                        };
+                        self.forms
+                            .selected
+                            .insert(id, options[next_index].0.clone());
+                    }
+                }
+                (true, true, None)
+            }
+        }
     }
 
     /// Refresh the in-memory HSTS store from the on-disk
@@ -2022,6 +2816,7 @@ fn make_session(
         status: 0,
         find: FindSession::new(),
         last_navigation_error: None,
+        forms: spiral_paint::FormState::default(),
     })
 }
 
@@ -2200,6 +2995,101 @@ async fn serve_navigation(
             },
         ))
         .await?;
+    Ok(())
+}
+
+/// Paint the session's just-adopted page (window POST,
+/// M3-55) and answer with the navigation `Frame` +
+/// `NavigateComplete` pair, mirroring `serve_navigation`'s
+/// tail: page styles and images load through the shared
+/// subresource loader, then the frame renders. Failures
+/// degrade to a bare completion like a failed navigation.
+#[cfg(any(unix, windows))]
+async fn present_adopted_page(
+    transport: &mut Box<dyn IpcTransport>,
+    session: &mut RendererSession,
+    tab_id: TabId,
+    url: &str,
+) -> Result<(), String> {
+    let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
+    let title = session.document_title();
+    let rendered = {
+        let Some(dom) = session.dom.as_ref() else {
+            return Err("no adopted page to present".to_string());
+        };
+        let mut loader = spiral_browser::subresource::SubresourceLoader::default();
+        let (stylesheet, mut images) = match Url::parse(&final_url) {
+            Ok(document_url) => {
+                let stylesheet = page_stylesheet(session, dom, &document_url, &mut loader).await;
+                let images =
+                    load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await;
+                (stylesheet, images)
+            }
+            Err(_) => (
+                spiral_fmt::Stylesheet::default(),
+                spiral_browser::slice::RenderImages::default(),
+            ),
+        };
+        images.forms = session.forms.clone();
+        let fragment = Url::parse(&final_url)
+            .ok()
+            .and_then(|parsed| parsed.fragment().map(str::to_string));
+        let view = spiral_browser::slice::PageView {
+            width: session.viewport.0,
+            height: session.viewport.1,
+            scroll_y: 0.0,
+            scale: session.scale,
+            fragment,
+        };
+        let rendered =
+            spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view);
+        (rendered, stylesheet, images)
+    };
+    let (rendered, stylesheet, images) = rendered;
+    let frame = match rendered {
+        Ok(frame) => frame,
+        Err(err) => {
+            eprintln!("spiral-renderer: render adopted POST page {url} failed: {err}");
+            return Err(format!("render adopted POST page {url} failed: {err}"));
+        }
+    };
+    session.scroll_y = frame.scroll_y;
+    session.retained = Some(RetainedPage {
+        stylesheet,
+        images,
+        layout: frame.layout.clone(),
+    });
+    let (width, height) = (frame.renderer.width(), frame.renderer.height());
+    let mut rgba = Vec::with_capacity(frame.renderer.pixels().len() * 4);
+    for pixel in frame.renderer.pixels() {
+        rgba.extend_from_slice(pixel);
+    }
+    if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        return Err(format!("invalid adopted POST frame for {url}: {err}"));
+    }
+    transport
+        .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+            tab_id,
+            url: final_url.clone(),
+            title: title.clone(),
+            width,
+            height,
+            rgba,
+            page_height: frame.page_height,
+            scroll_y: frame.scroll_y,
+        }))
+        .await
+        .map_err(|err| err.to_string())?;
+    transport
+        .send(&IPCMessage::RendererToBrowser(
+            RendererToBrowser::NavigateComplete {
+                tab_id,
+                url: final_url,
+                title,
+            },
+        ))
+        .await
+        .map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -2529,6 +3419,189 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindClear { tab_id }) => {
                 if let Some(session) = sessions.get_mut(&tab_id) {
                     session.find.clear();
+                }
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::FieldClick { tab_id, x, y }) => {
+                let (handled, focused, submit) = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.field_click(x, y),
+                    None => (false, false, None),
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::FieldAck {
+                            tab_id,
+                            handled,
+                            focused,
+                            submit,
+                        },
+                    ))
+                    .await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::FieldText { tab_id, text }) => {
+                let (handled, focused) = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.field_text(&text),
+                    None => (false, false),
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::FieldAck {
+                            tab_id,
+                            handled,
+                            focused,
+                            submit: None,
+                        },
+                    ))
+                    .await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::FieldKey { tab_id, key }) => {
+                let (handled, focused, submit) = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.field_key(key),
+                    None => (false, false, None),
+                };
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::FieldAck {
+                            tab_id,
+                            handled,
+                            focused,
+                            submit,
+                        },
+                    ))
+                    .await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::WindowSubmitPost {
+                tab_id,
+                url,
+                body,
+                source_url,
+                csp_policies,
+                referrer_policy,
+            }) => {
+                // Snapshot for rollback (round 2): a failed
+                // present after adoption must not leave the new
+                // DOM described by the old page's facts (or the
+                // reverse) -- mirror serve_navigation.
+                let snapshot = sessions.get(&tab_id).map(|session| {
+                    (
+                        session.dom.clone(),
+                        session.url.clone(),
+                        session.final_url.clone(),
+                        session.initiator.clone(),
+                        session.retained.clone(),
+                        session.scroll_y,
+                        session.status,
+                        session.client.security_context(),
+                        session.forms.clone(),
+                    )
+                });
+                let plan = WindowSubmitPlan {
+                    method: "post".to_string(),
+                    url: url.clone(),
+                    body: body.clone(),
+                    source_url,
+                    csp_policies,
+                    referrer_policy,
+                };
+                // A freshly spawned destination renderer has
+                // no session until its first Navigate (round
+                // 2): create it here like serve_navigation.
+                let viewport = pending_viewports.remove(&tab_id).unwrap_or((
+                    args.width,
+                    args.height,
+                    args.scale,
+                ));
+                let session = match sessions.entry(tab_id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        match make_session(&args.profile_dir, &broker, tab_id, viewport) {
+                            Ok(session) => entry.insert(session),
+                            Err(_) => {
+                                send_bare_complete(&mut transport, tab_id, url).await?;
+                                continue;
+                            }
+                        }
+                    }
+                };
+                session.refresh_hsts(&args.profile_dir);
+                let submitted = session.window_submit_post_core(&plan).await;
+                session.persist_hsts(&args.profile_dir);
+                match submitted {
+                    Ok(WindowPostOutcome::Redirect {
+                        url: next_url,
+                        post_replay,
+                        body: next_body,
+                    }) => {
+                        transport
+                            .send(&IPCMessage::RendererToBrowser(
+                                RendererToBrowser::FormRedirect {
+                                    tab_id,
+                                    url: next_url,
+                                    post_replay,
+                                    body: next_body,
+                                },
+                            ))
+                            .await?;
+                    }
+                    Ok(WindowPostOutcome::Adopted) => {
+                        let presented = match sessions.get_mut(&tab_id) {
+                            Some(session) => {
+                                present_adopted_page(&mut transport, session, tab_id, &url).await
+                            }
+                            None => Err("no session to present".to_string()),
+                        };
+                        if let Err(err) = presented {
+                            if let Some(session) = sessions.get_mut(&tab_id) {
+                                match snapshot.clone() {
+                                    Some(snap) => {
+                                        let (
+                                            dom,
+                                            page_url,
+                                            final_url,
+                                            initiator,
+                                            retained,
+                                            scroll_y,
+                                            status,
+                                            context,
+                                            forms,
+                                        ) = snap;
+                                        session.dom = dom;
+                                        session.url = page_url;
+                                        session.final_url = final_url;
+                                        session.initiator = initiator;
+                                        session.retained = retained;
+                                        session.scroll_y = scroll_y;
+                                        session.status = status;
+                                        session.client.set_security_context(context);
+                                        session.forms = forms;
+                                    }
+                                    None => {
+                                        // Fresh destination session (round 2):
+                                        // drop the unpresented adoption
+                                        // entirely rather than leaving a
+                                        // DOM/context nobody presented.
+                                        session.dom = None;
+                                        session.url = None;
+                                        session.final_url = None;
+                                        session.initiator = None;
+                                        session.retained = None;
+                                        session.scroll_y = 0.0;
+                                        session.status = 0;
+                                        session.client.set_security_context(None);
+                                        session.forms = spiral_paint::FormState::default();
+                                    }
+                                }
+                                session.last_navigation_error =
+                                    Some(McpSessionError::Network(err.clone()));
+                            }
+                            send_bare_complete(&mut transport, tab_id, url).await?;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(session) = sessions.get_mut(&tab_id) {
+                            session.last_navigation_error = Some(err);
+                        }
+                        send_bare_complete(&mut transport, tab_id, url).await?;
+                    }
                 }
             }
             IPCMessage::BrowserToRenderer(_) => {

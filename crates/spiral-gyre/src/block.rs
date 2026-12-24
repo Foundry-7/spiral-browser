@@ -18,8 +18,8 @@
 
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 use crate::measure::{
-    clamp_height, clamp_width, dimension_attr, horizontal_extras, is_img_element,
-    max_content_width, max_height_content, max_width_content, min_content_width,
+    clamp_height, clamp_width, control_content_size, dimension_attr, horizontal_extras,
+    is_img_element, max_content_width, max_height_content, max_width_content, min_content_width,
     min_height_content, min_width_content, non_auto_length, specified_content_height,
     specified_content_width,
 };
@@ -1236,7 +1236,15 @@ fn replaced_content_size(
     containing_height: Option<f32>,
 ) -> Option<(f32, f32)> {
     if !is_img_element(dom, node_id) {
-        return None;
+        // Form controls are replaced boxes too (M3-55).
+        return control_content_size(
+            dom,
+            ctx.stylesheet,
+            node_id,
+            style,
+            containing_width,
+            containing_height,
+        );
     }
     let natural = ctx
         .image_sizes

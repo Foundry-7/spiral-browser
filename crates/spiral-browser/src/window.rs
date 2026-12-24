@@ -49,7 +49,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::downloads::{
@@ -492,6 +492,40 @@ enum HostCommand {
     Count {
         reply: std::sync::mpsc::Sender<usize>,
     },
+    /// One form-field interaction (M3-55): the message is a
+    /// `FieldClick`/`FieldText`/`FieldKey` envelope; the
+    /// reply carries the resulting focus state and, when
+    /// the page repainted or submitted, the frame outcome.
+    /// Unlike navigations this rides its own reply channel
+    /// so repaints never push history (only a submitted
+    /// plan navigates, marked in the outcome).
+    Field {
+        message: IPCMessage,
+        scroll_y: f32,
+        viewport: (f32, f32, f32),
+        reply: std::sync::mpsc::Sender<FieldReply>,
+    },
+}
+
+/// A frame produced by a field interaction: a repaint of
+/// the presented page (`navigation: false`) or the page a
+/// submission navigated to (`navigation: true`).
+struct FieldOutcome {
+    frame: PresentedFrame,
+    navigation: bool,
+}
+
+/// Reply to one `HostCommand::Field` exchange.
+struct FieldReply {
+    /// The field handled the input (vs not a control at all).
+    handled: bool,
+    /// A field holds focus in the renderer afterwards.
+    focused: bool,
+    /// The frame to present, if the page changed on screen.
+    outcome: Option<FieldOutcome>,
+    /// A submission failure to surface like a click failure
+    /// (error, validated URL, initiator) -- round 2.
+    failure: Option<(McpSessionError, String, String)>,
 }
 
 /// Locate the `spiral-renderer` binary for this executable.
@@ -709,6 +743,28 @@ async fn host_command_loop(
             }
             HostCommand::Count { reply } => {
                 let _ = reply.send(host.renderer_count());
+            }
+            HostCommand::Field {
+                message,
+                scroll_y,
+                viewport,
+                reply,
+            } => {
+                let result = drive_field(
+                    &mut host,
+                    &mut last_site,
+                    presented_url.as_deref(),
+                    message,
+                    scroll_y,
+                    viewport,
+                )
+                .await;
+                if let Some(outcome) = &result.outcome {
+                    if outcome.navigation {
+                        presented_url = Some(outcome.frame.url.clone());
+                    }
+                }
+                let _ = reply.send(result);
             }
         }
     }
@@ -967,6 +1023,461 @@ async fn drive_click(
     }
 }
 
+/// The GET submission URL for a plan (M3-55): the action's
+/// existing query is replaced by the encoded fields (the
+/// HTML form submission algorithm), fragment dropped. An
+/// empty field set navigates to the bare action.
+/// Browser-side `form-action` verdict for a redirect hop
+/// (M3-55 round 2): every carried source policy must allow
+/// `target` from `source`. Unparseable inputs fail closed.
+fn form_action_allows(policies: &[String], source: &str, target: &str) -> bool {
+    let (Ok(source_url), Ok(target_url)) = (
+        spiral_core::Url::parse(source),
+        spiral_core::Url::parse(target),
+    ) else {
+        return false;
+    };
+    policies.iter().all(|raw| {
+        spiral_network::policy::csp_allows_form_action(
+            &spiral_network::policy::CspPolicy::parse(raw),
+            &source_url,
+            &target_url,
+        )
+    })
+}
+
+fn form_get_url(plan: &spiral_core::WindowSubmitPlan) -> String {
+    let base = plan.url.split(['?', '#']).next().unwrap_or_default();
+    if plan.body.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", plan.body)
+    }
+}
+
+/// One form-field exchange on the worker (M3-55): send the
+/// field message, await its `FieldAck`, then either drive
+/// the submission it activated (GET as a trusted navigation
+/// with the presented page as initiator; POST in the
+/// renderer, adopting its response page) or repaint the
+/// presented page at the current scroll offset.
+async fn drive_field(
+    host: &mut RendererHost,
+    last_site: &mut Option<String>,
+    presented_url: Option<&str>,
+    message: IPCMessage,
+    scroll_y: f32,
+    viewport: (f32, f32, f32),
+) -> FieldReply {
+    let unfocused = FieldReply {
+        handled: false,
+        focused: false,
+        outcome: None,
+        failure: None,
+    };
+    let Some(site) = last_site.clone() else {
+        return unfocused;
+    };
+    host.set_viewport_scale(viewport.2);
+    if host.queue_message(SHELL_TAB_ID, message).is_err() {
+        return unfocused;
+    }
+    if host.flush(SHELL_TAB_ID).await.is_err() {
+        return unfocused;
+    }
+    let ack = {
+        let wait = async {
+            for _ in 0..16 {
+                let incoming = host.next_message(&site).await.ok()?;
+                if let IPCMessage::RendererToBrowser(RendererToBrowser::FieldAck {
+                    handled,
+                    focused,
+                    submit,
+                    ..
+                }) = incoming
+                {
+                    return Some((handled, focused, submit));
+                }
+            }
+            None
+        };
+        match tokio::time::timeout(Duration::from_secs(30), wait).await {
+            Ok(Some(ack)) => ack,
+            _ => return unfocused,
+        }
+    };
+    let (handled, focused, submit) = ack;
+    if !handled && submit.is_none() {
+        return FieldReply {
+            handled: false,
+            focused,
+            outcome: None,
+            failure: None,
+        };
+    }
+    if let Some(plan) = submit {
+        // The browser checks the renderer's plan (M3-55
+        // goal 3): page-started rules for both methods,
+        // initiator from the presented page record, never
+        // from the renderer.
+        if !page_started_url_allowed(&plan.url) {
+            log::warn!("refusing window form submission to {:?}", plan.url);
+            return FieldReply {
+                handled: true,
+                focused,
+                outcome: None,
+                failure: None,
+            };
+        }
+        let mut initiator = click_initiator(
+            host.navigation_target(SHELL_TAB_ID),
+            presented_url,
+            host.navigation_document(SHELL_TAB_ID).is_some(),
+        );
+        if plan.method == "post" {
+            // Destination-renderer routing with manual
+            // cross-site redirect hops (round 2): each hop
+            // opens grants in the hop target's renderer with
+            // the ORIGINAL presented page as initiator, and
+            // the browser re-checks page-started rules and
+            // form-action (source policies) per hop. The
+            // source URL sent onward is the browser's own
+            // presented record, never the renderer's claim.
+            let source_url = presented_url
+                .map(str::to_string)
+                .unwrap_or_else(|| plan.source_url.clone());
+            let mut current_url = plan.url.clone();
+            let current_body = plan.body.clone();
+            let mut redirects = 0usize;
+            loop {
+                let dest = match host
+                    .ensure_renderer_for_submit(
+                        SHELL_TAB_ID,
+                        &current_url,
+                        (viewport.0, viewport.1),
+                        Some(initiator.as_str()),
+                    )
+                    .await
+                {
+                    Ok(EnsureOutcome::Spawned { site, .. })
+                    | Ok(EnsureOutcome::Reused { site, .. }) => site,
+                    Ok(EnsureOutcome::SharedTrusted { .. }) => {
+                        return FieldReply {
+                            handled: true,
+                            focused,
+                            outcome: None,
+                            failure: Some((
+                                McpSessionError::Network(format!(
+                                    "refusing shared-trusted form target {current_url:?}"
+                                )),
+                                current_url.clone(),
+                                initiator,
+                            )),
+                        };
+                    }
+                    Err(err) => {
+                        return FieldReply {
+                            handled: true,
+                            focused,
+                            outcome: None,
+                            failure: Some((
+                                worker_error("renderer", &err),
+                                current_url.clone(),
+                                initiator,
+                            )),
+                        };
+                    }
+                };
+                *last_site = Some(dest.clone());
+                let queued = host.queue_message(
+                    SHELL_TAB_ID,
+                    IPCMessage::BrowserToRenderer(BrowserToRenderer::WindowSubmitPost {
+                        tab_id: SHELL_TAB_ID,
+                        url: current_url.clone(),
+                        body: current_body.clone(),
+                        source_url: source_url.clone(),
+                        csp_policies: plan.csp_policies.clone(),
+                        referrer_policy: plan.referrer_policy.clone(),
+                    }),
+                );
+                if queued.is_err() || host.flush(SHELL_TAB_ID).await.is_err() {
+                    return FieldReply {
+                        handled: true,
+                        focused,
+                        outcome: None,
+                        failure: Some((
+                            McpSessionError::Network("renderer queue failed".to_string()),
+                            current_url.clone(),
+                            initiator,
+                        )),
+                    };
+                }
+                enum PostWait {
+                    Frame(PresentedFrame),
+                    Redirect { url: String, post_replay: bool },
+                }
+                let wait = async {
+                    loop {
+                        let incoming = host.next_message(&dest).await.ok()?;
+                        match incoming {
+                            IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                                url,
+                                title,
+                                width,
+                                height,
+                                rgba,
+                                page_height,
+                                scroll_y,
+                                ..
+                            }) => {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    host.next_message(&dest),
+                                )
+                                .await;
+                                return Some(Ok(PostWait::Frame(PresentedFrame {
+                                    url,
+                                    title,
+                                    width,
+                                    height,
+                                    rgba,
+                                    page_height,
+                                    scroll_y,
+                                    initiator: None,
+                                    requested_url: None,
+                                })));
+                            }
+                            IPCMessage::RendererToBrowser(RendererToBrowser::FormRedirect {
+                                url,
+                                post_replay,
+                                ..
+                            }) => {
+                                // The replayed body is the
+                                // browser's own (round 3): the
+                                // redirecting renderer's copy
+                                // is deliberately not read.
+                                return Some(Ok(PostWait::Redirect { url, post_replay }));
+                            }
+                            IPCMessage::RendererToBrowser(
+                                RendererToBrowser::NavigateComplete { .. },
+                            ) => {
+                                return Some(Err(last_navigation_error(
+                                    host,
+                                    SHELL_TAB_ID,
+                                    &dest,
+                                    &current_url,
+                                )
+                                .await));
+                            }
+                            _ => continue,
+                        }
+                    }
+                };
+                let waited = match tokio::time::timeout(Duration::from_secs(30), wait).await {
+                    Ok(Some(Ok(outcome))) => outcome,
+                    Ok(Some(Err(err))) => {
+                        return FieldReply {
+                            handled: true,
+                            focused,
+                            outcome: None,
+                            failure: Some((err, current_url.clone(), initiator)),
+                        };
+                    }
+                    _ => {
+                        return FieldReply {
+                            handled: true,
+                            focused,
+                            outcome: None,
+                            failure: Some((
+                                McpSessionError::Network("form submission timed out".to_string()),
+                                current_url.clone(),
+                                initiator,
+                            )),
+                        };
+                    }
+                };
+                match waited {
+                    PostWait::Frame(mut frame) => {
+                        host.note_document(SHELL_TAB_ID, &frame.url);
+                        frame.requested_url = Some(current_url.clone());
+                        frame.initiator = Some(initiator);
+                        return FieldReply {
+                            handled: true,
+                            focused: false,
+                            outcome: Some(FieldOutcome {
+                                frame,
+                                navigation: true,
+                            }),
+                            failure: None,
+                        };
+                    }
+                    PostWait::Redirect {
+                        url: next_url,
+                        post_replay,
+                    } => {
+                        // Every FormRedirect is a cross-site
+                        // hop (round 3): the chain's initiator
+                        // becomes the fail-closed sentinel for
+                        // the rest of the chain, so a bounce
+                        // back to the submitting site (A->B->A)
+                        // cannot re-samesite its Strict cookies
+                        // on a URL the redirector chose. POST
+                        // replays keep the browser's own body,
+                        // never the redirecting renderer's.
+                        initiator = CROSS_SITE_INITIATOR.to_string();
+                        redirects += 1;
+                        if redirects > 5
+                            || !page_started_url_allowed(&next_url)
+                            || !form_action_allows(&plan.csp_policies, &source_url, &next_url)
+                        {
+                            return FieldReply {
+                                handled: true,
+                                focused,
+                                outcome: None,
+                                failure: Some((
+                                    McpSessionError::Network(format!(
+                                        "refusing form redirect to {next_url:?}"
+                                    )),
+                                    next_url,
+                                    initiator,
+                                )),
+                            };
+                        }
+                        if post_replay {
+                            current_url = next_url;
+                            continue;
+                        }
+                        let url = next_url;
+                        let outcome = host
+                            .ensure_renderer_from(
+                                SHELL_TAB_ID,
+                                &url,
+                                (viewport.0, viewport.1),
+                                Some(initiator.as_str()),
+                            )
+                            .await;
+                        let new_site = match outcome {
+                            Ok(EnsureOutcome::Spawned { site, .. })
+                            | Ok(EnsureOutcome::Reused { site, .. }) => site,
+                            _ => {
+                                return FieldReply {
+                                    handled: true,
+                                    focused,
+                                    outcome: None,
+                                    failure: Some((
+                                        McpSessionError::Network(format!(
+                                            "form navigation to {url:?} could not start"
+                                        )),
+                                        url,
+                                        initiator,
+                                    )),
+                                };
+                            }
+                        };
+                        *last_site = Some(new_site.clone());
+                        return match await_navigation_frame(host, &new_site, &url).await {
+                            Ok(mut frame) => {
+                                frame.requested_url = Some(url);
+                                frame.initiator = Some(initiator);
+                                FieldReply {
+                                    handled: true,
+                                    focused: false,
+                                    outcome: Some(FieldOutcome {
+                                        frame,
+                                        navigation: true,
+                                    }),
+                                    failure: None,
+                                }
+                            }
+                            Err(err) => FieldReply {
+                                handled: true,
+                                focused,
+                                outcome: None,
+                                failure: Some((err, url, initiator)),
+                            },
+                        };
+                    }
+                }
+            }
+        }
+        let url = form_get_url(&plan);
+        let outcome = host
+            .ensure_renderer_from(
+                SHELL_TAB_ID,
+                &url,
+                (viewport.0, viewport.1),
+                Some(initiator.as_str()),
+            )
+            .await;
+        let new_site = match outcome {
+            Ok(EnsureOutcome::Spawned { site, .. }) | Ok(EnsureOutcome::Reused { site, .. }) => {
+                site
+            }
+            _ => {
+                return FieldReply {
+                    handled: true,
+                    focused,
+                    outcome: None,
+                    failure: Some((
+                        McpSessionError::Network(format!(
+                            "form navigation to {url:?} could not start"
+                        )),
+                        url,
+                        initiator,
+                    )),
+                };
+            }
+        };
+        *last_site = Some(new_site.clone());
+        return match await_navigation_frame(host, &new_site, &url).await {
+            Ok(mut frame) => {
+                frame.requested_url = Some(url);
+                frame.initiator = Some(initiator);
+                FieldReply {
+                    failure: None,
+                    handled: true,
+                    focused: false,
+                    outcome: Some(FieldOutcome {
+                        frame,
+                        navigation: true,
+                    }),
+                }
+            }
+            Err(err) => FieldReply {
+                handled: true,
+                focused,
+                outcome: None,
+                failure: Some((err, url, initiator)),
+            },
+        };
+    }
+    // Plain field interaction: repaint at the current offset.
+    let repaint = IPCMessage::BrowserToRenderer(BrowserToRenderer::Scroll {
+        tab_id: SHELL_TAB_ID,
+        scroll_y,
+    });
+    match drive_view_frame(host, last_site, repaint).await {
+        Ok(frame) => FieldReply {
+            handled: true,
+            focused,
+            outcome: Some(FieldOutcome {
+                frame,
+                navigation: false,
+            }),
+            failure: None,
+        },
+        Err(err) => {
+            log::warn!("window field repaint failed: {err}");
+            FieldReply {
+                failure: None,
+                handled: true,
+                focused,
+                outcome: None,
+            }
+        }
+    }
+}
+
 /// One hover exchange on the worker (M3-54): queue+flush
 /// the hover point, then await its `LinkHover` answer.
 async fn exchange_hover(
@@ -1196,6 +1707,10 @@ pub struct ShellApp {
     status_line: String,
     /// A hover exchange is outstanding with the worker.
     hover_outstanding: bool,
+    /// A page form field holds focus in the renderer
+    /// (M3-55): text keys route there instead of the
+    /// chrome editors while set.
+    field_focused: bool,
     /// Latest hover point waiting for the outstanding reply.
     pending_hover: Option<(f32, f32)>,
     /// Point the outstanding hover exchange was sent for:
@@ -1455,6 +1970,7 @@ impl ShellApp {
             pending_entry_url: None,
             status_line: String::new(),
             hover_outstanding: false,
+            field_focused: false,
             pending_hover: None,
             hover_reply_point: None,
             cursor_pos: (0.0, 0.0),
@@ -1563,6 +2079,8 @@ impl ShellApp {
     /// Load a corpus fixture as the current page (no fetch),
     /// record it in history, and present its frame.
     fn open_fixture(&mut self, fixture: &'static FixturePage) -> WindowResult<()> {
+        self.field_focused = false;
+        self.sync_ime();
         self.session
             .load_document(fixture.url, fixture.html)
             .map_err(|err| WindowError::Session(err.to_string()))?;
@@ -1619,6 +2137,8 @@ impl ShellApp {
     }
 
     fn navigate_to_initiated(&mut self, url: &str, initiator: Option<String>) -> WindowResult<()> {
+        self.field_focused = false;
+        self.sync_ime();
         self.navigation_error = None;
         self.status_line.clear();
         if let Some(name) = url
@@ -2053,6 +2573,107 @@ impl ShellApp {
         self.send_hover(x, y);
     }
 
+    /// Drive one form-field interaction (M3-55) through
+    /// the worker and present its outcome: a repaint
+    /// replaces pixels only, a submission adopts as a
+    /// navigation (history entry recorded by `adopt_frame`
+    /// from the worker-validated URL/initiator). Returns
+    /// whether the field handled the input. Blocking
+    /// briefly on the worker reply, like find (local IPC).
+    fn send_field(&mut self, message: spiral_core::BrowserToRenderer) -> bool {
+        if self.kind != PageKind::Remote || self.navigation_in_flight {
+            return false;
+        }
+        let Some(cmd) = &self.host_cmd else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let sent = cmd.send(HostCommand::Field {
+            message: IPCMessage::BrowserToRenderer(message),
+            scroll_y: self.scroll_y,
+            viewport: self.page_viewport(),
+            reply: reply_tx,
+        });
+        if sent.is_err() {
+            return false;
+        }
+        // The worker may spawn a confined destination
+        // renderer (handshake alone can take tens of seconds
+        // on Windows) plus a 30s navigation: wait past both
+        // rather than desync by dropping the outcome (round 2).
+        match reply_rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(reply) => {
+                let was_focused = self.field_focused;
+                self.field_focused = reply.focused;
+                self.sync_ime();
+                let handled = reply.handled;
+                // Submission failures surface exactly like
+                // click failures (round 2): failure page /
+                // download offer via the validated URL and
+                // initiator recorded for retry.
+                if let Some((err, furl, finit)) = reply.failure {
+                    self.pending_url = Some(furl.clone());
+                    self.pending_entry_url = Some(furl);
+                    self.pending_initiator = Some(finit);
+                    self.show_failure(&err);
+                    return handled;
+                }
+                if let Some(outcome) = reply.outcome {
+                    if outcome.navigation {
+                        self.save_history_scroll();
+                    }
+                    self.adopt_frame(outcome.frame, outcome.navigation);
+                    self.request_redraw();
+                } else if was_focused && !self.field_focused {
+                    // Blurred by clicking non-interactive page
+                    // (round 2): repaint so the focus ring goes.
+                    self.send_view_command(HostCommand::Scroll {
+                        scroll_y: self.scroll_y,
+                        generation: 0,
+                    });
+                }
+                handled
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Type committed text into the focused page field
+    /// (M3-55): system IME commits and paste land here.
+    pub fn type_into_field(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.send_field(spiral_core::BrowserToRenderer::FieldText {
+            tab_id: SHELL_TAB_ID,
+            text: text.to_string(),
+        });
+    }
+
+    /// Press a named key in the focused page field (M3-55).
+    pub fn press_field_key(&mut self, key: spiral_core::FieldKey) {
+        self.send_field(spiral_core::BrowserToRenderer::FieldKey {
+            tab_id: SHELL_TAB_ID,
+            key,
+        });
+    }
+
+    /// Whether a page field currently holds focus (M3-55).
+    #[must_use]
+    pub fn field_focused(&self) -> bool {
+        self.field_focused
+    }
+
+    /// Keep the platform IME enabled exactly while text
+    /// entry is live (page field or a chrome editor), so
+    /// layouts/IME/paste reach the same route (M3-55).
+    fn sync_ime(&self) {
+        if let Some(state) = &self.surface_state {
+            let allowed = self.field_focused || self.mode != ChromeMode::Normal;
+            state.window.set_ime_allowed(allowed);
+        }
+    }
+
     /// Pointer clicked at viewport-logical `(x, y)`
     /// (M3-54): strip buttons act locally; otherwise the
     /// renderer hit-tests and either navigates (link,
@@ -2082,6 +2703,18 @@ impl ShellApp {
             return;
         }
         if self.kind != PageKind::Remote || self.navigation_in_flight {
+            return;
+        }
+        // Form controls first (M3-55): a handled field click
+        // focuses/activates and repaints (or submits) inside
+        // the field exchange; only unhandled clicks fall
+        // through to the link path below.
+        let handled = self.send_field(spiral_core::BrowserToRenderer::FieldClick {
+            tab_id: SHELL_TAB_ID,
+            x,
+            y,
+        });
+        if handled {
             return;
         }
         // The clicked URL is recorded only from the worker's
@@ -2245,6 +2878,12 @@ impl ShellApp {
     /// view frames (scroll/resize/find repaints) only
     /// replace the pixels and the scroll facts.
     fn adopt_frame(&mut self, frame: PresentedFrame, navigation: bool) -> bool {
+        if navigation {
+            // A new page has no focused field (round 2):
+            // never route keys into a stale focus.
+            self.field_focused = false;
+            self.sync_ime();
+        }
         match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
             Ok(renderer) => {
                 self.frame = renderer;
@@ -2448,6 +3087,8 @@ impl ShellApp {
     /// Present browser-written `html` in place of the page at `url`.
     /// Not a visit, so not history.
     fn show_built_in(&mut self, url: &str, html: &str) {
+        self.field_focused = false;
+        self.sync_ime();
         self.loading_history = false;
         self.pending_history_index = None;
         self.pending_history_scroll = None;
@@ -2691,6 +3332,7 @@ impl ShellApp {
         self.mode = ChromeMode::UrlBar;
         self.chrome_text = self.current_url().to_string();
         self.ui.set_url_bar(&self.chrome_text);
+        self.sync_ime();
     }
 
     /// Open find (Cmd/Ctrl+F) keeping any existing query.
@@ -2700,6 +3342,28 @@ impl ShellApp {
             PageKind::Fixture => self.session.find_query().to_string(),
             PageKind::Remote => self.remote_find_query.clone(),
         };
+        self.sync_ime();
+    }
+
+    /// Paste the system clipboard into the focused field or
+    /// chrome editor (M3-55 goal 4).
+    fn paste_text(&mut self) {
+        let text = match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        if text.is_empty() {
+            return;
+        }
+        if self.field_focused && self.mode == ChromeMode::Normal {
+            self.type_into_field(&text);
+        } else if self.mode != ChromeMode::Normal {
+            // Chrome editors are single-line (round 2):
+            // pasted line breaks never enter them.
+            let text: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            self.chrome_text.push_str(&text);
+            self.sync_chrome();
+        }
     }
 
     /// Append one typed character to the active editor; find
@@ -2768,6 +3432,7 @@ impl ShellApp {
         }
         self.mode = ChromeMode::Normal;
         self.chrome_text.clear();
+        self.sync_ime();
     }
 
     /// Download the current page URL (Cmd/Ctrl+D) into the
@@ -2881,15 +3546,11 @@ impl ShellApp {
     /// chords (Cmd on macOS, Ctrl elsewhere — winit reports
     /// both bits, either satisfies) work in every mode;
     /// character entry only in UrlBar/Find modes.
-    fn on_key_press(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        physical_key: &PhysicalKey,
-        repeat: bool,
-    ) {
-        let PhysicalKey::Code(code) = physical_key else {
+    fn on_key_press(&mut self, event_loop: &ActiveEventLoop, key_event: &winit::event::KeyEvent) {
+        let PhysicalKey::Code(code) = &key_event.physical_key else {
             return;
         };
+        let repeat = key_event.repeat;
         let command = self.modifiers.super_key() || self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         if self.mode == ChromeMode::Normal
@@ -2909,6 +3570,10 @@ impl ShellApp {
                     self.request_redraw();
                 }
             }
+            KeyCode::KeyV if command => {
+                self.paste_text();
+                self.request_redraw();
+            }
             KeyCode::KeyD if command => match self.download_current() {
                 Ok(record) => log::info!(
                     "downloaded {} ({} bytes) to {}",
@@ -2919,7 +3584,12 @@ impl ShellApp {
                 Err(err) => log::error!("download failed: {err}"),
             },
             KeyCode::Escape => {
-                if self.mode == ChromeMode::Normal {
+                if self.mode == ChromeMode::Normal && self.field_focused {
+                    // Escape leaves the field (M3-55) before
+                    // it may close the window.
+                    self.press_field_key(spiral_core::FieldKey::Blur);
+                    self.request_redraw();
+                } else if self.mode == ChromeMode::Normal {
                     event_loop.exit();
                 } else {
                     self.cancel_chrome();
@@ -2934,7 +3604,12 @@ impl ShellApp {
                     self.request_redraw();
                 }
                 ChromeMode::Find => self.submit_find(!shift),
-                ChromeMode::Normal => {}
+                ChromeMode::Normal => {
+                    if self.field_focused {
+                        self.press_field_key(spiral_core::FieldKey::Enter);
+                        self.request_redraw();
+                    }
+                }
             },
             KeyCode::ArrowLeft if self.modifiers.alt_key() => {
                 self.go_back();
@@ -2956,6 +3631,66 @@ impl ShellApp {
                 if let Err(err) = self.reload() {
                     log::error!("reload failed: {err}");
                 }
+                self.request_redraw();
+            }
+            // Tab moves focus into/through page fields
+            // (M3-55); from a chrome editor it first closes
+            // the editor (restoring the URL bar text).
+            KeyCode::Tab => {
+                if self.mode != ChromeMode::Normal {
+                    self.cancel_chrome();
+                }
+                self.press_field_key(spiral_core::FieldKey::Tab { reverse: shift });
+                self.request_redraw();
+            }
+            // Field keys while a control holds focus (M3-55):
+            // these precede the page-scrolling arms below.
+            KeyCode::Space if self.field_focused && self.mode == ChromeMode::Normal && !command => {
+                self.press_field_key(spiral_core::FieldKey::Space);
+                self.request_redraw();
+            }
+            KeyCode::Backspace
+                if self.field_focused && self.mode == ChromeMode::Normal && !command =>
+            {
+                self.press_field_key(spiral_core::FieldKey::Backspace);
+                self.request_redraw();
+            }
+            KeyCode::Delete
+                if self.field_focused && self.mode == ChromeMode::Normal && !command =>
+            {
+                self.press_field_key(spiral_core::FieldKey::Delete);
+                self.request_redraw();
+            }
+            KeyCode::Home if self.field_focused && self.mode == ChromeMode::Normal && !command => {
+                self.press_field_key(spiral_core::FieldKey::Home);
+                self.request_redraw();
+            }
+            KeyCode::End if self.field_focused && self.mode == ChromeMode::Normal && !command => {
+                self.press_field_key(spiral_core::FieldKey::End);
+                self.request_redraw();
+            }
+            KeyCode::ArrowLeft
+                if self.field_focused && self.mode == ChromeMode::Normal && !command =>
+            {
+                self.press_field_key(spiral_core::FieldKey::ArrowLeft);
+                self.request_redraw();
+            }
+            KeyCode::ArrowRight
+                if self.field_focused && self.mode == ChromeMode::Normal && !command =>
+            {
+                self.press_field_key(spiral_core::FieldKey::ArrowRight);
+                self.request_redraw();
+            }
+            KeyCode::ArrowUp
+                if self.field_focused && self.mode == ChromeMode::Normal && !command =>
+            {
+                self.press_field_key(spiral_core::FieldKey::ArrowUp);
+                self.request_redraw();
+            }
+            KeyCode::ArrowDown
+                if self.field_focused && self.mode == ChromeMode::Normal && !command =>
+            {
+                self.press_field_key(spiral_core::FieldKey::ArrowDown);
                 self.request_redraw();
             }
             // Page scrolling keys (M3-53): Normal mode only,
@@ -2993,12 +3728,56 @@ impl ShellApp {
                 self.request_redraw();
             }
             KeyCode::Backspace if self.mode != ChromeMode::Normal => self.backspace(),
-            _ if self.mode != ChromeMode::Normal => {
-                if let Some(ch) = char_for_code(*code, shift) {
-                    self.type_char(ch);
+            _ => {
+                // Logical character input (M3-55 goal 4):
+                // the layout/IME-aware character winit
+                // reports for this press, falling back to
+                // the physical US mapping when there is
+                // none. Command chords never type. Routes to
+                // the focused page field, else the chrome
+                // editor in UrlBar/Find modes. Ctrl+Alt with
+                // a character is AltGr on layouts winit does
+                // not filter (round 3 note): typing the
+                // third-level character is intended there.
+                let altgr_typing = self.modifiers.control_key()
+                    && self.modifiers.alt_key()
+                    && !self.modifiers.super_key();
+                if !command || altgr_typing {
+                    let logical = match &key_event.logical_key {
+                        Key::Character(text) => Some(text.as_str()),
+                        _ => None,
+                    };
+                    // Dead keys compose via the following IME
+                    // commit; the physical fallback must not
+                    // insert a literal early (round 2).
+                    let dead = matches!(key_event.logical_key, Key::Dead(_));
+                    if self.field_focused && self.mode == ChromeMode::Normal {
+                        match logical {
+                            Some(text) => self.type_into_field(text),
+                            None if !dead => {
+                                if let Some(ch) = char_for_code(*code, shift) {
+                                    self.type_into_field(&ch.to_string());
+                                }
+                            }
+                            None => {}
+                        }
+                    } else if self.mode != ChromeMode::Normal {
+                        match logical {
+                            Some(text) => {
+                                for ch in text.chars() {
+                                    self.type_char(ch);
+                                }
+                            }
+                            None if !dead => {
+                                if let Some(ch) = char_for_code(*code, shift) {
+                                    self.type_char(ch);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                 }
             }
-            _ => {}
         }
     }
 
@@ -3163,7 +3942,22 @@ impl ApplicationHandler for ShellApp {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
-                self.on_key_press(event_loop, &key.physical_key, key.repeat);
+                self.on_key_press(event_loop, &key);
+            }
+            WindowEvent::Ime(ime) => {
+                // Committed IME text lands like typed text
+                // (M3-55 goal 4). Composition previews
+                // (Preedit) are not painted in this subset:
+                // the committed string still lands whole.
+                if let winit::event::Ime::Commit(text) = ime {
+                    if self.field_focused && self.mode == ChromeMode::Normal {
+                        self.type_into_field(&text);
+                    } else if self.mode != ChromeMode::Normal {
+                        self.chrome_text.push_str(&text);
+                        self.sync_chrome();
+                    }
+                }
+                self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 match delta {

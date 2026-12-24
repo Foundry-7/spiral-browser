@@ -470,6 +470,26 @@ impl RendererHost {
         }
     }
 
+    /// Record `url` as `tab_id`'s current document in its
+    /// renderer's grants (M3-55 round 2, POST adoption).
+    pub fn note_document(&self, tab_id: TabId, url: &str) {
+        #[cfg(any(unix, windows))]
+        {
+            let Some(site) = self.site_for_tab(tab_id) else {
+                return;
+            };
+            if let (Some(handle), Ok(url)) =
+                (self.state.renderers.get(site), spiral_core::Url::parse(url))
+            {
+                handle.grants.note_document(tab_id, &url);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (tab_id, url);
+        }
+    }
+
     /// The origin of the document this tab's navigation
     /// most recently dialled (M3-54 round 2): the site
     /// actually shown after redirects, from broker records.
@@ -541,6 +561,35 @@ impl RendererHost {
         viewport: (f32, f32),
         initiator: Option<&str>,
     ) -> Result<EnsureOutcome> {
+        self.ensure_inner(tab_id, url, viewport, initiator, true)
+            .await
+    }
+
+    /// Like [`Self::ensure_renderer_from`] but without
+    /// sending the initial `Navigate` (M3-55 round 2): for a
+    /// form POST, whose fetch the browser drives into the
+    /// destination renderer itself. Grants open with the
+    /// browser-recorded initiator/target and the tab attaches
+    /// to the destination site exactly as a navigation would.
+    pub async fn ensure_renderer_for_submit(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        viewport: (f32, f32),
+        initiator: Option<&str>,
+    ) -> Result<EnsureOutcome> {
+        self.ensure_inner(tab_id, url, viewport, initiator, false)
+            .await
+    }
+
+    async fn ensure_inner(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        viewport: (f32, f32),
+        initiator: Option<&str>,
+        send_navigate: bool,
+    ) -> Result<EnsureOutcome> {
         if self.classification(url) == IsolationClass::SharedTrusted {
             if initiator.is_some() {
                 return Err(Error::Ipc(format!(
@@ -572,20 +621,22 @@ impl RendererHost {
                     respond: false,
                 }))
                 .await?;
-            handle
-                .transport
-                .send(&IPCMessage::BrowserToRenderer(
-                    BrowserToRenderer::Navigate {
-                        tab_id,
-                        url: url.to_string(),
-                        initiator: initiator.map(str::to_string),
-                    },
-                ))
-                .await?;
+            if send_navigate {
+                handle
+                    .transport
+                    .send(&IPCMessage::BrowserToRenderer(
+                        BrowserToRenderer::Navigate {
+                            tab_id,
+                            url: url.to_string(),
+                            initiator: initiator.map(str::to_string),
+                        },
+                    ))
+                    .await?;
+            }
             self.attach_tab(tab_id, &site);
             return Ok(EnsureOutcome::Reused { site, tab_id });
         }
-        self.spawn_renderer(site, tab_id, url, viewport, initiator)
+        self.spawn_renderer(site, tab_id, url, viewport, initiator, send_navigate)
             .await
     }
 
@@ -615,6 +666,7 @@ impl RendererHost {
         url: &str,
         viewport: (f32, f32),
         initiator: Option<&str>,
+        send_navigate: bool,
     ) -> Result<EnsureOutcome> {
         self.state.spawn_counter += 1;
         let counter = self.state.spawn_counter;
@@ -821,7 +873,7 @@ impl RendererHost {
         grants.open(tab_id, initiator_url.as_ref(), target_url.as_ref());
 
         let transport = match self
-            .finish_spawn(&listener, &mut child, tab_id, url, initiator)
+            .finish_spawn(&listener, &mut child, tab_id, url, initiator, send_navigate)
             .await
         {
             Ok(transport) => transport,
@@ -863,6 +915,7 @@ impl RendererHost {
         tab_id: TabId,
         url: &str,
         initiator: Option<&str>,
+        send_navigate: bool,
     ) -> Result<Box<dyn IpcTransport>> {
         let (mut transport, (width, height)) =
             self.accept_and_hello(listener, child, tab_id).await?;
@@ -879,18 +932,20 @@ impl RendererHost {
             kill_child(child);
             return Err(err);
         }
-        if let Err(err) = transport
-            .send(&IPCMessage::BrowserToRenderer(
-                BrowserToRenderer::Navigate {
-                    tab_id,
-                    url: url.to_string(),
-                    initiator: initiator.map(str::to_string),
-                },
-            ))
-            .await
-        {
-            kill_child(child);
-            return Err(err);
+        if send_navigate {
+            if let Err(err) = transport
+                .send(&IPCMessage::BrowserToRenderer(
+                    BrowserToRenderer::Navigate {
+                        tab_id,
+                        url: url.to_string(),
+                        initiator: initiator.map(str::to_string),
+                    },
+                ))
+                .await
+            {
+                kill_child(child);
+                return Err(err);
+            }
         }
         Ok(transport)
     }
