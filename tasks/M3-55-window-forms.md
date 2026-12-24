@@ -172,7 +172,11 @@ plan's source URL with its own presented record before
 sending it onward. `Client::post`'s
 `application/octet-stream` content type (also the agent
 path's) is pre-existing network-crate behaviour →
-M3-47.
+M3-47. Windows CI also caught the renderer main thread
+overflowing Windows' 1 MiB default stack on the AVIF
+image page (layout/paint recursion depth); the renderer
+now runs its runtime on an explicit 8 MiB-stack thread,
+matching the macOS/Linux default headroom.
 
 Leftovers (each names its owner):
 

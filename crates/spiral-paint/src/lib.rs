@@ -919,6 +919,7 @@ impl PaintEngine {
     /// buttons their labels, and the focused control a
     /// focus ring. `<button>` labels come from its
     /// laid-out children as ordinary text.
+    #[inline(never)]
     fn paint_form_control(
         &self,
         dom: &Dom,

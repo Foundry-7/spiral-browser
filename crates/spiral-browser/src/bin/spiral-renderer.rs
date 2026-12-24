@@ -211,8 +211,39 @@ async fn connect_broker(
 }
 
 #[cfg(any(unix, windows))]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Layout/paint/decode recursion runs deep on this
+    // thread: Windows gives the main thread a 1 MiB stack
+    // (macOS 8 MiB), which the AVIF page already overflowed
+    // (M3-55 round 2 Windows CI). Run the runtime on an
+    // explicit 8 MiB thread stack, matching dev platforms.
+    let spawned = std::thread::Builder::new()
+        .name("spiral-renderer".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("spiral-renderer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(run_main())
+        });
+    match spawned {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(err) => {
+            eprintln!("spiral-renderer: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn run_main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
