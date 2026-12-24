@@ -376,7 +376,7 @@ const PAGE_EXEC_BUDGET: std::time::Duration = std::time::Duration::from_millis(2
 /// delays its first frame by at most a few budgets; the
 /// timers stay scheduled in the (discarded) runtime
 /// either way — a retained event loop across frames is
-/// later work (M3-45).
+/// deferred to follow-up work.
 #[cfg(any(unix, windows))]
 const PAGE_TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_000);
 
@@ -411,7 +411,7 @@ fn collect_page_scripts(
 ) -> Vec<PageScript> {
     let mut scripts = Vec::new();
     for id in dom.descendants_by_tag(dom.root, "script") {
-        if !seen.insert(id) {
+        if !seen.insert(id) || dom.is_script_inert(id) {
             continue;
         }
         let ty = dom
@@ -1174,9 +1174,11 @@ async fn pump_page_timers(vortex: &mut Vortex, budget: std::time::Duration) {
     let deadline = std::time::Instant::now() + budget;
     vortex.set_timer_deadline(Some(deadline));
     loop {
+        vortex.set_execution_deadline(Some(deadline));
         if let Err(err) = vortex.pump() {
             eprintln!("spiral-renderer: page timer callback failed: {err:?}");
         }
+        vortex.set_execution_deadline(None);
         let Some(wait) = vortex.next_timer_in() else {
             return;
         };

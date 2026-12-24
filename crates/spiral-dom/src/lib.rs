@@ -384,6 +384,9 @@ pub struct Dom {
     nodes: Vec<Option<NodeRecord>>,
     /// Root document node.
     pub root: NodeId,
+    /// `<script>` elements parsed via fragment insertion (`innerHTML`)
+    /// that must remain inert even if moved or cloned into the document.
+    inert_scripts: std::collections::HashSet<NodeId>,
 }
 
 impl Dom {
@@ -401,7 +404,24 @@ impl Dom {
             quirks_mode: true,
         };
         let nodes = vec![Some(NodeRecord::Node(Node::Document(doc)))];
-        Self { nodes, root: 0 }
+        Self {
+            nodes,
+            root: 0,
+            inert_scripts: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Mark a `<script>` element as inert (e.g. created by HTML fragment
+    /// parsing such as `innerHTML`).
+    pub fn mark_script_inert(&mut self, id: NodeId) {
+        self.inert_scripts.insert(id);
+    }
+
+    /// Whether `id` was marked inert at creation (or cloned from an inert
+    /// `<script>`).
+    #[must_use]
+    pub fn is_script_inert(&self, id: NodeId) -> bool {
+        self.inert_scripts.contains(&id)
     }
 
     /// Create a new element node.
@@ -1412,9 +1432,13 @@ impl Dom {
             Some(NodeRecord::Node(Node::Element(el))) => {
                 let tag = el.tag.clone();
                 let attrs = el.attributes.clone();
+                let is_inert = self.inert_scripts.contains(&id);
                 let cloned = self.create_element(&tag);
                 if let Some(NodeRecord::Node(Node::Element(target))) = &mut self.nodes[cloned] {
                     target.attributes = attrs;
+                }
+                if is_inert {
+                    self.inert_scripts.insert(cloned);
                 }
                 Ok(cloned)
             }
@@ -2322,5 +2346,24 @@ mod tests {
         let cloned = dom.clone_node(deep_root, true).unwrap();
         assert_ne!(cloned, deep_root);
         assert_eq!(dom.descendants_by_tag(cloned, "span").len(), 2000);
+    }
+
+    #[test]
+    fn test_inert_script_survives_clone_node() {
+        let mut dom = Dom::new();
+        let script = dom.create_element("script");
+        assert!(!dom.is_script_inert(script));
+        dom.mark_script_inert(script);
+        assert!(dom.is_script_inert(script));
+
+        let shallow = dom.clone_node(script, false).unwrap();
+        assert!(dom.is_script_inert(shallow));
+
+        let wrapper = dom.create_element("div");
+        dom.append_child(wrapper, script).unwrap();
+        let deep = dom.clone_node(wrapper, true).unwrap();
+        let cloned_scripts = dom.descendants_by_tag(deep, "script");
+        assert_eq!(cloned_scripts.len(), 1);
+        assert!(dom.is_script_inert(cloned_scripts[0]));
     }
 }

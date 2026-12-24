@@ -272,6 +272,27 @@ impl RoutingServer {
                         "text/html",
                         String::new(),
                     ),
+                    "/runaway-timer-page" => (
+                        "200 OK",
+                        "<html><head><title>Runaway Timer Fixture</title></head>\
+                         <body><div id=\"app\">Original</div>\
+                         <script>setTimeout(function() { while (true) {} }, 10);</script>\
+                         <script>document.getElementById('app').textContent = 'Presented';</script>\
+                         </body></html>".to_string(),
+                        "text/html",
+                        String::new(),
+                    ),
+                    "/innerhtml-script-page" => (
+                        "200 OK",
+                        "<html><head><title>InnerHTML Script Fixture</title></head>\
+                         <body><div id=\"app\">Safe</div><div id=\"box\"></div>\
+                         <script>\
+                         document.getElementById('box').innerHTML = \
+                           '<script>document.getElementById(\"app\").textContent = \"PWNED\";</scr' + 'ipt><b>OK</b>';\
+                         </script></body></html>".to_string(),
+                        "text/html",
+                        String::new(),
+                    ),
                     "/redir.js" => match &target_url {
                         Some(target) => (
                             "302 Found",
@@ -594,5 +615,52 @@ fn runaway_script_hits_budget_and_later_script_runs() {
         app.frame().pixels(),
         expected.pixels(),
         "script after runaway loop must still execute"
+    );
+}
+
+/// Review fix regression: a delayed infinite-loop timer
+/// firing in `pump_page_timers` hits the execution
+/// deadline without hanging the renderer, and the frame
+/// still presents.
+#[test]
+fn delayed_runaway_timer_hits_budget_and_presents() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/runaway-timer-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    let expected = expected_frame(
+        "<html><head><title>Runaway Timer Fixture</title></head>\
+         <body><div id=\"app\">Presented</div></body></html>",
+    );
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "delayed infinite-loop timer must abort and navigation must still present"
+    );
+}
+
+/// Review fix regression: `<script>` elements parsed via
+/// `innerHTML` are inert — sibling markup lands, but the
+/// script's side effect does not run.
+#[test]
+fn innerhtml_script_is_inert_while_markup_lands() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/innerhtml-script-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    let expected = expected_frame(
+        "<html><head><title>InnerHTML Script Fixture</title></head>\
+         <body><div id=\"app\">Safe</div><div id=\"box\"><b>OK</b></div></body></html>",
+    );
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "innerHTML markup must land while fragment-parsed script stays inert"
     );
 }

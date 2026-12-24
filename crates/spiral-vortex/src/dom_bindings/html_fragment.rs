@@ -284,6 +284,9 @@ pub(crate) fn set_inner_html(dom: &mut Dom, id: NodeId, html: &str) -> Result<()
         }
         let attr_raw = split.next().unwrap_or("");
         let eid = dom.create_element(&tag_name);
+        if tag_name == "script" {
+            dom.mark_script_inert(eid);
+        }
         for (name, val) in parse_attributes(attr_raw) {
             dom.set_attribute(eid, &name, &val)
                 .map_err(|e| format!("{e:?}"))?;
@@ -323,5 +326,18 @@ mod tests {
         let out = serialize_inner_html(&dom, div);
         assert!(out.contains(">x<") && out.ends_with("</div>"));
         assert_eq!(out.matches("<div>").count(), 1500);
+    }
+
+    #[test]
+    fn fragment_parsed_scripts_are_marked_inert() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        set_inner_html(&mut dom, div, "<script>x = 1;</script><b>OK</b>").unwrap();
+        let scripts = dom.descendants_by_tag(div, "script");
+        assert_eq!(scripts.len(), 1);
+        assert!(dom.is_script_inert(scripts[0]));
+        let cloned = dom.clone_node(scripts[0], true).unwrap();
+        assert!(dom.is_script_inert(cloned));
     }
 }
