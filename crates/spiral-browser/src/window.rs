@@ -388,12 +388,6 @@ struct HistoryEntry {
     scroll_y: f32,
 }
 
-/// A frame-channel failure (M3-54 round 4): navigation
-/// failures as before, or a click outcome carrying the
-/// browser-validated URL/initiator when (and only when)
-/// the click passed validation and a navigation was
-/// attempted — refused/missed clicks carry neither, so
-/// nothing renderer-proposed can become a reload target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CrashKind {
     ProcessStopped,
@@ -409,6 +403,12 @@ impl CrashKind {
     }
 }
 
+/// A frame-channel failure (M3-54 round 4): navigation
+/// failures as before, or a click outcome carrying the
+/// browser-validated URL/initiator when (and only when)
+/// the click passed validation and a navigation was
+/// attempted — refused/missed clicks carry neither, so
+/// nothing renderer-proposed can become a reload target.
 enum FrameFailure {
     Navigation(McpSessionError),
     Crash {
@@ -524,25 +524,16 @@ enum HostCommand {
     Stop,
     /// One form-field interaction (M3-55): the message is a
     /// `FieldClick`/`FieldText`/`FieldKey` envelope; the
-    /// reply carries the resulting focus state and, when
-    /// the page repainted or submitted, the frame outcome.
-    /// Unlike navigations this rides its own reply channel
-    /// so repaints never push history (only a submitted
-    /// plan navigates, marked in the outcome).
+    /// reply carries the resulting focus state, a repaint
+    /// frame if any, or `submitting: true` when a validated
+    /// submission is now running interruptibly on `generation`.
     Field {
         message: IPCMessage,
         scroll_y: f32,
         viewport: (f32, f32, f32),
+        generation: u64,
         reply: std::sync::mpsc::Sender<FieldReply>,
     },
-}
-
-/// A frame produced by a field interaction: a repaint of
-/// the presented page (`navigation: false`) or the page a
-/// submission navigated to (`navigation: true`).
-struct FieldOutcome {
-    frame: PresentedFrame,
-    navigation: bool,
 }
 
 /// Reply to one `HostCommand::Field` exchange.
@@ -551,11 +542,13 @@ struct FieldReply {
     handled: bool,
     /// A field holds focus in the renderer afterwards.
     focused: bool,
-    /// The frame to present, if the page changed on screen.
-    outcome: Option<FieldOutcome>,
-    /// A submission failure to surface like a click failure
-    /// (error, validated URL, initiator) -- round 2.
-    failure: Option<(McpSessionError, String, String)>,
+    /// Repaint frame of the presented page, if any.
+    frame: Option<PresentedFrame>,
+    /// Whether a validated form submission is now in flight
+    /// on the frame channel under `generation`.
+    submitting: bool,
+    /// Presented renderer died during the exchange (M3-60).
+    crashed: Option<(CrashKind, McpSessionError)>,
 }
 
 /// Locate the `spiral-renderer` binary for this executable.
@@ -683,25 +676,37 @@ fn frame_failure_from_host(host: &mut RendererHost, err: McpSessionError) -> Fra
     }
 }
 
+fn take_presented_crash(
+    host: &mut RendererHost,
+    last_site: &mut Option<String>,
+    presented_url: &mut Option<String>,
+) -> Option<(CrashKind, McpSessionError)> {
+    let died = host.take_dead_renderers();
+    if let Some(site) = last_site.as_deref() {
+        if died.iter().any(|s| s == site) {
+            let kind = host
+                .take_last_failure_kind()
+                .map(CrashKind::from_host)
+                .unwrap_or(CrashKind::ProcessStopped);
+            *last_site = None;
+            *presented_url = None;
+            return Some((
+                kind,
+                McpSessionError::Network("renderer process crashed".to_string()),
+            ));
+        }
+    }
+    None
+}
+
 fn notify_if_presented_crashed(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
     presented_url: &mut Option<String>,
     frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
 ) {
-    let died = host.take_dead_renderers();
-    if let Some(site) = last_site.as_deref() {
-        if died.iter().any(|s| s == site) {
-            *last_site = None;
-            *presented_url = None;
-            let _ = frame_tx.send((
-                CRASH_GENERATION,
-                Err(FrameFailure::Crash {
-                    kind: CrashKind::ProcessStopped,
-                    error: McpSessionError::Network("renderer process crashed".to_string()),
-                }),
-            ));
-        }
+    if let Some((kind, error)) = take_presented_crash(host, last_site, presented_url) {
+        let _ = frame_tx.send((CRASH_GENERATION, Err(FrameFailure::Crash { kind, error })));
     }
 }
 
@@ -782,14 +787,25 @@ async fn host_command_loop(
                 .await;
                 match outcome {
                     Interruptible::Done(result) => {
+                        let ok = result.is_ok();
                         if let Ok(frame) = &result {
                             presented_url = Some(frame.url.clone());
                         } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
                             last_site = None;
                         }
                         let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
-                        let _ = host.take_dead_renderers();
+                        if !ok {
+                            let _ = host.take_dead_renderers();
+                        }
                         let _ = frame_tx.send((generation, failure));
+                        if ok {
+                            notify_if_presented_crashed(
+                                &mut host,
+                                &mut last_site,
+                                &mut presented_url,
+                                &frame_tx,
+                            );
+                        }
                     }
                     Interruptible::Stopped => {
                         let _ = host.stop_tab(SHELL_TAB_ID).await;
@@ -821,12 +837,23 @@ async fn host_command_loop(
                     scroll_y,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
-                if result.is_err() && host.site_for_tab(SHELL_TAB_ID).is_none() {
+                let ok = result.is_ok();
+                if !ok && host.site_for_tab(SHELL_TAB_ID).is_none() {
                     last_site = None;
                 }
                 let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
-                let _ = host.take_dead_renderers();
+                if !ok {
+                    let _ = host.take_dead_renderers();
+                }
                 let _ = frame_tx.send((generation, failure));
+                if ok {
+                    notify_if_presented_crashed(
+                        &mut host,
+                        &mut last_site,
+                        &mut presented_url,
+                        &frame_tx,
+                    );
+                }
             }
             HostCommand::Resize {
                 width,
@@ -842,12 +869,23 @@ async fn host_command_loop(
                     respond: true,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
-                if result.is_err() && host.site_for_tab(SHELL_TAB_ID).is_none() {
+                let ok = result.is_ok();
+                if !ok && host.site_for_tab(SHELL_TAB_ID).is_none() {
                     last_site = None;
                 }
                 let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
-                let _ = host.take_dead_renderers();
+                if !ok {
+                    let _ = host.take_dead_renderers();
+                }
                 let _ = frame_tx.send((generation, failure));
+                if ok {
+                    notify_if_presented_crashed(
+                        &mut host,
+                        &mut last_site,
+                        &mut presented_url,
+                        &frame_tx,
+                    );
+                }
             }
             HostCommand::Click {
                 generation,
@@ -870,13 +908,24 @@ async fn host_command_loop(
                 .await;
                 match outcome {
                     Interruptible::Done(result) => {
+                        let ok = result.is_ok();
                         if let Ok(frame) = &result {
                             presented_url = Some(frame.url.clone());
                         } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
                             last_site = None;
                         }
-                        let _ = host.take_dead_renderers();
+                        if !ok {
+                            let _ = host.take_dead_renderers();
+                        }
                         let _ = frame_tx.send((generation, result));
+                        if ok {
+                            notify_if_presented_crashed(
+                                &mut host,
+                                &mut last_site,
+                                &mut presented_url,
+                                &frame_tx,
+                            );
+                        }
                     }
                     Interruptible::Stopped => {
                         let _ = host.stop_tab(SHELL_TAB_ID).await;
@@ -968,33 +1017,89 @@ async fn host_command_loop(
                 message,
                 scroll_y,
                 viewport,
+                generation,
                 reply,
             } => {
-                let result = drive_field(
+                match exchange_field(
                     &mut host,
                     &mut last_site,
-                    presented_url.as_deref(),
+                    &mut presented_url,
                     message,
                     scroll_y,
                     viewport,
                 )
-                .await;
-                if let Some(outcome) = &result.outcome {
-                    if outcome.navigation {
-                        presented_url = Some(outcome.frame.url.clone());
+                .await
+                {
+                    FieldExchange::Reply(mut field_reply) => {
+                        if field_reply.crashed.is_none() {
+                            field_reply.crashed =
+                                take_presented_crash(&mut host, &mut last_site, &mut presented_url);
+                        }
+                        let _ = reply.send(field_reply);
+                    }
+                    FieldExchange::Submit { focused, plan } => {
+                        let _ = reply.send(FieldReply {
+                            handled: true,
+                            focused,
+                            frame: None,
+                            submitting: true,
+                            crashed: None,
+                        });
+                        let outcome = run_interruptible(
+                            drive_form_submit(
+                                &mut host,
+                                &mut last_site,
+                                presented_url.as_deref(),
+                                plan,
+                                viewport,
+                            ),
+                            &mut cmd_rx,
+                            &mut buffered,
+                        )
+                        .await;
+                        match outcome {
+                            Interruptible::Done(result) => {
+                                let ok = result.is_ok();
+                                if let Ok(frame) = &result {
+                                    presented_url = Some(frame.url.clone());
+                                } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                                    last_site = None;
+                                }
+                                if !ok {
+                                    let _ = host.take_dead_renderers();
+                                }
+                                let _ = frame_tx.send((generation, result));
+                                if ok {
+                                    notify_if_presented_crashed(
+                                        &mut host,
+                                        &mut last_site,
+                                        &mut presented_url,
+                                        &frame_tx,
+                                    );
+                                }
+                            }
+                            Interruptible::Stopped => {
+                                let _ = host.stop_tab(SHELL_TAB_ID).await;
+                                let _ = host.take_dead_renderers();
+                                last_site = None;
+                                presented_url = None;
+                            }
+                            Interruptible::LeftPage => {
+                                let _ = host.stop_tab(SHELL_TAB_ID).await;
+                                let _ = host.take_dead_renderers();
+                                last_site = None;
+                                presented_url = None;
+                                let _ = frame_tx.send((
+                                    generation,
+                                    Err(FrameFailure::Navigation(McpSessionError::NoMatch(
+                                        "navigation superseded".to_string(),
+                                    ))),
+                                ));
+                            }
+                            Interruptible::Disconnected => break,
+                        }
                     }
                 }
-                if result.failure.is_none() {
-                    notify_if_presented_crashed(
-                        &mut host,
-                        &mut last_site,
-                        &mut presented_url,
-                        &frame_tx,
-                    );
-                } else {
-                    let _ = host.take_dead_renderers();
-                }
-                let _ = reply.send(result);
             }
         }
     }
@@ -1302,35 +1407,51 @@ fn form_get_url(plan: &spiral_core::WindowSubmitPlan) -> String {
     }
 }
 
-/// One form-field exchange on the worker (M3-55): send the
-/// field message, await its `FieldAck`, then either drive
-/// the submission it activated (GET as a trusted navigation
-/// with the presented page as initiator; POST in the
-/// renderer, adopting its response page) or repaint the
-/// presented page at the current scroll offset.
-async fn drive_field(
+enum FieldExchange {
+    Reply(FieldReply),
+    Submit {
+        focused: bool,
+        plan: spiral_core::WindowSubmitPlan,
+    },
+}
+
+fn unfocused_field_reply(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
-    presented_url: Option<&str>,
+    presented_url: &mut Option<String>,
+) -> FieldExchange {
+    let crashed = take_presented_crash(host, last_site, presented_url);
+    FieldExchange::Reply(FieldReply {
+        handled: false,
+        focused: false,
+        frame: None,
+        submitting: false,
+        crashed,
+    })
+}
+
+/// One form-field exchange on the worker (M3-55): send the
+/// field message, await its `FieldAck`, then either hand back
+/// a validated submission plan (driven interruptibly by the
+/// worker loop) or repaint the presented page at the current
+/// scroll offset.
+async fn exchange_field(
+    host: &mut RendererHost,
+    last_site: &mut Option<String>,
+    presented_url: &mut Option<String>,
     message: IPCMessage,
     scroll_y: f32,
     viewport: (f32, f32, f32),
-) -> FieldReply {
-    let unfocused = FieldReply {
-        handled: false,
-        focused: false,
-        outcome: None,
-        failure: None,
-    };
+) -> FieldExchange {
     let Some(site) = last_site.clone() else {
-        return unfocused;
+        return unfocused_field_reply(host, last_site, presented_url);
     };
     host.set_viewport_scale(viewport.2);
     if host.queue_message(SHELL_TAB_ID, message).is_err() {
-        return unfocused;
+        return unfocused_field_reply(host, last_site, presented_url);
     }
     if host.flush(SHELL_TAB_ID).await.is_err() {
-        return unfocused;
+        return unfocused_field_reply(host, last_site, presented_url);
     }
     let ack = {
         let wait = async {
@@ -1350,17 +1471,18 @@ async fn drive_field(
         };
         match tokio::time::timeout(Duration::from_secs(30), wait).await {
             Ok(Some(ack)) => ack,
-            _ => return unfocused,
+            _ => return unfocused_field_reply(host, last_site, presented_url),
         }
     };
     let (handled, focused, submit) = ack;
     if !handled && submit.is_none() {
-        return FieldReply {
+        return FieldExchange::Reply(FieldReply {
             handled: false,
             focused,
-            outcome: None,
-            failure: None,
-        };
+            frame: None,
+            submitting: false,
+            crashed: None,
+        });
     }
     if let Some(plan) = submit {
         // The browser checks the renderer's plan (M3-55
@@ -1369,334 +1491,15 @@ async fn drive_field(
         // from the renderer.
         if !page_started_url_allowed(&plan.url) {
             log::warn!("refusing window form submission to {:?}", plan.url);
-            return FieldReply {
+            return FieldExchange::Reply(FieldReply {
                 handled: true,
                 focused,
-                outcome: None,
-                failure: None,
-            };
+                frame: None,
+                submitting: false,
+                crashed: None,
+            });
         }
-        let mut initiator = click_initiator(
-            host.navigation_target(SHELL_TAB_ID),
-            presented_url,
-            host.navigation_document(SHELL_TAB_ID).is_some(),
-        );
-        if plan.method == "post" {
-            // Destination-renderer routing with manual
-            // cross-site redirect hops (round 2): each hop
-            // opens grants in the hop target's renderer with
-            // the ORIGINAL presented page as initiator, and
-            // the browser re-checks page-started rules and
-            // form-action (source policies) per hop. The
-            // source URL sent onward is the browser's own
-            // presented record, never the renderer's claim.
-            let source_url = presented_url
-                .map(str::to_string)
-                .unwrap_or_else(|| plan.source_url.clone());
-            let mut current_url = plan.url.clone();
-            let current_body = plan.body.clone();
-            let mut redirects = 0usize;
-            loop {
-                let dest = match host
-                    .ensure_renderer_for_submit(
-                        SHELL_TAB_ID,
-                        &current_url,
-                        (viewport.0, viewport.1),
-                        Some(initiator.as_str()),
-                    )
-                    .await
-                {
-                    Ok(EnsureOutcome::Spawned { site, .. })
-                    | Ok(EnsureOutcome::Reused { site, .. }) => site,
-                    Ok(EnsureOutcome::SharedTrusted { .. }) => {
-                        return FieldReply {
-                            handled: true,
-                            focused,
-                            outcome: None,
-                            failure: Some((
-                                McpSessionError::Network(format!(
-                                    "refusing shared-trusted form target {current_url:?}"
-                                )),
-                                current_url.clone(),
-                                initiator,
-                            )),
-                        };
-                    }
-                    Err(err) => {
-                        return FieldReply {
-                            handled: true,
-                            focused,
-                            outcome: None,
-                            failure: Some((
-                                worker_error("renderer", &err),
-                                current_url.clone(),
-                                initiator,
-                            )),
-                        };
-                    }
-                };
-                *last_site = Some(dest.clone());
-                let queued = host.queue_message(
-                    SHELL_TAB_ID,
-                    IPCMessage::BrowserToRenderer(BrowserToRenderer::WindowSubmitPost {
-                        tab_id: SHELL_TAB_ID,
-                        url: current_url.clone(),
-                        body: current_body.clone(),
-                        source_url: source_url.clone(),
-                        csp_policies: plan.csp_policies.clone(),
-                        referrer_policy: plan.referrer_policy.clone(),
-                    }),
-                );
-                if queued.is_err() || host.flush(SHELL_TAB_ID).await.is_err() {
-                    return FieldReply {
-                        handled: true,
-                        focused,
-                        outcome: None,
-                        failure: Some((
-                            McpSessionError::Network("renderer queue failed".to_string()),
-                            current_url.clone(),
-                            initiator,
-                        )),
-                    };
-                }
-                enum PostWait {
-                    Frame(PresentedFrame),
-                    Redirect { url: String, post_replay: bool },
-                }
-                let wait = async {
-                    loop {
-                        let incoming = host.next_message(&dest).await.ok()?;
-                        match incoming {
-                            IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
-                                url,
-                                title,
-                                width,
-                                height,
-                                rgba,
-                                page_height,
-                                scroll_y,
-                                ..
-                            }) => {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(1),
-                                    host.next_message(&dest),
-                                )
-                                .await;
-                                return Some(Ok(PostWait::Frame(PresentedFrame {
-                                    url,
-                                    title,
-                                    width,
-                                    height,
-                                    rgba,
-                                    page_height,
-                                    scroll_y,
-                                    initiator: None,
-                                    requested_url: None,
-                                })));
-                            }
-                            IPCMessage::RendererToBrowser(RendererToBrowser::FormRedirect {
-                                url,
-                                post_replay,
-                                ..
-                            }) => {
-                                // The replayed body is the
-                                // browser's own (round 3): the
-                                // redirecting renderer's copy
-                                // is deliberately not read.
-                                return Some(Ok(PostWait::Redirect { url, post_replay }));
-                            }
-                            IPCMessage::RendererToBrowser(
-                                RendererToBrowser::NavigateComplete { .. },
-                            ) => {
-                                return Some(Err(last_navigation_error(
-                                    host,
-                                    SHELL_TAB_ID,
-                                    &dest,
-                                    &current_url,
-                                )
-                                .await));
-                            }
-                            _ => continue,
-                        }
-                    }
-                };
-                let waited = match tokio::time::timeout(Duration::from_secs(30), wait).await {
-                    Ok(Some(Ok(outcome))) => outcome,
-                    Ok(Some(Err(err))) => {
-                        return FieldReply {
-                            handled: true,
-                            focused,
-                            outcome: None,
-                            failure: Some((err, current_url.clone(), initiator)),
-                        };
-                    }
-                    _ => {
-                        return FieldReply {
-                            handled: true,
-                            focused,
-                            outcome: None,
-                            failure: Some((
-                                McpSessionError::Network("form submission timed out".to_string()),
-                                current_url.clone(),
-                                initiator,
-                            )),
-                        };
-                    }
-                };
-                match waited {
-                    PostWait::Frame(mut frame) => {
-                        host.note_document(SHELL_TAB_ID, &frame.url);
-                        frame.requested_url = Some(current_url.clone());
-                        frame.initiator = Some(initiator);
-                        return FieldReply {
-                            handled: true,
-                            focused: false,
-                            outcome: Some(FieldOutcome {
-                                frame,
-                                navigation: true,
-                            }),
-                            failure: None,
-                        };
-                    }
-                    PostWait::Redirect {
-                        url: next_url,
-                        post_replay,
-                    } => {
-                        // Every FormRedirect is a cross-site
-                        // hop (round 3): the chain's initiator
-                        // becomes the fail-closed sentinel for
-                        // the rest of the chain, so a bounce
-                        // back to the submitting site (A->B->A)
-                        // cannot re-samesite its Strict cookies
-                        // on a URL the redirector chose. POST
-                        // replays keep the browser's own body,
-                        // never the redirecting renderer's.
-                        initiator = CROSS_SITE_INITIATOR.to_string();
-                        redirects += 1;
-                        if redirects > 5
-                            || !page_started_url_allowed(&next_url)
-                            || !form_action_allows(&plan.csp_policies, &source_url, &next_url)
-                        {
-                            return FieldReply {
-                                handled: true,
-                                focused,
-                                outcome: None,
-                                failure: Some((
-                                    McpSessionError::Network(format!(
-                                        "refusing form redirect to {next_url:?}"
-                                    )),
-                                    next_url,
-                                    initiator,
-                                )),
-                            };
-                        }
-                        if post_replay {
-                            current_url = next_url;
-                            continue;
-                        }
-                        let url = next_url;
-                        let outcome = host
-                            .ensure_renderer_from(
-                                SHELL_TAB_ID,
-                                &url,
-                                (viewport.0, viewport.1),
-                                Some(initiator.as_str()),
-                            )
-                            .await;
-                        let new_site = match outcome {
-                            Ok(EnsureOutcome::Spawned { site, .. })
-                            | Ok(EnsureOutcome::Reused { site, .. }) => site,
-                            _ => {
-                                return FieldReply {
-                                    handled: true,
-                                    focused,
-                                    outcome: None,
-                                    failure: Some((
-                                        McpSessionError::Network(format!(
-                                            "form navigation to {url:?} could not start"
-                                        )),
-                                        url,
-                                        initiator,
-                                    )),
-                                };
-                            }
-                        };
-                        *last_site = Some(new_site.clone());
-                        return match await_navigation_frame(host, &new_site, &url).await {
-                            Ok(mut frame) => {
-                                frame.requested_url = Some(url);
-                                frame.initiator = Some(initiator);
-                                FieldReply {
-                                    handled: true,
-                                    focused: false,
-                                    outcome: Some(FieldOutcome {
-                                        frame,
-                                        navigation: true,
-                                    }),
-                                    failure: None,
-                                }
-                            }
-                            Err(err) => FieldReply {
-                                handled: true,
-                                focused,
-                                outcome: None,
-                                failure: Some((err, url, initiator)),
-                            },
-                        };
-                    }
-                }
-            }
-        }
-        let url = form_get_url(&plan);
-        let outcome = host
-            .ensure_renderer_from(
-                SHELL_TAB_ID,
-                &url,
-                (viewport.0, viewport.1),
-                Some(initiator.as_str()),
-            )
-            .await;
-        let new_site = match outcome {
-            Ok(EnsureOutcome::Spawned { site, .. }) | Ok(EnsureOutcome::Reused { site, .. }) => {
-                site
-            }
-            _ => {
-                return FieldReply {
-                    handled: true,
-                    focused,
-                    outcome: None,
-                    failure: Some((
-                        McpSessionError::Network(format!(
-                            "form navigation to {url:?} could not start"
-                        )),
-                        url,
-                        initiator,
-                    )),
-                };
-            }
-        };
-        *last_site = Some(new_site.clone());
-        return match await_navigation_frame(host, &new_site, &url).await {
-            Ok(mut frame) => {
-                frame.requested_url = Some(url);
-                frame.initiator = Some(initiator);
-                FieldReply {
-                    failure: None,
-                    handled: true,
-                    focused: false,
-                    outcome: Some(FieldOutcome {
-                        frame,
-                        navigation: true,
-                    }),
-                }
-            }
-            Err(err) => FieldReply {
-                handled: true,
-                focused,
-                outcome: None,
-                failure: Some((err, url, initiator)),
-            },
-        };
+        return FieldExchange::Submit { focused, plan };
     }
     // Plain field interaction: repaint at the current offset.
     let repaint = IPCMessage::BrowserToRenderer(BrowserToRenderer::Scroll {
@@ -1704,24 +1507,290 @@ async fn drive_field(
         scroll_y,
     });
     match drive_view_frame(host, last_site, repaint).await {
-        Ok(frame) => FieldReply {
+        Ok(frame) => FieldExchange::Reply(FieldReply {
             handled: true,
             focused,
-            outcome: Some(FieldOutcome {
-                frame,
-                navigation: false,
-            }),
-            failure: None,
-        },
+            frame: Some(frame),
+            submitting: false,
+            crashed: None,
+        }),
         Err(err) => {
             log::warn!("window field repaint failed: {err}");
-            FieldReply {
-                failure: None,
+            let crashed = take_presented_crash(host, last_site, presented_url);
+            FieldExchange::Reply(FieldReply {
                 handled: true,
                 focused,
-                outcome: None,
+                frame: None,
+                submitting: false,
+                crashed,
+            })
+        }
+    }
+}
+
+/// Drive a validated form submission (GET as a trusted
+/// navigation with the presented page as initiator; POST in
+/// the destination renderer, adopting its response page).
+async fn drive_form_submit(
+    host: &mut RendererHost,
+    last_site: &mut Option<String>,
+    presented_url: Option<&str>,
+    plan: spiral_core::WindowSubmitPlan,
+    viewport: (f32, f32, f32),
+) -> FrameResult {
+    let fail = |host: &mut RendererHost, error: McpSessionError, url: String, initiator: String| {
+        FrameFailure::Click {
+            error,
+            crash: host.take_last_failure_kind().map(CrashKind::from_host),
+            url: Some(url),
+            initiator: Some(initiator),
+        }
+    };
+    let mut initiator = click_initiator(
+        host.navigation_target(SHELL_TAB_ID),
+        presented_url,
+        host.navigation_document(SHELL_TAB_ID).is_some(),
+    );
+    if plan.method == "post" {
+        // Destination-renderer routing with manual
+        // cross-site redirect hops (round 2): each hop
+        // opens grants in the hop target's renderer with
+        // the ORIGINAL presented page as initiator, and
+        // the browser re-checks page-started rules and
+        // form-action (source policies) per hop. The
+        // source URL sent onward is the browser's own
+        // presented record, never the renderer's claim.
+        let source_url = presented_url
+            .map(str::to_string)
+            .unwrap_or_else(|| plan.source_url.clone());
+        let mut current_url = plan.url.clone();
+        let current_body = plan.body.clone();
+        let mut redirects = 0usize;
+        loop {
+            let dest = match host
+                .ensure_renderer_for_submit(
+                    SHELL_TAB_ID,
+                    &current_url,
+                    (viewport.0, viewport.1),
+                    Some(initiator.as_str()),
+                )
+                .await
+            {
+                Ok(EnsureOutcome::Spawned { site, .. })
+                | Ok(EnsureOutcome::Reused { site, .. }) => site,
+                Ok(EnsureOutcome::SharedTrusted { .. }) => {
+                    return Err(fail(
+                        host,
+                        McpSessionError::Network(format!(
+                            "refusing shared-trusted form target {current_url:?}"
+                        )),
+                        current_url,
+                        initiator,
+                    ));
+                }
+                Err(err) => {
+                    let error = worker_error("renderer", &err);
+                    return Err(fail(host, error, current_url, initiator));
+                }
+            };
+            *last_site = Some(dest.clone());
+            let queued = host.queue_message(
+                SHELL_TAB_ID,
+                IPCMessage::BrowserToRenderer(BrowserToRenderer::WindowSubmitPost {
+                    tab_id: SHELL_TAB_ID,
+                    url: current_url.clone(),
+                    body: current_body.clone(),
+                    source_url: source_url.clone(),
+                    csp_policies: plan.csp_policies.clone(),
+                    referrer_policy: plan.referrer_policy.clone(),
+                }),
+            );
+            if queued.is_err() || host.flush(SHELL_TAB_ID).await.is_err() {
+                return Err(fail(
+                    host,
+                    McpSessionError::Network("renderer queue failed".to_string()),
+                    current_url,
+                    initiator,
+                ));
+            }
+            enum PostWait {
+                Frame(PresentedFrame),
+                Redirect { url: String, post_replay: bool },
+            }
+            let wait = async {
+                loop {
+                    let incoming = host.next_message(&dest).await.ok()?;
+                    match incoming {
+                        IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                            url,
+                            title,
+                            width,
+                            height,
+                            rgba,
+                            page_height,
+                            scroll_y,
+                            ..
+                        }) => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                host.next_message(&dest),
+                            )
+                            .await;
+                            return Some(Ok(PostWait::Frame(PresentedFrame {
+                                url,
+                                title,
+                                width,
+                                height,
+                                rgba,
+                                page_height,
+                                scroll_y,
+                                initiator: None,
+                                requested_url: None,
+                            })));
+                        }
+                        IPCMessage::RendererToBrowser(RendererToBrowser::FormRedirect {
+                            url,
+                            post_replay,
+                            ..
+                        }) => {
+                            // The replayed body is the
+                            // browser's own (round 3): the
+                            // redirecting renderer's copy
+                            // is deliberately not read.
+                            return Some(Ok(PostWait::Redirect { url, post_replay }));
+                        }
+                        IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+                            ..
+                        }) => {
+                            return Some(Err(last_navigation_error(
+                                host,
+                                SHELL_TAB_ID,
+                                &dest,
+                                &current_url,
+                            )
+                            .await));
+                        }
+                        _ => continue,
+                    }
+                }
+            };
+            let waited = match tokio::time::timeout(Duration::from_secs(30), wait).await {
+                Ok(Some(Ok(outcome))) => outcome,
+                Ok(Some(Err(err))) => {
+                    return Err(fail(host, err, current_url, initiator));
+                }
+                _ => {
+                    return Err(fail(
+                        host,
+                        McpSessionError::Network("form submission timed out".to_string()),
+                        current_url,
+                        initiator,
+                    ));
+                }
+            };
+            match waited {
+                PostWait::Frame(mut frame) => {
+                    host.note_document(SHELL_TAB_ID, &frame.url);
+                    frame.requested_url = Some(current_url);
+                    frame.initiator = Some(initiator);
+                    return Ok(frame);
+                }
+                PostWait::Redirect {
+                    url: next_url,
+                    post_replay,
+                } => {
+                    // Every FormRedirect is a cross-site
+                    // hop (round 3): the chain's initiator
+                    // becomes the fail-closed sentinel for
+                    // the rest of the chain, so a bounce
+                    // back to the submitting site (A->B->A)
+                    // cannot re-samesite its Strict cookies
+                    // on a URL the redirector chose. POST
+                    // replays keep the browser's own body,
+                    // never the redirecting renderer's.
+                    initiator = CROSS_SITE_INITIATOR.to_string();
+                    redirects += 1;
+                    if redirects > 5
+                        || !page_started_url_allowed(&next_url)
+                        || !form_action_allows(&plan.csp_policies, &source_url, &next_url)
+                    {
+                        return Err(fail(
+                            host,
+                            McpSessionError::Network(format!(
+                                "refusing form redirect to {next_url:?}"
+                            )),
+                            next_url,
+                            initiator,
+                        ));
+                    }
+                    if post_replay {
+                        current_url = next_url;
+                        continue;
+                    }
+                    let url = next_url;
+                    let outcome = host
+                        .ensure_renderer_from(
+                            SHELL_TAB_ID,
+                            &url,
+                            (viewport.0, viewport.1),
+                            Some(initiator.as_str()),
+                        )
+                        .await;
+                    let new_site = match outcome {
+                        Ok(EnsureOutcome::Spawned { site, .. })
+                        | Ok(EnsureOutcome::Reused { site, .. }) => site,
+                        _ => {
+                            return Err(fail(
+                                host,
+                                McpSessionError::Network(format!(
+                                    "form navigation to {url:?} could not start"
+                                )),
+                                url,
+                                initiator,
+                            ));
+                        }
+                    };
+                    *last_site = Some(new_site.clone());
+                    return match await_navigation_frame(host, &new_site, &url).await {
+                        Ok(mut frame) => {
+                            frame.requested_url = Some(url);
+                            frame.initiator = Some(initiator);
+                            Ok(frame)
+                        }
+                        Err(err) => Err(fail(host, err, url, initiator)),
+                    };
+                }
             }
         }
+    }
+    let url = form_get_url(&plan);
+    let outcome = host
+        .ensure_renderer_from(
+            SHELL_TAB_ID,
+            &url,
+            (viewport.0, viewport.1),
+            Some(initiator.as_str()),
+        )
+        .await;
+    let new_site = match outcome {
+        Ok(EnsureOutcome::Spawned { site, .. }) | Ok(EnsureOutcome::Reused { site, .. }) => site,
+        _ => {
+            return Err(fail(
+                host,
+                McpSessionError::Network(format!("form navigation to {url:?} could not start")),
+                url,
+                initiator,
+            ));
+        }
+    };
+    *last_site = Some(new_site.clone());
+    match await_navigation_frame(host, &new_site, &url).await {
+        Ok(mut frame) => {
+            frame.requested_url = Some(url);
+            frame.initiator = Some(initiator);
+            Ok(frame)
+        }
+        Err(err) => Err(fail(host, err, url, initiator)),
     }
 }
 
@@ -2318,6 +2387,7 @@ impl ShellApp {
         self.loading_history = false;
         self.pending_history_index = None;
         self.pending_history_scroll = None;
+        let retry_pending = self.pending_url.is_some();
         let target_url = self.current_url_or_pending();
         self.pending_url = None;
         self.status_line = "Stopped".to_string();
@@ -2334,7 +2404,7 @@ impl ShellApp {
             </body></html>";
         self.show_built_in(&target_url, html);
         self.failure_shown = true;
-        self.retry_failed_load = true;
+        self.retry_failed_load = retry_pending;
         self.request_redraw();
         true
     }
@@ -2894,42 +2964,37 @@ impl ShellApp {
         let Some(cmd) = &self.host_cmd else {
             return false;
         };
+        let generation = self.nav_generation + 1;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let sent = cmd.send(HostCommand::Field {
             message: IPCMessage::BrowserToRenderer(message),
             scroll_y: self.scroll_y,
             viewport: self.page_viewport(),
+            generation,
             reply: reply_tx,
         });
         if sent.is_err() {
             return false;
         }
-        // The worker may spawn a confined destination
-        // renderer (handshake alone can take tens of seconds
-        // on Windows) plus a 30s navigation: wait past both
-        // rather than desync by dropping the outcome (round 2).
-        match reply_rx.recv_timeout(Duration::from_secs(120)) {
+        match reply_rx.recv_timeout(Duration::from_secs(35)) {
             Ok(reply) => {
+                if let Some((kind, err)) = reply.crashed {
+                    self.show_crash_failure(&err, kind);
+                    return true;
+                }
                 let was_focused = self.field_focused;
                 self.field_focused = reply.focused;
                 self.sync_ime();
                 let handled = reply.handled;
-                // Submission failures surface exactly like
-                // click failures (round 2): failure page /
-                // download offer via the validated URL and
-                // initiator recorded for retry.
-                if let Some((err, furl, finit)) = reply.failure {
-                    self.pending_url = Some(furl.clone());
-                    self.pending_entry_url = Some(furl);
-                    self.pending_initiator = Some(finit);
-                    self.show_failure(&err, None, true);
+                if reply.submitting {
+                    self.save_history_scroll();
+                    self.nav_generation = generation;
+                    self.pending_generation = Some(generation);
+                    self.navigation_in_flight = true;
                     return handled;
                 }
-                if let Some(outcome) = reply.outcome {
-                    if outcome.navigation {
-                        self.save_history_scroll();
-                    }
-                    self.adopt_frame(outcome.frame, outcome.navigation);
+                if let Some(frame) = reply.frame {
+                    self.adopt_frame(frame, false);
                     self.request_redraw();
                 } else if was_focused && !self.field_focused {
                     // Blurred by clicking non-interactive page
@@ -3012,6 +3077,7 @@ impl ShellApp {
             }
             return;
         }
+        self.poll_frames();
         if self.kind != PageKind::Remote || self.navigation_in_flight {
             return;
         }
@@ -3353,13 +3419,14 @@ impl ShellApp {
                             // failure page/download offer/retry);
                             // misses and refusals carry neither
                             // and leave the reload target intact.
+                            let retry_pending = url.is_some() && initiator.is_some();
                             if let (Some(url), Some(initiator)) = (url, initiator) {
                                 self.pending_url = Some(url.clone());
                                 self.pending_entry_url = Some(url);
                                 self.pending_initiator = Some(initiator);
                             }
                             if !matches!(error, McpSessionError::NoMatch(_)) {
-                                self.show_failure(&error, crash, true);
+                                self.show_failure(&error, crash, retry_pending);
                             }
                         }
                     }

@@ -694,3 +694,233 @@ async fn typed_failure_classification_distinguishes_cap_from_crash() {
 
     host.shutdown().await;
 }
+
+#[test]
+fn reload_after_stopping_click_preserves_history_and_initiator() {
+    let hanging = HangingServer::start();
+    let hang_url = hanging.url("/hang");
+
+    let server_a = TcpListener::bind("127.0.0.1:0").expect("bind a");
+    let port_a = server_a.local_addr().expect("addr a").port();
+
+    let server_b = TcpListener::bind("127.0.0.1:0").expect("bind b");
+    let port_b = server_b.local_addr().expect("addr b").port();
+    let b_cookies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let b_cookies_bg = std::sync::Arc::clone(&b_cookies);
+
+    let url_b = format!("http://127.0.0.1:{port_b}/b");
+    let url_b_for_a = url_b.clone();
+    std::thread::spawn(move || {
+        for stream in server_a.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = format!(
+                "<html><head><title>Page A</title></head><body style=\"margin:0\">\
+                 <a href=\"{url_b_for_a}\" style=\"display:block;width:400px;height:200px\">Go B</a>\
+                 </body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    std::thread::spawn(move || {
+        for stream in server_b.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let req = String::from_utf8_lossy(&received);
+            let cookie = req
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("cookie")
+                        .then(|| val.trim().to_string())
+                })
+                .unwrap_or_default();
+            if let Ok(mut guard) = b_cookies_bg.lock() {
+                guard.push(cookie);
+            }
+            let body = format!(
+                "<html><head><title>Page B</title></head><body style=\"margin:0\">\
+                 <a href=\"{hang_url}\" style=\"display:block;width:400px;height:200px\">Go Hang</a>\
+                 </body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nset-cookie: strict_tok=secret; SameSite=Strict; Path=/\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let server_c = FixtureServer::start();
+    let url_a = format!("http://localhost:{port_a}/a");
+    let url_c = server_c.url("/c");
+    let mut app = test_shell();
+
+    // Seed the SameSite=Strict cookie on B via a direct visit.
+    app.navigate_to(&url_b).expect("seed b");
+    drive_until_presented(&mut app);
+
+    app.navigate_to(&url_a).expect("navigate a");
+    drive_until_presented(&mut app);
+
+    app.click_at(50.0, 50.0);
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_b);
+
+    app.navigate_to(&url_c).expect("navigate c");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_c);
+
+    assert!(app.go_back(), "should go back to B");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_b);
+    assert!(app.can_go_back());
+    assert!(app.can_go_forward());
+
+    // Click the link to the hanging server, then stop it immediately.
+    app.click_at(50.0, 50.0);
+    assert!(app.navigation_in_flight());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(app.stop_loading(), "stop_loading should cancel click");
+    assert!(!app.navigation_in_flight());
+    assert_eq!(app.current_url(), url_b);
+
+    // Reloading must reload B as a history reload: keeping forward
+    // history to C and withholding SameSite=Strict cookies.
+    app.reload().expect("reload after stopped click");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_b);
+    assert!(app.can_go_back(), "back history must remain");
+    assert!(
+        app.can_go_forward(),
+        "forward history to C must not be discarded by stopped click reload"
+    );
+    let recorded = b_cookies.lock().expect("lock cookies");
+    assert_eq!(
+        recorded.last().map(String::as_str),
+        Some(""),
+        "reload after stopped click must keep cross-site initiator and withhold SameSite=Strict cookie, got: {recorded:?}"
+    );
+}
+
+#[test]
+fn crash_during_click_is_reported() {
+    let server = FixtureServer::start();
+    let url = server.url("/click-crash");
+    let mut app = test_shell();
+
+    app.navigate_to(&url).expect("navigate");
+    drive_until_presented(&mut app);
+    let pids = app.renderer_pids();
+    assert_eq!(pids.len(), 1);
+    kill_pid(pids[0]);
+
+    // Click immediately without waiting for the 250 ms worker tick.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.navigation_error().is_none() {
+        app.click_at(50.0, 50.0);
+        app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for click crash report"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.document_title().as_deref(), Some("Page stopped"));
+    assert_eq!(app.renderer_count(), 0);
+}
+
+#[test]
+fn window_stops_unresponsive_form_submission() {
+    let hanging = HangingServer::start();
+    let good = FixtureServer::start();
+    let hang_action = hanging.url("/submit-hang");
+    let good_url = good.url("/ok");
+
+    let form_server = TcpListener::bind("127.0.0.1:0").expect("bind form server");
+    let form_port = form_server.local_addr().expect("form addr").port();
+    let form_url = format!("http://127.0.0.1:{form_port}/form");
+    std::thread::spawn(move || {
+        for stream in form_server.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = format!(
+                "<html><head><title>Form</title></head><body style=\"margin:0\">\
+                 <form action=\"{hang_action}\" method=\"get\">\
+                 <input type=\"text\" name=\"q\" style=\"display:block;width:300px;height:40px\">\
+                 </form></body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let mut app = test_shell();
+    app.navigate_to(&form_url).expect("navigate form");
+    drive_until_presented(&mut app);
+
+    app.click_at(50.0, 20.0);
+    assert!(app.field_focused(), "form input should be focused");
+    app.type_into_field("hello");
+    app.press_field_key(spiral_core::FieldKey::Enter);
+    assert!(
+        app.navigation_in_flight(),
+        "form submission should run asynchronously in flight"
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        app.stop_loading(),
+        "stop_loading should cancel unresponsive form submission"
+    );
+    assert!(!app.navigation_in_flight());
+    assert_eq!(app.document_title().as_deref(), Some("Stopped"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.renderer_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stopped form renderer to exit"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    app.navigate_to(&good_url).expect("navigate good");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), good_url);
+}
