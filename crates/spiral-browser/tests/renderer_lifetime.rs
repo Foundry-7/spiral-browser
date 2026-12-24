@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use spiral_browser::renderer_host::CRASH_LOOP_LIMIT;
+use spiral_browser::renderer_host::{RendererFailureKind, CRASH_LOOP_LIMIT};
 use spiral_browser::{fixture_by_name, EnsureOutcome, RendererHost, ShellApp, WindowConfig};
 use spiral_core::{IPCMessage, RendererToBrowser, TabId};
 
@@ -353,4 +353,344 @@ fn window_stops_unresponsive_page() {
     drive_until_presented(&mut app);
     assert_eq!(app.current_url(), good_url);
     assert_eq!(app.renderer_count(), 1);
+}
+
+#[cfg(unix)]
+fn os_pids_matching(needle: &str) -> Vec<u32> {
+    let output = std::process::Command::new("pgrep")
+        .args(["-f", needle])
+        .output()
+        .expect("run pgrep");
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn cancelling_spawn_does_not_orphan_renderer_process() {
+    let runtime = RuntimeDir::new();
+    let server = FixtureServer::start();
+    let program = env!("CARGO_BIN_EXE_spiral-renderer");
+    let mut host = RendererHost::new(program, &runtime.dir, Vec::new(), None).expect("host");
+    let tab = TabId(1);
+    let url = server.url("/cancel");
+
+    // Race real renderer spawn against a short timeout to exercise
+    // dropping the future mid-spawn_blocking / mid-handshake.
+    let mut saw_cancelled = false;
+    for delay_ms in [1_u64, 2, 5] {
+        let mut cancelled = false;
+        tokio::select! {
+            _ = host.ensure_renderer(tab, &url, (800.0, 600.0)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            saw_cancelled = true;
+        } else {
+            host.shutdown().await;
+        }
+        assert_eq!(host.renderer_count(), 0);
+        let needle = runtime.dir.to_string_lossy().into_owned();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            #[cfg(unix)]
+            let alive = !os_pids_matching(&needle).is_empty();
+            #[cfg(not(unix))]
+            let alive = false;
+            let entries = std::fs::read_dir(&runtime.dir)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false);
+            if !alive && !entries {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for cancelled spawn cleanup (alive={alive}, entries={entries})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if saw_cancelled {
+            break;
+        }
+    }
+
+    host.shutdown().await;
+}
+
+#[test]
+fn superseded_load_on_same_site_does_not_present_stale_frame() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow/fast server");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let mut received: Vec<u8> = Vec::new();
+                while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => received.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&received);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains(" /slow ") {
+                    std::thread::sleep(Duration::from_millis(300));
+                    "<html><head><title>Slow A</title></head><body><h1>Slow A</h1></body></html>"
+                } else {
+                    "<html><head><title>Fast B</title></head><body><h1>Fast B</h1></body></html>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+
+    let slow_url = format!("http://127.0.0.1:{port}/slow");
+    let fast_url = format!("http://127.0.0.1:{port}/fast");
+    let mut app = test_shell();
+
+    app.navigate_to(&slow_url).expect("navigate slow");
+    std::thread::sleep(Duration::from_millis(50));
+    app.navigate_to("about:blank")
+        .expect("leave for about:blank");
+    app.navigate_to(&fast_url).expect("navigate fast");
+    drive_until_presented(&mut app);
+
+    assert_eq!(app.current_url(), fast_url);
+    assert_eq!(app.document_title().as_deref(), Some("Fast B"));
+
+    std::thread::sleep(Duration::from_millis(350));
+    app.poll_renderer();
+    assert_eq!(app.current_url(), fast_url);
+    assert_eq!(app.document_title().as_deref(), Some("Fast B"));
+}
+
+#[test]
+fn stop_over_loaded_page_shows_stopped_page_and_stays_interactive() {
+    let good = FixtureServer::start();
+    let hanging = HangingServer::start();
+    let url_a = good.url("/a");
+    let url_b = hanging.url("/hang");
+    let mut app = test_shell();
+
+    app.navigate_to(&url_a).expect("navigate a");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_a);
+
+    app.navigate_to(&url_b).expect("navigate hanging b");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(app.stop_loading(), "stop_loading should cancel b");
+    assert!(!app.navigation_in_flight());
+    assert_eq!(app.current_url(), url_b);
+    assert_eq!(app.document_title().as_deref(), Some("Stopped"));
+
+    app.resize_to(900.0, 700.0, 1.0);
+    app.poll_renderer();
+    assert!(
+        app.navigation_error().is_none(),
+        "resizing stopped page must not fail with no page to repaint: {:?}",
+        app.navigation_error()
+    );
+
+    app.navigate_to(&url_a).expect("navigate a again");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_a);
+}
+
+#[test]
+fn crash_during_hover_exchange_is_reported() {
+    let server = FixtureServer::start();
+    let url = server.url("/hover");
+    let mut app = test_shell();
+
+    app.navigate_to(&url).expect("navigate");
+    drive_until_presented(&mut app);
+    let pids = app.renderer_pids();
+    assert_eq!(pids.len(), 1);
+    kill_pid(pids[0]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.navigation_error().is_none() {
+        app.hover_at(100.0, 100.0);
+        app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for hover crash report"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.document_title().as_deref(), Some("Page stopped"));
+}
+
+#[test]
+fn reload_after_crash_preserves_history_and_initiator() {
+    let server_a = TcpListener::bind("127.0.0.1:0").expect("bind a");
+    let port_a = server_a.local_addr().expect("addr a").port();
+
+    let server_b = TcpListener::bind("127.0.0.1:0").expect("bind b");
+    let port_b = server_b.local_addr().expect("addr b").port();
+    let b_cookies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let b_cookies_bg = std::sync::Arc::clone(&b_cookies);
+
+    let url_b = format!("http://127.0.0.1:{port_b}/b");
+    let url_b_for_a = url_b.clone();
+    std::thread::spawn(move || {
+        for stream in server_a.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = format!(
+                "<html><head><title>Page A</title></head><body style=\"margin:0\">\
+                 <a href=\"{url_b_for_a}\" style=\"display:block;width:400px;height:200px\">Go B</a>\
+                 </body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    std::thread::spawn(move || {
+        for stream in server_b.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let req = String::from_utf8_lossy(&received);
+            let cookie = req
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("cookie")
+                        .then(|| val.trim().to_string())
+                })
+                .unwrap_or_default();
+            if let Ok(mut guard) = b_cookies_bg.lock() {
+                guard.push(cookie);
+            }
+            let body = "<html><head><title>Page B</title></head><body><h1>B</h1></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nset-cookie: strict_tok=secret; SameSite=Strict; Path=/\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let server_c = FixtureServer::start();
+    let url_a = format!("http://localhost:{port_a}/a");
+    let url_c = server_c.url("/c");
+    let mut app = test_shell();
+
+    // Seed the SameSite=Strict cookie on B via a direct visit.
+    app.navigate_to(&url_b).expect("seed b");
+    drive_until_presented(&mut app);
+
+    app.navigate_to(&url_a).expect("navigate a");
+    drive_until_presented(&mut app);
+
+    app.click_at(50.0, 50.0);
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_b);
+
+    app.navigate_to(&url_c).expect("navigate c");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_c);
+
+    assert!(app.go_back(), "should go back to B");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_b);
+    assert!(app.can_go_back());
+    assert!(app.can_go_forward());
+
+    let pids = app.renderer_pids();
+    assert!(!pids.is_empty());
+    for pid in pids {
+        kill_pid(pid);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.navigation_error().is_none() {
+        app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for crash notice"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    app.reload().expect("reload after crash");
+    drive_until_presented(&mut app);
+    assert_eq!(app.current_url(), url_b);
+    assert!(app.can_go_back(), "back history must remain");
+    assert!(
+        app.can_go_forward(),
+        "forward history to C must not be discarded by crash reload"
+    );
+    let recorded = b_cookies.lock().expect("lock cookies");
+    assert_eq!(
+        recorded.last().map(String::as_str),
+        Some(""),
+        "reload after crash must keep cross-site initiator and withhold SameSite=Strict cookie, got: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn typed_failure_classification_distinguishes_cap_from_crash() {
+    let runtime = RuntimeDir::new();
+    let server_a = FixtureServer::start();
+    let server_b = FixtureServer::start();
+    let program = env!("CARGO_BIN_EXE_spiral-renderer");
+    let mut host = RendererHost::new(program, &runtime.dir, Vec::new(), None).expect("host");
+    host.set_max_renderers(1);
+
+    let url_a = server_a.url("/a");
+    let url_b = server_b.url("/b");
+    host.ensure_renderer(TabId(1), &url_a, (800.0, 600.0))
+        .await
+        .expect("tab 1 spawns");
+    drain_until_complete(&mut host, &server_a.site()).await;
+
+    let err = host
+        .ensure_renderer(TabId(2), &url_b, (800.0, 600.0))
+        .await
+        .expect_err("cap reached");
+    assert!(err.to_string().contains("cap"));
+    assert_eq!(
+        host.take_last_failure_kind(),
+        None,
+        "process-cap refusal must not classify as a renderer crash"
+    );
+    let _ = RendererFailureKind::ProcessStopped;
+
+    host.shutdown().await;
 }

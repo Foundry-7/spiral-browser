@@ -58,7 +58,9 @@ use crate::downloads::{
 use crate::error_page::{failure_page, DownloadOffer};
 use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer};
 use crate::mcp::{last_navigation_error, McpSessionError, PageSession};
-use crate::renderer_host::{classify_url, EnsureOutcome, IsolationClass, RendererHost};
+use crate::renderer_host::{
+    classify_url, EnsureOutcome, IsolationClass, RendererFailureKind, RendererHost,
+};
 use crate::slice::{render_dom_frame_view, render_html_frame, PageView, RenderImages, SliceError};
 
 /// Errors from the windowed shell.
@@ -392,10 +394,30 @@ struct HistoryEntry {
 /// the click passed validation and a navigation was
 /// attempted — refused/missed clicks carry neither, so
 /// nothing renderer-proposed can become a reload target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrashKind {
+    ProcessStopped,
+    CrashLoop,
+}
+
+impl CrashKind {
+    fn from_host(kind: RendererFailureKind) -> Self {
+        match kind {
+            RendererFailureKind::ProcessStopped => Self::ProcessStopped,
+            RendererFailureKind::CrashLoop => Self::CrashLoop,
+        }
+    }
+}
+
 enum FrameFailure {
     Navigation(McpSessionError),
+    Crash {
+        kind: CrashKind,
+        error: McpSessionError,
+    },
     Click {
         error: McpSessionError,
+        crash: Option<CrashKind>,
         url: Option<String>,
         initiator: Option<String>,
     },
@@ -651,6 +673,38 @@ fn worker_error(context: &str, err: &dyn std::fmt::Display) -> McpSessionError {
     McpSessionError::Network(format!("{context}: {err}"))
 }
 
+fn frame_failure_from_host(host: &mut RendererHost, err: McpSessionError) -> FrameFailure {
+    match host.take_last_failure_kind() {
+        Some(kind) => FrameFailure::Crash {
+            kind: CrashKind::from_host(kind),
+            error: err,
+        },
+        None => FrameFailure::Navigation(err),
+    }
+}
+
+fn notify_if_presented_crashed(
+    host: &mut RendererHost,
+    last_site: &mut Option<String>,
+    presented_url: &mut Option<String>,
+    frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
+) {
+    let died = host.take_dead_renderers();
+    if let Some(site) = last_site.as_deref() {
+        if died.iter().any(|s| s == site) {
+            *last_site = None;
+            *presented_url = None;
+            let _ = frame_tx.send((
+                CRASH_GENERATION,
+                Err(FrameFailure::Crash {
+                    kind: CrashKind::ProcessStopped,
+                    error: McpSessionError::Network("renderer process crashed".to_string()),
+                }),
+            ));
+        }
+    }
+}
+
 enum Interruptible<T> {
     Done(T),
     Stopped,
@@ -697,20 +751,14 @@ async fn host_command_loop(
         } else {
             tokio::select! {
                 _ = tick.tick() => {
-                    let died = host.prune_dead_renderers().await;
+                    let _ = host.prune_dead_renderers().await;
                     let _ = host.reap_idle_renderers().await;
-                    if let Some(site) = last_site.as_deref() {
-                        if died.iter().any(|s| s == site) {
-                            last_site = None;
-                            presented_url = None;
-                            let _ = frame_tx.send((
-                                CRASH_GENERATION,
-                                Err(FrameFailure::Navigation(McpSessionError::Network(
-                                    "renderer process crashed".to_string(),
-                                ))),
-                            ));
-                        }
-                    }
+                    notify_if_presented_crashed(
+                        &mut host,
+                        &mut last_site,
+                        &mut presented_url,
+                        &frame_tx,
+                    );
                     continue;
                 }
                 maybe = cmd_rx.recv() => match maybe {
@@ -739,17 +787,21 @@ async fn host_command_loop(
                         } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
                             last_site = None;
                         }
-                        let _ =
-                            frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
+                        let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
+                        let _ = host.take_dead_renderers();
+                        let _ = frame_tx.send((generation, failure));
                     }
                     Interruptible::Stopped => {
                         let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        let _ = host.take_dead_renderers();
                         last_site = None;
                         presented_url = None;
                     }
                     Interruptible::LeftPage => {
+                        let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        let _ = host.take_dead_renderers();
+                        last_site = None;
                         presented_url = None;
-                        host.leave_page(SHELL_TAB_ID);
                         let _ = frame_tx.send((
                             generation,
                             Err(FrameFailure::Navigation(McpSessionError::NoMatch(
@@ -772,7 +824,9 @@ async fn host_command_loop(
                 if result.is_err() && host.site_for_tab(SHELL_TAB_ID).is_none() {
                     last_site = None;
                 }
-                let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
+                let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
+                let _ = host.take_dead_renderers();
+                let _ = frame_tx.send((generation, failure));
             }
             HostCommand::Resize {
                 width,
@@ -791,7 +845,9 @@ async fn host_command_loop(
                 if result.is_err() && host.site_for_tab(SHELL_TAB_ID).is_none() {
                     last_site = None;
                 }
-                let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
+                let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
+                let _ = host.take_dead_renderers();
+                let _ = frame_tx.send((generation, failure));
             }
             HostCommand::Click {
                 generation,
@@ -819,16 +875,20 @@ async fn host_command_loop(
                         } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
                             last_site = None;
                         }
+                        let _ = host.take_dead_renderers();
                         let _ = frame_tx.send((generation, result));
                     }
                     Interruptible::Stopped => {
                         let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        let _ = host.take_dead_renderers();
                         last_site = None;
                         presented_url = None;
                     }
                     Interruptible::LeftPage => {
+                        let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        let _ = host.take_dead_renderers();
+                        last_site = None;
                         presented_url = None;
-                        host.leave_page(SHELL_TAB_ID);
                         let _ = frame_tx.send((
                             generation,
                             Err(FrameFailure::Navigation(McpSessionError::NoMatch(
@@ -841,6 +901,12 @@ async fn host_command_loop(
             }
             HostCommand::Hover { x, y } => {
                 let url = exchange_hover(&mut host, &last_site, x, y).await;
+                notify_if_presented_crashed(
+                    &mut host,
+                    &mut last_site,
+                    &mut presented_url,
+                    &frame_tx,
+                );
                 let _ = hover_tx.send(url);
             }
             HostCommand::LeavePage => {
@@ -849,6 +915,7 @@ async fn host_command_loop(
             }
             HostCommand::Stop => {
                 let _ = host.stop_tab(SHELL_TAB_ID).await;
+                let _ = host.take_dead_renderers();
                 last_site = None;
                 presented_url = None;
             }
@@ -858,6 +925,12 @@ async fn host_command_loop(
                 reply,
             } => {
                 let result = exchange_find(&mut host, &last_site, msg, request_id, &frame_tx).await;
+                notify_if_presented_crashed(
+                    &mut host,
+                    &mut last_site,
+                    &mut presented_url,
+                    &frame_tx,
+                );
                 let _ = reply.send(result);
             }
             HostCommand::FindClear => {
@@ -871,9 +944,21 @@ async fn host_command_loop(
                 } else if let Err(err) = host.flush(SHELL_TAB_ID).await {
                     log::error!("remote find clear send failed: {err}");
                 }
+                notify_if_presented_crashed(
+                    &mut host,
+                    &mut last_site,
+                    &mut presented_url,
+                    &frame_tx,
+                );
             }
             HostCommand::Count { reply } => {
                 let _ = host.reap_idle_renderers().await;
+                notify_if_presented_crashed(
+                    &mut host,
+                    &mut last_site,
+                    &mut presented_url,
+                    &frame_tx,
+                );
                 let _ = reply.send(host.renderer_count());
             }
             HostCommand::Pids { reply } => {
@@ -898,6 +983,16 @@ async fn host_command_loop(
                     if outcome.navigation {
                         presented_url = Some(outcome.frame.url.clone());
                     }
+                }
+                if result.failure.is_none() {
+                    notify_if_presented_crashed(
+                        &mut host,
+                        &mut last_site,
+                        &mut presented_url,
+                        &frame_tx,
+                    );
+                } else {
+                    let _ = host.take_dead_renderers();
                 }
                 let _ = reply.send(result);
             }
@@ -1062,6 +1157,7 @@ async fn drive_click(
 ) -> FrameResult {
     let miss = |error: McpSessionError| FrameFailure::Click {
         error,
+        crash: None,
         url: None,
         initiator: None,
     };
@@ -1078,15 +1174,29 @@ async fn drive_click(
         }),
     )
     .map_err(|err| miss(worker_error("renderer", &err)))?;
-    host.flush(SHELL_TAB_ID)
-        .await
-        .map_err(|err| miss(worker_error("renderer", &err)))?;
+    if let Err(err) = host.flush(SHELL_TAB_ID).await {
+        let crash = host.take_last_failure_kind().map(CrashKind::from_host);
+        return Err(FrameFailure::Click {
+            error: worker_error("renderer", &err),
+            crash,
+            url: None,
+            initiator: None,
+        });
+    }
     let wait = async {
         loop {
-            let incoming = host
-                .next_message(&site)
-                .await
-                .map_err(|err| miss(worker_error("renderer", &err)))?;
+            let incoming = match host.next_message(&site).await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    let crash = host.take_last_failure_kind().map(CrashKind::from_host);
+                    return Err(FrameFailure::Click {
+                        error: worker_error("renderer", &err),
+                        crash,
+                        url: None,
+                        initiator: None,
+                    });
+                }
+            };
             match incoming {
                 IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
                     url, ..
@@ -1111,6 +1221,7 @@ async fn drive_click(
                         .await
                         .map_err(|err| FrameFailure::Click {
                             error: worker_error("renderer", &err),
+                            crash: host.take_last_failure_kind().map(CrashKind::from_host),
                             url: Some(url.clone()),
                             initiator: Some(initiator.clone()),
                         })?;
@@ -1128,6 +1239,7 @@ async fn drive_click(
                         .await
                         .map_err(|error| FrameFailure::Click {
                             error,
+                            crash: host.take_last_failure_kind().map(CrashKind::from_host),
                             url: Some(url.clone()),
                             initiator: Some(initiator.clone()),
                         })?;
@@ -1820,6 +1932,11 @@ pub struct ShellApp {
     /// A failure page is currently presented (M3-53
     /// round 2): late view replies must not paint over it.
     failure_shown: bool,
+    /// Whether the failure/stop page represents a failed in-flight
+    /// navigation (so reload retries `pending_initiator` and pushes a
+    /// new history entry) rather than a crashed already-presented page
+    /// (so reload behaves as a history reload).
+    retry_failed_load: bool,
     /// Back/forward stack and current position (M3-54).
     history_stack: Vec<HistoryEntry>,
     history_index: Option<usize>,
@@ -2096,6 +2213,7 @@ impl ShellApp {
             pending_scroll: None,
             pending_resize: None,
             failure_shown: false,
+            retry_failed_load: false,
             history_stack: Vec::new(),
             history_index: None,
             loading_history: false,
@@ -2208,15 +2326,15 @@ impl ShellApp {
                 log::error!("renderer host unavailable to stop navigation");
             }
         }
-        if self.remote_url.is_none() {
-            let html = "<!doctype html><html><head><title>Stopped</title></head>\
-                <body style=\"font-family:sans-serif;padding:24px\">\
-                <h1>Loading stopped</h1>\
-                <p>The page did not finish loading.</p>\
-                <p>Press Cmd+R / Ctrl+R or click Reload to try again.</p>\
-                </body></html>";
-            self.show_built_in(&target_url, html);
-        }
+        let html = "<!doctype html><html><head><title>Stopped</title></head>\
+            <body style=\"font-family:sans-serif;padding:24px\">\
+            <h1>Loading stopped</h1>\
+            <p>The page did not finish loading.</p>\
+            <p>Press Cmd+R / Ctrl+R or click Reload to try again.</p>\
+            </body></html>";
+        self.show_built_in(&target_url, html);
+        self.failure_shown = true;
+        self.retry_failed_load = true;
         self.request_redraw();
         true
     }
@@ -2275,6 +2393,7 @@ impl ShellApp {
         self.pending_scroll = None;
         self.pending_resize = None;
         self.failure_shown = false;
+        self.retry_failed_load = false;
         let load_url = fixture.url.to_string();
         self.trusted_load_bookkeeping(&load_url);
         self.leave_remote_page();
@@ -2342,6 +2461,7 @@ impl ShellApp {
             self.pending_scroll = None;
             self.pending_resize = None;
             self.failure_shown = false;
+            self.retry_failed_load = false;
             self.save_history_scroll();
             self.trusted_load_bookkeeping(url);
             self.leave_remote_page();
@@ -2390,6 +2510,7 @@ impl ShellApp {
         self.pending_scroll = None;
         self.pending_resize = None;
         self.failure_shown = false;
+        self.retry_failed_load = false;
         self.scroll_y = 0.0;
         self.page_height = 0.0;
         self.nav_generation += 1;
@@ -2801,7 +2922,7 @@ impl ShellApp {
                     self.pending_url = Some(furl.clone());
                     self.pending_entry_url = Some(furl);
                     self.pending_initiator = Some(finit);
-                    self.show_failure(&err);
+                    self.show_failure(&err, None, true);
                     return handled;
                 }
                 if let Some(outcome) = reply.outcome {
@@ -3093,6 +3214,7 @@ impl ShellApp {
                 }
                 if navigation {
                     self.failure_shown = false;
+                    self.retry_failed_load = false;
                     let entry_url = frame
                         .requested_url
                         .clone()
@@ -3124,7 +3246,7 @@ impl ShellApp {
             }
             Err(err) => {
                 if navigation {
-                    self.show_failure(&worker_error("refusing renderer frame", &err));
+                    self.show_failure(&worker_error("refusing renderer frame", &err), None, true);
                 } else {
                     log::error!("refusing renderer view frame: {err}");
                 }
@@ -3159,8 +3281,8 @@ impl ShellApp {
                         && !self.navigation_in_flight
                         && !self.failure_shown
                     {
-                        if let Err(FrameFailure::Navigation(err)) = result {
-                            self.show_failure(&err);
+                        if let Err(FrameFailure::Crash { kind, error }) = result {
+                            self.show_crash_failure(&error, kind);
                             presented = true;
                         }
                     }
@@ -3182,11 +3304,15 @@ impl ShellApp {
                                 presented |= self.adopt_frame(frame, false);
                             }
                             Err(FrameFailure::Navigation(err)) => {
-                                self.show_failure(&err);
+                                self.show_failure(&err, None, false);
                                 presented = true;
                             }
-                            Err(FrameFailure::Click { error, .. }) => {
-                                self.show_failure(&error);
+                            Err(FrameFailure::Crash { kind, error }) => {
+                                self.show_crash_failure(&error, kind);
+                                presented = true;
+                            }
+                            Err(FrameFailure::Click { error, crash, .. }) => {
+                                self.show_failure(&error, crash, false);
                                 presented = true;
                             }
                         }
@@ -3211,10 +3337,14 @@ impl ShellApp {
                             // page simply stays presented.
                         }
                         Err(FrameFailure::Navigation(err)) => {
-                            self.show_failure(&err);
+                            self.show_failure(&err, None, true);
+                        }
+                        Err(FrameFailure::Crash { kind, error }) => {
+                            self.show_failure(&error, Some(kind), true);
                         }
                         Err(FrameFailure::Click {
                             error,
+                            crash,
                             url,
                             initiator,
                         }) => {
@@ -3229,7 +3359,7 @@ impl ShellApp {
                                 self.pending_initiator = Some(initiator);
                             }
                             if !matches!(error, McpSessionError::NoMatch(_)) {
-                                self.show_failure(&error);
+                                self.show_failure(&error, crash, true);
                             }
                         }
                     }
@@ -3239,9 +3369,13 @@ impl ShellApp {
                     if self.navigation_in_flight {
                         self.navigation_in_flight = false;
                         self.pending_generation = None;
-                        self.show_failure(&McpSessionError::Network(
-                            "renderer host worker vanished without a result".to_string(),
-                        ));
+                        self.show_failure(
+                            &McpSessionError::Network(
+                                "renderer host worker vanished without a result".to_string(),
+                            ),
+                            Some(CrashKind::ProcessStopped),
+                            true,
+                        );
                     }
                     break;
                 }
@@ -3252,38 +3386,28 @@ impl ShellApp {
         presented
     }
 
-    /// Build a crash or crash-loop HTML page when `err` indicates the
-    /// renderer process died or hit the crash-loop limit (M3-60).
-    fn crash_page_for_error(url: &str, err: &McpSessionError) -> Option<String> {
-        let McpSessionError::Network(msg) = err else {
-            return None;
-        };
-        let (title, heading, detail, advice) = if msg.contains("crash loop") {
-            (
+    /// Build a crash or crash-loop HTML page from a typed
+    /// [`CrashKind`] classification (M3-60).
+    fn crash_page(url: &str, kind: CrashKind) -> String {
+        let (title, heading, detail, advice) = match kind {
+            CrashKind::CrashLoop => (
                 "Page kept crashing",
                 "This page kept crashing",
                 "The page process crashed repeatedly, so Spiral stopped restarting it.",
                 "Try another address, or press Cmd+R / Ctrl+R later to try again.",
-            )
-        } else if msg.contains("renderer process")
-            || msg.contains("channel closed")
-            || msg.contains("broken pipe")
-            || msg.contains("renderer:")
-        {
-            (
+            ),
+            CrashKind::ProcessStopped => (
                 "Page stopped",
                 "This page's process stopped",
                 "The renderer process for this site exited unexpectedly.",
                 "Press Cmd+R / Ctrl+R or click Reload to reload the page.",
-            )
-        } else {
-            return None;
+            ),
         };
         let escaped_url = url
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
-        Some(format!(
+        format!(
             "<!doctype html><html><head><title>{title}</title></head>\
              <body style=\"font-family:sans-serif;padding:24px\">\
              <h1>{heading}</h1>\
@@ -3291,13 +3415,25 @@ impl ShellApp {
              <p>{advice}</p>\
              <p style=\"color:#666666;font-size:12px\">{escaped_url}</p>\
              </body></html>"
-        ))
+        )
+    }
+
+    /// Present a crash notice for an already-presented page, keeping
+    /// its history entry intact for reload (M3-60).
+    fn show_crash_failure(&mut self, err: &McpSessionError, kind: CrashKind) {
+        self.show_failure(err, Some(kind), false);
     }
 
     /// The pending navigation brought no page: show the browser's
     /// own page saying why, or offering the file it brought.
-    fn show_failure(&mut self, err: &McpSessionError) {
+    fn show_failure(
+        &mut self,
+        err: &McpSessionError,
+        crash: Option<CrashKind>,
+        retry_pending: bool,
+    ) {
         self.failure_shown = true;
+        self.retry_failed_load = retry_pending;
         self.pending_scroll = None;
         self.pending_resize = None;
         // Roll back the transactional history load (round 2):
@@ -3327,8 +3463,8 @@ impl ShellApp {
             let html = offer.page();
             self.download_offer = Some(offer);
             html
-        } else if let Some(crash_html) = Self::crash_page_for_error(&url, err) {
-            crash_html
+        } else if let Some(kind) = crash {
+            Self::crash_page(&url, kind)
         } else {
             failure_page(&url, err)
         };
@@ -3376,7 +3512,7 @@ impl ShellApp {
             return Ok(());
         }
         let url = self.current_url_or_pending().to_string();
-        let initiator = if self.failure_shown {
+        let initiator = if self.retry_failed_load {
             // Retry of the failed load: its own recorded
             // initiator, never the presented page's (round 2).
             self.pending_initiator.clone()
@@ -3385,7 +3521,7 @@ impl ShellApp {
                 .and_then(|index| self.history_stack.get(index))
                 .and_then(|entry| entry.initiator.clone())
         };
-        if self.history_index.is_some() && !self.failure_shown {
+        if self.history_index.is_some() && !self.retry_failed_load {
             self.loading_history = true;
             self.pending_history_index = self.history_index;
             self.pending_entry_url = Some(url.clone());

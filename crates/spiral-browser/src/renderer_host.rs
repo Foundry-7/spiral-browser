@@ -127,6 +127,16 @@ pub const CRASH_LOOP_LIMIT: usize = 3;
 /// Sliding window for [`CRASH_LOOP_WINDOW`].
 pub const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(30);
 
+/// Typed classification of a renderer host failure so callers
+/// never have to guess from error message substrings (M3-60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererFailureKind {
+    /// An active renderer process exited or closed its IPC channel.
+    ProcessStopped,
+    /// Repeated crashes for the site exceeded [`CRASH_LOOP_LIMIT`].
+    CrashLoop,
+}
+
 /// Where a URL's content is allowed to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationClass {
@@ -237,6 +247,8 @@ struct HostState {
     tab_sites: HashMap<TabId, String>,
     spawn_counter: u64,
     crash_history: HashMap<String, Vec<std::time::Instant>>,
+    recently_died: Vec<String>,
+    last_failure_kind: Option<RendererFailureKind>,
 }
 
 /// One spawned renderer process and its IPC endpoint.
@@ -416,6 +428,8 @@ impl RendererHost {
             tab_sites: HashMap::new(),
             spawn_counter: 0,
             crash_history: HashMap::new(),
+            recently_died: Vec::new(),
+            last_failure_kind: None,
         };
         Ok(Self {
             #[cfg(any(unix, windows))]
@@ -675,6 +689,7 @@ impl RendererHost {
         initiator: Option<&str>,
         send_navigate: bool,
     ) -> Result<EnsureOutcome> {
+        self.state.last_failure_kind = None;
         if self.classification(url) == IsolationClass::SharedTrusted {
             if initiator.is_some() {
                 return Err(Error::Ipc(format!(
@@ -731,12 +746,14 @@ impl RendererHost {
             };
             if let Err(err) = send_res {
                 self.remove_dead_renderer(&site, true).await;
+                self.state.last_failure_kind = Some(RendererFailureKind::ProcessStopped);
                 return Err(err);
             }
             self.attach_tab(tab_id, &site);
             return Ok(EnsureOutcome::Reused { site, tab_id });
         }
         if self.is_crash_looped(&site) {
+            self.state.last_failure_kind = Some(RendererFailureKind::CrashLoop);
             return Err(Error::Ipc(format!(
                 "renderer crash loop for {site}: refused restart after {} crashes",
                 self.crash_limit
@@ -792,19 +809,32 @@ impl RendererHost {
             .iter()
             .filter_map(|(&tab_id, s)| (s == site).then_some(tab_id))
             .collect();
-        for tab_id in detached {
+        for &tab_id in &detached {
             self.state.tab_sites.remove(&tab_id);
             self.local_network.withdraw(tab_id);
         }
         if let Some(mut handle) = self.state.renderers.remove(site) {
-            for &tab_id in self.state.tab_sites.keys() {
+            for tab_id in detached {
                 handle.grants.revoke(tab_id);
             }
             shutdown_handle(&mut handle).await;
             if crashed {
                 self.record_crash(site);
+                self.state.recently_died.push(site.to_string());
             }
         }
+    }
+
+    /// Drain the list of sites whose renderer died since the last
+    /// call (regardless of which host operation detected the exit).
+    pub fn take_dead_renderers(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.recently_died)
+    }
+
+    /// Take the typed failure classification from the most recent
+    /// host operation, if it was a renderer process stop or crash loop.
+    pub fn take_last_failure_kind(&mut self) -> Option<RendererFailureKind> {
+        self.state.last_failure_kind.take()
     }
 
     /// Reap any renderer whose child process has already exited.
@@ -1005,6 +1035,17 @@ impl RendererHost {
                 scratch_dir.display()
             ))
         })?;
+        let mut cleanup = SpawnCleanup {
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child: None,
+            broker: None,
+            scratch_dir: scratch_dir.clone(),
+            #[cfg(unix)]
+            socket_path: socket_path.clone(),
+            #[cfg(unix)]
+            broker_path: broker_path.clone(),
+            armed: true,
+        };
         #[cfg(unix)]
         let ipc_sockets = vec![socket_path.clone(), broker_path.clone()];
         #[cfg(windows)]
@@ -1060,9 +1101,29 @@ impl RendererHost {
             args.push("--profile-dir".to_string());
             args.push(dir.to_string_lossy().into_owned());
         }
+        let cancel_clone = Arc::clone(&cleanup.cancelled);
+        let scratch_clone = scratch_dir.clone();
+        #[cfg(unix)]
+        let socket_clone = socket_path.clone();
+        #[cfg(unix)]
+        let broker_clone = broker_path.clone();
         let confined = tokio::task::spawn_blocking(move || {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            spawn_confined_child(&profile, &program_string, &arg_refs)
+            let res = spawn_confined_child(&profile, &program_string, &arg_refs);
+            if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok(mut confined) = res {
+                    kill_child(&mut confined.child);
+                    let _ = confined.child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&scratch_clone);
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&socket_clone);
+                    let _ = std::fs::remove_file(&broker_clone);
+                }
+                return Err(Error::Ipc("renderer spawn cancelled".to_string()));
+            }
+            res
         })
         .await
         .map_err(|e| Error::Ipc(format!("renderer spawn task failed: {e}")))?
@@ -1072,16 +1133,9 @@ impl RendererHost {
                 self.program.display()
             )),
             other => other,
-        });
-        let confined = match confined {
-            Ok(confined) => confined,
-            Err(err) => {
-                #[cfg(unix)]
-                let _ = std::fs::remove_file(&broker_path);
-                return Err(err);
-            }
-        };
-        let mut child = confined.child;
+        })?;
+        let pid = confined.pid;
+        cleanup.child = Some(confined.child);
         let grants = NavigationGrants::default();
         let broker = {
             let policy = BrokerPolicy {
@@ -1091,7 +1145,6 @@ impl RendererHost {
                 cookies: self.cookie_store.clone(),
                 site: spiral_network::Origin::parse(&site),
             };
-            let pid = confined.pid;
             tokio::spawn(async move {
                 let channel =
                     match tokio::time::timeout(BROKER_ACCEPT_TIMEOUT, broker_listener.accept(pid))
@@ -1114,24 +1167,31 @@ impl RendererHost {
                 }
             })
         };
+        cleanup.broker = Some(broker);
         // The initial navigation is in flight from here.
         let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
         let target_url = Url::parse(url).ok();
         grants.open(tab_id, initiator_url.as_ref(), target_url.as_ref());
 
         let transport = match self
-            .finish_spawn(&listener, &mut child, tab_id, url, initiator, send_navigate)
+            .finish_spawn(
+                &listener,
+                cleanup.child.as_mut().expect("child set"),
+                tab_id,
+                url,
+                initiator,
+                send_navigate,
+            )
             .await
         {
             Ok(transport) => transport,
             Err(err) => {
-                broker.abort();
-                #[cfg(unix)]
-                let _ = std::fs::remove_file(&broker_path);
+                cleanup.finish_with_error();
                 self.record_crash(&site);
                 return Err(err);
             }
         };
+        let (child, broker) = cleanup.disarm();
         self.attach_tab(tab_id, &site);
         self.state.renderers.insert(
             site.clone(),
@@ -1270,6 +1330,7 @@ impl RendererHost {
     /// Returns [`Error::Ipc`] for an unknown site or a closed
     /// channel.
     pub async fn next_message(&mut self, site: &str) -> Result<IPCMessage> {
+        self.state.last_failure_kind = None;
         let recv_res = {
             let handle = self
                 .state
@@ -1293,6 +1354,7 @@ impl RendererHost {
             }
             Err(err) => {
                 self.remove_dead_renderer(site, true).await;
+                self.state.last_failure_kind = Some(RendererFailureKind::ProcessStopped);
                 Err(err)
             }
         }
@@ -1331,6 +1393,7 @@ impl RendererHost {
     /// transport, returning how many were sent. A failed send
     /// returns the unsent message to the front of the queue.
     pub async fn flush(&mut self, tab_id: TabId) -> Result<usize> {
+        self.state.last_failure_kind = None;
         let site = self
             .state
             .tab_sites
@@ -1383,6 +1446,7 @@ impl RendererHost {
                 Err(err) => {
                     handle.queued.push_front(msg);
                     self.remove_dead_renderer(&site, true).await;
+                    self.state.last_failure_kind = Some(RendererFailureKind::ProcessStopped);
                     return Err(err);
                 }
             }
@@ -1448,6 +1512,75 @@ impl RendererHost {
             }
         }
         self.state.tab_sites.clear();
+    }
+}
+
+/// Drop guard for an in-flight renderer spawn so cancelling
+/// the future never orphans the child process, broker task, or
+/// runtime files (M3-60).
+#[cfg(any(unix, windows))]
+struct SpawnCleanup {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    child: Option<std::process::Child>,
+    broker: Option<tokio::task::JoinHandle<()>>,
+    scratch_dir: PathBuf,
+    #[cfg(unix)]
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    broker_path: PathBuf,
+    armed: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl SpawnCleanup {
+    fn disarm(mut self) -> (std::process::Child, tokio::task::JoinHandle<()>) {
+        self.armed = false;
+        let child = self.child.take().expect("child set before disarm");
+        let broker = self.broker.take().expect("broker set before disarm");
+        (child, broker)
+    }
+
+    /// Clean up child, broker, and sockets on a normal handshake
+    /// error while preserving `scratch_dir` for diagnostic/test
+    /// inspection (e.g. `renderer_host_confined`).
+    fn finish_with_error(mut self) {
+        self.armed = false;
+        if let Some(broker) = self.broker.take() {
+            broker.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            kill_child(&mut child);
+            let _ = child.wait();
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(&self.broker_path);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for SpawnCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(broker) = self.broker.take() {
+            broker.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            kill_child(&mut child);
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.scratch_dir);
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(&self.broker_path);
+        }
     }
 }
 
@@ -1617,6 +1750,16 @@ impl RendererHost {
     /// Off Unix/Windows there are no renderers to prune.
     pub async fn prune_dead_renderers(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Off Unix/Windows no renderers die.
+    pub fn take_dead_renderers(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Off Unix/Windows there are no renderer failure kinds.
+    pub fn take_last_failure_kind(&mut self) -> Option<RendererFailureKind> {
+        None
     }
 
     /// Off Unix/Windows there are no idle renderers to reap.
