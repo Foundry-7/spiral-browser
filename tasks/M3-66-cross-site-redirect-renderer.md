@@ -23,6 +23,16 @@ accept:
 
 # M3-66 — Start cross-site redirect hops in the destination renderer
 
+**Superseded 2026-12-24 (orchestrator glue):** folded into M3-37,
+which now depends on M3-56 as well as M3-34, owns the union of
+both tasks' paths, and carries this task's cookie/initiator
+goals (4–6) alongside M3-37's process-isolation and permission
+goals. Do not dispatch M3-66. One recorded resolution: an
+http→https same-host upgrade — which this task's goal 3 allowed
+to keep following in-client — is a schemeful site change and
+swaps renderer under M3-37 goal 3. The analysis below remains
+the record of why granting rights by dialled host was rejected.
+
 Found in M3-56 review round 3. M3-56 fails closed on
 cross-site redirects: a redirect hop's site is neither
 the renderer's spawn site nor the browser-recorded
