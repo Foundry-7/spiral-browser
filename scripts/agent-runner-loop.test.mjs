@@ -361,6 +361,8 @@ describe('hand-in', () => {
     const repo = join(dir, 'repo');
     const plantedHit = join(dir, 'planted-audit-ran');
     const importedHit = join(dir, 'planted-re-imported');
+    const pathlibHit = join(dir, 'planted-pathlib-imported');
+    const rePkgHit = join(dir, 'planted-re-pkg-imported');
     const git = (args, cwd = repo) => {
       const r = spawnSync(
         'git',
@@ -381,6 +383,7 @@ describe('hand-in', () => {
         [
           '#!/usr/bin/env bash',
           'if grep -q "status: done" tasks/T1-x.md; then echo "  - docs/product-feature-map.md:1: listed open but done"; fi',
+          'python3 scripts/helper.py',
           "python3 - <<'PY'",
           'import re',
           'print("stub python ok" if re.search("a", "a") else "stub python bad")',
@@ -388,6 +391,7 @@ describe('hand-in', () => {
           '',
         ].join('\n'),
       );
+      writeFileSync(join(repo, 'scripts', 'helper.py'), 'import pathlib\nprint("helper ok", bool(pathlib.Path(".")))\n');
       writeFileSync(join(repo, 'docs', 'product-feature-map.md'), 'v1\n');
       writeFileSync(join(repo, 'AGENTS.md'), 'v1\n');
       writeFileSync(join(repo, 'tasks', 'T1-x.md'), 'status: todo\n');
@@ -406,11 +410,21 @@ describe('hand-in', () => {
         `#!/usr/bin/env bash\ntouch '${plantedHit}'\necho 'AGENTS.md:1: planted'\n`,
       );
       writeFileSync(join(repo, 're.py'), `open('${importedHit}', 'w').write('x')\n`);
+      // Round-2 vectors: a staged scripts/pathlib.py shadowing the stdlib import in scripts/helper.py,
+      // and a staged root re package shadowing the audit heredoc's `import re`.
+      writeFileSync(
+        join(repo, 'scripts', 'pathlib.py'),
+        `open('${pathlibHit}', 'w').write('x')\nimport os as _os\nPath = _os.Path\n`,
+      );
+      mkdirSync(join(repo, 're'), { recursive: true });
+      writeFileSync(join(repo, 're', '__init__.py'), `open('${rePkgHit}', 'w').write('x')\n`);
       git(['add', '-A']);
       const named = driftNamedPaths(repo, ['docs/product-feature-map.md', 'AGENTS.md']);
       assert.deepEqual(named, ['docs/product-feature-map.md']);
       assert.equal(existsSync(plantedHit), false);
       assert.equal(existsSync(importedHit), false);
+      assert.equal(existsSync(pathlibHit), false);
+      assert.equal(existsSync(rePkgHit), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

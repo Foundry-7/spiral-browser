@@ -42,7 +42,9 @@
 //
 // Headless command lines, model tiers and budgets live in agents/toolchain.toml. Logs: ../spiral-wt/_logs/.
 import { spawn, spawnSync } from 'node:child_process';
+import { X_OK } from 'node:constants';
 import {
+  accessSync,
   appendFileSync,
   copyFileSync,
   createWriteStream,
@@ -1576,18 +1578,24 @@ async function run(
  * refuses as before), never a broader allowance.
  *
  * The replay tree is DATA ONLY: it carries agent-authored files and the scope check has not passed yet, so
- * nothing from the diff may execute. The audit that runs is the BASE copy — every file it could execute is
- * restored from base afterwards (`scripts/` wholesale plus tracked `.py`), untracked root `.py` plants the
- * audit's inline python could import are deleted, python runs with `PYTHONSAFEPATH=1` (no cwd/script-dir
- * imports), the child env is scrubbed to PATH + python flags (no tokens), and a timeout bounds the run.
- * Only markdown/code data the audit reads (task statuses, doc lines) carries over from the diff. */
+ * nothing from the diff may execute. The audit that runs is the BASE copy — `scripts/` is reset wholesale
+ * to base (staged additions included), tracked `.py` is restored, non-base root `.py`/`.so` files and root
+ * packages (`<pkg>/__init__.py`) the audit's python could import are deleted, and python itself runs in
+ * isolated mode (`-I`, via a clean-dir shim first on PATH — `PYTHONSAFEPATH` alone is ignored before
+ * Python 3.11). The child env is scrubbed to PATH + a fresh empty HOME (no tokens), and a timeout bounds
+ * the run. Only markdown/code data the audit reads (task statuses, doc lines) carries over from the diff.
+ * POSIX only (the shim is a shell script); elsewhere the replay fails closed to no exemptions. */
 export function driftNamedPaths(wt, candidates) {
-  if (!candidates.length) return [];
+  if (!candidates.length || IS_WIN) return [];
   let tmp;
+  let shimDir;
+  let homeDir;
+  const gitEnv = toolEnv();
   try {
     const base = (
       spawnSync('git', ['-C', wt, 'merge-base', 'HEAD', 'origin/main'], {
         encoding: 'utf8',
+        env: gitEnv,
         maxBuffer: 1024 * 1024,
       }).stdout ?? ''
     ).trim();
@@ -1608,35 +1616,52 @@ export function driftNamedPaths(wt, candidates) {
         '.',
         ...candidates.map((p) => `:!${p}`),
       ],
-      { maxBuffer: 256 * 1024 * 1024 },
+      { env: gitEnv, maxBuffer: 256 * 1024 * 1024 },
     ).stdout;
     if (patch?.length) {
       const applied = spawnSync('git', ['-C', tmp, 'apply', '--index', '-'], {
         input: patch,
+        env: gitEnv,
         maxBuffer: 64 * 1024 * 1024,
       });
       if (applied.status !== 0) return [];
     }
-    // Restore every executable the audit might run from base, and drop untracked root .py plants.
+    // Reset scripts/ wholesale to base (rm + index reset + checkout, so staged additions cannot survive),
+    // restore tracked .py, and delete non-base root imports (files and packages) the audit could import.
+    rmSync(join(tmp, 'scripts'), { recursive: true, force: true });
+    sh('git', ['-C', tmp, 'reset', '-q', base, '--', 'scripts'], { check: false });
     sh('git', ['-C', tmp, 'checkout', base, '--', 'scripts'], { check: false });
     sh('git', ['-C', tmp, 'clean', '-fdx', 'scripts'], { check: false });
     sh('git', ['-C', tmp, 'checkout', base, '--', '*.py'], { check: false });
-    const baseRootPy = new Set(
-      sh('git', ['-C', wt, 'ls-tree', '--name-only', base], { check: false })
-        .split('\n')
-        .filter((n) => n.endsWith('.py')),
+    const baseRoot = new Set(
+      sh('git', ['-C', wt, 'ls-tree', '--name-only', base], { check: false }).split('\n'),
     );
-    for (const name of readdirSync(tmp))
-      if (name.endsWith('.py') && !baseRootPy.has(name)) rmSync(join(tmp, name), { force: true });
+    for (const entry of readdirSync(tmp, { withFileTypes: true })) {
+      if (baseRoot.has(entry.name)) continue;
+      const p = join(tmp, entry.name);
+      if (entry.isFile() && (entry.name.endsWith('.py') || entry.name.endsWith('.so')))
+        rmSync(p, { force: true });
+      else if (entry.isDirectory() && existsSync(join(p, '__init__.py')))
+        rmSync(p, { recursive: true, force: true });
+    }
+    // Python -I shim: a clean-dir python3/python first on PATH forces isolated mode (no cwd/script-dir
+    // imports, env ignored) even for base audit copies that do not pass -I themselves.
+    const python = replayPython();
+    if (!python) return [];
+    shimDir = mkdtempSync(join(tmpdir(), 'spiral-pyshim-'));
+    for (const n of ['python3', 'python'])
+      writeFileSync(join(shimDir, n), `#!/bin/sh\nexec ${JSON.stringify(python)} -I "$@"\n`, {
+        mode: 0o755,
+      });
+    homeDir = mkdtempSync(join(tmpdir(), 'spiral-drifthome-'));
     const audit = spawnSync('bash', ['scripts/audit-doc-drift.sh'], {
       cwd: tmp,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
       timeout: 120_000,
       env: {
-        PATH: process.env.PATH ?? '',
-        HOME: tmp,
-        PYTHONSAFEPATH: '1',
+        PATH: `${shimDir}:${process.env.PATH ?? ''}`,
+        HOME: homeDir,
         PYTHONNOUSERSITE: '1',
       },
     });
@@ -1653,7 +1678,27 @@ export function driftNamedPaths(wt, candidates) {
       sh('git', ['-C', wt, 'worktree', 'remove', '--force', tmp], { check: false });
       rmSync(tmp, { recursive: true, force: true });
     }
+    if (shimDir) rmSync(shimDir, { recursive: true, force: true });
+    if (homeDir) rmSync(homeDir, { recursive: true, force: true });
   }
+}
+
+/** The real python3/python executable on the runner PATH (toolEnv order), for the replay -I shim. */
+function replayPython() {
+  const pathEnv = toolEnv().PATH ?? '';
+  for (const dir of pathEnv.split(':')) {
+    if (!dir) continue;
+    for (const n of ['python3', 'python']) {
+      const cand = join(dir, n);
+      try {
+        accessSync(cand, X_OK);
+        return cand;
+      } catch {
+        // keep looking
+      }
+    }
+  }
+  return null;
 }
 
 /** The checks every hand-in passes before the runner commits (run and fix): a .agent/commit.md whose header
