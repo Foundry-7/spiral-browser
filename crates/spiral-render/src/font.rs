@@ -4,16 +4,15 @@
 //! stored as 5 columns from the left, each 7 bits with the least
 //! significant bit at the top.
 //!
-//! This is the only text path today. Script-aware shaping with
-//! real fonts lives behind Gyre's text module
-//! (`spiral_gyre::text::shape`, harfrust over skrifa fonts with
-//! per-run coverage fallback); the paint path that will consume
-//! shaped glyphs is owned by the rendering tasks. This bitmap
-//! font remains the ASCII software fallback: [`glyph_for_char`]
-//! maps any non-ASCII character to the space glyph so callers
-//! never need byte-level surgery, and wide (CJK) characters
-//! are blank too. The renderer still advances two columns for
-//! them, as Gyre measures (`spiral_gyre::text`).
+//! Page text is drawn from bundled outline fonts instead
+//! (M3-57, ADR 0047): Gyre shapes runs over its embedded
+//! DejaVu faces and this module rasterises the shaped
+//! glyph outlines ([`rasterize_outline`]). This bitmap
+//! font remains only for browser chrome drawn outside the
+//! display list (the permission prompt): [`glyph_for_char`]
+//! maps any non-ASCII character to the space glyph so
+//! callers never need byte-level surgery, and wide (CJK)
+//! characters are blank too, as before.
 
 /// Width of every glyph bitmap in pixels.
 pub const GLYPH_WIDTH: u32 = 5;
@@ -168,6 +167,223 @@ const FONT: [Glyph; 95] = [
     [0x08, 0x04, 0x08, 0x10, 0x08], // ~
 ];
 
+// ---------------------------------------------------------------------------
+// Outline glyph rasterisation (M3-57)
+// ---------------------------------------------------------------------------
+
+/// A rasterised outline glyph: per-pixel coverage
+/// (0–255, row-major from the top) plus its bearing
+/// relative to the pen position and baseline, in pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineGlyphBitmap {
+    /// Mask width in pixels.
+    pub width: u32,
+    /// Mask height in pixels.
+    pub height: u32,
+    /// X offset from the pen position to the mask's left
+    /// edge (may be negative).
+    pub left: i32,
+    /// Distance from the baseline up to the mask's top.
+    pub top: i32,
+    /// Coverage per pixel, row-major, length `width * height`.
+    /// Shared so the renderer's glyph cache can hand a
+    /// bitmap to the blit without copying it.
+    pub coverage: std::sync::Arc<[u8]>,
+}
+
+/// Collects a glyph outline as flattened contours in
+/// scaled pixel space (origin at the baseline, y up, as
+/// skrifa emits).
+#[derive(Default)]
+struct CollectPen {
+    contours: Vec<Vec<(f32, f32)>>,
+    current: Vec<(f32, f32)>,
+}
+
+impl CollectPen {
+    fn finish(&mut self) {
+        if !self.current.is_empty() {
+            self.contours.push(std::mem::take(&mut self.current));
+        }
+    }
+
+    fn last(&self) -> (f32, f32) {
+        self.current.last().copied().unwrap_or((0.0, 0.0))
+    }
+}
+
+fn steps_for(length: f32) -> usize {
+    let steps = (length / 3.0).ceil() as i64;
+    steps.clamp(2, 32) as usize
+}
+
+impl skrifa::outline::OutlinePen for CollectPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.finish();
+        self.current.push((x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.current.push((x, y));
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last();
+        let length = ((cx - x0).powi(2) + (cy - y0).powi(2)).sqrt()
+            + ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+        let steps = steps_for(length);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let mt = 1.0 - t;
+            let px = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x;
+            let py = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y;
+            self.current.push((px, py));
+        }
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last();
+        let length = ((cx0 - x0).powi(2) + (cy0 - y0).powi(2)).sqrt()
+            + ((cx1 - cx0).powi(2) + (cy1 - cy0).powi(2)).sqrt()
+            + ((x - cx1).powi(2) + (y - cy1).powi(2)).sqrt();
+        let steps = steps_for(length);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let mt = 1.0 - t;
+            let px = mt * mt * mt * x0
+                + 3.0 * mt * mt * t * cx0
+                + 3.0 * mt * t * t * cx1
+                + t * t * t * x;
+            let py = mt * mt * mt * y0
+                + 3.0 * mt * mt * t * cy0
+                + 3.0 * mt * t * t * cy1
+                + t * t * t * y;
+            self.current.push((px, py));
+        }
+    }
+
+    fn close(&mut self) {
+        self.finish();
+    }
+}
+
+/// Rasterise one outline glyph from font `bytes` at
+/// `px_size` (the em size in pixels), unhinted, with 4×4
+/// supersampled coverage. Returns `None` when the font or
+/// glyph cannot be read; a glyph with no outline (space)
+/// yields an empty bitmap.
+#[must_use]
+pub fn rasterize_outline(bytes: &[u8], glyph_id: u32, px_size: f32) -> Option<OutlineGlyphBitmap> {
+    use skrifa::outline::DrawSettings;
+    use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+    if !px_size.is_finite() || px_size <= 0.0 {
+        return None;
+    }
+    let font = FontRef::new(bytes).ok()?;
+    let glyph = font.outline_glyphs().get(GlyphId::new(glyph_id))?;
+    let settings = DrawSettings::unhinted(
+        skrifa::instance::Size::new(px_size),
+        skrifa::instance::LocationRef::default(),
+    );
+    let mut pen = CollectPen::default();
+    glyph.draw(settings, &mut pen).ok()?;
+    pen.finish();
+
+    // Flatten contours to closed segments (y up).
+    let mut segments: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for contour in &pen.contours {
+        if contour.len() < 2 {
+            continue;
+        }
+        for &(x, y) in contour {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        for pair in contour.windows(2) {
+            segments.push((pair[0].0, pair[0].1, pair[1].0, pair[1].1));
+        }
+        let first = contour[0];
+        let last = contour[contour.len() - 1];
+        if first != last {
+            segments.push((last.0, last.1, first.0, first.1));
+        }
+    }
+    if segments.is_empty()
+        || !min_x.is_finite()
+        || !max_x.is_finite()
+        || !min_y.is_finite()
+        || !max_y.is_finite()
+    {
+        return Some(OutlineGlyphBitmap {
+            width: 0,
+            height: 0,
+            left: 0,
+            top: 0,
+            coverage: std::sync::Arc::from(Vec::new()),
+        });
+    }
+
+    let left = min_x.floor() as i32;
+    let right = max_x.ceil() as i32;
+    let top = max_y.ceil() as i32;
+    let bottom = min_y.floor() as i32;
+    let width = right - left;
+    let height = top - bottom;
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+        return Some(OutlineGlyphBitmap {
+            width: 0,
+            height: 0,
+            left: 0,
+            top: 0,
+            coverage: std::sync::Arc::from(Vec::new()),
+        });
+    }
+
+    const SS: i32 = 4;
+    let inside = |x: f32, y: f32| -> bool {
+        let mut crossings = 0u32;
+        for &(x1, y1, x2, y2) in &segments {
+            if (y1 > y) != (y2 > y) {
+                let x_at_y = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+                if x < x_at_y {
+                    crossings += 1;
+                }
+            }
+        }
+        crossings % 2 == 1
+    };
+
+    let mut coverage = vec![0u8; (width as usize) * (height as usize)];
+    for row in 0..height {
+        for col in 0..width {
+            let mut hits = 0u32;
+            for sub_y in 0..SS {
+                let sample_y = top as f32 - (row as f32 + (sub_y as f32 + 0.5) / SS as f32);
+                for sub_x in 0..SS {
+                    let sample_x = left as f32 + (col as f32 + (sub_x as f32 + 0.5) / SS as f32);
+                    if inside(sample_x, sample_y) {
+                        hits += 1;
+                    }
+                }
+            }
+            coverage[(row as usize) * (width as usize) + col as usize] =
+                (hits * 255 / (SS * SS) as u32) as u8;
+        }
+    }
+    Some(OutlineGlyphBitmap {
+        width: width as u32,
+        height: height as u32,
+        left,
+        top,
+        coverage: std::sync::Arc::from(coverage),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +428,35 @@ mod tests {
         assert_eq!(glyph_for_char('é'), space_glyph());
         assert_eq!(glyph_for_char('ア'), space_glyph());
         assert_eq!(glyph_for_char('\u{1F600}'), space_glyph());
+    }
+
+    #[test]
+    fn outline_rasterises_bundled_latin1_and_space_is_empty() {
+        use skrifa::MetadataProvider;
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let font = skrifa::FontRef::new(bytes).expect("bundled face parses");
+        let e_acute = font.charmap().map('é').expect("bundle covers é");
+        let bitmap = rasterize_outline(bytes, e_acute.to_u32(), 32.0).expect("rasterises");
+        assert!(bitmap.width > 0 && bitmap.height > 0, "{bitmap:?}");
+        assert!(
+            bitmap.coverage.iter().any(|&c| c > 0),
+            "é must draw ink (the bitmap font drew it blank)"
+        );
+        assert_eq!(
+            bitmap.coverage.len(),
+            (bitmap.width * bitmap.height) as usize
+        );
+        let space = font.charmap().map(' ').expect("bundle covers space");
+        let blank = rasterize_outline(bytes, space.to_u32(), 32.0).expect("space rasterises");
+        assert_eq!(blank.coverage.len(), 0, "space has no outline ink");
+        // Smooth at size: a larger em gives a larger mask.
+        let small = rasterize_outline(bytes, e_acute.to_u32(), 8.0).expect("small rasterises");
+        assert!(
+            bitmap.width > small.width,
+            "32px mask wider than 8px mask: {} vs {}",
+            bitmap.width,
+            small.width
+        );
+        assert!(rasterize_outline(b"not a font", 1, 16.0).is_none());
     }
 }

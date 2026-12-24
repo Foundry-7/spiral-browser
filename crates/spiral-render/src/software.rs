@@ -9,8 +9,7 @@
 
 use thiserror::Error;
 
-use spiral_gyre::measure::CHAR_WIDTH_EM;
-use spiral_gyre::text::east_asian_width_units;
+use spiral_gyre::TextFont;
 use spiral_paint::{Color, DisplayList, RenderOp};
 
 use crate::font;
@@ -113,6 +112,19 @@ fn compose(outer: Transform, inner: Transform) -> Transform {
     }
 }
 
+/// Ascender of a bundled face in pixels at `px_size`
+/// (0.8 em when the face will not parse — the bundled
+/// faces always parse, so this is only a guard).
+fn ascender_px(face: &[u8], px_size: f32) -> f32 {
+    use skrifa::{instance::LocationRef, MetadataProvider};
+    skrifa::FontRef::new(face)
+        .map(|font| {
+            font.metrics(skrifa::instance::Size::new(px_size), LocationRef::default())
+                .ascent
+        })
+        .unwrap_or(px_size * 0.8)
+}
+
 fn color_to_rgba(c: Color) -> Rgba {
     let a = c.a.clamp(0.0, 1.0);
     [c.r, c.g, c.b, (a * 255.0).round().clamp(0.0, 255.0) as u8]
@@ -137,6 +149,10 @@ pub struct SoftwareRenderer {
     pixels: Vec<Rgba>,
     /// Saved layers pushed by `PushLayer` (with their effective opacity).
     layer_stack: Vec<(Vec<Rgba>, f32)>,
+    /// Rasterised outline glyphs by (face bytes identity,
+    /// glyph id, pixel size bits) (M3-57): repeated letters
+    /// in one frame rasterise once.
+    glyph_cache: std::collections::HashMap<(usize, usize, u32, u32), font::OutlineGlyphBitmap>,
 }
 
 impl SoftwareRenderer {
@@ -151,6 +167,7 @@ impl SoftwareRenderer {
             height,
             pixels,
             layer_stack: Vec::new(),
+            glyph_cache: std::collections::HashMap::new(),
         })
     }
 
@@ -182,6 +199,7 @@ impl SoftwareRenderer {
             height,
             pixels,
             layer_stack: Vec::new(),
+            glyph_cache: std::collections::HashMap::new(),
         })
     }
 
@@ -265,9 +283,19 @@ impl SoftwareRenderer {
                     y,
                     text,
                     font_size,
+                    font: text_font,
                     color,
                 } => {
-                    self.draw_text(*x, *y, text, *font_size, *color, parent_xform, parent_clip);
+                    self.draw_text(
+                        *x,
+                        *y,
+                        text,
+                        *font_size,
+                        *text_font,
+                        *color,
+                        parent_xform,
+                        parent_clip,
+                    );
                 }
                 RenderOp::DrawImage {
                     x,
@@ -375,6 +403,7 @@ impl SoftwareRenderer {
         y: f32,
         text: &str,
         font_size: f32,
+        text_font: TextFont,
         color: Color,
         xform: Transform,
         clip: Option<(i32, i32, i32, i32)>,
@@ -384,12 +413,14 @@ impl SoftwareRenderer {
         }
         let rgba = color_to_rgba(color);
         let (tx, ty) = xform.apply(x, y);
-        // One cell is as wide as layout measures a column; the glyph
-        // keeps its proportions and is centred in the font size.
-        // A scaled transform (HiDPI painting, M3-53) scales the
-        // column metrics with it — assuming the uniform-scale
-        // matrices the slice path builds; rotated transforms
-        // keep the pre-existing translation-only approximation.
+        // Outline text (M3-57): shape the run over the
+        // bundled fallback faces and draw each glyph's
+        // outline from the face that shaped it, advancing
+        // by the shaped advances layout measured. A scaled
+        // transform (HiDPI painting, M3-53) scales the em
+        // with it — assuming the uniform-scale matrices the
+        // slice path builds; rotated transforms keep the
+        // pre-existing translation-only approximation.
         let sx = if xform.a.is_finite() && xform.a > 0.0 {
             xform.a
         } else {
@@ -400,14 +431,97 @@ impl SoftwareRenderer {
         } else {
             1.0
         };
-        let column = font_size * sx * CHAR_WIDTH_EM;
-        let scale = (column / font::GLYPH_ADVANCE as f32).max(0.1);
-        let top = ty + (font_size * sy - font::GLYPH_HEIGHT as f32 * scale) / 2.0;
-        let mut columns = 0;
-        for ch in text.chars() {
-            let cx = tx + columns as f32 * column;
-            self.blit_glyph(cx, top, scale, &font::glyph_for_char(ch), rgba, clip);
-            columns += east_asian_width_units(ch);
+        let px_size = font_size * sy;
+        if !px_size.is_finite() || px_size <= 0.0 {
+            return;
+        }
+        let faces = text_font.fallback_faces();
+        let glyphs = spiral_gyre::text::shape(text, &faces, 0);
+        if glyphs.is_empty() {
+            return;
+        }
+        // `y` is the top of the font-size band; the
+        // baseline sits one ascender below it.
+        let ascender_px = ascender_px(faces[0], px_size);
+        let baseline_y = ty + ascender_px;
+        let advance_scale = font_size * sx / spiral_gyre::fonts::UNITS_PER_EM;
+        let mut pen_x = tx;
+        for glyph in &glyphs {
+            let face = faces[glyph.font_index.min(faces.len() - 1)];
+            let key = (
+                face.as_ptr() as usize,
+                face.len(),
+                glyph.glyph_id,
+                px_size.to_bits(),
+            );
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.glyph_cache.entry(key) {
+                match font::rasterize_outline(face, glyph.glyph_id, px_size) {
+                    Some(bitmap) => {
+                        entry.insert(bitmap);
+                    }
+                    None => {
+                        pen_x += glyph.advance_x as f32 * advance_scale;
+                        continue;
+                    }
+                }
+            }
+            let bitmap = self
+                .glyph_cache
+                .get(&key)
+                .expect("glyph cache populated above")
+                .clone();
+            // Floor (not truncation) keeps placement
+            // translation-invariant between tile space and
+            // frame space (M2-14 tile cache), as the old
+            // bitmap blit did.
+            let dest_left = pen_x.floor() as i32 + bitmap.left;
+            let dest_top = baseline_y.floor() as i32 - bitmap.top;
+            self.blit_outline(&bitmap, dest_left, dest_top, rgba, clip);
+            pen_x += glyph.advance_x as f32 * advance_scale;
+        }
+    }
+
+    fn blit_outline(
+        &mut self,
+        bitmap: &font::OutlineGlyphBitmap,
+        dest_left: i32,
+        dest_top: i32,
+        color: Rgba,
+        clip: Option<(i32, i32, i32, i32)>,
+    ) {
+        for row in 0..bitmap.height as i32 {
+            let dy = dest_top + row;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            if let Some((_, ly, _, hy)) = clip {
+                if dy < ly || dy >= hy {
+                    continue;
+                }
+            }
+            for col in 0..bitmap.width as i32 {
+                let coverage =
+                    bitmap.coverage[(row as usize) * (bitmap.width as usize) + col as usize];
+                if coverage == 0 {
+                    continue;
+                }
+                let dx = dest_left + col;
+                if dx < 0 || dx >= self.width as i32 {
+                    continue;
+                }
+                if let Some((lx, _, hx, _)) = clip {
+                    if dx < lx || dx >= hx {
+                        continue;
+                    }
+                }
+                let alpha = (color[3] as u32 * coverage as u32 / 255) as u8;
+                if alpha == 0 {
+                    continue;
+                }
+                let idx = (dy as u32 * self.width + dx as u32) as usize;
+                self.pixels[idx] =
+                    blend_pixel(self.pixels[idx], [color[0], color[1], color[2], alpha]);
+            }
         }
     }
 
@@ -565,53 +679,9 @@ impl SoftwareRenderer {
         self.fill_rect(x1 - half, y0, x1 + half, y1, color, clip);
     }
 
-    fn blit_glyph(
-        &mut self,
-        x: f32,
-        y: f32,
-        scale: f32,
-        glyph: &font::Glyph,
-        color: Rgba,
-        clip: Option<(i32, i32, i32, i32)>,
-    ) {
-        let gw = (font::GLYPH_WIDTH as f32 * scale).ceil() as i32;
-        let gh = (font::GLYPH_HEIGHT as f32 * scale).ceil() as i32;
-        // Floor, not truncation: `as i32` rounds toward
-        // zero, which is not translation-invariant for
-        // negative coordinates — a glyph at x=251.4 in
-        // the full frame and x=-4.6 in tile space must
-        // land on relative pixels differing by exactly
-        // the tile origin (M2-14 tile cache).
-        let base_x = x.floor() as i32;
-        let base_y = y.floor() as i32;
-        for py in 0..gh {
-            let src_y = ((py as f32) / scale) as usize;
-            if src_y >= font::GLYPH_HEIGHT as usize {
-                continue;
-            }
-            for px in 0..gw {
-                let src_x = ((px as f32) / scale) as usize;
-                if src_x >= font::GLYPH_WIDTH as usize {
-                    continue;
-                }
-                if (glyph[src_x] >> src_y) & 1 == 0 {
-                    continue;
-                }
-                let dx = base_x + px;
-                let dy = base_y + py;
-                if dx < 0 || dy < 0 || dx >= self.width as i32 || dy >= self.height as i32 {
-                    continue;
-                }
-                if let Some((lx, ly, hx, hy)) = clip {
-                    if dx < lx || dy < ly || dx >= hx || dy >= hy {
-                        continue;
-                    }
-                }
-                let idx = (dy as u32 * self.width + dx as u32) as usize;
-                self.pixels[idx] = blend_pixel(self.pixels[idx], color);
-            }
-        }
-    }
+    // (The pre-M3-57 bitmap `blit_glyph` is gone: page
+    // text draws outlines now. The bitmap font itself
+    // remains for browser chrome in window.rs.)
 
     /// Composite the current framebuffer (top) over the saved `before`
     /// snapshot (bottom) at `opacity`, storing the result back into the
@@ -724,90 +794,139 @@ mod tests {
         assert_eq!(r.pixels()[3 * 10 + 3], [255, 255, 255, 255]);
     }
 
+    fn text_op(text: &str, font_size: f32) -> RenderOp {
+        RenderOp::DrawText {
+            x: 0.0,
+            y: 0.0,
+            text: text.to_string(),
+            font_size,
+            font: TextFont::default(),
+            color: opaque(255, 255, 255),
+        }
+    }
+
     #[test]
     fn text_renders_glyphs() {
-        let mut r = SoftwareRenderer::new(60, 20, [0, 0, 0, 0]).unwrap();
-        let list = DisplayList {
-            ops: vec![RenderOp::DrawText {
-                x: 0.0,
-                y: 0.0,
-                text: "A".to_string(),
-                font_size: 7.0,
-                color: opaque(255, 255, 255),
-            }],
-        };
-        r.draw(&list).unwrap();
-        let drawn = r.pixels().iter().filter(|p| p[3] > 0).count();
-        assert!(drawn > 0, "expected at least one drawn pixel, got 0");
+        // Outline text (M3-57): "A" at 16px draws ink, and
+        // é (blank in the old bitmap font) draws ink too.
+        for text in ["A", "é"] {
+            let mut r = SoftwareRenderer::new(60, 24, [0, 0, 0, 0]).unwrap();
+            let list = DisplayList {
+                ops: vec![text_op(text, 16.0)],
+            };
+            r.draw(&list).unwrap();
+            let drawn = r.pixels().iter().filter(|p| p[3] > 0).count();
+            assert!(drawn > 0, "{text:?}: expected drawn pixels, got 0");
+        }
     }
 
-    /// Asymmetric letters come out upright, unmirrored and whole,
-    /// at 1x (a 12px font) and enlarged.
+    /// Asymmetric letters come out upright, unmirrored and
+    /// whole at small and enlarged sizes (M3-57 outline
+    /// replacement for the bitmap orientation pin): F's top
+    /// bar is its widest part and sits at the top, and h
+    /// carries ink on both stems through its middle.
     #[test]
     fn glyph_orientation() {
-        let f = [
-            "#####", "#....", "#....", "###..", "#....", "#....", "#....",
-        ];
-        let h = [
-            "#....", "#....", "#.##.", "##..#", "#...#", "#...#", "#...#",
-        ];
-        for scale in [1usize, 3] {
-            let mut r = SoftwareRenderer::new(40, 36, [0, 0, 0, 0]).unwrap();
+        // Render one letter at a time so bands cannot mix
+        // ink from a neighbouring glyph.
+        let band_rights = |text: &str, size: f32| -> (u32, u32, u32, u32) {
+            let mut r = SoftwareRenderer::new(80, 64, [0, 0, 0, 0]).unwrap();
             r.draw(&DisplayList {
-                ops: vec![RenderOp::DrawText {
-                    x: 0.0,
-                    y: 0.0,
-                    text: "Fh".to_string(),
-                    font_size: (12 * scale) as f32,
-                    color: opaque(255, 255, 255),
-                }],
+                ops: vec![text_op(text, size)],
             })
             .unwrap();
-            // The 7-pixel glyph is centred in the 12-pixel font size.
-            let top = (2.5 * scale as f32) as usize;
-            for (letter, left) in [(f, 0), (h, 6 * scale)] {
-                let drawn: Vec<String> = (0..7 * scale)
-                    .map(|y| {
-                        (0..5 * scale)
-                            .map(|x| match r.pixels()[(top + y) * 40 + left + x][3] {
-                                0 => '.',
-                                _ => '#',
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let expected: Vec<String> = letter
-                    .iter()
-                    .flat_map(|row| {
-                        let wide = row.chars().flat_map(|c| [c].repeat(scale)).collect();
-                        vec![wide; scale]
-                    })
-                    .collect();
-                assert_eq!(drawn, expected, "scale {scale}");
-            }
+            let ink = |x: u32, y: u32| r.pixels()[(y * 80 + x) as usize][3] > 0;
+            let rows: Vec<u32> = (0..64).filter(|&y| (0..80).any(|x| ink(x, y))).collect();
+            assert!(!rows.is_empty(), "{text} at {size}: no ink");
+            let (top_row, bottom_row) = (*rows.first().unwrap(), *rows.last().unwrap());
+            let height = bottom_row - top_row + 1;
+            let right_in = |band: std::ops::RangeInclusive<u32>| {
+                (0..80)
+                    .filter(|&x| band.clone().any(|y| ink(x, y)))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let top_right = right_in(top_row..=top_row + height / 4);
+            let bottom_right = right_in(bottom_row - height / 4..=bottom_row);
+            let mid_left = (0..80)
+                .filter(|&x| (top_row + height / 3..top_row + 2 * height / 3).any(|y| ink(x, y)))
+                .min()
+                .unwrap_or(0);
+            let mid_right = (0..80)
+                .filter(|&x| (top_row + height / 3..top_row + 2 * height / 3).any(|y| ink(x, y)))
+                .max()
+                .unwrap_or(0);
+            (top_right, bottom_right, mid_left, mid_right)
+        };
+        for size in [12.0f32, 36.0] {
+            // F upright: top bar reaches further right
+            // than the stem foot (a vertically flipped or
+            // mirrored F fails this).
+            let (f_top, f_bottom, _, _) = band_rights("F", size);
+            assert!(
+                f_top > f_bottom,
+                "size {size}: F top right {f_top} must exceed bottom {f_bottom}"
+            );
+            // h upright: through its middle it carries ink
+            // across a wide span (left stem plus arch), and
+            // its top is its tall left stem only (top band
+            // narrower than the middle span).
+            let (h_top, _, h_mid_left, h_mid_right) = band_rights("h", size);
+            assert!(
+                h_mid_right > h_top && h_mid_left < h_top,
+                "size {size}: h middle span {h_mid_left}..={h_mid_right} vs top right {h_top}"
+            );
         }
     }
 
-    /// A letter after others starts at the column layout gives it: two
-    /// columns for a wide character, one for any other.
+    /// A letter starts where the shaped advances of the
+    /// text before it put it (M3-57): spaces and a Latin-1
+    /// letter advance the pen by their bundled face
+    /// advances, matching what layout measures.
     #[test]
-    fn letters_advance_by_layout_columns() {
-        for text in ["  I", "\u{e9} I", "\u{6f22}I"] {
-            let mut r = SoftwareRenderer::new(40, 16, [0, 0, 0, 0]).unwrap();
+    fn letters_advance_by_shaped_widths() {
+        let first_ink = |text: &str| -> Option<u32> {
+            let mut r = SoftwareRenderer::new(60, 20, [0, 0, 0, 0]).unwrap();
             r.draw(&DisplayList {
-                ops: vec![RenderOp::DrawText {
-                    x: 0.0,
-                    y: 0.0,
-                    text: text.to_string(),
-                    font_size: 12.0,
-                    color: opaque(255, 255, 255),
-                }],
+                ops: vec![text_op(text, 12.0)],
             })
             .unwrap();
-            let drawn = (0..40).find(|x| (0..16).any(|y| r.pixels()[y * 40 + x][3] > 0));
-            // Two 6px columns, then the blank left edge of "I".
-            assert_eq!(drawn, Some(13), "{text:?}");
-        }
+            (0..60)
+                .find(|&x| (0..20).any(|y| r.pixels()[y * 60 + x][3] > 0))
+                .map(|x| x as u32)
+        };
+        let base = first_ink("I").expect("I draws ink");
+        // Blank prefixes shift the I's first ink by the
+        // shaped advance sum.
+        let shifted = first_ink("  I").expect("space-prefixed I draws ink");
+        let expected = spiral_gyre::fonts::shaped_width_px("  ", TextFont::default(), 12.0);
+        let delta = shifted as f32 - base as f32;
+        assert!(
+            (delta - expected).abs() <= 2.0,
+            "spaces shift {delta}px, shaped advance {expected}px"
+        );
+        // é draws ink in its own advance, and the I after
+        // it lands beyond that advance.
+        let e_acute_first = first_ink("é").expect("é draws ink");
+        let e_acute_width = spiral_gyre::fonts::shaped_width_px("é", TextFont::default(), 12.0);
+        let pair_first = first_ink("éI").filter(|&x| x == e_acute_first);
+        assert!(
+            pair_first.is_some(),
+            "éI must start with é ink at {e_acute_first}"
+        );
+        let mut r = SoftwareRenderer::new(60, 20, [0, 0, 0, 0]).unwrap();
+        r.draw(&DisplayList {
+            ops: vec![text_op("éI", 12.0)],
+        })
+        .unwrap();
+        let pair_last = (0..60)
+            .rev()
+            .find(|&x| (0..20).any(|y| r.pixels()[y * 60 + x][3] > 0))
+            .expect("éI draws ink");
+        assert!(
+            (pair_last as f32) > e_acute_width,
+            "I ink must pass é advance {e_acute_width}px, last ink at {pair_last}"
+        );
     }
 
     #[test]

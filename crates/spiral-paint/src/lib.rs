@@ -54,12 +54,14 @@ pub enum RenderOp {
         color: Color,
         stroke_width: f32,
     },
-    /// Draw text at a position.
+    /// Draw text at a position, in the resolved bundled
+    /// font layout measured it in (M3-57).
     DrawText {
         x: f32,
         y: f32,
         text: String,
         font_size: f32,
+        font: spiral_gyre::TextFont,
         color: Color,
     },
     /// Draw an image. Pixel data is shared (`Arc`) so
@@ -566,6 +568,7 @@ impl DirtyRegion {
 #[derive(Debug, Clone, Copy, Default)]
 struct TextStyle {
     color: Option<Color>,
+    font: Option<spiral_gyre::TextFont>,
 }
 
 /// One decoded page image available to paint (M3-52):
@@ -669,6 +672,12 @@ impl PaintEngine {
                     y: line.y,
                     text: line.text.clone(),
                     font_size: line.font_size,
+                    // The element walk's resolved font is
+                    // authoritative (it folds the cascade
+                    // through styled ancestors); the line's
+                    // measured font covers text with no
+                    // styled ancestor.
+                    font: inherited.font.unwrap_or(line.font),
                     color,
                 }));
             }
@@ -690,7 +699,10 @@ impl PaintEngine {
                 self.paint_background_image(&node.box_model, &style, base_url, images, ops);
                 self.paint_borders(&node.box_model, &style, effective, ops);
                 self.paint_replaced_content(dom, node, &style, effective, base_url, images, ops);
-                let child_style = TextStyle { color: text_color };
+                let child_style = TextStyle {
+                    color: text_color,
+                    font: Some(style.text_font()),
+                };
                 for child in &node.children {
                     self.paint_node(dom, child, stylesheet, child_style, base_url, images, ops);
                 }
@@ -826,6 +838,7 @@ impl PaintEngine {
                 y: content.y,
                 text: alt.to_string(),
                 font_size: style.font_size_px(),
+                font: style.text_font(),
                 color: effective,
             });
         }
@@ -986,6 +999,7 @@ mod tests {
                             x: text_box.content.x,
                             y: text_box.content.y,
                             font_size: 16.0,
+                            font: spiral_gyre::TextFont::default(),
                             text: text.to_string(),
                         })
                         .into_iter()
@@ -1065,6 +1079,7 @@ mod tests {
                 y: 9.0,
                 text: "Hi".to_string(),
                 font_size: 16.0,
+                font: spiral_gyre::TextFont::default(),
                 color: Color {
                     r: 0,
                     g: 0,
@@ -1208,6 +1223,7 @@ mod tests {
             y,
             text: text.to_string(),
             font_size: 20.0,
+            font: spiral_gyre::TextFont::default(),
             color: Color::BLACK,
         };
         assert_eq!(list.ops, [line(2.5, "Hello"), line(27.5, "paint")]);
@@ -1270,6 +1286,7 @@ mod tests {
             y: 0.0,
             text: "abc".to_string(),
             font_size: 10.0,
+            font: spiral_gyre::TextFont::default(),
             color: Color::BLACK,
         };
         let b = text.bounds().unwrap();

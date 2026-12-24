@@ -9,6 +9,10 @@
 pub mod block;
 pub mod box_model;
 pub mod flex;
+/// Bundled outline fonts (M3-57, ADR 0047): embedded
+/// DejaVu faces, the resolved [`TextFont`] descriptor,
+/// and shaped measurement over the faces drawn.
+pub mod fonts;
 pub mod grid;
 pub mod inline;
 pub mod measure;
@@ -28,6 +32,7 @@ use spiral_dom::{Dom, NodeId};
 pub use spiral_fmt::Stylesheet;
 
 pub use box_model::{BoxModel, EdgeSizes, LayoutDimensions};
+pub use fonts::{GenericFamily, TextFont};
 pub use style::{css_color, BorderSide, CascadeStylesheets, ResolvedStyle};
 
 /// Layout node.
@@ -50,6 +55,10 @@ pub struct TextLine {
     pub y: f32,
     /// Font size the text was measured at, in pixels.
     pub font_size: f32,
+    /// Resolved font the text was measured in (M3-57):
+    /// paint carries it to the rasteriser so the face
+    /// drawn is the face measured.
+    pub font: TextFont,
     /// The text, with its whitespace collapsed.
     pub text: String,
 }

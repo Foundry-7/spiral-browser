@@ -85,6 +85,7 @@ pub fn build_hello_display_list(tab: &TabState, theme: &BrowserTheme) -> Display
         y: status_y,
         text: status_text,
         font_size: status_size,
+        font: spiral_gyre::TextFont::default(),
         color: theme.text_secondary,
     });
 

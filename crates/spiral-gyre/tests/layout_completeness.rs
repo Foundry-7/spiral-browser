@@ -8,6 +8,20 @@ use spiral_css::CssParser;
 use spiral_dom::{Dom, NodeId};
 use spiral_gyre::{LayoutEngine, LayoutNode};
 
+/// Shaped width at the default 16px sans face (M3-57):
+/// layout measures bundled-font advances, so coordinate
+/// expectations derive from the same shaping.
+fn shaped(word: &str) -> f32 {
+    spiral_gyre::fonts::shaped_width_px(word, spiral_gyre::TextFont::default(), 16.0)
+}
+
+fn assert_close(actual: f32, expected: f32, what: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-3,
+        "{what}: {actual} vs shaped {expected}"
+    );
+}
+
 fn layout_dom_css(dom: &Dom, css: &str, width: f32, height: f32) -> LayoutNode {
     let mut parser = CssParser::new();
     parser.parse(css).expect("CSS parse success");
@@ -59,8 +73,12 @@ fn inline_text_wraps_at_container_width() {
     let text = txt(&mut dom, p, "aaaa bbbb cccc");
     let layout = layout_dom_css(&dom, ".p { width: 96px; }", 800.0, 600.0);
     let text_node = box_of(&layout, text);
-    // Line 1: "aaaa bbbb" (72px); line 2: "cccc".
-    assert_eq!(text_node.box_model.content.width, 72.0);
+    // Line 1: "aaaa bbbb" at shaped advances; line 2: "cccc".
+    assert_close(
+        text_node.box_model.content.width,
+        shaped("aaaa") + shaped(" ") + shaped("bbbb"),
+        "wrapped line 1 width",
+    );
     assert_eq!(text_node.box_model.content.height, 40.0);
     assert_eq!(box_of(&layout, p).box_model.content.height, 40.0);
 }
@@ -75,9 +93,13 @@ fn inline_elements_share_a_line_with_collapsed_space() {
     let second = el(&mut dom, div, "span", None);
     txt(&mut dom, second, "bb");
     let layout = layout_dom_css(&dom, ".row { width: 500px; }", 800.0, 600.0);
-    // "aaaa" is 32px, one collapsed space is 8px.
+    // "aaaa" at its shaped advance, one collapsed space.
     assert_eq!(box_of(&layout, first).box_model.content.x, 0.0);
-    assert_eq!(box_of(&layout, second).box_model.content.x, 40.0);
+    assert_close(
+        box_of(&layout, second).box_model.content.x,
+        shaped("aaaa") + shaped(" "),
+        "second span x",
+    );
     assert_eq!(box_of(&layout, second).box_model.content.y, 0.0);
     assert_eq!(box_of(&layout, div).box_model.content.height, 20.0);
 }
@@ -109,7 +131,11 @@ fn text_align_center_shifts_the_line() {
         800.0,
         600.0,
     );
-    assert_eq!(box_of(&layout, text).box_model.content.x, 84.0);
+    assert_close(
+        box_of(&layout, text).box_model.content.x,
+        (200.0 - shaped("aaaa")) / 2.0,
+        "centred text x",
+    );
 }
 
 #[test]
@@ -122,9 +148,17 @@ fn inline_element_padding_offsets_its_fragments() {
     let css = ".row { width: 500px; } .s { margin-left: 5px; padding-left: 10px; }";
     let layout = layout_dom_css(&dom, css, 800.0, 600.0);
     let span_node = box_of(&layout, span);
-    // 8px for "a", then 5px margin + 10px padding.
-    assert_eq!(span_node.box_model.content.x, 23.0);
-    assert_eq!(span_node.box_model.content.width, 16.0);
+    // Shaped "a", then 5px margin + 10px padding.
+    assert_close(
+        span_node.box_model.content.x,
+        shaped("a") + 15.0,
+        "span content x",
+    );
+    assert_close(
+        span_node.box_model.content.width,
+        shaped("bb"),
+        "span content width",
+    );
     assert_eq!(span_node.box_model.padding.left, 10.0);
     assert_eq!(span_node.box_model.margin.left, 5.0);
 }
@@ -410,7 +444,11 @@ fn inline_text_avoids_a_left_float() {
     let layout = layout_dom_css(&dom, css, 800.0, 600.0);
     let text_node = box_of(&layout, text);
     assert_eq!(text_node.box_model.content.x, 50.0);
-    assert_eq!(text_node.box_model.content.width, 40.0);
+    assert_close(
+        text_node.box_model.content.width,
+        shaped("aa") + shaped(" ") + shaped("bb"),
+        "float-avoiding text width",
+    );
 }
 
 #[test]

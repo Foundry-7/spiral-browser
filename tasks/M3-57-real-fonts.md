@@ -1,7 +1,7 @@
 ---
 id: M3-57
 title: Draw text with real fonts
-status: claimed
+status: done
 branch: task/M3-57
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -55,8 +55,75 @@ folders and nothing else.
 
 ## Reachability
 
-`main.rs` (PNG slice and `--window`) → every page.
+`main.rs` (PNG slice and `--window`) → slice/renderer
+layout (Gyre shaped measurement) → paint `DrawText` →
+`SoftwareRenderer` outline glyphs → every page.
 
 ## Result
 
-_Not started._
+Done (ADR 0047). Bundled subsetted DejaVu 2.37 faces
+(Sans/Serif/Sans Mono × regular/bold/oblique/bold-oblique,
+~1.6 MB embedded via `spiral_gyre::fonts`; provenance,
+archive SHA-256 and the subsetting command in
+`crates/spiral-gyre/assets/fonts/README.md`, licence
+alongside). The cascade resolves `font-family` (generic
+families plus common named families), `font-weight`
+(≥600/bold) and `font-style` (italic/oblique) into a
+`TextFont` carried on text lines and `RenderOp::DrawText`;
+UA defaults make `strong`/`b`/headings bold, `em`/`i`
+italic and `code` & friends monospace. Layout measures
+words by harfrust-shaped advances over the same faces
+(measured through a small word-width cache), paint
+carries the font, and the software rasteriser fills
+unhinted skrifa outlines with 4× supersampled coverage
+and a per-renderer glyph cache, advancing by the shaped
+advances and placing glyphs floor-wise so tile-space and
+frame-space renders stay pixel-identical (the M2-14
+tile tests pin this). Uncovered characters draw the
+face's `.notdef` box, never blank. The 5×7 bitmap font
+now draws only the window permission prompt (browser
+chrome outside the display list).
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-browser --test page_fonts` —
+  4 passed (1 ignored capture): é/α/ж/ß draw ink at 64px;
+  bold ink exceeds regular, italic/serif/mono frames all
+  differ from regular, mono is wider, italic slant leans;
+  UA `<strong>`/`<code>` faces apply with no author
+  styling; a div wraps at the shaped width of its text.
+  Screenshot evidence in
+  `crates/spiral-browser/tests/fixtures/page-fonts.png`
+  (ignored `capture_fonts_screenshot`, regenerated with
+  `SPIRAL_SCREENSHOT_OUT` set): Café, Greek, Cyrillic,
+  bold, italic, serif and mono lines all upright.
+- `cargo test -p spiral-gyre -p spiral-paint -p spiral-render`
+  and `cargo test -p spiral-browser` — green after
+  converting the exact old-model width expectations to
+  shaped-advance oracles and regenerating the screenshot
+  fixtures (below).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`,
+  workspace tests, build, orphan-exports, doc-drift),
+  re-run after the record edits below.
+
+Deviations recorded: `crates/spiral-browser/tests/fixtures/alpha-slice.png`
+and `beta-slice.png` regenerated (outside `owns:`; the
+screenshot gate in `window.rs` requires deliberate
+regeneration on a deliberate rendering change, and its
+comment now records M3-57), and the capture PNG committed
+at `crates/spiral-browser/tests/fixtures/page-fonts.png`
+(evidence fixture beside the owned `page_fonts.rs` test).
+The M3 gate's fonts row stays pending on M3-46's reviewed
+pictures; no gate line changed (doc-drift green).
+
+Leftovers (each names its owner):
+
+- `@font-face` downloads, system/bundled fallback for
+  scripts outside the subset (CJK, Arabic, …) and colour
+  emoji → M3-69 (created in this PR; goal 3 of this task
+  asked for them to be named here).
+- The `font:` shorthand is not parsed into longhands →
+  M3-13.
+- Hinted glyph rendering (the rasteriser is unhinted by
+  ADR decision) → M3-12, whose GPU path takes the shaped
+  glyph items.

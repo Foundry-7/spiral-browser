@@ -738,13 +738,22 @@ mod tests {
 
     #[test]
     fn words_wrap_to_the_line_width() {
-        // "aaaa bbbb cccc" at 8px/char + 8px spaces: 32+8+32=72
-        // fits 80px, adding " cccc" (40) would not.
-        let result = run("aaaa bbbb cccc", 80.0);
+        // M3-57 shaped advances: pick a width fitting
+        // exactly two words (plus slack), so the third
+        // wraps to a second 20px line.
+        let shaped = |word: &str| {
+            crate::fonts::shaped_width_px(word, crate::fonts::TextFont::default(), 16.0)
+        };
+        let two_words = shaped("aaaa") + shaped(" ") + shaped("bbbb");
+        let result = run("aaaa bbbb cccc", two_words + 1.0);
         assert!(result.has_content);
         assert_eq!(result.height, 40.0);
         let node = &result.nodes[0];
-        assert_eq!(node.box_model.content.width, 72.0);
+        assert!(
+            (node.box_model.content.width - two_words).abs() < 1e-3,
+            "line width {} vs shaped {two_words}",
+            node.box_model.content.width
+        );
         assert_eq!(node.box_model.content.height, 40.0);
     }
 

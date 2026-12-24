@@ -349,6 +349,7 @@ mod tests {
                     y: 40.0,
                     text: "Tile".to_string(),
                     font_size: 14.0,
+                    font: spiral_gyre::TextFont::default(),
                     color: opaque(255, 255, 255),
                 },
                 RenderOp::Clip {
@@ -447,6 +448,7 @@ mod tests {
                 y: 4.2,
                 text: "Boundary".to_string(),
                 font_size: 16.0,
+                font: spiral_gyre::TextFont::default(),
                 color: opaque(0, 0, 0),
             }],
         };

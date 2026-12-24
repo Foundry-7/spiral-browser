@@ -43,7 +43,7 @@ without executing scripts.
 | `spiral-gyre` | **Partial.** Block, inline, flex, grid (with subgrid), float and positioned layout; cascade with origins, layers, inheritance, `var()` and `calc()`; Unicode line breaking. Layout reftest harness: authored subset 25/25 (M3-06); upstream WPT import M3-46. |
 | `spiral-dom` | **Works, basic.** Arena tree, fragments, document types, `NodeList`, `HTMLCollection`, attributes, `classList`, `dataset`. |
 | `spiral-paint` | **Works.** Builds the retained display list from layout, DOM and styles. No stacking contexts. |
-| `spiral-render` | **Works, software only.** Tiled rasteriser to RGBA8 and PNG, with a built-in 5×7 ASCII bitmap font. `vello`/`wgpu` are declared but unused (M3-12). |
+| `spiral-render` | **Works, software only.** Tiled rasteriser to RGBA8 and PNG; page text draws as outline glyphs from Gyre's bundled DejaVu faces (M3-57, ADR 0047), with the built-in 5×7 bitmap font kept only for browser-chrome prompts. `vello`/`wgpu` are declared but unused (M3-12). |
 | `spiral-filter` | **Works.** Rule engine; the default "worst offenders" network rules run on every page fetch. Content transforms stay off until their gate passes (M3-11). |
 | `spiral-network` | **Works.** HTTP/1.1 and HTTP/2 (by ALPN, M3-07) client over rustls: redirects, pooling, partitioned cookies, streaming, WebSockets, automatic CORS preflight, and the security-policy suite (HSTS, mixed content, CSP, CORS and others). Takes its connections from a `Connector`, which is how renderers use the broker. |
 | `spiral-net` | **Works.** DNS (hickory), the TLS connector, and egress policy by address class. |

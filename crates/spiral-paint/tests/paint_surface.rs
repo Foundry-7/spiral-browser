@@ -42,6 +42,7 @@ fn paint_surface_wiring() {
                     x: 0.0,
                     y: 0.0,
                     font_size: 16.0,
+                    font: spiral_gyre::TextFont::default(),
                     text: "Painted".to_string(),
                 }],
             }],

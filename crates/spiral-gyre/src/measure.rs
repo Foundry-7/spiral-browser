@@ -2,10 +2,12 @@
 //! specified sizes with `box-sizing` and min/max clamping, and the
 //! fixed text metrics every formatter shares.
 //!
-//! Text measurement is deliberately the engine's existing model: a
-//! monospace-like advance of half the font size per character and a
-//! default line height of 1.25 times the font size (16px font gives
-//! the historical 8px advance and 20px line height). Percentage
+//! Word widths are the shaped advances of the node's
+//! resolved bundled font (M3-57, ADR 0047), so layout
+//! measures with the face the rasteriser draws; line
+//! height keeps the engine's model: a default of 1.25
+//! times the font size (a 16px font gives a 20px line
+//! height). Percentage
 //! sizes encountered during intrinsic measurement resolve against
 //! the available width handed in by the caller; with an indefinite
 //! containing block that is an approximation, recorded with the
@@ -20,15 +22,20 @@ use spiral_fmt::{Stylesheet, Value};
 /// software renderer advances by the same amount.
 pub const CHAR_WIDTH_EM: f32 = 0.5;
 
-/// Fixed text metrics for a node: character advance and line height.
+/// Text metrics for a node: space advance, line height,
+/// font size and the resolved bundled font (M3-57) word
+/// widths are shaped in (`word_width`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextMetrics {
-    /// Advance width of one character.
+    /// Advance width of one space in `font` (the gap
+    /// between words), at `font_size`.
     pub char_width: f32,
     /// Height of one line box of text.
     pub line_height: f32,
     /// Resolved font size in pixels.
     pub font_size: f32,
+    /// Resolved bundled font (M3-57).
+    pub font: crate::fonts::TextFont,
 }
 
 impl TextMetrics {
@@ -38,6 +45,7 @@ impl TextMetrics {
             x,
             y: line_top + (self.line_height - self.font_size) / 2.0,
             font_size: self.font_size,
+            font: self.font,
             text,
         }
     }
@@ -45,10 +53,12 @@ impl TextMetrics {
 
 impl Default for TextMetrics {
     fn default() -> Self {
+        let font = crate::fonts::TextFont::default();
         Self {
-            char_width: 8.0,
+            char_width: crate::fonts::shaped_width_px(" ", font, 16.0),
             line_height: 20.0,
             font_size: 16.0,
+            font,
         }
     }
 }
@@ -102,10 +112,22 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
         }
     }
 
+    // The resolved font (M3-57): element styles inherit
+    // `font-family`/`weight`/`style` through the cascade,
+    // but a text node's own resolved style is the default
+    // (compute_style only folds elements), so take the
+    // nearest element ancestor's resolved font.
+    let font = chain
+        .iter()
+        .rev()
+        .find(|&&id| matches!(dom.get_node(id), Some(Node::Element(_))))
+        .map(|&id| ResolvedStyle::resolve(dom, id, stylesheet).text_font())
+        .unwrap_or_default();
     TextMetrics {
-        char_width: font_size * CHAR_WIDTH_EM,
+        char_width: crate::fonts::shaped_width_px(" ", font, font_size),
         line_height: line_height.unwrap_or(font_size * 1.25),
         font_size,
+        font,
     }
 }
 
@@ -148,12 +170,20 @@ pub fn collapsed_words(content: &str) -> Vec<Word> {
     words
 }
 
-/// Width of one word under `metrics`: East Asian Width columns
-/// (M2-12) times the character advance, so wide/fullwidth
-/// characters measure double-width instead of single-width.
+/// Width of one word under `metrics`: the shaped advance
+/// sum in the metrics' bundled font (M3-57), so layout
+/// measures with the face the rasteriser draws. A word
+/// shaping to zero width (no glyphs at all) falls back to
+/// the pre-M3-57 column model (East Asian Width columns at
+/// half an em each), keeping the function total.
 #[must_use]
 pub fn word_width(word: &str, metrics: TextMetrics) -> f32 {
-    crate::text::display_columns(word) as f32 * metrics.char_width
+    let shaped = crate::fonts::shaped_width_px(word, metrics.font, metrics.font_size);
+    if shaped > 0.0 {
+        shaped
+    } else {
+        crate::text::display_columns(word) as f32 * metrics.font_size * CHAR_WIDTH_EM
+    }
 }
 
 /// Horizontal border-plus-padding extras of a style, and the
@@ -855,7 +885,12 @@ mod tests {
         let sheet = Stylesheet { rules: Vec::new() };
         let metrics = text_metrics_for(&dom, text, &sheet);
         assert_eq!(metrics.font_size, 16.0);
-        assert_eq!(metrics.char_width, 8.0);
+        // M3-57: char_width is the shaped space advance of
+        // the resolved (default sans) font, not 0.5em.
+        assert_eq!(
+            metrics.char_width,
+            crate::fonts::shaped_width_px(" ", crate::fonts::TextFont::default(), 16.0)
+        );
         assert_eq!(metrics.line_height, 20.0);
 
         let mut dom = Dom::new();
@@ -867,7 +902,10 @@ mod tests {
             spiral_fmt::parse_css("div { font-size: 20px; line-height: 1.5; }").expect("css parse");
         let metrics = text_metrics_for(&dom, text, &sheet);
         assert_eq!(metrics.font_size, 20.0);
-        assert_eq!(metrics.char_width, 10.0);
+        assert_eq!(
+            metrics.char_width,
+            crate::fonts::shaped_width_px(" ", crate::fonts::TextFont::default(), 20.0)
+        );
         assert_eq!(metrics.line_height, 30.0);
     }
 
@@ -875,34 +913,61 @@ mod tests {
     fn intrinsic_text_widths_collapse_whitespace() {
         let (dom, text) = text_dom("  alpha   beta  gamma ");
         let sheet = Stylesheet { rules: Vec::new() };
-        // "alpha beta gamma" = 16 chars * 8px.
-        assert_eq!(
-            max_content_width(&dom, &sheet, text, 800.0, no_images()),
-            128.0
+        // M3-57: words measure by shaped advances in the
+        // default sans face; collapsed runs add one shaped
+        // space per internal gap (leading/trailing trim).
+        let shaped = |word: &str| {
+            crate::fonts::shaped_width_px(word, crate::fonts::TextFont::default(), 16.0)
+        };
+        let space = shaped(" ");
+        let expected_max = shaped("alpha") + shaped("beta") + shaped("gamma") + 2.0 * space;
+        let actual_max = max_content_width(&dom, &sheet, text, 800.0, no_images());
+        assert!(
+            (actual_max - expected_max).abs() < 1e-3,
+            "max-content {actual_max} vs shaped {expected_max}"
         );
-        // Longest word "alpha"/"gamma" = 5 * 8px.
-        assert_eq!(
-            min_content_width(&dom, &sheet, text, 800.0, no_images()),
-            40.0
+        let expected_min = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(shaped)
+            .fold(0.0f32, f32::max);
+        let actual_min = min_content_width(&dom, &sheet, text, 800.0, no_images());
+        assert!(
+            (actual_min - expected_min).abs() < 1e-3,
+            "min-content {actual_min} vs shaped {expected_min}"
         );
     }
 
     #[test]
     fn breaks_inside_unspaced_text_add_no_space() {
         let sheet = Stylesheet { rules: Vec::new() };
+        let shaped = |word: &str| {
+            crate::fonts::shaped_width_px(word, crate::fonts::TextFont::default(), 16.0)
+        };
         let (dom, text) = text_dom("well-known");
-        assert_eq!(
-            max_content_width(&dom, &sheet, text, 800.0, no_images()),
-            80.0
+        // Two unspaced segments measure as their shaped
+        // sum with no added space (M3-57 advances).
+        let actual = max_content_width(&dom, &sheet, text, 800.0, no_images());
+        let expected = shaped("well-") + shaped("known");
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "well-known max {actual} vs shaped {expected}"
         );
-        assert_eq!(
-            min_content_width(&dom, &sheet, text, 800.0, no_images()),
-            40.0
+        let actual_min = min_content_width(&dom, &sheet, text, 800.0, no_images());
+        let expected_min = shaped("well-").max(shaped("known"));
+        assert!(
+            (actual_min - expected_min).abs() < 1e-3,
+            "well-known min {actual_min} vs shaped {expected_min}"
         );
+        // CJK is outside the bundle subset: the two
+        // characters measure as `.notdef` advances (the
+        // recorded M3-69 fallback gap), not the old
+        // double-column model.
         let (dom, text) = text_dom("\u{6f22}\u{5b57}");
-        assert_eq!(
-            max_content_width(&dom, &sheet, text, 800.0, no_images()),
-            32.0
+        let actual = max_content_width(&dom, &sheet, text, 800.0, no_images());
+        let expected = shaped("\u{6f22}\u{5b57}");
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "CJK max {actual} vs shaped {expected}"
         );
     }
 
@@ -939,9 +1004,15 @@ mod tests {
         let wide_text = dom.create_text("abcdefghij");
         dom.append_child(wide, wide_text).unwrap();
         let sheet = Stylesheet { rules: Vec::new() };
-        assert_eq!(
-            max_content_width(&dom, &sheet, container, 800.0, no_images()),
-            80.0
+        // M3-57: widest child measures by shaped advances.
+        let shaped = |word: &str| {
+            crate::fonts::shaped_width_px(word, crate::fonts::TextFont::default(), 16.0)
+        };
+        let actual = max_content_width(&dom, &sheet, container, 800.0, no_images());
+        assert!(
+            (actual - shaped("abcdefghij")).abs() < 1e-3,
+            "widest child {actual} vs shaped {}",
+            shaped("abcdefghij")
         );
 
         // Two inline spans side by side sum in max-content.
@@ -954,13 +1025,17 @@ mod tests {
             let text = dom.create_text(word);
             dom.append_child(span, text).unwrap();
         }
-        assert_eq!(
-            max_content_width(&dom, &sheet, paragraph, 800.0, no_images()),
-            64.0
+        let actual = max_content_width(&dom, &sheet, paragraph, 800.0, no_images());
+        let expected = shaped("aaaa") + shaped("bbbb");
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "inline sum {actual} vs shaped {expected}"
         );
-        assert_eq!(
-            min_content_width(&dom, &sheet, paragraph, 800.0, no_images()),
-            32.0
+        let actual_min = min_content_width(&dom, &sheet, paragraph, 800.0, no_images());
+        let expected_min = shaped("aaaa").max(shaped("bbbb"));
+        assert!(
+            (actual_min - expected_min).abs() < 1e-3,
+            "inline min {actual_min} vs shaped {expected_min}"
         );
     }
 }

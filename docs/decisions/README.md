@@ -124,7 +124,10 @@ one pre-allocation size gate; M3-52),
 0046 browser-owned cookies (one persisted store per
 profile in the browser process, broker mediation decided
 from browser records, HttpOnly transient-only in
-renderers; M3-56).
+renderers; M3-56),
+0047 bundled outline fonts (subsetted DejaVu faces embedded
+via Gyre measure and draw, system fonts deferred to M3-69;
+M3-57).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

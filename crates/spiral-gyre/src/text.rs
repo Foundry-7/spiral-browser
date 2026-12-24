@@ -111,6 +111,10 @@ pub fn break_segments(text: &str) -> Vec<String> {
 pub struct ShapedGlyph {
     /// Glyph id in the shaping font.
     pub glyph_id: u32,
+    /// Index of the shaping font in the `fonts` slice
+    /// handed to [`shape`] (M3-57): the rasteriser draws
+    /// each glyph from the face that shaped it.
+    pub font_index: usize,
     /// Byte offset of the source cluster in the input text.
     pub cluster: usize,
     /// Advance in scaled font units (see the struct docs);
@@ -227,6 +231,7 @@ fn shape_run(
     for (info, pos) in infos.iter().zip(positions.iter()) {
         out.push(ShapedGlyph {
             glyph_id: info.glyph_id,
+            font_index,
             cluster: info.cluster as usize,
             advance_x: pos.x_advance,
         });
