@@ -36,21 +36,24 @@ fallback, and an ADR deciding bundled versus system fonts.
    sandbox already permits. System-font fallback for
    scripts the bundle does not cover (CJK, colour emoji)
    is a recorded follow-up (M3-69), not a silent gap.
-2. **DejaVu 2.37, subsetted.** The bundle is twelve faces
-   of DejaVu (Sans, Serif and Sans Mono, each regular,
-   bold, oblique/italic and bold oblique/italic), taken
-   from the official `dejavu-fonts-ttf-2.37.zip`
-   (SHA-256 `7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a`,
-   verified against the checksum published at
-   dejavu-fonts.github.io) and subsetted at vendoring time
-   to Latin, Latin Extended, Greek, Cyrillic, combining
-   marks and common punctuation/symbols (the exact ranges
-   and command live in
-   `crates/spiral-gyre/assets/fonts/README.md`). Subsetting
-   takes the bundle from ~5.2 MB to ~1.6 MB. The DejaVu
-   licence (Bitstream Vera terms plus public-domain
-   changes) permits redistribution with its notice;
-   `LICENSE-DejaVu.txt` travels with the faces.
+2. **Noto, subsetted.** The bundle is ten faces of Noto
+   (Sans and Serif, each regular, bold, italic and bold
+   italic; Sans Mono regular and bold — Mono has no
+   italic cut, so its oblique slots alias the upright
+   faces and mono italic draws upright), static instances
+   from the Google Fonts CSS API (provenance in
+   `crates/spiral-gyre/assets/fonts/README.md`), subsetted
+   at vendoring time to Latin, Latin Extended, Greek,
+   Cyrillic, combining marks and common
+   punctuation/symbols. Subsetting takes the bundle from
+   ~4.9 MB to ~2.0 MB. Noto was chosen over DejaVu (the
+   first candidate, ~1.6 MB subsetted) at the owner's
+   direction: DejaVu's wide Vera-era letterforms read as
+   the default-Linux desktop look, while Noto is the
+   neutral professional face Chrome and Android ship.
+   The SIL Open Font License 1.1 permits redistribution
+   with its notice; `LICENSE-Noto-OFL.txt` travels with
+   the faces. All faces share units-per-em 1000.
 3. **One face set measures and draws.** Gyre owns the
    faces (`spiral_gyre::fonts`): layout measures words by
    shaping them with harfrust over the selected face (with
@@ -82,7 +85,7 @@ fallback, and an ADR deciding bundled versus system fonts.
   committed fixture PNGs and pixel-exact test expectations
   are regenerated for the new metrics (recorded in the
   M3-57 Result).
-- Every binary linking Gyre grows by the ~1.6 MB bundle.
+- Every binary linking Gyre grows by the ~2.0 MB bundle.
   Subsetting further (or dropping to fewer faces) is a
   vendoring-time change recorded in the assets README.
 - Scripts outside the subset (CJK ideographs, Arabic,

@@ -6,7 +6,7 @@
 //!
 //! Page text is drawn from bundled outline fonts instead
 //! (M3-57, ADR 0047): Gyre shapes runs over its embedded
-//! DejaVu faces and this module rasterises the shaped
+//! Noto faces and this module rasterises the shaped
 //! glyph outlines ([`rasterize_outline`]). This bitmap
 //! font remains only for browser chrome drawn outside the
 //! display list (the permission prompt): [`glyph_for_char`]
@@ -298,16 +298,24 @@ pub fn rasterize_outline(bytes: &[u8], glyph_id: u32, px_size: f32) -> Option<Ou
     if base.width == 0 || base.height == 0 {
         return Some(base);
     }
+    // Largest allowed scale (monotonic in px_size, unlike
+    // repeated halving): fit both the pixel cap and the
+    // 4096px side cap.
     let mut scale = px_size / MAX_RASTER_PX;
-    while (f64::from(base.width) * f64::from(scale)) * (f64::from(base.height) * f64::from(scale))
-        > MAX_MASK_PIXELS as f64
-        || (base.width as f32 * scale) > 4096.0
-        || (base.height as f32 * scale) > 4096.0
-    {
-        scale *= 0.5;
+    if base.width > 0 && base.height > 0 {
+        let by_pixels = (MAX_MASK_PIXELS as f32 / (base.width as f32 * base.height as f32)).sqrt();
+        let by_side = 4096.0 / base.width.max(base.height) as f32;
+        scale = scale.min(by_pixels).min(by_side);
     }
-    let out_w = ((base.width as f32) * scale).ceil() as u32;
-    let out_h = ((base.height as f32) * scale).ceil() as u32;
+    // Ceil rounding can push the product a hair past the
+    // pixel cap; shrink until both caps hold exactly.
+    let mut out_w = ((base.width as f32) * scale).ceil() as u32;
+    let mut out_h = ((base.height as f32) * scale).ceil() as u32;
+    while (out_w as usize) * (out_h as usize) > MAX_MASK_PIXELS || out_w > 4096 || out_h > 4096 {
+        scale *= 0.95;
+        out_w = ((base.width as f32) * scale).ceil() as u32;
+        out_h = ((base.height as f32) * scale).ceil() as u32;
+    }
     let mut coverage = vec![0u8; (out_w as usize) * (out_h as usize)];
     for row in 0..out_h {
         let src_row = ((row as f32 / scale) as usize).min((base.height - 1) as usize);
@@ -397,29 +405,42 @@ fn rasterize_at_size(bytes: &[u8], glyph_id: u32, px_size: f32) -> Option<Outlin
         });
     }
 
-    // Scanline fill (M3-57 review round 1): per sub-row,
-    // collect segment crossings once, sort, and add exact
-    // horizontal overlap per span — cost is proportional
-    // to covered area, not pixels × sub-samples ×
-    // segments. Even-odd pairing handles holes (counters).
+    // Scanline fill (M3-57 review rounds 1–2): per
+    // sub-row, collect segment crossings once with their
+    // winding direction, sort, and add exact horizontal
+    // overlap for every span whose winding number is
+    // non-zero — TrueType's fill rule, so overlapping
+    // contours fill instead of punching holes. Cost is
+    // proportional to covered area, not pixels × samples.
     const SS: usize = 4;
     let mut accum = vec![0f32; (width as usize) * (height as usize)];
-    let mut crossings: Vec<f32> = Vec::new();
+    let mut crossings: Vec<(f32, i32)> = Vec::new();
     for row in 0..height {
         for sub in 0..SS {
             let y = top as f32 - (row as f32 + (sub as f32 + 0.5) / SS as f32);
             crossings.clear();
             for &(x1, y1, x2, y2) in &segments {
                 if (y1 <= y && y < y2) || (y2 <= y && y < y1) {
-                    crossings.push(x1 + (y - y1) * (x2 - x1) / (y2 - y1));
+                    let winding = if y2 > y1 { 1 } else { -1 };
+                    crossings.push((x1 + (y - y1) * (x2 - x1) / (y2 - y1), winding));
                 }
             }
-            crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            for pair in crossings.chunks(2) {
-                if pair.len() < 2 {
-                    break;
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut winding: i32 = 0;
+            for i in 0..crossings.len() {
+                winding += crossings[i].1;
+                if winding == 0 {
+                    continue;
                 }
-                let (x0, x1) = (pair[0], pair[1]);
+                let x0 = crossings[i].0;
+                let x1 = if i + 1 < crossings.len() {
+                    crossings[i + 1].0
+                } else {
+                    x0
+                };
+                if x1 <= x0 {
+                    continue;
+                }
                 let col0 = ((x0 - left as f32).floor().max(0.0)) as i32;
                 let col1 = ((x1 - left as f32).ceil().min(width as f32)) as i32;
                 for col in col0..col1 {

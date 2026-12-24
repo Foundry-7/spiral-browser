@@ -61,12 +61,17 @@ layout (Gyre shaped measurement) → paint `DrawText` →
 
 ## Result
 
-Done (ADR 0047). Bundled subsetted DejaVu 2.37 faces
-(Sans/Serif/Sans Mono × regular/bold/oblique/bold-oblique,
-~1.6 MB embedded via `spiral_gyre::fonts`; provenance,
-archive SHA-256 and the subsetting command in
-`crates/spiral-gyre/assets/fonts/README.md`, licence
-alongside). The cascade resolves `font-family` (generic
+Done (ADR 0047). Bundled subsetted Noto faces (Sans and
+Serif × regular/bold/italic/bold-italic, Sans Mono
+regular/bold — Mono has no italic cut, ~2.0 MB embedded
+via `spiral_gyre::fonts`; provenance, per-file hashes
+and the subsetting command in
+`crates/spiral-gyre/assets/fonts/README.md`, OFL licence
+alongside). The family was switched from the first
+candidate, DejaVu, at the owner's direction in review:
+DejaVu's wide letterforms read as the default-Linux
+look; Noto is the neutral professional face. All faces
+share units-per-em 1000. The cascade resolves `font-family` (generic
 families plus common named families), `font-weight`
 (≥600/bold) and `font-style` (italic/oblique) into a
 `TextFont` carried on text lines and `RenderOp::DrawText`;
@@ -123,15 +128,28 @@ with two blockers, both fixed: `RenderOp::bounds` for
 test proving tiled == direct renders; and the rasteriser
 is a scanline fill capped at a 512px em raster with
 bounded upscale to a pixel-capped mask (huge sizes are
-tested for bounded, visible output), with the glyph
-cache capped at 512 entries. Nits fixed too: stale
-fixed-model docs in `text.rs`/`measure.rs`, unquoted
-multi-word family names joined before matching, and
-`word_width`'s zero-advance fallback removed so layout
-and draw cannot diverge. PR size is ~1.3k counted lines:
-the shaping → measure → paint → rasterise chain only
-exists whole, so splitting would strand half-wired
-slices; it stays one task under the 1,500 split line.
+tested for bounded, visible output). Nits fixed too:
+stale fixed-model docs in `text.rs`/`measure.rs`,
+unquoted multi-word family names joined before matching,
+and `word_width`'s zero-advance fallback removed so
+layout and draw cannot diverge.
+
+Review round 2 (cross-vendor) returned REQUEST CHANGES
+again, both fixed: bounds now also cover negative left
+bearings (1.25em left slack, with a J-crossing tile
+test) and the deeper-than-descent ink found at 100px
+(extra vertical slack, paint bounds test); the glyph
+cache is bounded by total bytes (8 MiB budget, tested)
+instead of 512 entries alone. Also from round 2:
+non-zero winding fill (TrueType's rule), monotonic
+upscale scale, and longest-joined family-name matching
+per position. The Noto swap above landed in this round;
+fixtures and the capture PNG were regenerated for the
+new faces and scanline coverage. PR size is ~1.4k
+counted lines: the shaping → measure → paint →
+rasterise chain only exists whole, so splitting would
+strand half-wired slices; it stays one task under the
+1,500 split line.
 
 Leftovers (each names its owner):
 

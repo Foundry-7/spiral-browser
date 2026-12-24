@@ -1,8 +1,9 @@
-//! Bundled outline fonts (M3-57, ADR 0047): twelve
-//! subsetted DejaVu faces embedded in the binary, the
-//! resolved text-font descriptor layout and paint carry,
-//! and shaped measurement over the same faces the
-//! rasteriser draws.
+//! Bundled outline fonts (M3-57, ADR 0047): ten
+//! subsetted Noto faces embedded in the binary (Noto Sans
+//! Mono has no italic cut, so its oblique slots alias the
+//! upright faces), the resolved text-font descriptor
+//! layout and paint carry, and shaped measurement over
+//! the same faces the rasteriser draws.
 //!
 //! The faces live here (not in `spiral-render`) because
 //! layout measurement is Gyre's job and paint/render both
@@ -45,21 +46,24 @@ pub struct TextFont {
 }
 
 /// Units per em of every bundled face (asserted in tests
-/// against each face's `head` table).
-pub const UNITS_PER_EM: f32 = 2048.0;
+/// against each face's metrics).
+pub const UNITS_PER_EM: f32 = 1000.0;
 
-const SANS: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
-const SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
-const SANS_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Oblique.ttf");
-const SANS_BOLD_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-BoldOblique.ttf");
-const SERIF: &[u8] = include_bytes!("../assets/fonts/DejaVuSerif.ttf");
-const SERIF_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSerif-Bold.ttf");
-const SERIF_ITALIC: &[u8] = include_bytes!("../assets/fonts/DejaVuSerif-Italic.ttf");
-const SERIF_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/DejaVuSerif-BoldItalic.ttf");
-const MONO: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono.ttf");
-const MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono-Bold.ttf");
-const MONO_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono-Oblique.ttf");
-const MONO_BOLD_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono-BoldOblique.ttf");
+const SANS: &[u8] = include_bytes!("../assets/fonts/NotoSans.ttf");
+const SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+const SANS_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/NotoSans-Italic.ttf");
+const SANS_BOLD_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/NotoSans-BoldItalic.ttf");
+const SERIF: &[u8] = include_bytes!("../assets/fonts/NotoSerif.ttf");
+const SERIF_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSerif-Bold.ttf");
+const SERIF_ITALIC: &[u8] = include_bytes!("../assets/fonts/NotoSerif-Italic.ttf");
+const SERIF_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/NotoSerif-BoldItalic.ttf");
+const MONO: &[u8] = include_bytes!("../assets/fonts/NotoSansMono.ttf");
+const MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansMono-Bold.ttf");
+// Noto Sans Mono ships no italic cut: the oblique slots
+// alias the upright faces (mono italic draws upright;
+// recorded in ADR 0047).
+const MONO_OBLIQUE: &[u8] = MONO;
+const MONO_BOLD_OBLIQUE: &[u8] = MONO_BOLD;
 
 /// Every bundled face, indexed by [`TextFont::face_index`].
 const FACES: [&[u8]; 12] = [
@@ -145,12 +149,12 @@ fn generic_family(value: &Value) -> Option<GenericFamily> {
             // The CSS parser drops commas and splits
             // unquoted multi-word names into one keyword
             // per word (`Times New Roman` arrives as
-            // three keywords), so retry with adjacent
-            // names joined by spaces before giving up
-            // (M3-57 review round 1).
-            if let Some(found) = parts.iter().find_map(generic_family) {
-                return Some(found);
-            }
+            // three keywords), so names are matched
+            // longest-first at each position before
+            // falling through to later list items
+            // (M3-57 review rounds 1–2: `DejaVu Sans
+            // Mono, serif` must resolve to Mono, not to
+            // the later serif).
             let names: Vec<String> = parts
                 .iter()
                 .filter_map(|part| match part {
@@ -164,9 +168,10 @@ fn generic_family(value: &Value) -> Option<GenericFamily> {
                 })
                 .collect();
             for start in 0..names.len() {
-                let joined = names[start..].join(" ");
-                if let Some(found) = known_family(&joined) {
-                    return Some(found);
+                for end in (start + 1..=names.len()).rev() {
+                    if let Some(found) = known_family(&names[start..end].join(" ")) {
+                        return Some(found);
+                    }
                 }
             }
             None
@@ -296,7 +301,7 @@ mod tests {
             let font =
                 skrifa::FontRef::new(bytes).unwrap_or_else(|_| panic!("face {idx} must parse"));
             let metrics = font.metrics(Size::new(16.0), skrifa::instance::LocationRef::default());
-            assert_eq!(metrics.units_per_em, 2048, "face {idx}");
+            assert_eq!(f32::from(metrics.units_per_em), UNITS_PER_EM, "face {idx}");
         }
     }
 
@@ -358,13 +363,12 @@ mod tests {
         let faces = font.fallback_faces();
         assert_eq!(faces.len(), 12);
         assert_eq!(faces[0], MONO_BOLD);
-        let mut sorted: Vec<usize> = faces.iter().map(|f| f.len()).collect();
-        sorted.dedup();
-        assert_eq!(
-            sorted.len(),
-            12,
-            "face lengths all differ here or dup slipped"
-        );
+        // Distinct embedded files: 10 (mono oblique slots
+        // alias the upright mono faces).
+        let mut ptrs: Vec<usize> = faces.iter().map(|f| f.as_ptr() as usize).collect();
+        ptrs.sort_unstable();
+        ptrs.dedup();
+        assert_eq!(ptrs.len(), 10, "mono oblique slots alias upright faces");
     }
 
     #[test]
@@ -416,6 +420,18 @@ mod tests {
         assert_eq!(
             TextFont::from_values(Some(&times), None, None).family,
             GenericFamily::Serif
+        );
+        // Joined multi-word match at an earlier position
+        // beats a later generic keyword (round 2).
+        let mono_then_serif = Value::List(vec![
+            Value::Keyword("dejavu".to_string()),
+            Value::Keyword("sans".to_string()),
+            Value::Keyword("mono".to_string()),
+            Value::Keyword("serif".to_string()),
+        ]);
+        assert_eq!(
+            TextFont::from_values(Some(&mono_then_serif), None, None).family,
+            GenericFamily::Mono
         );
     }
 

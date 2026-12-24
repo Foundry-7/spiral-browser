@@ -10,7 +10,7 @@ pub mod block;
 pub mod box_model;
 pub mod flex;
 /// Bundled outline fonts (M3-57, ADR 0047): embedded
-/// DejaVu faces, the resolved [`TextFont`] descriptor,
+/// Noto faces, the resolved [`TextFont`] descriptor,
 /// and shaped measurement over the faces drawn.
 pub mod fonts;
 pub mod grid;

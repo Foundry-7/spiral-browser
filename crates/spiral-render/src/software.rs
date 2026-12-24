@@ -112,17 +112,19 @@ fn compose(outer: Transform, inner: Transform) -> Transform {
     }
 }
 
-/// Ascender of a bundled face in pixels at `px_size`
-/// (0.8 em when the face will not parse — the bundled
-/// faces always parse, so this is only a guard).
-fn ascender_px(face: &[u8], px_size: f32) -> f32 {
+/// (ascent, descent) of a bundled face in pixels at
+/// `px_size` (0.8em/0.2em when the face will not parse —
+/// the bundled faces always parse, so this is only a
+/// guard).
+fn face_extents_px(face: &[u8], px_size: f32) -> (f32, f32) {
     use skrifa::{instance::LocationRef, MetadataProvider};
     skrifa::FontRef::new(face)
         .map(|font| {
-            font.metrics(skrifa::instance::Size::new(px_size), LocationRef::default())
-                .ascent
+            let metrics =
+                font.metrics(skrifa::instance::Size::new(px_size), LocationRef::default());
+            (metrics.ascent, metrics.descent.abs())
         })
-        .unwrap_or(px_size * 0.8)
+        .unwrap_or((px_size * 0.8, px_size * 0.2))
 }
 
 fn color_to_rgba(c: Color) -> Rgba {
@@ -153,7 +155,14 @@ pub struct SoftwareRenderer {
     /// glyph id, pixel size bits) (M3-57): repeated letters
     /// in one frame rasterise once.
     glyph_cache: std::collections::HashMap<(usize, usize, u32, u32), font::OutlineGlyphBitmap>,
+    /// Total coverage bytes held in `glyph_cache`, bounded
+    /// by [`GLYPH_CACHE_MAX_BYTES`] (page-controlled sizes
+    /// must not grow it without bound; round 2).
+    glyph_cache_bytes: usize,
 }
+
+/// Byte budget for the outline glyph cache.
+pub const GLYPH_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 impl SoftwareRenderer {
     /// Allocate a framebuffer cleared to `bg`.
@@ -168,6 +177,7 @@ impl SoftwareRenderer {
             pixels,
             layer_stack: Vec::new(),
             glyph_cache: std::collections::HashMap::new(),
+            glyph_cache_bytes: 0,
         })
     }
 
@@ -200,6 +210,7 @@ impl SoftwareRenderer {
             pixels,
             layer_stack: Vec::new(),
             glyph_cache: std::collections::HashMap::new(),
+            glyph_cache_bytes: 0,
         })
     }
 
@@ -440,10 +451,15 @@ impl SoftwareRenderer {
         if glyphs.is_empty() {
             return;
         }
-        // `y` is the top of the font-size band; the
-        // baseline sits one ascender below it.
-        let ascender_px = ascender_px(faces[0], px_size);
-        let baseline_y = ty + ascender_px;
+        // `y` is the top of the font-size band. Centre
+        // the face's ascent+descent em box in the band
+        // (CSS half-leading): faces whose extent exceeds
+        // 1em (Noto: ~1.36em) would otherwise push
+        // descender ink out of the line box when the
+        // baseline is placed a full ascender below the
+        // band top (M3-57 round 2, text_layout gate).
+        let (ascent_px, descent_px) = face_extents_px(faces[0], px_size);
+        let baseline_y = ty + (px_size - (ascent_px + descent_px)) / 2.0 + ascent_px;
         let advance_scale = font_size * sx / spiral_gyre::fonts::UNITS_PER_EM;
         let mut pen_x = tx;
         for glyph in &glyphs {
@@ -454,28 +470,28 @@ impl SoftwareRenderer {
                 glyph.glyph_id,
                 px_size.to_bits(),
             );
-            // Bound the cache (M3-57 review round 1):
-            // page-controlled distinct sizes/glyphs must
-            // not grow it for the renderer's lifetime.
-            if self.glyph_cache.len() >= 512 && !self.glyph_cache.contains_key(&key) {
-                self.glyph_cache.clear();
-            }
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.glyph_cache.entry(key) {
-                match font::rasterize_outline(face, glyph.glyph_id, px_size) {
+            // Bounded by total bytes (M3-57 review round
+            // 2): rasterise, cache only while the byte
+            // budget allows, and draw either way.
+            let bitmap = match self.glyph_cache.get(&key) {
+                Some(cached) => cached.clone(),
+                None => match font::rasterize_outline(face, glyph.glyph_id, px_size) {
                     Some(bitmap) => {
-                        entry.insert(bitmap);
+                        let bytes = bitmap.coverage.len();
+                        if bytes <= GLYPH_CACHE_MAX_BYTES
+                            && self.glyph_cache_bytes + bytes <= GLYPH_CACHE_MAX_BYTES
+                        {
+                            self.glyph_cache_bytes += bytes;
+                            self.glyph_cache.insert(key, bitmap.clone());
+                        }
+                        bitmap
                     }
                     None => {
                         pen_x += glyph.advance_x as f32 * advance_scale;
                         continue;
                     }
-                }
-            }
-            let bitmap = self
-                .glyph_cache
-                .get(&key)
-                .expect("glyph cache populated above")
-                .clone();
+                },
+            };
             // Floor (not truncation) keeps placement
             // translation-invariant between tile space and
             // frame space (M2-14 tile cache), as the old
@@ -932,6 +948,41 @@ mod tests {
         assert!(
             (pair_last as f32) > e_acute_width,
             "I ink must pass é advance {e_acute_width}px, last ink at {pair_last}"
+        );
+    }
+
+    /// The glyph cache is bounded by bytes, not just
+    /// entries (M3-57 review round 2): many distinct
+    /// large-size glyphs must not grow it past the budget,
+    /// and drawing still completes.
+    #[test]
+    fn glyph_cache_bytes_stay_bounded() {
+        let mut r = SoftwareRenderer::new(64, 64, [0, 0, 0, 0]).unwrap();
+        let mut ops = Vec::new();
+        // Distinct (size, glyph) keys with near-max masks:
+        // sizes above the 512px raster cap upscale to
+        // multi-megabyte coverage each.
+        for i in 0..120u32 {
+            let ch = char::from_u32(0x21 + i).expect("printable");
+            ops.push(RenderOp::DrawText {
+                x: 0.0,
+                y: 0.0,
+                text: ch.to_string(),
+                font_size: 600.0 + i as f32,
+                font: TextFont::default(),
+                color: opaque(255, 255, 255),
+            });
+        }
+        r.draw(&DisplayList { ops }).unwrap();
+        assert!(
+            r.glyph_cache_bytes <= GLYPH_CACHE_MAX_BYTES,
+            "cache bytes {} must stay within budget {GLYPH_CACHE_MAX_BYTES}",
+            r.glyph_cache_bytes
+        );
+        assert!(
+            r.glyph_cache.len() < 120,
+            "oversized entries must be refused caching, kept {} of 120",
+            r.glyph_cache.len()
         );
     }
 

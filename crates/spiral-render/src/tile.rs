@@ -489,6 +489,40 @@ mod tests {
         assert!(below > 0, "descender ink must cross the tile boundary");
     }
 
+    /// Negative left bearings crossing a tile boundary
+    /// must survive tiled rendering (M3-57 review round
+    /// 2): J inks left of its pen position, so bounds
+    /// starting at the op x filtered the op out of the
+    /// tile left of the boundary. At 48px the bearing is
+    /// several pixels — robustly left of x=64.
+    #[test]
+    fn left_bearing_crossing_tile_boundary_matches_direct() {
+        let list = DisplayList {
+            ops: vec![RenderOp::DrawText {
+                x: 64.0,
+                y: 4.0,
+                text: "J".to_string(),
+                font_size: 48.0,
+                font: spiral_gyre::TextFont::default(),
+                color: opaque(0, 0, 0),
+            }],
+        };
+        let bg = [255, 255, 255, 255];
+        let mut cache = TileCache::new(64, 8).unwrap();
+        let tiled = cache
+            .render(&list, 128, 64, bg, &dirty_all(128, 64))
+            .unwrap();
+        assert_pixels_equal(&direct(&list, 128, 64, bg), tiled.pixels(), 128);
+        let left_ink = (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .filter(|&(x, y)| tiled.pixels()[(y * 128 + x) as usize] != bg)
+            .count();
+        assert!(
+            left_ink > 0,
+            "J ink left of the x=64 boundary must survive tiling"
+        );
+    }
+
     #[test]
     fn second_render_hits_cache() {
         let list = rich_list();

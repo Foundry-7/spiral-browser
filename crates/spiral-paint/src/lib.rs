@@ -166,18 +166,23 @@ impl RenderOp {
                 let (ascent, descent) = spiral_gyre::fonts::ascent_descent_em(*font);
                 // Width: a full em per byte (an
                 // overestimate for narrow glyphs and
-                // multi-byte chars), plus half an em of
-                // right-overhang slack for italic glyphs
-                // and bearings. Height: the face's
-                // ascent + descent extent from the band
-                // top, plus a pixel — bounds must contain
+                // multi-byte chars), plus 1.25em of left
+                // slack for negative left bearings (J/j
+                // and italic faces ink left of the pen;
+                // round 2) and half an em of right
+                // overhang. Height: the face's ascent +
+                // descent extent with 0.35em above and
+                // 0.25em below slack (some glyphs ink
+                // past the nominal descent at large
+                // sizes; round 2) — bounds must contain
                 // every inked pixel or tile filtering
-                // clips descenders at tile edges.
+                // clips ink at tile edges.
+                let left_slack = size * 1.25;
                 non_empty(PaintRect::new(
-                    *x,
-                    *y - size * 0.25,
-                    text.len() as f32 * size + size * 0.5 + 1.0,
-                    (ascent + descent) * size + size * 0.25 + 1.0,
+                    *x - left_slack,
+                    *y - size * 0.35,
+                    text.len() as f32 * size + size * 0.5 + left_slack + 1.0,
+                    (ascent + descent) * size + size * 0.6 + 1.0,
                 ))
             }
             RenderOp::DrawImage {
@@ -1303,12 +1308,33 @@ mod tests {
         };
         let b = text.bounds().unwrap();
         assert!(b.width >= 3.0 * 6.0 / 7.0 * 10.0, "width {b:?}");
-        // Outline extent (M3-57 review round 1): bounds
-        // must cover ascent+descent past the 1em band or
-        // tile filtering clips descenders at boundaries.
+        // Outline extent (M3-57 review rounds 1-2): bounds
+        // must cover ascent+descent past the 1em band and
+        // negative left bearings, or tile filtering clips
+        // descenders and J-hooks at tile boundaries.
         assert!(
-            b.height > 12.0 && b.y < 0.0,
-            "text bounds must exceed the old 1em box upward and downward: {b:?}"
+            b.height > 12.0 && b.y < 0.0 && b.x < 0.0,
+            "text bounds must exceed the old 1em box on every side: {b:?}"
+        );
+        // At 100px the mono bounds bottom must clear the
+        // measured ink bottom of deep glyphs (Ģ/˰ ink to
+        // ~121px at 100px in round 2's scan; old bounds
+        // ended at 117.4).
+        let deep = RenderOp::DrawText {
+            x: 0.0,
+            y: 0.0,
+            text: "abc".to_string(),
+            font_size: 100.0,
+            font: spiral_gyre::TextFont {
+                family: spiral_gyre::GenericFamily::Mono,
+                ..spiral_gyre::TextFont::default()
+            },
+            color: Color::BLACK,
+        };
+        let db = deep.bounds().expect("deep text bounds");
+        assert!(
+            db.bottom() >= 122.0 && db.x <= -100.0,
+            "100px mono bounds must cover ink extent and left bearings: {db:?}"
         );
         let moved = RenderOp::Transform {
             matrix: [1.0, 0.0, 0.0, 1.0, 100.0, 50.0],

@@ -120,10 +120,13 @@ fn bold_italic_serif_and_mono_faces_differ() {
         mono_box.2 - mono_box.0,
         sans_box.2 - sans_box.0
     );
-    // Italic slant: the top of the ink leans right of the
-    // bottom, more than in the upright face.
-    let slant = |frame: &SoftwareRenderer| -> f32 {
-        let ink = ink_pixels(frame);
+    // Italic slant on a single H: the top of the ink
+    // leans right of the bottom, unlike the upright face.
+    let slant = |style: &str| -> f32 {
+        let frame = render(&page(&format!(
+            "<p style=\"font-size: 64px; {style}\">H</p>"
+        )));
+        let ink = ink_pixels(&frame);
         let (_, min_y, _, max_y) = ink_bbox(&ink);
         let centroid = |rows: std::ops::RangeInclusive<u32>| {
             let selected: Vec<u32> = ink
@@ -137,10 +140,10 @@ fn bold_italic_serif_and_mono_faces_differ() {
         centroid(min_y..=min_y + band) - centroid(max_y - band..=max_y)
     };
     assert!(
-        slant(&italic) > slant(&regular) + 0.5,
-        "italic slant {} must exceed regular {}",
-        slant(&italic),
-        slant(&regular)
+        slant("font-style: italic") > slant("") + 1.0,
+        "italic H slant {} must exceed upright {}",
+        slant("font-style: italic"),
+        slant("")
     );
 }
 
