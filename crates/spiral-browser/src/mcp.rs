@@ -704,7 +704,7 @@ struct AgentNavReply {
 /// the renderer; the gate and ledger never leave this
 /// process.
 pub struct AgentPageSession {
-    commands: std::sync::mpsc::Sender<AgentCommand>,
+    commands: tokio::sync::mpsc::UnboundedSender<AgentCommand>,
     send_client: Client<DnsResolver>,
     url: Option<String>,
     final_url: Option<String>,
@@ -749,7 +749,7 @@ impl AgentPageSession {
             std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None))
                 as std::sync::Arc<dyn spiral_network::CookieStore>
         }));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         std::thread::spawn(move || agent_worker_loop(host, rx));
         Ok(Self {
             commands: tx,
@@ -1057,7 +1057,10 @@ impl AgentPageSession {
 /// sequentially until the command channel closes (session
 /// dropped), then shutting the host down so no renderer
 /// outlives the session. Mirrors the shell host worker.
-fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<AgentCommand>) {
+fn agent_worker_loop(
+    mut host: RendererHost,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<AgentCommand>,
+) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1068,7 +1071,19 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
     runtime.block_on(async move {
         let mut last_site: Option<String> = None;
         let mut committed: Option<AgentNavReport> = None;
-        while let Ok(cmd) = cmd_rx.recv() {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let cmd = tokio::select! {
+                _ = tick.tick() => {
+                    let _ = host.reap_idle_renderers().await;
+                    continue;
+                }
+                maybe = cmd_rx.recv() => match maybe {
+                    Some(cmd) => cmd,
+                    None => break,
+                }
+            };
             match cmd {
                 AgentCommand::Navigate {
                     url,
@@ -1117,6 +1132,7 @@ fn agent_worker_loop(mut host: RendererHost, cmd_rx: std::sync::mpsc::Receiver<A
                     let _ = reply.send(result);
                 }
                 AgentCommand::RendererCount { reply } => {
+                    let _ = host.reap_idle_renderers().await;
                     let _ = reply.send(host.renderer_count());
                 }
             }

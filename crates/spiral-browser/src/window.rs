@@ -372,9 +372,9 @@ fn render_prompt(prompt: &PermissionPrompt) -> WindowResult<SoftwareRenderer> {
         .map_err(|err| WindowError::Session(err.to_string()))
 }
 
-/// Cache key for the rendered status strip (M3-54):
-/// status text, back/forward availability, viewport triple.
-type StatusCacheKey = (String, bool, bool, (f32, f32, f32));
+/// Cache key for the rendered status strip (M3-54, M3-60):
+/// status text, back/forward availability, loading state, viewport triple.
+type StatusCacheKey = (String, bool, bool, bool, (f32, f32, f32));
 
 /// One back/forward stack entry (M3-54): where the entry
 /// landed, who started it, and the scroll offset to
@@ -438,6 +438,8 @@ const VIEW_TAG: u64 = 1 << 63;
 /// frames but never counted against outstanding view
 /// requests.
 const FIND_GENERATION: u64 = u64::MAX - 1;
+/// Frame-channel tag for background renderer-crash notices (M3-60).
+const CRASH_GENERATION: u64 = u64::MAX - 2;
 
 /// Commands from the shell to its renderer-host worker thread.
 enum HostCommand {
@@ -492,6 +494,12 @@ enum HostCommand {
     Count {
         reply: std::sync::mpsc::Sender<usize>,
     },
+    /// Ask for the OS PIDs of all live renderer processes (M3-60).
+    Pids {
+        reply: std::sync::mpsc::Sender<Vec<u32>>,
+    },
+    /// Stop an unresponsive navigation/page immediately (M3-60).
+    Stop,
     /// One form-field interaction (M3-55): the message is a
     /// `FieldClick`/`FieldText`/`FieldKey` envelope; the
     /// reply carries the resulting focus state and, when
@@ -591,7 +599,7 @@ fn renderer_runtime_dir() -> PathBuf {
 /// runtime-bound, so the host must never migrate between
 /// runtimes, and the renderer only speaks when spoken to.
 fn host_worker(
-    cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
+    cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
     profile_dir: Option<PathBuf>,
@@ -643,15 +651,74 @@ fn worker_error(context: &str, err: &dyn std::fmt::Display) -> McpSessionError {
     McpSessionError::Network(format!("{context}: {err}"))
 }
 
+enum Interruptible<T> {
+    Done(T),
+    Stopped,
+    LeftPage,
+    Disconnected,
+}
+
+async fn run_interruptible<F, T>(
+    fut: F,
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
+    buffered: &mut std::collections::VecDeque<HostCommand>,
+) -> Interruptible<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return Interruptible::Done(res),
+            cmd = cmd_rx.recv() => match cmd {
+                Some(HostCommand::Stop) => return Interruptible::Stopped,
+                Some(HostCommand::LeavePage) => return Interruptible::LeftPage,
+                Some(other) => buffered.push_back(other),
+                None => return Interruptible::Disconnected,
+            }
+        }
+    }
+}
+
 async fn host_command_loop(
     mut host: RendererHost,
-    cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
 ) {
     let mut last_site: Option<String> = None;
     let mut presented_url: Option<String> = None;
-    while let Ok(cmd) = cmd_rx.recv() {
+    let mut buffered: std::collections::VecDeque<HostCommand> = std::collections::VecDeque::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let cmd = if let Some(cmd) = buffered.pop_front() {
+            cmd
+        } else {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let died = host.prune_dead_renderers().await;
+                    let _ = host.reap_idle_renderers().await;
+                    if let Some(site) = last_site.as_deref() {
+                        if died.iter().any(|s| s == site) {
+                            last_site = None;
+                            presented_url = None;
+                            let _ = frame_tx.send((
+                                CRASH_GENERATION,
+                                Err(FrameFailure::Navigation(McpSessionError::Network(
+                                    "renderer process crashed".to_string(),
+                                ))),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                maybe = cmd_rx.recv() => match maybe {
+                    Some(cmd) => cmd,
+                    None => break,
+                }
+            }
+        };
         match cmd {
             HostCommand::Navigate {
                 generation,
@@ -659,12 +726,39 @@ async fn host_command_loop(
                 viewport,
                 initiator,
             } => {
-                let result =
-                    drive_navigation(&mut host, &url, viewport, initiator, &mut last_site).await;
-                if let Ok(frame) = &result {
-                    presented_url = Some(frame.url.clone());
+                let outcome = run_interruptible(
+                    drive_navigation(&mut host, &url, viewport, initiator, &mut last_site),
+                    &mut cmd_rx,
+                    &mut buffered,
+                )
+                .await;
+                match outcome {
+                    Interruptible::Done(result) => {
+                        if let Ok(frame) = &result {
+                            presented_url = Some(frame.url.clone());
+                        } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                            last_site = None;
+                        }
+                        let _ =
+                            frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
+                    }
+                    Interruptible::Stopped => {
+                        let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        last_site = None;
+                        presented_url = None;
+                    }
+                    Interruptible::LeftPage => {
+                        presented_url = None;
+                        host.leave_page(SHELL_TAB_ID);
+                        let _ = frame_tx.send((
+                            generation,
+                            Err(FrameFailure::Navigation(McpSessionError::NoMatch(
+                                "navigation superseded".to_string(),
+                            ))),
+                        ));
+                    }
+                    Interruptible::Disconnected => break,
                 }
-                let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
             }
             HostCommand::Scroll {
                 scroll_y,
@@ -675,6 +769,9 @@ async fn host_command_loop(
                     scroll_y,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
+                if result.is_err() && host.site_for_tab(SHELL_TAB_ID).is_none() {
+                    last_site = None;
+                }
                 let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
             }
             HostCommand::Resize {
@@ -691,6 +788,9 @@ async fn host_command_loop(
                     respond: true,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
+                if result.is_err() && host.site_for_tab(SHELL_TAB_ID).is_none() {
+                    last_site = None;
+                }
                 let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
             }
             HostCommand::Click {
@@ -699,19 +799,45 @@ async fn host_command_loop(
                 y,
                 viewport,
             } => {
-                let result = drive_click(
-                    &mut host,
-                    &mut last_site,
-                    presented_url.as_deref(),
-                    x,
-                    y,
-                    viewport,
+                let outcome = run_interruptible(
+                    drive_click(
+                        &mut host,
+                        &mut last_site,
+                        presented_url.as_deref(),
+                        x,
+                        y,
+                        viewport,
+                    ),
+                    &mut cmd_rx,
+                    &mut buffered,
                 )
                 .await;
-                if let Ok(frame) = &result {
-                    presented_url = Some(frame.url.clone());
+                match outcome {
+                    Interruptible::Done(result) => {
+                        if let Ok(frame) = &result {
+                            presented_url = Some(frame.url.clone());
+                        } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                            last_site = None;
+                        }
+                        let _ = frame_tx.send((generation, result));
+                    }
+                    Interruptible::Stopped => {
+                        let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        last_site = None;
+                        presented_url = None;
+                    }
+                    Interruptible::LeftPage => {
+                        presented_url = None;
+                        host.leave_page(SHELL_TAB_ID);
+                        let _ = frame_tx.send((
+                            generation,
+                            Err(FrameFailure::Navigation(McpSessionError::NoMatch(
+                                "navigation superseded".to_string(),
+                            ))),
+                        ));
+                    }
+                    Interruptible::Disconnected => break,
                 }
-                let _ = frame_tx.send((generation, result));
             }
             HostCommand::Hover { x, y } => {
                 let url = exchange_hover(&mut host, &last_site, x, y).await;
@@ -720,6 +846,11 @@ async fn host_command_loop(
             HostCommand::LeavePage => {
                 presented_url = None;
                 host.leave_page(SHELL_TAB_ID);
+            }
+            HostCommand::Stop => {
+                let _ = host.stop_tab(SHELL_TAB_ID).await;
+                last_site = None;
+                presented_url = None;
             }
             HostCommand::Find {
                 msg,
@@ -742,7 +873,11 @@ async fn host_command_loop(
                 }
             }
             HostCommand::Count { reply } => {
+                let _ = host.reap_idle_renderers().await;
                 let _ = reply.send(host.renderer_count());
+            }
+            HostCommand::Pids { reply } => {
+                let _ = reply.send(host.renderer_pids());
             }
             HostCommand::Field {
                 message,
@@ -1655,7 +1790,7 @@ pub struct ShellApp {
     /// this shell's whole life (transports are runtime-bound:
     /// a per-navigation runtime would invalidate them on
     /// reuse). Dropped with the shell to end the worker.
-    host_cmd: Option<std::sync::mpsc::Sender<HostCommand>>,
+    host_cmd: Option<tokio::sync::mpsc::UnboundedSender<HostCommand>>,
     /// Navigation results posted by the host worker, tagged
     /// with the generation that requested them.
     frame_rx: std::sync::mpsc::Receiver<(u64, FrameResult)>,
@@ -1854,7 +1989,7 @@ impl ShellApp {
         // The renderer host lives on its own worker thread
         // with its own runtime (transports are runtime-bound);
         // the shell talks to it over channels only.
-        let (host_cmd, host_cmd_rx) = std::sync::mpsc::channel();
+        let (host_cmd, host_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
         let (hover_tx, hover_rx) = std::sync::mpsc::channel();
         // M3-22: spawned renderers get a directory inside the
@@ -2037,6 +2172,53 @@ impl ShellApp {
             return 0;
         }
         reply_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0)
+    }
+
+    /// OS process IDs of live per-site renderer processes (M3-60).
+    pub fn renderer_pids(&mut self) -> Vec<u32> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let Some(cmd) = &self.host_cmd else {
+            return Vec::new();
+        };
+        if cmd.send(HostCommand::Pids { reply: reply_tx }).is_err() {
+            return Vec::new();
+        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_default()
+    }
+
+    /// Stop an in-flight navigation or unresponsive page (M3-60).
+    /// Returns whether a navigation was in flight and stopped.
+    pub fn stop_loading(&mut self) -> bool {
+        if !self.navigation_in_flight {
+            return false;
+        }
+        self.navigation_in_flight = false;
+        self.pending_generation = None;
+        self.nav_generation += 1;
+        self.loading_history = false;
+        self.pending_history_index = None;
+        self.pending_history_scroll = None;
+        let target_url = self.current_url_or_pending();
+        self.pending_url = None;
+        self.status_line = "Stopped".to_string();
+        if let Some(cmd) = &self.host_cmd {
+            if cmd.send(HostCommand::Stop).is_err() {
+                log::error!("renderer host unavailable to stop navigation");
+            }
+        }
+        if self.remote_url.is_none() {
+            let html = "<!doctype html><html><head><title>Stopped</title></head>\
+                <body style=\"font-family:sans-serif;padding:24px\">\
+                <h1>Loading stopped</h1>\
+                <p>The page did not finish loading.</p>\
+                <p>Press Cmd+R / Ctrl+R or click Reload to try again.</p>\
+                </body></html>";
+            self.show_built_in(&target_url, html);
+        }
+        self.request_redraw();
+        true
     }
 
     /// Trusted-surface page loads through the shell's own
@@ -2485,7 +2667,11 @@ impl ShellApp {
         match x {
             4.0..76.0 => Some("Back"),
             80.0..164.0 => Some("Forward"),
-            168.0..244.0 => Some("Reload"),
+            168.0..244.0 => Some(if self.navigation_in_flight {
+                "Stop"
+            } else {
+                "Reload"
+            }),
             _ => None,
         }
     }
@@ -2693,6 +2879,9 @@ impl ShellApp {
                 Some("Forward") => {
                     self.go_forward();
                 }
+                Some("Stop") => {
+                    self.stop_loading();
+                }
                 Some("Reload") => {
                     if let Err(err) = self.reload() {
                         log::error!("reload failed: {err}");
@@ -2749,11 +2938,13 @@ impl ShellApp {
     pub fn status_strip_pixels(&mut self) -> Option<(Vec<Rgba>, u32, u32)> {
         let can_back = self.can_go_back();
         let can_forward = self.can_go_forward();
+        let loading = self.navigation_in_flight;
         let text = self.status_line().to_string();
         let key = (
             text.clone(),
             can_back,
             can_forward,
+            loading,
             (self.viewport.0, self.viewport.1, self.scale_factor),
         );
         if let Some((cached_key, frame)) = &self.status_cache {
@@ -2762,6 +2953,7 @@ impl ShellApp {
             }
         }
         let dim = |enabled: bool| if enabled { "#111111" } else { "#999999" };
+        let action_label = if loading { "Stop" } else { "Reload" };
         let escaped = text
             .replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -2771,7 +2963,7 @@ impl ShellApp {
              font-size:13px;padding:6px\">\
              <span style=\"color:{}\">&lt; Back</span>\
              <span style=\"color:{};padding-left:12px\">Forward &gt;</span>\
-             <span style=\"color:#111111;padding-left:12px\">Reload</span>\
+             <span style=\"color:#111111;padding-left:12px\">{action_label}</span>\
              <span style=\"padding-left:12px\">{escaped}</span></div>",
             dim(can_back),
             dim(can_forward),
@@ -2962,6 +3154,17 @@ impl ShellApp {
                         }
                     }
                 }
+                Ok((generation, result)) if generation == CRASH_GENERATION => {
+                    if self.kind == PageKind::Remote
+                        && !self.navigation_in_flight
+                        && !self.failure_shown
+                    {
+                        if let Err(FrameFailure::Navigation(err)) = result {
+                            self.show_failure(&err);
+                            presented = true;
+                        }
+                    }
+                }
                 Ok((generation, result)) if generation & VIEW_TAG != 0 => {
                     self.view_outstanding = self.view_outstanding.saturating_sub(1);
                     // Adopt only the reply dispatched for the
@@ -2974,8 +3177,18 @@ impl ShellApp {
                         && !self.navigation_in_flight
                         && !self.failure_shown
                     {
-                        if let Ok(frame) = result {
-                            presented |= self.adopt_frame(frame, false);
+                        match result {
+                            Ok(frame) => {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                            Err(FrameFailure::Navigation(err)) => {
+                                self.show_failure(&err);
+                                presented = true;
+                            }
+                            Err(FrameFailure::Click { error, .. }) => {
+                                self.show_failure(&error);
+                                presented = true;
+                            }
                         }
                     }
                 }
@@ -3039,6 +3252,48 @@ impl ShellApp {
         presented
     }
 
+    /// Build a crash or crash-loop HTML page when `err` indicates the
+    /// renderer process died or hit the crash-loop limit (M3-60).
+    fn crash_page_for_error(url: &str, err: &McpSessionError) -> Option<String> {
+        let McpSessionError::Network(msg) = err else {
+            return None;
+        };
+        let (title, heading, detail, advice) = if msg.contains("crash loop") {
+            (
+                "Page kept crashing",
+                "This page kept crashing",
+                "The page process crashed repeatedly, so Spiral stopped restarting it.",
+                "Try another address, or press Cmd+R / Ctrl+R later to try again.",
+            )
+        } else if msg.contains("renderer process")
+            || msg.contains("channel closed")
+            || msg.contains("broken pipe")
+            || msg.contains("renderer:")
+        {
+            (
+                "Page stopped",
+                "This page's process stopped",
+                "The renderer process for this site exited unexpectedly.",
+                "Press Cmd+R / Ctrl+R or click Reload to reload the page.",
+            )
+        } else {
+            return None;
+        };
+        let escaped_url = url
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        Some(format!(
+            "<!doctype html><html><head><title>{title}</title></head>\
+             <body style=\"font-family:sans-serif;padding:24px\">\
+             <h1>{heading}</h1>\
+             <p>{detail}</p>\
+             <p>{advice}</p>\
+             <p style=\"color:#666666;font-size:12px\">{escaped_url}</p>\
+             </body></html>"
+        ))
+    }
+
     /// The pending navigation brought no page: show the browser's
     /// own page saying why, or offering the file it brought.
     fn show_failure(&mut self, err: &McpSessionError) {
@@ -3072,6 +3327,8 @@ impl ShellApp {
             let html = offer.page();
             self.download_offer = Some(offer);
             html
+        } else if let Some(crash_html) = Self::crash_page_for_error(&url, err) {
+            crash_html
         } else {
             failure_page(&url, err)
         };
@@ -3589,6 +3846,8 @@ impl ShellApp {
                     // it may close the window.
                     self.press_field_key(spiral_core::FieldKey::Blur);
                     self.request_redraw();
+                } else if self.mode == ChromeMode::Normal && self.navigation_in_flight {
+                    self.stop_loading();
                 } else if self.mode == ChromeMode::Normal {
                     event_loop.exit();
                 } else {
