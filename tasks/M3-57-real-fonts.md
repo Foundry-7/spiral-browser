@@ -1,9 +1,9 @@
 ---
 id: M3-57
 title: Draw text with real fonts
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-57
+agent: opencode/muse-ember-1.1
 depends_on:
   - M3-39
 owns:
