@@ -20,6 +20,7 @@ import {
   makerFromCommits,
   makerOf,
   markReadyIfOurs,
+  isDriftCandidate,
   needsShell,
   outOfScope,
   parseTimeout,
@@ -310,6 +311,34 @@ describe('hand-in', () => {
       'tasks/README.md.bak',
     ]);
     assert.deepEqual(outOfScope(['anything'], ['everything'], f), []);
+  });
+  it('outOfScope allows a drift-named doc candidate only when the audit names it (AGENTS 4.3)', () => {
+    const owns = ['crates/spiral-vortex/'];
+    const f = 'tasks/M3-45-x.md';
+    const drift = ['docs/product-feature-map.md'];
+    // Named by the replayed audit: the feature-map row a done-flip must move rides along.
+    assert.deepEqual(outOfScope(['docs/product-feature-map.md'], owns, f, drift), []);
+    assert.deepEqual(outOfScope(['gates/M3.md', 'README.md'], owns, f, ['gates/M3.md', 'README.md']), []);
+    // Not named (the default): still out of scope, as before.
+    assert.deepEqual(outOfScope(['docs/product-feature-map.md'], owns, f), [
+      'docs/product-feature-map.md',
+    ]);
+    // STATE.md is never a candidate, even if named (orchestrator-owned, AGENTS 4.5).
+    assert.deepEqual(outOfScope(['STATE.md'], owns, f, ['STATE.md']), ['STATE.md']);
+    // A named non-candidate (nested readme outside docs/) gains nothing from the naming.
+    assert.deepEqual(
+      outOfScope(['crates/spiral-dom/README.md'], owns, f, ['crates/spiral-dom/README.md']),
+      ['crates/spiral-dom/README.md'],
+    );
+    assert.deepEqual(outOfScope(['crates/spiral-dom/x.rs'], owns, f, ['crates/spiral-dom/x.rs']), [
+      'crates/spiral-dom/x.rs',
+    ]);
+    assert.equal(isDriftCandidate('docs/architecture.md'), true);
+    assert.equal(isDriftCandidate('gates/M3.md'), true);
+    assert.equal(isDriftCandidate('PLAN.md'), true);
+    assert.equal(isDriftCandidate('STATE.md'), false);
+    assert.equal(isDriftCandidate('crates/spiral-vortex/README.md'), false);
+    assert.equal(isDriftCandidate('docs/diagram.png'), true);
   });
   it('outOfScope always allows Cargo.lock and CHANGELOG.md, nothing else at the root (ADR 0033)', () => {
     const owns = ['crates/spiral-sandbox/'];

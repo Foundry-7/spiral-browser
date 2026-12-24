@@ -48,11 +48,12 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { harnessLaunchEnv, IS_WIN, isMain, ROOT, toolEnv } from './env.mjs';
 import { parseToml } from './toml.mjs';
@@ -636,14 +637,32 @@ function harness(agent, modelOverride, tier = 'standard', reasoningOverride) {
 }
 
 /**
- * Changed paths outside a task's `owns:` (dir/ prefixes or exact files). Its own task file and ALWAYS_ALLOWED are
- * always allowed; `owns: [everything]` allows all.
+ * A path the AGENTS.md section 4.3 exception can reach: a line in `docs/`, `gates/`, or a root-level
+ * document that the drift audit names. `STATE.md` is never a candidate (orchestrator-owned, section 4.5);
+ * new files under `docs/` are candidates only when the audit names them, which in practice means edits to
+ * existing SSOT documents such as `docs/product-feature-map.md`.
  */
-export function outOfScope(changed, owns, taskFile) {
+export function isDriftCandidate(p) {
+  return (
+    p !== 'STATE.md' &&
+    (p.startsWith('docs/') || p.startsWith('gates/') || (!p.includes('/') && p.endsWith('.md')))
+  );
+}
+
+/**
+ * Changed paths outside a task's `owns:` (dir/ prefixes or exact files). Its own task file and ALWAYS_ALLOWED are
+ * always allowed; `owns: [everything]` allows all. `driftNamed` (paths `scripts/audit-doc-drift.sh` names
+ * when run without the candidate doc edits, computed by handIn) is also allowed for drift candidates, so a
+ * task flipping to done can move its `docs/product-feature-map.md` row in the same PR (AGENTS.md section 4.3)
+ * instead of failing hand-in.
+ */
+export function outOfScope(changed, owns, taskFile, driftNamed = []) {
   if (owns.includes('everything')) return [];
+  const drift = new Set(driftNamed);
   const ok = (p) =>
     p === taskFile ||
     ALWAYS_ALLOWED.includes(p) ||
+    (drift.has(p) && isDriftCandidate(p)) ||
     owns.some((o) => (o.endsWith('/') ? p.startsWith(o) : p === o || p.startsWith(`${o}/`)));
   return changed.filter((p) => !ok(p));
 }
@@ -1549,6 +1568,67 @@ async function run(
   process.exitCode = code || (ready ? 0 : 1);
 }
 
+/** Which candidate paths (see isDriftCandidate) `scripts/audit-doc-drift.sh` names when run on the merge-base
+ * tree carrying every staged change except the candidates themselves. A candidate the audit names there is a
+ * line the agent had to correct alongside its task (AGENTS.md section 4.3); a candidate it does not name is
+ * scope creep and stays out of scope. Best-effort: any failure to replay yields no exemptions (hand-in then
+ * refuses as before), never a broader allowance. */
+function driftNamedPaths(wt, candidates) {
+  if (!candidates.length) return [];
+  let tmp;
+  try {
+    const base = (
+      spawnSync('git', ['-C', wt, 'merge-base', 'HEAD', 'origin/main'], {
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024,
+      }).stdout ?? ''
+    ).trim();
+    if (!base) return [];
+    tmp = mkdtempSync(join(tmpdir(), 'spiral-drift-'));
+    sh('git', ['-C', wt, 'worktree', 'add', '-q', '--detach', tmp, base], { check: false });
+    if (!existsSync(join(tmp, 'scripts', 'audit-doc-drift.sh'))) return [];
+    const patch = spawnSync(
+      'git',
+      [
+        '-C',
+        wt,
+        'diff',
+        '--binary',
+        '--cached',
+        base,
+        '--',
+        '.',
+        ...candidates.map((p) => `:!${p}`),
+      ],
+      { maxBuffer: 256 * 1024 * 1024 },
+    ).stdout;
+    if (patch?.length) {
+      const applied = spawnSync('git', ['-C', tmp, 'apply', '-'], {
+        input: patch,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      if (applied.status !== 0) return [];
+    }
+    const audit = spawnSync('bash', ['scripts/audit-doc-drift.sh'], {
+      cwd: tmp,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const out = `${audit.stdout ?? ''}\n${audit.stderr ?? ''}`;
+    return candidates.filter((p) => {
+      const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^[ \\t]*(?:-\\s)?${esc}[:\\s]`, 'm').test(out);
+    });
+  } catch {
+    return [];
+  } finally {
+    if (tmp) {
+      sh('git', ['-C', wt, 'worktree', 'remove', '--force', tmp], { check: false });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+}
+
 /** The checks every hand-in passes before the runner commits (run and fix): a .agent/commit.md whose header
  * the commit-header rule accepts, at least one change, and every change inside owns:. Stages everything; returns the message
  * and the changed paths. */
@@ -1565,7 +1645,15 @@ function handIn(h, wt, fm, file) {
     .split('\n')
     .filter(Boolean);
   if (!changed.length) fail(`${h.name} changed nothing; worktree kept at ${wt}`);
-  const stray = outOfScope(changed, fm.owns ?? [], file);
+  let stray = outOfScope(changed, fm.owns ?? [], file);
+  if (stray.length) {
+    // AGENTS.md section 4.3: a line in docs/, gates/, or a root document that audit-doc-drift.sh names may
+    // ride along (the usual case is the product-feature-map row a task must move when it flips to done).
+    // driftNamedPaths replays the audit on the base tree plus every non-candidate change, so only paths the
+    // audit actually names without the candidate edits are exempted; anything else still refuses hand-in.
+    const named = driftNamedPaths(wt, stray.filter(isDriftCandidate));
+    if (named.length) stray = outOfScope(changed, fm.owns ?? [], file, named);
+  }
   if (stray.length)
     fail(`changes outside owns: ${stray.join(', ')}; nothing pushed, worktree kept at ${wt}`);
   return { message, changed };
