@@ -47,6 +47,11 @@ fn respond(
         cookie_header.to_string()
     };
     match path {
+        "/tall-home" => (
+            ok,
+            html,
+            html_page(&bands(30)),
+        ),
         "/home" => (
             ok,
             html,
@@ -618,6 +623,22 @@ fn trusted_history_traversal_does_not_duplicate_entries() {
 }
 
 #[test]
+fn opening_about_blank_preserves_the_leaving_pages_scroll() {
+    // Round 4 regression: saving the leaving page's scroll
+    // must happen before the trusted load resets the
+    // displayed offset, or Back lands at the top.
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tall-home"));
+    app.scroll_to(600.0);
+    wait_until(&mut app, |app| (app.scroll_offset() - 600.0).abs() < 1.0);
+    open(&mut app, "about:blank");
+    assert!(app.go_back());
+    settle_nav(&mut app);
+    wait_until(&mut app, |app| (app.scroll_offset() - 600.0).abs() < 1.0);
+}
+
+#[test]
 fn trusted_fixture_surface_scrolls_and_resizes() {
     let mut app = shell();
     // The alpha fixture presents at the default viewport;
@@ -650,7 +671,23 @@ fn capture_link_screenshot() {
     let target = url(port, "/target");
     wait_until(&mut app, |app| app.status_line() == target);
     let out = std::env::var("SPIRAL_SCREENSHOT_OUT").expect("SPIRAL_SCREENSHOT_OUT set");
-    let png = spiral_render::encode_png(app.frame()).expect("PNG encodes");
+    // Composite the surface-drawn status strip onto the
+    // headless frame so the evidence shows it (round 4).
+    let (strip, strip_w, strip_h) = app.status_strip_pixels().expect("status strip");
+    let frame = app.frame();
+    let (fw, fh) = (frame.width() as usize, frame.height() as usize);
+    let mut pixels = frame.pixels().to_vec();
+    let y0 = fh - strip_h as usize;
+    for row in 0..strip_h as usize {
+        for x in 0..(strip_w as usize).min(fw) {
+            pixels[(y0 + row) * fw + x] = strip[row * strip_w as usize + x];
+        }
+    }
+    let composited =
+        spiral_render::SoftwareRenderer::from_pixels(frame.width(), frame.height(), pixels)
+            .expect("composite frame");
+    let png = spiral_render::encode_png(&composited).expect("PNG encodes");
     std::fs::write(&out, png).expect("screenshot written");
     assert_eq!(pixel_at(&app, 2, 2), [255, 0, 0, 255]);
+    assert_eq!(composited.pixels()[(fh - 2) * fw + 2], [238, 238, 238, 255]);
 }

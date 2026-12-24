@@ -1198,6 +1198,9 @@ pub struct ShellApp {
     hover_outstanding: bool,
     /// Latest hover point waiting for the outstanding reply.
     pending_hover: Option<(f32, f32)>,
+    /// Point the outstanding hover exchange was sent for:
+    /// replies only apply while the pointer is still there.
+    hover_reply_point: Option<(f32, f32)>,
     /// Last pointer position (viewport-logical pixels).
     cursor_pos: (f32, f32),
     /// Cached status-strip frame keyed by its inputs.
@@ -1453,6 +1456,7 @@ impl ShellApp {
             status_line: String::new(),
             hover_outstanding: false,
             pending_hover: None,
+            hover_reply_point: None,
             cursor_pos: (0.0, 0.0),
             status_cache: None,
             viewport,
@@ -1636,8 +1640,8 @@ impl ShellApp {
             self.pending_scroll = None;
             self.pending_resize = None;
             self.failure_shown = false;
-            self.trusted_load_bookkeeping(url);
             self.save_history_scroll();
+            self.trusted_load_bookkeeping(url);
             self.leave_remote_page();
             self.download_offer = None;
             self.kind = PageKind::Fixture;
@@ -1997,7 +2001,13 @@ impl ShellApp {
         while let Ok(url) = self.hover_rx.try_recv() {
             any = true;
             self.hover_outstanding = false;
-            self.status_line = url.unwrap_or_default();
+            // Stale replies (pointer left or moved to a
+            // strip zone since) never overwrite the status.
+            let fresh = self.hover_reply_point == Some(self.cursor_pos);
+            self.hover_reply_point = None;
+            if fresh {
+                self.status_line = url.unwrap_or_default();
+            }
             self.update_cursor();
             if let Some((x, y)) = self.pending_hover.take() {
                 self.send_hover(x, y);
@@ -2013,6 +2023,7 @@ impl ShellApp {
             .is_some_and(|cmd_tx| cmd_tx.send(HostCommand::Hover { x, y }).is_ok());
         if sent {
             self.hover_outstanding = true;
+            self.hover_reply_point = Some((x, y));
         }
     }
 
@@ -2102,7 +2113,7 @@ impl ShellApp {
 
     /// The rendered status-strip pixels (cached by its
     /// inputs): buttons plus the status text.
-    fn status_strip_pixels(&mut self) -> Option<(Vec<Rgba>, u32, u32)> {
+    pub fn status_strip_pixels(&mut self) -> Option<(Vec<Rgba>, u32, u32)> {
         let can_back = self.can_go_back();
         let can_forward = self.can_go_forward();
         let text = self.status_line().to_string();
@@ -2125,9 +2136,10 @@ impl ShellApp {
         let html = format!(
             "<div style=\"height:{STATUS_HEIGHT}px;background-color:#eeeeee;color:#111111;\
              font-size:13px;padding:6px\">\
-             <span style=\"color:{}\">&lt; Back</span>&nbsp;&nbsp;\
-             <span style=\"color:{}\">Forward &gt;</span>&nbsp;&nbsp;\
-             <span style=\"color:#111111\">Reload</span>&nbsp;&nbsp;{escaped}</div>",
+             <span style=\"color:{}\">&lt; Back</span>\
+             <span style=\"color:{};padding-left:12px\">Forward &gt;</span>\
+             <span style=\"color:#111111;padding-left:12px\">Reload</span>\
+             <span style=\"padding-left:12px\">{escaped}</span></div>",
             dim(can_back),
             dim(can_forward),
         );
@@ -3175,6 +3187,7 @@ impl ApplicationHandler for ShellApp {
             WindowEvent::CursorLeft { .. } => {
                 self.status_line.clear();
                 self.pending_hover = None;
+                self.hover_reply_point = None;
                 self.update_cursor();
                 self.request_redraw();
             }

@@ -151,7 +151,7 @@ covers fixture traversal/reload duplication.
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_links` —
-  14 passed (1 ignored capture): hover shows the
+  15 passed (1 ignored capture): hover shows the
   resolved target and click navigates; `javascript:`,
   `file:` and `about:` links do nothing; back/forward
   restore page and scroll (600px, then 300px); reload
@@ -165,10 +165,9 @@ Commands run (in this worktree, macOS):
   clicked URL; double-Back while loading is refused.
   Screenshot
   evidence captured by the ignored
-  `capture_link_screenshot` test (link bands page;
-  the status strip is surface-drawn and not in the
-  headless frame, pixel/status assertions are the
-  proof).
+  `capture_link_screenshot` test (link bands page with
+  the status strip composited onto the headless frame;
+  pixel/status assertions are the proof).
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports, doc-drift),
   re-run after the doc updates below.
@@ -180,7 +179,12 @@ Leftovers (each names its owner):
 - Form field focus/input from pointer and keys →
   M3-55 (depends on this task).
 
-Deviations recorded: `crates/spiral-browser/tests/document_types.rs`,
+Deviations recorded: `crates/spiral-browser/src/broker.rs`
+(document origin/left-target records for the round-2/3
+initiator derivation) and
+`crates/spiral-browser/tests/window_scroll.rs`
+(strip-subtracted frame expectations) changed outside
+`owns:` for the same reasons; `crates/spiral-browser/tests/document_types.rs`,
 `page_script.rs` and `shell_isolation.rs` expected-frame
 heights updated for the strip-subtracted viewport
 (mechanical); `gates/M3.md` window-use row
