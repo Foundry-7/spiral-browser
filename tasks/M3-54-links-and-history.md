@@ -116,10 +116,24 @@ page viewport subtracts the status strip so footer
 content stays reachable (M3-53's `window_scroll`
 expectations updated accordingly — deviation).
 
+Review round 3 (cross-vendor) closed the remaining
+widening path: dial records alone could still name a
+stale initiator after pooled hops or fabricated
+dials. The click initiator is now the granted target
+downgraded to a fail-closed sentinel unless the
+worker's presented-frame URL is on the same site and
+the chain never left the target site; the final URL
+stays on display while the validated request is
+recorded separately for history; clicked URLs are
+recorded shell-side for failure/download/retry paths;
+and history loads refuse while one is in flight.
+Regression tests cover the pooled-bounce second
+visit, failed/download clicks, and double-Back.
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_links` —
-  12 passed (1 ignored capture): hover shows the
+  13 passed (1 ignored capture): hover shows the
   resolved target and click navigates; `javascript:`,
   `file:` and `about:` links do nothing; back/forward
   restore page and scroll (600px, then 300px); reload

@@ -587,6 +587,7 @@ async fn host_command_loop(
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
 ) {
     let mut last_site: Option<String> = None;
+    let mut presented_url: Option<String> = None;
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             HostCommand::Navigate {
@@ -597,6 +598,9 @@ async fn host_command_loop(
             } => {
                 let result =
                     drive_navigation(&mut host, &url, viewport, initiator, &mut last_site).await;
+                if let Ok(frame) = &result {
+                    presented_url = Some(frame.url.clone());
+                }
                 let _ = frame_tx.send((generation, result));
             }
             HostCommand::Scroll {
@@ -632,14 +636,28 @@ async fn host_command_loop(
                 y,
                 viewport,
             } => {
-                let result = drive_click(&mut host, &mut last_site, x, y, viewport).await;
+                let result = drive_click(
+                    &mut host,
+                    &mut last_site,
+                    presented_url.as_deref(),
+                    x,
+                    y,
+                    viewport,
+                )
+                .await;
+                if let Ok(frame) = &result {
+                    presented_url = Some(frame.url.clone());
+                }
                 let _ = frame_tx.send((generation, result));
             }
             HostCommand::Hover { x, y } => {
                 let url = exchange_hover(&mut host, &last_site, x, y).await;
                 let _ = hover_tx.send(url);
             }
-            HostCommand::LeavePage => host.leave_page(SHELL_TAB_ID),
+            HostCommand::LeavePage => {
+                presented_url = None;
+                host.leave_page(SHELL_TAB_ID);
+            }
             HostCommand::Find {
                 msg,
                 request_id,
@@ -773,6 +791,42 @@ fn page_started_url_allowed(url: &str) -> bool {
             != IsolationClass::SharedTrusted
 }
 
+/// The initiator for a click navigation (M3-54 round 3):
+/// the browser-recorded navigation target, downgraded
+/// to the fail-closed sentinel unless the presented
+/// frame's URL is on the same site AND the broker
+/// established a document origin without the chain
+/// leaving the target site. Dial records alone never
+/// widen SameSite.
+fn click_initiator(
+    target: Option<spiral_core::Url>,
+    presented_url: Option<&str>,
+    chain_established: bool,
+) -> String {
+    let Some(target) = target else {
+        return CROSS_SITE_INITIATOR.to_string();
+    };
+    let Some(presented) = presented_url else {
+        return CROSS_SITE_INITIATOR.to_string();
+    };
+    if !chain_established {
+        return CROSS_SITE_INITIATOR.to_string();
+    }
+    let (Some(target_origin), Some(presented_origin)) = (
+        spiral_network::Origin::parse(&target.as_str()),
+        spiral_network::Origin::parse(presented),
+    ) else {
+        return CROSS_SITE_INITIATOR.to_string();
+    };
+    if spiral_network::psl::site_for_origin(&target_origin)
+        == spiral_network::psl::site_for_origin(&presented_origin)
+    {
+        target.as_str()
+    } else {
+        CROSS_SITE_INITIATOR.to_string()
+    }
+}
+
 /// Drive one pointer click (M3-54): ask the renderer to
 /// hit-test the point; a link answer is checked here and
 /// navigated with the presented page recorded as its
@@ -781,6 +835,7 @@ fn page_started_url_allowed(url: &str) -> bool {
 async fn drive_click(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
+    presented_url: Option<&str>,
     x: f32,
     y: f32,
     viewport: (f32, f32, f32),
@@ -816,10 +871,11 @@ async fn drive_click(
                             "refused page-started navigation to {url:?}"
                         )));
                     }
-                    let initiator = host
-                        .navigation_document(SHELL_TAB_ID)
-                        .map(|value| value.as_str())
-                        .unwrap_or_else(|| CROSS_SITE_INITIATOR.to_string());
+                    let initiator = click_initiator(
+                        host.navigation_target(SHELL_TAB_ID),
+                        presented_url,
+                        host.navigation_document(SHELL_TAB_ID).is_some(),
+                    );
                     let outcome = host
                         .ensure_renderer_from(
                             SHELL_TAB_ID,
@@ -1764,6 +1820,7 @@ impl ShellApp {
     /// reported page height (M3-53). The repaint arrives
     /// as a view frame; poll with [`Self::poll_renderer`].
     pub fn scroll_to(&mut self, y: f32) {
+        self.last_hover = None;
         let target = self.clamp_scroll(y);
         if target == self.scroll_y {
             return;
@@ -1814,6 +1871,7 @@ impl ShellApp {
         } else {
             self.scale_factor
         };
+        self.last_hover = None;
         self.viewport = (width, height);
         self.scale_factor = scale;
         self.scroll_y = self.clamp_scroll(self.scroll_y);
@@ -2154,10 +2212,11 @@ impl ShellApp {
                 }
                 if navigation {
                     self.failure_shown = false;
-                    let entry_url = self
-                        .pending_entry_url
-                        .take()
-                        .or_else(|| frame.requested_url.clone())
+                    self.last_hover = None;
+                    let entry_url = frame
+                        .requested_url
+                        .clone()
+                        .or_else(|| self.pending_entry_url.take())
                         .unwrap_or_else(|| frame.url.clone());
                     let entry_initiator = frame
                         .initiator
@@ -3190,6 +3249,49 @@ mod tests {
         let mut tiny = vec![7u32; 4];
         blit_frame_scaled(&frame, 0, 0, &mut tiny, 2, 2, 9);
         assert_eq!(tiny, vec![9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn click_initiator_only_from_the_presented_site() {
+        let target = spiral_core::Url::parse("https://bank.example/out").expect("target");
+        // Presented page on the target site + established
+        // chain: the target URL is the initiator.
+        assert_eq!(
+            click_initiator(
+                Some(target.clone()),
+                Some("https://bank.example/final"),
+                true,
+            ),
+            "https://bank.example/out"
+        );
+        // Presented page elsewhere (redirect): fail closed.
+        assert_eq!(
+            click_initiator(
+                Some(target.clone()),
+                Some("https://evil.example/page"),
+                true
+            ),
+            CROSS_SITE_INITIATOR
+        );
+        // Chain left the target site: fail closed even when
+        // the presented URL claims the target site.
+        assert_eq!(
+            click_initiator(
+                Some(target.clone()),
+                Some("https://bank.example/final"),
+                false
+            ),
+            CROSS_SITE_INITIATOR
+        );
+        // No presented record / no target: fail closed.
+        assert_eq!(
+            click_initiator(Some(target), None, true),
+            CROSS_SITE_INITIATOR
+        );
+        assert_eq!(
+            click_initiator(None, Some("https://bank.example/"), true),
+            CROSS_SITE_INITIATOR
+        );
     }
 
     #[test]

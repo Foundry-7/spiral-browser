@@ -158,6 +158,21 @@ fn respond(
                 .to_string(),
             b"file-bytes".to_vec(),
         ),
+        "/pool-bounce" => (
+            "302 Found",
+            // Connection: close forces a fresh dial on the
+            // next visit; the evil hop stays pooled.
+            format!("{html}connection: close\r\nlocation: http://localhost:{port}/pool-page\r\n"),
+            Vec::new(),
+        ),
+        "/pool-page" => (
+            ok,
+            html,
+            html_page(&format!(
+                "<a href=\"http://127.0.0.1:{port}/target-echo\" \
+                 style=\"display:block;height:60px;background-color:#00aa00\">go-echo</a>"
+            )),
+        ),
         "/target-echo" => (ok, html, html_page(&format!("<p>cookie: {echo}</p>"))),
         "/counted" => {
             let n = hits.counted.fetch_add(1, Ordering::SeqCst) + 1;
@@ -324,6 +339,7 @@ fn javascript_file_and_about_links_do_nothing() {
 fn back_and_forward_restore_pages_and_scroll() {
     let (port, _) = start_server();
     let mut app = shell();
+    open(&mut app, &url(port, "/cookie-login"));
     open(&mut app, &url(port, "/home"));
     app.scroll_to(600.0);
     wait_until(&mut app, |app| (app.scroll_offset() - 600.0).abs() < 1.0);
@@ -345,11 +361,15 @@ fn back_and_forward_restore_pages_and_scroll() {
     settle_nav(&mut app);
     wait_until(&mut app, |app| (app.scroll_offset() - 300.0).abs() < 1.0);
     assert_eq!(app.current_url(), url(port, "/target"));
+    // The forward entry repeats its original initiator
+    // (the /home page): the Strict cookie set at login
+    // rides along again.
+    assert_eq!(app.find_text("strict_home=1").1, 1);
     assert!(!app.can_go_forward());
 }
 
 #[test]
-fn reload_repeats_the_navigation_and_initiator() {
+fn reload_refetches_the_page() {
     let (port, hits) = start_server();
     let mut app = shell();
     open(&mut app, &url(port, "/cookie-login"));
@@ -513,6 +533,35 @@ fn double_back_while_loading_does_not_corrupt_history() {
     assert!(app.go_forward());
     settle_nav(&mut app);
     assert_eq!(app.current_url(), url(port, "/target"));
+}
+
+#[test]
+fn pooled_bounce_second_visit_still_fails_closed() {
+    // Round 3 regression: /pool-bounce (127) redirects to
+    // localhost; the localhost connection stays pooled.
+    // A second visit re-dials 127 (Connection: close) but
+    // the hop back to localhost dials nothing — dial
+    // records alone would call the initiator 127.0.0.1
+    // and send its Strict cookie. The presented-frame
+    // check downgrades it: withheld.
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/cookie-login"));
+    open(&mut app, &url(port, "/pool-bounce"));
+    assert_eq!(
+        app.current_url(),
+        format!("http://localhost:{port}/pool-page")
+    );
+    open(&mut app, &url(port, "/pool-bounce"));
+    assert_eq!(
+        app.current_url(),
+        format!("http://localhost:{port}/pool-page")
+    );
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("cookie: missing").1, 1);
+    assert_eq!(app.find_text("strict_home=1").1, 0);
 }
 
 #[test]
