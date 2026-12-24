@@ -1,9 +1,9 @@
 ---
 id: M3-60
 title: Close unused page processes and recover from crashes
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-60
+agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
   - M3-19
   - M3-27
