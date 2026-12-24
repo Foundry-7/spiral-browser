@@ -81,6 +81,9 @@ fn refuse_navigation(message: String) -> ProcessOutcome {
 
 fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOutcome {
     match ev {
+        // Hover answers are consumed by the window shell's
+        // worker exchange, never by this chrome-state loop.
+        RendererToBrowser::LinkHover { .. } => ProcessOutcome::Idle,
         RendererToBrowser::RendererReady { tab_id } => {
             info!("renderer ready for tab {tab_id}");
             ProcessOutcome::Idle

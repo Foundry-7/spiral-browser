@@ -122,6 +122,25 @@ pub enum IsolationClass {
     SharedTrusted,
 }
 
+/// The one trusted-hosts list every shell surface uses
+/// (M3-54 goal 4): the window's host worker, the
+/// `BrowserShell` event loop, and page-started navigation
+/// checks all classify against this single list, so the
+/// trusted set cannot drift between paths. Empty today:
+/// only the built-in `about:`/`spiral-fixture://` schemes
+/// are shared-trusted (see [`classify_url`]).
+pub const SHARED_TRUSTED_HOSTS: &[&str] = &[];
+
+/// [`SHARED_TRUSTED_HOSTS`] owned, for `RendererHost::new`
+/// call sites that take the list by value.
+#[must_use]
+pub fn shared_trusted_hosts() -> Vec<String> {
+    SHARED_TRUSTED_HOSTS
+        .iter()
+        .map(|host| (*host).to_string())
+        .collect()
+}
+
 /// Classify `url` for isolation.
 ///
 /// `about:` and `spiral-fixture://` URLs (trusted in-tree
@@ -430,6 +449,24 @@ impl RendererHost {
         #[cfg(not(any(unix, windows)))]
         {
             0
+        }
+    }
+
+    /// The browser-recorded navigation target URL for
+    /// `tab_id` (M3-54): the page a link click on the
+    /// presented page started from, recorded when the
+    /// navigation was granted.
+    #[must_use]
+    pub fn navigation_target(&self, tab_id: TabId) -> Option<Url> {
+        #[cfg(any(unix, windows))]
+        {
+            let site = self.site_for_tab(tab_id)?;
+            self.state.renderers.get(site)?.grants.target(tab_id)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = tab_id;
+            None
         }
     }
 

@@ -50,7 +50,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::downloads::{
     default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
@@ -59,7 +59,7 @@ use crate::error_page::{failure_page, DownloadOffer};
 use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer};
 use crate::mcp::{last_navigation_error, McpSessionError, PageSession};
 use crate::renderer_host::{classify_url, EnsureOutcome, IsolationClass, RendererHost};
-use crate::slice::{render_dom_frame, render_html_frame, SliceError};
+use crate::slice::{render_dom_frame_view, render_html_frame, PageView, RenderImages, SliceError};
 
 /// Errors from the windowed shell.
 #[derive(Debug, Error)]
@@ -279,6 +279,22 @@ const SHELL_TAB_ID: TabId = TabId(1);
 /// arrow key), M3-53.
 const LINE_SCROLL: f32 = 48.0;
 
+/// Height of the chrome status strip at the window's
+/// bottom edge (logical pixels, M3-54): back/forward/
+/// reload zones plus the hovered link's destination.
+const STATUS_HEIGHT: f32 = 28.0;
+
+/// One momentum decay step: velocity keeps 3/4 of its
+/// value per tick, dead below 1px (M3-54 goal 7).
+fn momentum_decay(velocity: f32) -> f32 {
+    let decayed = velocity * 0.75;
+    if decayed.abs() < 1.0 {
+        0.0
+    } else {
+        decayed
+    }
+}
+
 /// Directory under the profile that renderers may read and write
 /// (their HSTS store). History and permissions stay outside it: a
 /// compromised renderer must not read or forge them.
@@ -362,6 +378,20 @@ fn render_prompt(prompt: &PermissionPrompt) -> WindowResult<SoftwareRenderer> {
         .map_err(|err| WindowError::Session(err.to_string()))
 }
 
+/// Cache key for the rendered status strip (M3-54):
+/// status text, back/forward availability, viewport triple.
+type StatusCacheKey = (String, bool, bool, (f32, f32, f32));
+
+/// One back/forward stack entry (M3-54): where the entry
+/// landed, who started it, and the scroll offset to
+/// restore when returning to it.
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    url: String,
+    initiator: Option<String>,
+    scroll_y: f32,
+}
+
 /// A finished remote frame handed back by a navigation worker.
 struct PresentedFrame {
     url: String,
@@ -398,7 +428,22 @@ enum HostCommand {
         url: String,
         /// Logical viewport `(width, height, scale)`.
         viewport: (f32, f32, f32),
+        /// Page that started this navigation, if any
+        /// (M3-54: typed = None, link/history = recorded).
+        initiator: Option<String>,
     },
+    /// A pointer click at viewport-logical `(x, y)` (M3-54);
+    /// the reply frame (or `NoMatch` miss) is posted tagged
+    /// with `generation`.
+    Click {
+        generation: u64,
+        x: f32,
+        y: f32,
+        viewport: (f32, f32, f32),
+    },
+    /// Pointer hover at viewport-logical `(x, y)` (M3-54);
+    /// the answer rides the hover channel, not frames.
+    Hover { x: f32, y: f32 },
     /// Scroll the presented page to `scroll_y` (logical
     /// pixels); the reply frame is posted tagged with
     /// `generation` (`VIEW_TAG | nav generation`).
@@ -494,6 +539,7 @@ fn renderer_runtime_dir() -> PathBuf {
 fn host_worker(
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
+    hover_tx: std::sync::mpsc::Sender<Option<String>>,
     profile_dir: Option<PathBuf>,
     permissions: LocalNetworkAccess,
     cookie_store: std::sync::Arc<dyn spiral_network::CookieStore>,
@@ -501,7 +547,7 @@ fn host_worker(
     let mut host = match RendererHost::new(
         renderer_program_path(),
         renderer_runtime_dir(),
-        Vec::new(),
+        crate::renderer_host::shared_trusted_hosts(),
         profile_dir,
     ) {
         Ok(host) => host,
@@ -522,7 +568,7 @@ fn host_worker(
             return;
         }
     };
-    runtime.block_on(host_command_loop(host, cmd_rx, frame_tx));
+    runtime.block_on(host_command_loop(host, cmd_rx, frame_tx, hover_tx));
 }
 
 /// A failure on this side of the renderer, with no reason the user
@@ -535,6 +581,7 @@ async fn host_command_loop(
     mut host: RendererHost,
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
+    hover_tx: std::sync::mpsc::Sender<Option<String>>,
 ) {
     let mut last_site: Option<String> = None;
     while let Ok(cmd) = cmd_rx.recv() {
@@ -543,8 +590,10 @@ async fn host_command_loop(
                 generation,
                 url,
                 viewport,
+                initiator,
             } => {
-                let result = drive_navigation(&mut host, &url, viewport, &mut last_site).await;
+                let result =
+                    drive_navigation(&mut host, &url, viewport, initiator, &mut last_site).await;
                 let _ = frame_tx.send((generation, result));
             }
             HostCommand::Scroll {
@@ -573,6 +622,19 @@ async fn host_command_loop(
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
                 let _ = frame_tx.send((generation, result));
+            }
+            HostCommand::Click {
+                generation,
+                x,
+                y,
+                viewport,
+            } => {
+                let result = drive_click(&mut host, &mut last_site, x, y, viewport).await;
+                let _ = frame_tx.send((generation, result));
+            }
+            HostCommand::Hover { x, y } => {
+                let url = exchange_hover(&mut host, &last_site, x, y).await;
+                let _ = hover_tx.send(url);
             }
             HostCommand::LeavePage => host.leave_page(SHELL_TAB_ID),
             HostCommand::Find {
@@ -611,11 +673,17 @@ async fn drive_navigation(
     host: &mut RendererHost,
     url: &str,
     viewport: (f32, f32, f32),
+    initiator: Option<String>,
     last_site: &mut Option<String>,
 ) -> Result<PresentedFrame, McpSessionError> {
     host.set_viewport_scale(viewport.2);
     let outcome = host
-        .ensure_renderer(SHELL_TAB_ID, url, (viewport.0, viewport.1))
+        .ensure_renderer_from(
+            SHELL_TAB_ID,
+            url,
+            (viewport.0, viewport.1),
+            initiator.as_deref(),
+        )
         .await
         .map_err(|err| worker_error("renderer", &err))?;
     let site = match outcome {
@@ -627,10 +695,22 @@ async fn drive_navigation(
         }
     };
     *last_site = Some(site.clone());
+    await_navigation_frame(host, &site, url).await
+}
+
+/// Await one navigation's `Frame` from `site` (a bare
+/// completion is the renderer's failure answer, so it is
+/// asked why), draining the trailing `NavigateComplete`
+/// so reuse never misreads it.
+async fn await_navigation_frame(
+    host: &mut RendererHost,
+    site: &str,
+    url: &str,
+) -> Result<PresentedFrame, McpSessionError> {
     let wait = async {
         loop {
             let msg = host
-                .next_message(&site)
+                .next_message(site)
                 .await
                 .map_err(|err| worker_error("renderer", &err))?;
             match msg {
@@ -644,8 +724,8 @@ async fn drive_navigation(
                     page_height,
                     scroll_y,
                 }) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), host.next_message(&site))
-                        .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), host.next_message(site)).await;
                     return Ok(PresentedFrame {
                         url,
                         title,
@@ -657,7 +737,7 @@ async fn drive_navigation(
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(last_navigation_error(host, SHELL_TAB_ID, &site, url).await);
+                    return Err(last_navigation_error(host, SHELL_TAB_ID, site, url).await);
                 }
                 _ => continue,
             }
@@ -669,6 +749,142 @@ async fn drive_navigation(
             "renderer navigation timed out".to_string(),
         )),
     }
+}
+
+/// Whether a page-started navigation may proceed
+/// (M3-54 goal 5): http/https only, never a
+/// shared-trusted address. `javascript:` links are
+/// refused here (the renderer already treats them as
+/// no-link); `file:` and friends never reach a renderer.
+fn page_started_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = spiral_core::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && classify_url(url, &crate::renderer_host::shared_trusted_hosts())
+            != IsolationClass::SharedTrusted
+}
+
+/// Drive one pointer click (M3-54): ask the renderer to
+/// hit-test the point; a link answer is checked here and
+/// navigated with the presented page recorded as its
+/// initiator (the renderer never supplies that), a miss
+/// answers `NoMatch` so the shell simply stays put.
+async fn drive_click(
+    host: &mut RendererHost,
+    last_site: &mut Option<String>,
+    x: f32,
+    y: f32,
+    viewport: (f32, f32, f32),
+) -> Result<PresentedFrame, McpSessionError> {
+    let site = last_site
+        .clone()
+        .ok_or_else(|| McpSessionError::NoMatch("no page to click".to_string()))?;
+    host.set_viewport_scale(viewport.2);
+    host.queue_message(
+        SHELL_TAB_ID,
+        IPCMessage::BrowserToRenderer(BrowserToRenderer::Click {
+            tab_id: SHELL_TAB_ID,
+            x,
+            y,
+        }),
+    )
+    .map_err(|err| worker_error("renderer", &err))?;
+    host.flush(SHELL_TAB_ID)
+        .await
+        .map_err(|err| worker_error("renderer", &err))?;
+    let wait = async {
+        loop {
+            let incoming = host
+                .next_message(&site)
+                .await
+                .map_err(|err| worker_error("renderer", &err))?;
+            match incoming {
+                IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
+                    url, ..
+                }) => {
+                    if !page_started_url_allowed(&url) {
+                        return Err(McpSessionError::NoMatch(format!(
+                            "refused page-started navigation to {url:?}"
+                        )));
+                    }
+                    let initiator = host
+                        .navigation_target(SHELL_TAB_ID)
+                        .map(|value| value.as_str());
+                    let outcome = host
+                        .ensure_renderer_from(
+                            SHELL_TAB_ID,
+                            &url,
+                            (viewport.0, viewport.1),
+                            initiator.as_deref(),
+                        )
+                        .await
+                        .map_err(|err| worker_error("renderer", &err))?;
+                    let new_site = match outcome {
+                        EnsureOutcome::Spawned { site, .. }
+                        | EnsureOutcome::Reused { site, .. } => site,
+                        EnsureOutcome::SharedTrusted { .. } => {
+                            return Err(McpSessionError::NoMatch(
+                                "page-started navigation classified shared-trusted".to_string(),
+                            ));
+                        }
+                    };
+                    *last_site = Some(new_site.clone());
+                    return await_navigation_frame(host, &new_site, &url).await;
+                }
+                // Click-miss acknowledgement, and any other
+                // stray traffic: the click simply did nothing.
+                IPCMessage::RendererToBrowser(RendererToBrowser::LinkHover { .. })
+                | IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                    return Err(McpSessionError::NoMatch(
+                        "no link at click point".to_string(),
+                    ));
+                }
+                _ => continue,
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(30), wait).await {
+        Ok(result) => result,
+        Err(_) => Err(McpSessionError::NoMatch("click timed out".to_string())),
+    }
+}
+
+/// One hover exchange on the worker (M3-54): queue+flush
+/// the hover point, then await its `LinkHover` answer.
+async fn exchange_hover(
+    host: &mut RendererHost,
+    last_site: &Option<String>,
+    x: f32,
+    y: f32,
+) -> Option<String> {
+    let site = last_site.as_deref()?;
+    host.queue_message(
+        SHELL_TAB_ID,
+        IPCMessage::BrowserToRenderer(BrowserToRenderer::Hover {
+            tab_id: SHELL_TAB_ID,
+            x,
+            y,
+        }),
+    )
+    .ok()?;
+    host.flush(SHELL_TAB_ID).await.ok()?;
+    for _ in 0..16 {
+        let incoming = tokio::time::timeout(Duration::from_secs(5), host.next_message(site))
+            .await
+            .ok()?
+            .ok()?;
+        match incoming {
+            IPCMessage::RendererToBrowser(RendererToBrowser::LinkHover { url, .. }) => {
+                return url;
+            }
+            IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                return None;
+            }
+            _ => continue,
+        }
+    }
+    None
 }
 
 /// One scroll/resize view exchange on the worker
@@ -811,6 +1027,9 @@ pub struct ShellApp {
     /// Navigation results posted by the host worker, tagged
     /// with the generation that requested them.
     frame_rx: std::sync::mpsc::Receiver<(u64, Result<PresentedFrame, McpSessionError>)>,
+    /// Hover answers (link URL under the pointer) from
+    /// the host worker (M3-54).
+    hover_rx: std::sync::mpsc::Receiver<Option<String>>,
     /// Whether a remote navigation is awaiting its frame.
     navigation_in_flight: bool,
     /// Monotonic navigation counter; every new navigation
@@ -834,6 +1053,29 @@ pub struct ShellApp {
     /// A failure page is currently presented (M3-53
     /// round 2): late view replies must not paint over it.
     failure_shown: bool,
+    /// Back/forward stack and current position (M3-54).
+    history_stack: Vec<HistoryEntry>,
+    history_index: Option<usize>,
+    /// The in-flight load is a history traversal/reload:
+    /// adoption updates the current entry instead of
+    /// pushing a new one.
+    loading_history: bool,
+    /// Initiator recorded for the in-flight navigation.
+    pending_initiator: Option<String>,
+    /// Scroll offset to restore after a history load.
+    pending_history_scroll: Option<f32>,
+    /// Link URL shown in the status strip, if hovering one.
+    status_line: String,
+    /// A hover exchange is outstanding with the worker.
+    hover_outstanding: bool,
+    /// Latest hover point waiting for the outstanding reply.
+    pending_hover: Option<(f32, f32)>,
+    /// Last pointer position (viewport-logical pixels).
+    cursor_pos: (f32, f32),
+    /// Trackpad flick velocity awaiting decay steps.
+    momentum_y: f32,
+    /// Cached status-strip frame keyed by its inputs.
+    status_cache: Option<(StatusCacheKey, SoftwareRenderer)>,
     /// Logical viewport size `(width, height)` in pixels.
     viewport: (f32, f32),
     /// Display scale factor (device px per logical px).
@@ -970,6 +1212,7 @@ impl ShellApp {
         // the shell talks to it over channels only.
         let (host_cmd, host_cmd_rx) = std::sync::mpsc::channel();
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+        let (hover_tx, hover_rx) = std::sync::mpsc::channel();
         // M3-22: spawned renderers get a directory inside the
         // persistent profile so their HSTS store survives restarts. Ephemeral profiles get
         // no directory: renderer security state stays in memory.
@@ -1002,6 +1245,7 @@ impl ShellApp {
             host_worker(
                 host_cmd_rx,
                 frame_tx,
+                hover_tx,
                 renderer_dir,
                 host_permissions,
                 host_cookies,
@@ -1055,6 +1299,7 @@ impl ShellApp {
             session,
             host_cmd: Some(host_cmd),
             frame_rx,
+            hover_rx,
             navigation_in_flight: false,
             kind: PageKind::Fixture,
             remote_url: None,
@@ -1072,6 +1317,17 @@ impl ShellApp {
             pending_scroll: None,
             pending_resize: None,
             failure_shown: false,
+            history_stack: Vec::new(),
+            history_index: None,
+            loading_history: false,
+            pending_initiator: None,
+            pending_history_scroll: None,
+            status_line: String::new(),
+            hover_outstanding: false,
+            pending_hover: None,
+            cursor_pos: (0.0, 0.0),
+            momentum_y: 0.0,
+            status_cache: None,
             viewport,
             scale_factor: 1.0,
             scroll_y: 0.0,
@@ -1162,6 +1418,7 @@ impl ShellApp {
             .load_document(fixture.url, fixture.html)
             .map_err(|err| WindowError::Session(err.to_string()))?;
         self.session_page_loads += 1;
+        self.save_history_scroll();
         // Opening a trusted page invalidates any in-flight
         // remote navigation: its frame must not overwrite this.
         self.nav_generation += 1;
@@ -1178,6 +1435,8 @@ impl ShellApp {
         self.pending_url = None;
         self.refresh_frame()?;
         self.record_history();
+        let entry_url = fixture.url.to_string();
+        self.record_navigation_entry(&entry_url, None);
         let current = self.current_url().to_string();
         self.ui.set_url_bar(&current);
         self.mode = ChromeMode::Normal;
@@ -1205,7 +1464,12 @@ impl ShellApp {
     /// immediately and the previous frame stays presented
     /// until [`ShellApp::poll_renderer`] collects the result.
     pub fn navigate_to(&mut self, url: &str) -> WindowResult<()> {
+        self.navigate_to_initiated(url, None)
+    }
+
+    fn navigate_to_initiated(&mut self, url: &str, initiator: Option<String>) -> WindowResult<()> {
         self.navigation_error = None;
+        self.status_line.clear();
         if let Some(name) = url
             .strip_prefix("spiral-fixture://")
             .map(|rest| rest.trim_end_matches('/'))
@@ -1215,7 +1479,9 @@ impl ShellApp {
                 None => Err(WindowError::Navigate(format!("unknown fixture {url:?}"))),
             };
         }
-        if classify_url(url, &[]) == IsolationClass::SharedTrusted {
+        if classify_url(url, &crate::renderer_host::shared_trusted_hosts())
+            == IsolationClass::SharedTrusted
+        {
             // `about:` pages: trusted in-process surfaces.
             self.session_page_loads += 1;
             self.nav_generation += 1;
@@ -1223,6 +1489,7 @@ impl ShellApp {
             self.pending_scroll = None;
             self.pending_resize = None;
             self.failure_shown = false;
+            self.save_history_scroll();
             self.leave_remote_page();
             self.download_offer = None;
             self.kind = PageKind::Fixture;
@@ -1237,6 +1504,7 @@ impl ShellApp {
                 .map_err(|err| WindowError::Session(err.to_string()))?;
             self.refresh_frame()?;
             self.record_history();
+            self.record_navigation_entry(url, None);
             let current = self.current_url().to_string();
             self.ui.set_url_bar(&current);
             self.mode = ChromeMode::Normal;
@@ -1252,12 +1520,14 @@ impl ShellApp {
                 "a navigation is already in progress".to_string(),
             ));
         }
+        self.save_history_scroll();
         let Some(cmd) = &self.host_cmd else {
             return Err(WindowError::Session(
                 "renderer host unavailable".to_string(),
             ));
         };
         let viewport = (self.viewport.0, self.viewport.1, self.scale_factor);
+        self.pending_initiator = initiator.clone();
         self.pending_scroll = None;
         self.pending_resize = None;
         self.failure_shown = false;
@@ -1269,6 +1539,7 @@ impl ShellApp {
             generation,
             url: url.to_string(),
             viewport,
+            initiator: initiator.clone(),
         })
         .map_err(|_| WindowError::Session("renderer host unavailable".to_string()))?;
         self.pending_generation = Some(generation);
@@ -1281,6 +1552,100 @@ impl ShellApp {
         self.mode = ChromeMode::Normal;
         self.chrome_text.clear();
         Ok(())
+    }
+
+    fn save_history_scroll(&mut self) {
+        if let Some(index) = self.history_index {
+            if let Some(entry) = self.history_stack.get_mut(index) {
+                entry.scroll_y = self.scroll_y;
+            }
+        }
+    }
+
+    /// Record a presented page in the back/forward stack
+    /// (M3-54): push (truncating forward entries) for a
+    /// fresh navigation, or update the current entry for
+    /// a history traversal/reload load.
+    fn record_navigation_entry(&mut self, url: &str, initiator: Option<String>) {
+        if self.loading_history {
+            if let Some(index) = self.history_index {
+                if let Some(entry) = self.history_stack.get_mut(index) {
+                    entry.url = url.to_string();
+                }
+            }
+            self.loading_history = false;
+            return;
+        }
+        if let Some(index) = self.history_index {
+            self.history_stack.truncate(index + 1);
+        }
+        self.history_stack.push(HistoryEntry {
+            url: url.to_string(),
+            initiator,
+            scroll_y: self.scroll_y,
+        });
+        self.history_index = Some(self.history_stack.len() - 1);
+    }
+
+    /// Whether back navigation is available.
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        self.history_index.is_some_and(|index| index > 0)
+    }
+
+    /// Whether forward navigation is available.
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index
+            .is_some_and(|index| index + 1 < self.history_stack.len())
+    }
+
+    fn load_history_entry(&mut self, index: usize) -> bool {
+        let Some(entry) = self.history_stack.get(index).cloned() else {
+            return false;
+        };
+        self.save_history_scroll();
+        self.history_index = Some(index);
+        self.loading_history = true;
+        self.pending_history_scroll = Some(entry.scroll_y);
+        if self
+            .navigate_to_initiated(&entry.url, entry.initiator.clone())
+            .is_err()
+        {
+            self.loading_history = false;
+            self.pending_history_scroll = None;
+            return false;
+        }
+        if self.kind == PageKind::Fixture {
+            // Trusted loads finish synchronously: restore
+            // the saved scroll now (remote loads restore
+            // it when their frame is adopted).
+            self.pending_history_scroll = None;
+            self.scroll_to(entry.scroll_y);
+        }
+        true
+    }
+
+    /// Go back one entry, restoring its scroll offset.
+    pub fn go_back(&mut self) -> bool {
+        let Some(index) = self.history_index else {
+            return false;
+        };
+        if index == 0 {
+            return false;
+        }
+        self.load_history_entry(index - 1)
+    }
+
+    /// Go forward one entry, restoring its scroll offset.
+    pub fn go_forward(&mut self) -> bool {
+        let Some(index) = self.history_index else {
+            return false;
+        };
+        if index + 1 >= self.history_stack.len() {
+            return false;
+        }
+        self.load_history_entry(index + 1)
     }
 
     /// Clamp a desired scroll offset to the reported
@@ -1318,16 +1683,26 @@ impl ShellApp {
     /// reported page height (M3-53). The repaint arrives
     /// as a view frame; poll with [`Self::poll_renderer`].
     pub fn scroll_to(&mut self, y: f32) {
+        self.momentum_y = 0.0;
         let target = self.clamp_scroll(y);
         if target == self.scroll_y {
             return;
         }
         self.scroll_y = target;
-        if self.kind == PageKind::Remote {
-            self.send_view_command(HostCommand::Scroll {
-                scroll_y: target,
-                generation: 0,
-            });
+        match self.kind {
+            PageKind::Remote => {
+                self.send_view_command(HostCommand::Scroll {
+                    scroll_y: target,
+                    generation: 0,
+                });
+            }
+            PageKind::Fixture => {
+                // Trusted surfaces repaint here in the
+                // shell session at the new slice (M3-54).
+                if let Err(err) = self.refresh_frame() {
+                    log::error!("trusted scroll repaint failed: {err}");
+                }
+            }
         }
     }
 
@@ -1362,14 +1737,232 @@ impl ShellApp {
         self.viewport = (width, height);
         self.scale_factor = scale;
         self.scroll_y = self.clamp_scroll(self.scroll_y);
-        if self.kind == PageKind::Remote {
-            self.send_view_command(HostCommand::Resize {
-                width,
-                height,
-                scale,
-                generation: 0,
+        match self.kind {
+            PageKind::Remote => {
+                self.send_view_command(HostCommand::Resize {
+                    width,
+                    height,
+                    scale,
+                    generation: 0,
+                });
+            }
+            PageKind::Fixture => {
+                if let Err(err) = self.refresh_frame() {
+                    log::error!("trusted resize repaint failed: {err}");
+                }
+            }
+        }
+    }
+
+    /// Whether logical point `(x, y)` falls in the
+    /// bottom status strip (M3-54 chrome).
+    fn in_status_strip(&self, _x: f32, y: f32) -> bool {
+        y >= self.viewport.1 - STATUS_HEIGHT && y < self.viewport.1
+    }
+
+    /// The status-strip button under logical `x`, if any:
+    /// fixed zones matching the strip's rendered labels.
+    fn status_action_at(&self, x: f32, y: f32) -> Option<&'static str> {
+        if !self.in_status_strip(x, y) {
+            return None;
+        }
+        match x {
+            4.0..76.0 => Some("Back"),
+            80.0..164.0 => Some("Forward"),
+            168.0..244.0 => Some("Reload"),
+            _ => None,
+        }
+    }
+
+    /// The link destination shown in the status strip:
+    /// the hovered link, else the presented page's URL.
+    #[must_use]
+    pub fn status_line(&self) -> &str {
+        if self.status_line.is_empty() {
+            self.current_url()
+        } else {
+            &self.status_line
+        }
+    }
+
+    fn update_cursor(&self) {
+        if let Some(state) = &self.surface_state {
+            let pointer = !self.status_line.is_empty()
+                || self.in_status_strip(self.cursor_pos.0, self.cursor_pos.1);
+            state.window.set_cursor(if pointer {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
             });
         }
+    }
+
+    /// Consume hover answers posted by the host worker
+    /// (M3-54): latest link wins, then any coalesced
+    /// pending point is sent.
+    fn drain_hover(&mut self) {
+        while let Ok(url) = self.hover_rx.try_recv() {
+            self.hover_outstanding = false;
+            self.status_line = url.unwrap_or_default();
+            self.update_cursor();
+            if let Some((x, y)) = self.pending_hover.take() {
+                self.send_hover(x, y);
+            }
+        }
+    }
+
+    fn send_hover(&mut self, x: f32, y: f32) {
+        let sent = self
+            .host_cmd
+            .as_ref()
+            .is_some_and(|cmd_tx| cmd_tx.send(HostCommand::Hover { x, y }).is_ok());
+        if sent {
+            self.hover_outstanding = true;
+        }
+    }
+
+    /// Pointer moved over the presented page at
+    /// viewport-logical `(x, y)` (M3-54): strip zones
+    /// answer locally, remote pages are asked (coalesced
+    /// to one outstanding exchange).
+    pub fn hover_at(&mut self, x: f32, y: f32) {
+        self.cursor_pos = (x, y);
+        if let Some(label) = self.status_action_at(x, y) {
+            self.status_line = label.to_string();
+            self.update_cursor();
+            return;
+        }
+        if self.kind != PageKind::Remote || self.navigation_in_flight {
+            self.status_line.clear();
+            self.update_cursor();
+            return;
+        }
+        if self.hover_outstanding {
+            self.pending_hover = Some((x, y));
+            return;
+        }
+        self.send_hover(x, y);
+    }
+
+    /// Pointer clicked at viewport-logical `(x, y)`
+    /// (M3-54): strip buttons act locally; otherwise the
+    /// renderer hit-tests and either navigates (link,
+    /// with this page recorded as initiator) or misses.
+    pub fn click_at(&mut self, x: f32, y: f32) {
+        self.cursor_pos = (x, y);
+        if self.in_status_strip(x, y) && self.kind == PageKind::Remote {
+            match self.status_action_at(x, y) {
+                Some("Back") => {
+                    self.go_back();
+                }
+                Some("Forward") => {
+                    self.go_forward();
+                }
+                Some("Reload") => {
+                    if let Err(err) = self.reload() {
+                        log::error!("reload failed: {err}");
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.kind != PageKind::Remote || self.navigation_in_flight {
+            return;
+        }
+        self.save_history_scroll();
+        let Some(cmd) = &self.host_cmd else {
+            return;
+        };
+        self.nav_generation += 1;
+        let generation = self.nav_generation;
+        self.pending_generation = Some(generation);
+        self.navigation_in_flight = true;
+        self.pending_initiator = self.remote_url.clone();
+        let viewport = (self.viewport.0, self.viewport.1, self.scale_factor);
+        if cmd
+            .send(HostCommand::Click {
+                generation,
+                x,
+                y,
+                viewport,
+            })
+            .is_err()
+        {
+            self.navigation_in_flight = false;
+            self.pending_generation = None;
+            log::error!("click: host worker unavailable");
+        }
+    }
+
+    /// Trackpad-style pixel scroll (M3-54 goal 7): applies
+    /// `dy` now and keeps flick velocity for decay steps
+    /// in [`Self::poll_renderer`].
+    pub fn pixel_scroll_by(&mut self, dy: f32) {
+        self.scroll_by(dy);
+        self.momentum_y = dy.clamp(-240.0, 240.0);
+    }
+
+    fn momentum_step(&mut self) {
+        if self.momentum_y.abs() < 1.0 {
+            self.momentum_y = 0.0;
+            return;
+        }
+        let velocity = self.momentum_y;
+        self.scroll_by(velocity);
+        self.momentum_y = momentum_decay(velocity);
+    }
+
+    /// The rendered status-strip pixels (cached by its
+    /// inputs): buttons plus the status text.
+    fn status_strip_pixels(&mut self) -> Option<(Vec<Rgba>, u32, u32)> {
+        let can_back = self.can_go_back();
+        let can_forward = self.can_go_forward();
+        let text = self.status_line().to_string();
+        let key = (
+            text.clone(),
+            can_back,
+            can_forward,
+            (self.viewport.0, self.viewport.1, self.scale_factor),
+        );
+        if let Some((cached_key, frame)) = &self.status_cache {
+            if *cached_key == key {
+                return Some((frame.pixels().to_vec(), frame.width(), frame.height()));
+            }
+        }
+        let dim = |enabled: bool| if enabled { "#111111" } else { "#999999" };
+        let escaped = text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let html = format!(
+            "<div style=\"height:{STATUS_HEIGHT}px;background-color:#eeeeee;color:#111111;\
+             font-size:13px;padding:6px\">\
+             <span style=\"color:{}\">&lt; Back</span>&nbsp;&nbsp;\
+             <span style=\"color:{}\">Forward &gt;</span>&nbsp;&nbsp;\
+             <span style=\"color:#111111\">Reload</span>&nbsp;&nbsp;{escaped}</div>",
+            dim(can_back),
+            dim(can_forward),
+        );
+        let dom = spiral_fmt::parse_html(&html).ok()?;
+        let rendered = render_dom_frame_view(
+            &dom,
+            &spiral_fmt::Stylesheet::default(),
+            &RenderImages::default(),
+            &PageView {
+                width: self.viewport.0,
+                height: STATUS_HEIGHT,
+                scroll_y: 0.0,
+                scale: self.scale_factor,
+                fragment: None,
+            },
+        )
+        .ok()?;
+        let frame = rendered.renderer;
+        let pixels = frame.pixels().to_vec();
+        let size = (frame.width(), frame.height());
+        self.status_cache = Some((key, frame));
+        Some((pixels, size.0, size.1))
     }
 
     /// Send a scroll/resize view command, coalescing
@@ -1470,6 +2063,9 @@ impl ShellApp {
                 }
                 if navigation {
                     self.failure_shown = false;
+                    let entry_url = frame.url.clone();
+                    let entry_initiator = self.pending_initiator.take();
+                    self.record_navigation_entry(&entry_url, entry_initiator);
                     self.remote_url = Some(frame.url.clone());
                     self.remote_title = Some(frame.title.clone());
                     self.pending_url = None;
@@ -1482,6 +2078,9 @@ impl ShellApp {
                     if self.mode == ChromeMode::Find && !self.chrome_text.is_empty() {
                         let query = self.chrome_text.clone();
                         let _ = self.find_text(&query);
+                    }
+                    if let Some(saved) = self.pending_history_scroll.take() {
+                        self.scroll_to(saved);
                     }
                 }
                 true
@@ -1501,6 +2100,7 @@ impl ShellApp {
     /// (generation-tagged) and view repaints (M3-53).
     /// Returns whether any frame was presented.
     fn poll_frames(&mut self) -> bool {
+        self.momentum_step();
         let mut presented = false;
         loop {
             match self.frame_rx.try_recv() {
@@ -1549,6 +2149,10 @@ impl ShellApp {
                         Ok(frame) => {
                             presented |= self.adopt_frame(frame, true);
                         }
+                        Err(McpSessionError::NoMatch(_)) => {
+                            // Click miss/refusal (M3-54): the
+                            // page simply stays presented.
+                        }
                         Err(err) => {
                             self.show_failure(&err);
                         }
@@ -1567,6 +2171,7 @@ impl ShellApp {
                 }
             }
         }
+        self.drain_hover();
         self.flush_pending_view();
         presented
     }
@@ -1630,8 +2235,16 @@ impl ShellApp {
     /// Load the current address again (Cmd/Ctrl+R): a reload, or a
     /// retry when the page on screen says it failed.
     pub fn reload(&mut self) -> WindowResult<()> {
-        let url = self.current_url_or_pending();
-        self.navigate_to(&url)
+        let url = self.current_url_or_pending().to_string();
+        let initiator = self
+            .history_index
+            .and_then(|index| self.history_stack.get(index))
+            .and_then(|entry| entry.initiator.clone());
+        if self.history_index.is_some() {
+            self.loading_history = true;
+        }
+        self.pending_history_scroll = None;
+        self.navigate_to_initiated(&url, initiator)
     }
 
     /// Poll for a completed remote navigation (called from
@@ -1771,7 +2384,22 @@ impl ShellApp {
             .session
             .dom()
             .ok_or_else(|| WindowError::Session("no page loaded".to_string()))?;
-        self.frame = render_dom_frame(dom).map_err(WindowError::from)?;
+        let rendered = render_dom_frame_view(
+            dom,
+            &spiral_fmt::Stylesheet::default(),
+            &RenderImages::default(),
+            &PageView {
+                width: self.viewport.0,
+                height: self.viewport.1,
+                scroll_y: self.scroll_y,
+                scale: self.scale_factor,
+                fragment: None,
+            },
+        )
+        .map_err(WindowError::from)?;
+        self.frame = rendered.renderer;
+        self.page_height = rendered.page_height;
+        self.scroll_y = rendered.scroll_y;
         Ok(())
     }
 
@@ -2059,6 +2687,28 @@ impl ShellApp {
                 ChromeMode::Find => self.submit_find(!shift),
                 ChromeMode::Normal => {}
             },
+            KeyCode::ArrowLeft if self.modifiers.alt_key() => {
+                self.go_back();
+                self.request_redraw();
+            }
+            KeyCode::ArrowRight if self.modifiers.alt_key() => {
+                self.go_forward();
+                self.request_redraw();
+            }
+            KeyCode::BrowserBack => {
+                self.go_back();
+                self.request_redraw();
+            }
+            KeyCode::BrowserForward => {
+                self.go_forward();
+                self.request_redraw();
+            }
+            KeyCode::F5 if !command => {
+                if let Err(err) = self.reload() {
+                    log::error!("reload failed: {err}");
+                }
+                self.request_redraw();
+            }
             // Page scrolling keys (M3-53): Normal mode only,
             // so typing in the URL/find bars keeps its keys.
             KeyCode::PageDown if self.mode == ChromeMode::Normal && !command => {
@@ -2105,6 +2755,11 @@ impl ShellApp {
 
     fn draw(&mut self) {
         self.sync_prompt(Instant::now());
+        let strip_pixels = if self.kind == PageKind::Remote {
+            self.status_strip_pixels()
+        } else {
+            None
+        };
         let Some(state) = self.surface_state.as_mut() else {
             return;
         };
@@ -2149,6 +2804,23 @@ impl ShellApp {
                     strip,
                     pack_pixel([255, 255, 255, 255]),
                 );
+            }
+            if let Some((strip, strip_w, strip_src_h)) = strip_pixels {
+                let out_h = ((STATUS_HEIGHT * self.scale_factor).round() as u32)
+                    .min(h)
+                    .max(1);
+                if h > out_h {
+                    let y0 = h - out_h;
+                    blit_frame_scaled(
+                        &strip,
+                        strip_w,
+                        strip_src_h,
+                        &mut buffer[(y0 * w) as usize..],
+                        w,
+                        out_h,
+                        pack_pixel([238, 238, 238, 255]),
+                    );
+                }
             }
             let _ = buffer.present();
         }
@@ -2245,13 +2917,32 @@ impl ApplicationHandler for ShellApp {
                 self.on_key_press(event_loop, &key.physical_key, key.repeat);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => -(y * LINE_SCROLL),
-                    winit::event::MouseScrollDelta::PixelDelta(p) => {
-                        -(p.y as f32) / self.scale_factor.max(0.01)
+                match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => {
+                        self.scroll_by(-(y * LINE_SCROLL));
                     }
-                };
-                self.scroll_by(dy);
+                    winit::event::MouseScrollDelta::PixelDelta(p) => {
+                        self.pixel_scroll_by(-(p.y as f32) / self.scale_factor.max(0.01));
+                    }
+                }
+                self.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = self.scale_factor.max(0.01);
+                self.hover_at(position.x as f32 / scale, position.y as f32 / scale);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.status_line.clear();
+                self.pending_hover = None;
+                self.update_cursor();
+            }
+            WindowEvent::MouseInput {
+                button: winit::event::MouseButton::Left,
+                state: ElementState::Pressed,
+                ..
+            } => {
+                let (x, y) = self.cursor_pos;
+                self.click_at(x, y);
                 self.request_redraw();
             }
             WindowEvent::Resized(size) => {
@@ -2373,6 +3064,14 @@ mod tests {
         let mut tiny = vec![7u32; 4];
         blit_frame_scaled(&frame, 0, 0, &mut tiny, 2, 2, 9);
         assert_eq!(tiny, vec![9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn momentum_decay_shrinks_and_stops() {
+        assert_eq!(momentum_decay(100.0), 75.0);
+        assert_eq!(momentum_decay(-100.0), -75.0);
+        assert_eq!(momentum_decay(1.2), 0.0);
+        assert_eq!(momentum_decay(0.5), 0.0);
     }
 
     #[test]

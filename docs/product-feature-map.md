@@ -44,7 +44,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | History, downloads, find-in-page | M3-02, M3-21 | M3-42 |
 | Windowed shell, per-site renderers | M3-01, M3-19 | M3-37, M3-60 |
 | Page stylesheets, other page files, images | M3-50, M3-51, M3-52 | — |
-| Scrolling, links, back/forward, forms in the window | M3-53 | M3-54, M3-55 |
+| Scrolling, links, back/forward, forms in the window | M3-53, M3-54 | M3-55 |
 | Content types, encodings and error pages | M3-59 | M3-41, M3-58, M3-63 |
 | Cookies shared across a site and kept after a restart | M3-56 | — |
 | HTML parser conformance | M3-43 | M3-58 |

@@ -1,7 +1,7 @@
 ---
 id: M3-54
 title: Click links, and go back, forward and reload
-status: claimed
+status: done
 branch: task/M3-54
 agent: opencode/muse-ember-1.1
 depends_on:
@@ -69,4 +69,66 @@ address and never says where the request came from.
 
 ## Result
 
-_Not started._
+Done (IPC protocol 10). Pointer input landed in the
+window: `CursorMoved`/`MouseInput` hit-test in the
+renderer (deepest retained-layout box at the point,
+DOM ancestors to an `<a href>`, resolved against the
+final URL), `javascript:` targets are no-link, and a
+link answer returns as `RequestNavigate`. The host
+worker checks page-started navigations (http/https
+only, never shared-trusted — one shared trusted-hosts
+list now feeds the window worker, the shell's own
+classification, and the `BrowserShell` event loop),
+records the presented page as initiator from its own
+grants, and navigates through the destination site's
+renderer. Hover answers ride a dedicated channel and
+drive the status strip (also Back/Forward/Reload
+click zones) and pointer cursor. The shell keeps a
+back/forward stack (URL + original initiator + scroll
+offset): back/forward restore page and scroll via a
+pending-scroll application on adoption, reload repeats
+the original initiator without pushing a new entry,
+and Alt+arrows/browser keys/F5 work alongside Cmd+R.
+Goal 7: trusted fixture/`about:` surfaces repaint at
+the shell viewport/scale/scroll through the slice view
+renderer, and trackpad pixel flicks carry decaying
+momentum (one decay step per poll tick).
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-browser --test window_links` —
+  6 passed (1 ignored capture): hover shows the
+  resolved target and click navigates; `javascript:`,
+  `file:` and `about:` links do nothing; back/forward
+  restore page and scroll (600px, then 300px); reload
+  repeats the navigation (server hit count 1 → 2);
+  same-site link click sends the Strict cookie,
+  cross-site link click withholds it (server echo);
+  trusted fixture surface scrolls/resizes. Screenshot
+  evidence captured by the ignored
+  `capture_link_screenshot` test (link bands page;
+  the status strip is surface-drawn and not in the
+  headless frame, pixel/status assertions are the
+  proof).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`,
+  workspace tests, build, orphan-exports, doc-drift),
+  re-run after the doc updates below.
+
+Leftovers (each names its owner):
+
+- Page event listeners for clicks (any element, not
+  just links) → M3-45 (goal 6 already names it there).
+- Form field focus/input from pointer and keys →
+  M3-55 (depends on this task).
+
+Deviations recorded: `gates/M3.md` window-use row
+marked Met (doc-drift names it once M3-53+M3-54 are
+done; proof suites pass); `docs/product-feature-map.md`
+shipped-cell update (doc-drift-named line for the
+scrolling row — permitted exception); goal 4's
+"window uses `event_loop.rs` with the shared list, or
+it is removed" resolved as one shared trusted-hosts
+list (`SHARED_TRUSTED_HOSTS`) consumed by the window
+worker, the shell classification, and `event_loop.rs`
+— `BrowserShell` itself is retained for the headless
+`--hello` path in `main.rs`, so removal was not taken.

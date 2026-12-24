@@ -1885,6 +1885,62 @@ impl RendererSession {
         }
     }
 
+    /// The link target at viewport-logical `(x, y)`
+    /// (M3-54): deepest laid-out box under the point,
+    /// walking DOM ancestors to an `<a href>`, resolved
+    /// against the final URL. `javascript:` targets are
+    /// no link (they do nothing); other schemes are
+    /// returned for the browser to refuse or allow.
+    fn hit_test_link(&self, x: f32, y: f32) -> Option<String> {
+        let dom = self.dom.as_ref()?;
+        let retained = self.retained.as_ref()?;
+        fn contains(node: &spiral_gyre::LayoutNode, x: f32, y: f32) -> bool {
+            let model = &node.box_model;
+            let left = model.content.x - model.padding.left - model.border.left;
+            let top = model.content.y - model.padding.top - model.border.top;
+            let right =
+                model.content.x + model.content.width + model.padding.right + model.border.right;
+            let bottom =
+                model.content.y + model.content.height + model.padding.bottom + model.border.bottom;
+            x >= left && x < right && y >= top && y < bottom
+        }
+        fn deepest(node: &spiral_gyre::LayoutNode, x: f32, y: f32) -> Option<spiral_dom::NodeId> {
+            if !contains(node, x, y) {
+                return None;
+            }
+            for child in node.children.iter().rev() {
+                if let Some(hit) = deepest(child, x, y) {
+                    return Some(hit);
+                }
+            }
+            Some(node.node_id)
+        }
+        let page_x = x;
+        let page_y = y + self.scroll_y;
+        let mut current = deepest(&retained.layout, page_x, page_y);
+        while let Some(id) = current {
+            if dom
+                .get_tag(id)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("a"))
+            {
+                if let Some(href) = dom.get_attribute(id, "href") {
+                    let href = href.trim();
+                    if !href.is_empty() {
+                        let base =
+                            Url::parse(self.final_url.as_deref().unwrap_or_default()).ok()?;
+                        let resolved = Url::parse_with_base(href, &base).ok()?;
+                        if resolved.scheme() == "javascript" {
+                            return None;
+                        }
+                        return Some(resolved.to_string());
+                    }
+                }
+            }
+            current = dom.get_parent(id);
+        }
+        None
+    }
+
     /// Refresh the in-memory HSTS store from the on-disk
     /// snapshot (M3-22 review): other renderer processes may
     /// have recorded entries since this process loaded its
@@ -2380,6 +2436,39 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 if respond {
                     send_view_frame(&mut transport, &mut sessions, tab_id).await?;
                 }
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Click { tab_id, x, y }) => {
+                let hit = sessions
+                    .get(&tab_id)
+                    .and_then(|session| session.hit_test_link(x, y));
+                match hit {
+                    // The browser checks the address and
+                    // records the initiator; never us.
+                    Some(url) => {
+                        transport
+                            .send(&IPCMessage::RendererToBrowser(
+                                RendererToBrowser::RequestNavigate { tab_id, url },
+                            ))
+                            .await?;
+                    }
+                    None => {
+                        transport
+                            .send(&IPCMessage::RendererToBrowser(
+                                RendererToBrowser::LinkHover { tab_id, url: None },
+                            ))
+                            .await?;
+                    }
+                }
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Hover { tab_id, x, y }) => {
+                let hit = sessions
+                    .get(&tab_id)
+                    .and_then(|session| session.hit_test_link(x, y));
+                transport
+                    .send(&IPCMessage::RendererToBrowser(
+                        RendererToBrowser::LinkHover { tab_id, url: hit },
+                    ))
+                    .await?;
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FindText {
                 tab_id,

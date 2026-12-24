@@ -214,6 +214,15 @@ impl HelloMessage {
     /// peer's dials would record no scheme and misjudge
     /// first-party partitions, so the handshake refuses it.
     ///
+    /// Version 10 (M3-54): [`BrowserToRenderer::Click`] and
+    /// [`BrowserToRenderer::Hover`] carry pointer positions
+    /// to the renderer (which hit-tests and answers link
+    /// requests with [`RendererToBrowser::RequestNavigate`]
+    /// and hovers with [`RendererToBrowser::LinkHover`]);
+    /// [`BrowserToRenderer::Resize`] gained `respond` so
+    /// spawn/reuse announcements do not repaint. A version-9
+    /// peer has no pointer path, so the handshake refuses it.
+    ///
     /// Version 9 (M3-53): [`BrowserToRenderer::Resize`] names
     /// the display scale factor, a new
     /// [`BrowserToRenderer::Scroll`] message moves the
@@ -222,7 +231,7 @@ impl HelloMessage {
     /// and the scroll offset it was painted at. A version-8
     /// peer renders a fixed viewport at scale 1 with no
     /// scrolling, so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 9;
+    pub const PROTOCOL_VERSION: u32 = 10;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -469,8 +478,32 @@ pub enum BrowserToRenderer {
         /// Repaint and answer with a `Frame` (a window
         /// resize of the presented page), or only record
         /// the viewport for the navigation that follows
-        /// (spawn/reuse announcement, M3-53 round 1).
+        /// (spawn/reuse announcement, M3-53 round 1;
+        /// shaped by protocol v10).
         respond: bool,
+    },
+    /// A pointer click at viewport-logical `(x, y)` on the
+    /// presented page (M3-54): the renderer hit-tests its
+    /// laid-out page and either asks to navigate (link) or
+    /// answers `LinkHover { url: None }` as the miss ack.
+    Click {
+        /// Tab receiving the click.
+        tab_id: TabId,
+        /// Viewport-relative x in logical pixels.
+        x: f32,
+        /// Viewport-relative y in logical pixels.
+        y: f32,
+    },
+    /// The pointer moved to viewport-logical `(x, y)`
+    /// (M3-54): answered with `LinkHover` naming the link
+    /// under the pointer, if any.
+    Hover {
+        /// Tab hovered over.
+        tab_id: TabId,
+        /// Viewport-relative x in logical pixels.
+        x: f32,
+        /// Viewport-relative y in logical pixels.
+        y: f32,
     },
     /// Scroll the laid-out page so `scroll_y` (logical
     /// pixels from the page top) is the viewport's top
@@ -612,6 +645,16 @@ pub enum RendererToBrowser {
         /// Vertical scroll offset (logical pixels) this
         /// frame was painted at (M3-53).
         scroll_y: f32,
+    },
+    /// The link under the pointer after a `Hover` (or the
+    /// click-miss acknowledgement after a `Click` with no
+    /// link hit), M3-54: `url` is the resolved absolute
+    /// target, `None` when nothing linked is there.
+    LinkHover {
+        /// Tab the pointer is over.
+        tab_id: TabId,
+        /// Resolved link target, if any.
+        url: Option<String>,
     },
     /// Find-in-page status answering a `FindText`/`FindAdvance`
     /// request: `current` is 1-based (0 when there are no
