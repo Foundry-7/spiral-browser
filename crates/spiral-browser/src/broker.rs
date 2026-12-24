@@ -112,6 +112,12 @@ struct GrantState {
     /// (M3-56: binds first-party cookie answers and stores
     /// to the recorded target, never a renderer claim).
     targets: HashMap<TabId, Option<Url>>,
+    /// The document origin this tab's navigation most
+    /// recently dialled to (M3-54 round 2): updated by the
+    /// broker on every navigation-purpose dial, so after
+    /// redirects it names the site actually shown — the
+    /// initiator for links that page later clicks.
+    documents: HashMap<TabId, Url>,
 }
 
 impl NavigationGrants {
@@ -158,6 +164,13 @@ impl NavigationGrants {
         self.state().targets.get(&tab_id).cloned().flatten()
     }
 
+    /// The origin of the document this tab's navigation
+    /// most recently dialled (M3-54 round 2): after
+    /// redirects, the site actually shown.
+    pub fn document(&self, tab_id: TabId) -> Option<Url> {
+        self.state().documents.get(&tab_id).cloned()
+    }
+
     /// One of `tab_id`'s navigations completed. The budget left
     /// never exceeds what the remaining navigations were granted.
     pub fn complete(&self, tab_id: TabId) {
@@ -194,6 +207,7 @@ impl NavigationGrants {
             state.tabs.remove(&tab_id);
             state.initiators.remove(&tab_id);
             state.targets.remove(&tab_id);
+            state.documents.remove(&tab_id);
         }
         self.dials
             .lock()
@@ -409,6 +423,14 @@ impl BrokerPolicy {
         }
         if record.chain_anchored {
             record.current_site = Some(dial_site);
+        }
+        let host_text = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        if let Ok(url) = Url::parse(&format!("{scheme}://{host_text}:{port}")) {
+            self.grants.state().documents.insert(tab_id, url);
         }
     }
 

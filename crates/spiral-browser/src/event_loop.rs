@@ -5,7 +5,7 @@ use log::{info, warn};
 use spiral_core::{BrowserToRenderer, HelloMessage, IPCMessage, LogLevel, RendererToBrowser};
 use spiral_ipc::IpcTransport;
 
-use crate::renderer_host::{classify_url, IsolationClass};
+use crate::renderer_host::{classify_url, shared_trusted_hosts, IsolationClass};
 use crate::tab::TabRegistry;
 
 #[derive(Debug, Clone)]
@@ -98,7 +98,14 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
             let Some((t, page)) = known else {
                 return refuse_navigation(format!("no page in tab {tab_id} to navigate from"));
             };
-            if classify_url(&url, &[]) == IsolationClass::SharedTrusted {
+            let scheme_ok = spiral_core::Url::parse(&url)
+                .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+            if !scheme_ok {
+                return refuse_navigation(format!(
+                    "a page cannot open the non-http(s) URL {url:?}"
+                ));
+            }
+            if classify_url(&url, &shared_trusted_hosts()) == IsolationClass::SharedTrusted {
                 return refuse_navigation(format!(
                     "a page cannot open the shared-trusted URL {url:?}"
                 ));

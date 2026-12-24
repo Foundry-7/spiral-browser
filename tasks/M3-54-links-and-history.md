@@ -91,20 +91,44 @@ the original initiator without pushing a new entry,
 and Alt+arrows/browser keys/F5 work alongside Cmd+R.
 Goal 7: trusted fixture/`about:` surfaces repaint at
 the shell viewport/scale/scroll through the slice view
-renderer, and trackpad pixel flicks carry decaying
-momentum (one decay step per poll tick).
+renderer, and trackpad pixel deltas scroll directly
+(the OS supplies momentum as further events).
+
+Review round 1 (cross-vendor) hardened the trust
+boundaries: the click
+initiator now comes from the broker's dialled
+document origin (post-redirect site actually shown),
+never the originally requested URL or a
+renderer-claimed frame URL; history entries store
+browser-recorded URLs/initiators (the worker stamps
+both onto presented frames) and history loads are
+transactional (index commits only on adoption,
+rolls back on failure, retry keeps its own
+url/initiator); view replies are generation-tagged
+and dropped for superseded/trusted/failure pages;
+pending scroll/resize targets clear on every page
+change and never rewind the optimistic offset;
+hover answers poll and redraw at idle; synthetic
+momentum was removed (the OS delivers it); clicks
+under the permission prompt are blocked; and the
+page viewport subtracts the status strip so footer
+content stays reachable (M3-53's `window_scroll`
+expectations updated accordingly — deviation).
 
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_links` —
-  6 passed (1 ignored capture): hover shows the
+  7 passed (1 ignored capture): hover shows the
   resolved target and click navigates; `javascript:`,
   `file:` and `about:` links do nothing; back/forward
   restore page and scroll (600px, then 300px); reload
   repeats the navigation (server hit count 1 → 2);
   same-site link click sends the Strict cookie,
   cross-site link click withholds it (server echo);
-  trusted fixture surface scrolls/resizes. Screenshot
+  trusted fixture surface scrolls/resizes; a redirect
+  document's same-site link sends its Strict cookie
+  (initiator = site actually shown) and reload repeats
+  the original initiator. Screenshot
   evidence captured by the ignored
   `capture_link_screenshot` test (link bands page;
   the status strip is surface-drawn and not in the
@@ -121,7 +145,10 @@ Leftovers (each names its owner):
 - Form field focus/input from pointer and keys →
   M3-55 (depends on this task).
 
-Deviations recorded: `gates/M3.md` window-use row
+Deviations recorded: `crates/spiral-browser/tests/document_types.rs`,
+`page_script.rs` and `shell_isolation.rs` expected-frame
+heights updated for the strip-subtracted viewport
+(mechanical); `gates/M3.md` window-use row
 marked Met (doc-drift names it once M3-53+M3-54 are
 done; proof suites pass); `docs/product-feature-map.md`
 shipped-cell update (doc-drift-named line for the

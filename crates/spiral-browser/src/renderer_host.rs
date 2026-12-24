@@ -470,6 +470,23 @@ impl RendererHost {
         }
     }
 
+    /// The origin of the document this tab's navigation
+    /// most recently dialled (M3-54 round 2): the site
+    /// actually shown after redirects, from broker records.
+    #[must_use]
+    pub fn navigation_document(&self, tab_id: TabId) -> Option<Url> {
+        #[cfg(any(unix, windows))]
+        {
+            let site = self.site_for_tab(tab_id)?;
+            self.state.renderers.get(site)?.grants.document(tab_id)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = tab_id;
+            None
+        }
+    }
+
     /// The site whose renderer serves `tab_id`, if any.
     #[must_use]
     pub fn site_for_tab(&self, tab_id: TabId) -> Option<&str> {

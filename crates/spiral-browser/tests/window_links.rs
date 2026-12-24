@@ -90,6 +90,19 @@ fn respond(
                 bands(30)
             )),
         ),
+        "/redir-to-loc" => (
+            "302 Found",
+            format!("{html}location: http://localhost:{port}/redir-landed\r\n"),
+            Vec::new(),
+        ),
+        "/redir-landed" => (
+            ok,
+            html,
+            html_page(
+                "<a href=\"/target-echo\" style=\"display:block;height:60px;\
+                 background-color:#00aa00\">go-echo</a>",
+            ),
+        ),
         "/target-echo" => (ok, html, html_page(&format!("<p>cookie: {echo}</p>"))),
         "/counted" => {
             let n = hits.counted.fetch_add(1, Ordering::SeqCst) + 1;
@@ -296,7 +309,33 @@ fn same_site_link_click_sends_strict_cookies_cross_site_withholds() {
     assert_eq!(app.navigation_error(), None);
     // Cross-site initiator (127.0.0.1 page): Strict withheld.
     assert_eq!(app.find_text("cookie: missing").1, 1);
+    // Reload repeats the original initiator: still withheld.
+    app.reload().expect("reload");
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("cookie: missing").1, 1);
     assert_eq!(app.find_text("loc=1").1, 0);
+}
+
+#[test]
+fn redirect_document_link_uses_its_own_site_as_initiator() {
+    // Round 2 regression: the typed navigation targets
+    // 127.0.0.1 but redirects to localhost; the localhost
+    // page's same-site link must send its Strict cookie
+    // (initiator = site actually shown, from broker dial
+    // records — not the originally requested URL).
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &format!("http://localhost:{port}/loc-login"));
+    open(&mut app, &url(port, "/redir-to-loc"));
+    assert_eq!(
+        app.current_url(),
+        format!("http://localhost:{port}/redir-landed")
+    );
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("loc=1").1, 1);
 }
 
 #[test]
