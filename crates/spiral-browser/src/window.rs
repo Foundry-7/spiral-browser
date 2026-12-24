@@ -279,6 +279,12 @@ const SHELL_TAB_ID: TabId = TabId(1);
 /// arrow key), M3-53.
 const LINE_SCROLL: f32 = 48.0;
 
+/// Fail-closed click initiator (M3-54 round 2): a
+/// syntactically valid URL on a reserved suffix no real
+/// target can share a site with, used when the browser
+/// cannot establish the shown document's origin.
+const CROSS_SITE_INITIATOR: &str = "http://initiator.invalid/";
+
 /// Height of the chrome status strip at the window's
 /// bottom edge (logical pixels, M3-54): back/forward/
 /// reload zones plus the hovered link's destination.
@@ -398,6 +404,10 @@ struct PresentedFrame {
     /// own records, never from renderer claims. `None`
     /// for view/find repaints and typed navigations.
     initiator: Option<String>,
+    /// Browser-recorded requested URL for this navigation
+    /// (round 2): the address the browser asked for,
+    /// distinct from the renderer's claimed final `url`.
+    requested_url: Option<String>,
 }
 
 /// Tag bit marking scroll/resize view replies on the
@@ -690,6 +700,7 @@ async fn drive_navigation(
     *last_site = Some(site.clone());
     let mut frame = await_navigation_frame(host, &site, url).await?;
     frame.initiator = initiator;
+    frame.requested_url = Some(url.to_string());
     Ok(frame)
 }
 
@@ -730,6 +741,7 @@ async fn await_navigation_frame(
                         page_height,
                         scroll_y,
                         initiator: None,
+                        requested_url: None,
                     });
                 }
                 IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
@@ -806,14 +818,14 @@ async fn drive_click(
                     }
                     let initiator = host
                         .navigation_document(SHELL_TAB_ID)
-                        .or_else(|| host.navigation_target(SHELL_TAB_ID))
-                        .map(|value| value.as_str());
+                        .map(|value| value.as_str())
+                        .unwrap_or_else(|| CROSS_SITE_INITIATOR.to_string());
                     let outcome = host
                         .ensure_renderer_from(
                             SHELL_TAB_ID,
                             &url,
                             (viewport.0, viewport.1),
-                            initiator.as_deref(),
+                            Some(initiator.as_str()),
                         )
                         .await
                         .map_err(|err| worker_error("renderer", &err))?;
@@ -828,11 +840,11 @@ async fn drive_click(
                     };
                     *last_site = Some(new_site.clone());
                     let mut frame = await_navigation_frame(host, &new_site, &url).await?;
-                    // The browser-validated target is the
-                    // history/display record, not the
-                    // renderer's claimed final URL (round 2).
-                    frame.url = url.clone();
-                    frame.initiator = initiator;
+                    // Display/find keep the final URL; the
+                    // browser-validated request is recorded
+                    // separately for history (round 2).
+                    frame.requested_url = Some(url.clone());
+                    frame.initiator = Some(initiator);
                     return Ok(frame);
                 }
                 // Click-miss acknowledgement, and any other
@@ -932,6 +944,7 @@ async fn drive_view_frame(
                         page_height,
                         scroll_y,
                         initiator: None,
+                        requested_url: None,
                     });
                 }
                 // The renderer's explicit no-frame reply
@@ -1003,6 +1016,7 @@ async fn exchange_find(
                         page_height,
                         scroll_y,
                         initiator: None,
+                        requested_url: None,
                     }),
                 ));
             }
@@ -1082,6 +1096,11 @@ pub struct ShellApp {
     hover_outstanding: bool,
     /// Latest hover point waiting for the outstanding reply.
     pending_hover: Option<(f32, f32)>,
+    /// Point the outstanding hover exchange was sent for.
+    hover_reply_point: Option<(f32, f32)>,
+    /// Last hovered link (point + resolved URL), for
+    /// recording a click's pending navigation (round 2).
+    last_hover: Option<(f32, f32, String)>,
     /// Last pointer position (viewport-logical pixels).
     cursor_pos: (f32, f32),
     /// Cached status-strip frame keyed by its inputs.
@@ -1337,6 +1356,8 @@ impl ShellApp {
             status_line: String::new(),
             hover_outstanding: false,
             pending_hover: None,
+            hover_reply_point: None,
+            last_hover: None,
             cursor_pos: (0.0, 0.0),
             status_cache: None,
             viewport,
@@ -1437,6 +1458,9 @@ impl ShellApp {
         self.pending_scroll = None;
         self.pending_resize = None;
         self.failure_shown = false;
+        self.loading_history = false;
+        self.pending_history_index = None;
+        self.pending_history_scroll = None;
         self.leave_remote_page();
         self.download_offer = None;
         self.fixture = fixture;
@@ -1500,6 +1524,9 @@ impl ShellApp {
             self.pending_scroll = None;
             self.pending_resize = None;
             self.failure_shown = false;
+            self.loading_history = false;
+            self.pending_history_index = None;
+            self.pending_history_scroll = None;
             self.save_history_scroll();
             self.leave_remote_page();
             self.download_offer = None;
@@ -1620,6 +1647,9 @@ impl ShellApp {
     }
 
     fn load_history_entry(&mut self, index: usize) -> bool {
+        if self.navigation_in_flight {
+            return false;
+        }
         let Some(entry) = self.history_stack.get(index).cloned() else {
             return false;
         };
@@ -1856,6 +1886,11 @@ impl ShellApp {
         while let Ok(url) = self.hover_rx.try_recv() {
             any = true;
             self.hover_outstanding = false;
+            if let Some(link) = &url {
+                if let Some((hx, hy)) = self.hover_reply_point {
+                    self.last_hover = Some((hx, hy, link.clone()));
+                }
+            }
             self.status_line = url.unwrap_or_default();
             self.update_cursor();
             if let Some((x, y)) = self.pending_hover.take() {
@@ -1872,6 +1907,7 @@ impl ShellApp {
             .is_some_and(|cmd_tx| cmd_tx.send(HostCommand::Hover { x, y }).is_ok());
         if sent {
             self.hover_outstanding = true;
+            self.hover_reply_point = Some((x, y));
         }
     }
 
@@ -1931,6 +1967,18 @@ impl ShellApp {
         }
         if self.kind != PageKind::Remote || self.navigation_in_flight {
             return;
+        }
+        // Record the clicked navigation shell-side (round 2):
+        // failure pages, download offers and retries use it.
+        if let Some((hx, hy, link)) = self
+            .last_hover
+            .clone()
+            .filter(|(hx, hy, _)| *hx == x && *hy == y)
+        {
+            let _ = (hx, hy);
+            self.pending_url = Some(link.clone());
+            self.pending_entry_url = Some(link);
+            self.pending_initiator = Some(CROSS_SITE_INITIATOR.to_string());
         }
         self.save_history_scroll();
         let Some(cmd) = &self.host_cmd else {
@@ -2109,6 +2157,7 @@ impl ShellApp {
                     let entry_url = self
                         .pending_entry_url
                         .take()
+                        .or_else(|| frame.requested_url.clone())
                         .unwrap_or_else(|| frame.url.clone());
                     let entry_initiator = frame
                         .initiator
@@ -2239,7 +2288,13 @@ impl ShellApp {
         log::error!("navigation failed: {err}");
         self.navigation_error = Some(err.to_string());
         // The address the user went to, not one a renderer named.
-        let url = self.current_url_or_pending();
+        // A download error carries the validated target URL
+        // from the worker (round 2): the offer must name the
+        // file, never the page that linked to it.
+        let url = match err {
+            McpSessionError::Download { url, .. } => url.clone(),
+            _ => self.current_url_or_pending(),
+        };
         let html = if let McpSessionError::Download { filename, .. } = err {
             // The page current when the file navigation
             // failed offered it (the pending address is the
@@ -2266,6 +2321,9 @@ impl ShellApp {
     /// Present browser-written `html` in place of the page at `url`.
     /// Not a visit, so not history.
     fn show_built_in(&mut self, url: &str, html: &str) {
+        self.loading_history = false;
+        self.pending_history_index = None;
+        self.pending_history_scroll = None;
         self.leave_remote_page();
         self.session_page_loads += 1;
         self.kind = PageKind::Fixture;

@@ -79,9 +79,10 @@ worker checks page-started navigations (http/https
 only, never shared-trusted — one shared trusted-hosts
 list now feeds the window worker, the shell's own
 classification, and the `BrowserShell` event loop),
-records the presented page as initiator from its own
-grants, and navigates through the destination site's
-renderer. Hover answers ride a dedicated channel and
+records the shown document's origin as initiator from
+broker dial records (failing closed cross-site when
+the navigation chain left the target's site), and
+navigates through the destination site's renderer. Hover answers ride a dedicated channel and
 drive the status strip (also Back/Forward/Reload
 click zones) and pointer cursor. The shell keeps a
 back/forward stack (URL + original initiator + scroll
@@ -118,17 +119,19 @@ expectations updated accordingly — deviation).
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_links` —
-  7 passed (1 ignored capture): hover shows the
+  12 passed (1 ignored capture): hover shows the
   resolved target and click navigates; `javascript:`,
   `file:` and `about:` links do nothing; back/forward
   restore page and scroll (600px, then 300px); reload
   repeats the navigation (server hit count 1 → 2);
   same-site link click sends the Strict cookie,
   cross-site link click withholds it (server echo);
-  trusted fixture surface scrolls/resizes; a redirect
-  document's same-site link sends its Strict cookie
-  (initiator = site actually shown) and reload repeats
-  the original initiator. Screenshot
+  trusted fixture surface scrolls/resizes; a clicked
+  redirect shows the final URL; pooled and dialled
+  redirect chains fail closed on Strict cookies;
+  failed/download link clicks name and retry the
+  clicked URL; double-Back while loading is refused.
+  Screenshot
   evidence captured by the ignored
   `capture_link_screenshot` test (link bands page;
   the status strip is surface-drawn and not in the

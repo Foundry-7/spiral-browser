@@ -118,6 +118,11 @@ struct GrantState {
     /// redirects it names the site actually shown — the
     /// initiator for links that page later clicks.
     documents: HashMap<TabId, Url>,
+    /// Tabs whose current navigation chain has left the
+    /// recorded target's site (round 2): their document
+    /// origin is not established (a pooled hop back may
+    /// dial nothing), so `document()` fails closed.
+    document_left_target: HashSet<TabId>,
 }
 
 impl NavigationGrants {
@@ -144,6 +149,7 @@ impl NavigationGrants {
         state.tabs.insert(tab_id);
         state.initiators.insert(tab_id, initiator.cloned());
         state.targets.insert(tab_id, target.cloned());
+        state.document_left_target.remove(&tab_id);
         let grant = state.in_flight.entry(tab_id).or_insert(Grant {
             pending: 0,
             left: 0,
@@ -168,7 +174,11 @@ impl NavigationGrants {
     /// most recently dialled (M3-54 round 2): after
     /// redirects, the site actually shown.
     pub fn document(&self, tab_id: TabId) -> Option<Url> {
-        self.state().documents.get(&tab_id).cloned()
+        let state = self.state();
+        if state.document_left_target.contains(&tab_id) {
+            return None;
+        }
+        state.documents.get(&tab_id).cloned()
     }
 
     /// One of `tab_id`'s navigations completed. The budget left
@@ -208,6 +218,7 @@ impl NavigationGrants {
             state.initiators.remove(&tab_id);
             state.targets.remove(&tab_id);
             state.documents.remove(&tab_id);
+            state.document_left_target.remove(&tab_id);
         }
         self.dials
             .lock()
@@ -422,7 +433,10 @@ impl BrokerPolicy {
             record.chain_anchored = true;
         }
         if record.chain_anchored {
-            record.current_site = Some(dial_site);
+            record.current_site = Some(dial_site.clone());
+        }
+        if anchor_site.as_ref() != Some(&dial_site) && spawn_site.as_ref() != Some(&dial_site) {
+            self.grants.state().document_left_target.insert(tab_id);
         }
         let host_text = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")

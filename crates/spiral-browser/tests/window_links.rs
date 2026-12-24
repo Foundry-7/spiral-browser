@@ -36,6 +36,7 @@ fn respond(
     path: &str,
     cookie_header: &str,
     port: u16,
+    dead_port: u16,
     hits: &Hits,
 ) -> (&'static str, String, Vec<u8>) {
     let ok = "200 OK";
@@ -103,6 +104,60 @@ fn respond(
                  background-color:#00aa00\">go-echo</a>",
             ),
         ),
+        "/pool-start" => (
+            "302 Found",
+            format!("{html}location: http://localhost:{port}/pool-mid\r\n"),
+            Vec::new(),
+        ),
+        "/pool-mid" => (
+            "302 Found",
+            format!("{html}location: http://127.0.0.1:{port}/pool-final\r\n"),
+            Vec::new(),
+        ),
+        "/pool-final" => (
+            ok,
+            html,
+            html_page(&format!(
+                "<a href=\"http://localhost:{port}/target-echo\" \
+                 style=\"display:block;height:60px;background-color:#00aa00\">go-echo</a>"
+            )),
+        ),
+        "/redir-click" => (
+            "302 Found",
+            format!("{html}location: /target\r\n"),
+            Vec::new(),
+        ),
+        "/home-redir" => (
+            ok,
+            html,
+            html_page(
+                "<a href=\"/redir-click\" style=\"display:block;height:60px;\
+                 background-color:#00aa00\">go-redir</a>",
+            ),
+        ),
+        "/home-dead" => (
+            ok,
+            html,
+            html_page(&format!(
+                "<div style=\"height:60px;background-color:#ff0000\">top-band</div>                 <a href=\"http://127.0.0.1:{dead_port}/nope\" \
+                 style=\"display:block;height:60px;background-color:#00aa00\">go-dead</a>"
+            )),
+        ),
+        "/home-dl" => (
+            ok,
+            html,
+            html_page(
+                "<a href=\"/dl-file\" style=\"display:block;height:60px;\
+                 background-color:#00aa00\">go-file</a>",
+            ),
+        ),
+        "/dl-file" => (
+            ok,
+            "content-type: application/octet-stream\r\n\
+             content-disposition: attachment; filename=\"report.bin\"\r\n"
+                .to_string(),
+            b"file-bytes".to_vec(),
+        ),
         "/target-echo" => (ok, html, html_page(&format!("<p>cookie: {echo}</p>"))),
         "/counted" => {
             let n = hits.counted.fetch_add(1, Ordering::SeqCst) + 1;
@@ -115,6 +170,12 @@ fn respond(
 fn start_server() -> (u16, Arc<Hits>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    // A port nothing listens on (bound then dropped), for
+    // the failed-navigation link test.
+    let dead_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        probe.local_addr().expect("addr").port()
+    };
     let hits = Arc::new(Hits::default());
     let thread_hits = Arc::clone(&hits);
     std::thread::spawn(move || {
@@ -123,35 +184,49 @@ fn start_server() -> (u16, Arc<Hits>) {
             let hits = Arc::clone(&thread_hits);
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut received = Vec::new();
+                // Keep-alive: sequential requests per connection,
+                // so pooled-connection redirect hops dial nothing.
+                let mut leftover: Vec<u8> = Vec::new();
                 let mut buf = [0u8; 4096];
-                while !received.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => received.extend_from_slice(&buf[..n]),
+                loop {
+                    while !leftover.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => leftover.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let Some(end) = leftover.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        return;
+                    };
+                    let request_bytes: Vec<u8> = leftover.drain(..end + 4).collect();
+                    let request = String::from_utf8_lossy(&request_bytes).into_owned();
+                    let path = request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/")
+                        .to_string();
+                    let cookie = request
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
+                        .map(|line| line[("cookie:").len()..].trim().to_string())
+                        .unwrap_or_default();
+                    let (status, headers, body) = respond(&path, &cookie, port, dead_port, &hits);
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).is_err()
+                        || stream.write_all(&body).is_err()
+                    {
+                        return;
+                    }
+                    if request.to_ascii_lowercase().contains("connection: close") {
+                        return;
                     }
                 }
-                let request = String::from_utf8_lossy(&received).into_owned();
-                let path = request
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/")
-                    .split('?')
-                    .next()
-                    .unwrap_or("/")
-                    .to_string();
-                let cookie = request
-                    .lines()
-                    .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
-                    .map(|line| line[("cookie:").len()..].trim().to_string())
-                    .unwrap_or_default();
-                let (status, headers, body) = respond(&path, &cookie, port, &hits);
-                let head = format!(
-                    "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
             });
         }
     });
@@ -318,12 +393,14 @@ fn same_site_link_click_sends_strict_cookies_cross_site_withholds() {
 }
 
 #[test]
-fn redirect_document_link_uses_its_own_site_as_initiator() {
+fn redirect_document_link_fails_closed_on_strict_cookies() {
     // Round 2 regression: the typed navigation targets
-    // 127.0.0.1 but redirects to localhost; the localhost
-    // page's same-site link must send its Strict cookie
-    // (initiator = site actually shown, from broker dial
-    // records — not the originally requested URL).
+    // 127.0.0.1 but redirects to localhost. The chain
+    // left the target's site, so the browser cannot
+    // establish the shown document's origin from dial
+    // records alone (a later pooled hop could be
+    // invisible): the click initiator fails closed
+    // cross-site and Strict is withheld.
     let (port, _) = start_server();
     let mut app = shell();
     open(&mut app, &format!("http://localhost:{port}/loc-login"));
@@ -335,7 +412,107 @@ fn redirect_document_link_uses_its_own_site_as_initiator() {
     app.click_at(20.0, 30.0);
     settle_nav(&mut app);
     assert_eq!(app.navigation_error(), None);
-    assert_eq!(app.find_text("loc=1").1, 1);
+    assert_eq!(app.find_text("cookie: missing").1, 1);
+    assert_eq!(app.find_text("loc=1").1, 0);
+}
+
+#[test]
+fn clicked_redirect_shows_the_final_url() {
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/home-redir"));
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("arrived-target").1, 1);
+    assert_eq!(
+        app.current_url(),
+        url(port, "/target"),
+        "address bar shows the final URL after a clicked redirect"
+    );
+}
+
+#[test]
+fn pooled_redirect_chain_fails_closed_on_strict_cookies() {
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &format!("http://localhost:{port}/loc-login"));
+    // 127 -> localhost -> 127 (pooled hop dials nothing):
+    // the chain left the typed target's site, so the
+    // document origin is not established and the click's
+    // initiator fails closed cross-site.
+    open(&mut app, &url(port, "/pool-start"));
+    assert_eq!(app.current_url(), url(port, "/pool-final"));
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("cookie: missing").1, 1);
+    assert_eq!(app.find_text("loc=1").1, 0);
+}
+
+#[test]
+fn failed_link_click_names_and_retries_the_clicked_url() {
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/home-dead"));
+    app.hover_at(LINK_POINT.0, LINK_POINT.1);
+    // Let the hover exchange record the clicked URL.
+    wait_until(&mut app, |app| app.status_line().contains("/nope"));
+    app.click_at(LINK_POINT.0, LINK_POINT.1);
+    settle_nav(&mut app);
+    let err = app.navigation_error().expect("dead link failed");
+    assert!(
+        err.contains("/nope") || err.contains("127.0.0.1"),
+        "failure names the clicked target: {err}"
+    );
+    // Reload retries the clicked URL, not the page we were on.
+    app.reload().expect("reload");
+    settle_nav(&mut app);
+    assert!(
+        app.navigation_error().is_some(),
+        "retry still targets the dead link"
+    );
+}
+
+#[test]
+fn download_link_click_offers_the_file() {
+    let (port, _) = start_server();
+    let dir = std::env::temp_dir().join(format!("spiral-window-links-dl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("downloads dir");
+    let mut app = ShellApp::new(
+        WindowConfig {
+            ephemeral: true,
+            downloads_dir: Some(dir.clone()),
+            ..WindowConfig::default()
+        },
+        fixture_by_name("alpha").expect("alpha fixture"),
+    )
+    .expect("shell app");
+    open(&mut app, &url(port, "/home-dl"));
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+    let record = app.download_current().expect("download saves the file");
+    assert_eq!(
+        std::fs::read(&record.dest).expect("saved file"),
+        b"file-bytes",
+        "the clicked file (not the linking page) was offered"
+    );
+}
+
+#[test]
+fn double_back_while_loading_does_not_corrupt_history() {
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/home"));
+    open(&mut app, &url(port, "/target"));
+    assert!(app.go_back());
+    assert!(!app.go_back(), "second back refused while loading");
+    settle_nav(&mut app);
+    assert_eq!(app.current_url(), url(port, "/home"));
+    assert!(app.go_forward());
+    settle_nav(&mut app);
+    assert_eq!(app.current_url(), url(port, "/target"));
 }
 
 #[test]
