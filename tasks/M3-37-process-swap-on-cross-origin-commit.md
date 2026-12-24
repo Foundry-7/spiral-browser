@@ -7,13 +7,18 @@ agent:
 depends_on:
   - M3-34
   - M3-56
+  - M3-60
 owns:
   - crates/spiral-browser/src/renderer_host.rs
   - crates/spiral-browser/src/broker.rs
   - crates/spiral-browser/src/local_network.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
+  - crates/spiral-browser/src/window.rs
+  - crates/spiral-browser/src/mcp.rs
+  - crates/spiral-browser/src/event_loop.rs
   - crates/spiral-browser/tests/renderer_process_swap.rs
   - crates/spiral-browser/tests/cookie_store.rs
+  - crates/spiral-browser/tests/renderer_broker.rs
   - crates/spiral-core/src/lib.rs
   - crates/spiral-network/src/lib.rs
   - docs/product-feature-map.md
@@ -77,7 +82,12 @@ redirecting URL)` to the browser → browser checks it,
 `RendererHost` ensures the destination renderer and sends
 `Navigate` with the redirecting site recorded as initiator →
 destination renderer requests the target first-party, under its
-own site's permissions. The redirect limit is counted in the
+own site's permissions. The browser loops that receive the report
+are `window.rs` (`drive_navigation`/click/form), `mcp.rs`
+(`drive_to_report` for agent sessions), and the exhaustive
+`RendererToBrowser` match in `event_loop.rs`, which needs an arm
+for the new variant — all three are in `owns:` for exactly this.
+The redirect limit is counted in the
 browser, across processes. Trust boundary: the reported target is
 a renderer claim, but it only ever navigates the destination's
 own renderer, whose spawn/target records are browser-derived

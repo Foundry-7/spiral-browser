@@ -1,7 +1,7 @@
 ---
 id: M3-66
 title: Start cross-site redirect hops in the destination renderer
-status: todo
+status: blocked
 branch:
 agent:
 depends_on:
