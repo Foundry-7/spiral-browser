@@ -1268,6 +1268,178 @@ impl Dom {
         Ok(())
     }
 
+    /// Check whether `candidate` is `target` or an ancestor of `target`.
+    fn is_inclusive_ancestor(&self, candidate: NodeId, target: NodeId) -> bool {
+        self.ancestors(target).any(|anc| anc == candidate)
+    }
+
+    /// Detach `child` from its current parent, if it has one.
+    fn detach_from_parent(&mut self, child: NodeId) {
+        if let Some(old_parent) = self.get_parent(child) {
+            let _ = self.remove_child(old_parent, child);
+        }
+    }
+
+    /// Insert `new_child` into `parent` immediately before
+    /// `reference_child` (or at the end when `reference_child` is `None`).
+    /// Rejects cyclic insertions (`new_child` is an inclusive
+    /// ancestor of `parent`).
+    pub fn insert_before(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        reference_child: Option<NodeId>,
+    ) -> Result<()> {
+        if parent >= self.nodes.len() || new_child >= self.nodes.len() {
+            return Err(Error::Dom("Invalid node ID".to_string()));
+        }
+        if self.is_inclusive_ancestor(new_child, parent) {
+            return Err(Error::Dom(
+                "HierarchyRequestError: cannot insert an ancestor as a child".to_string(),
+            ));
+        }
+        let Some(ref_id) = reference_child else {
+            self.detach_from_parent(new_child);
+            return self.append_child(parent, new_child);
+        };
+        if ref_id == new_child {
+            // Inserting a node before itself is a no-op if already in `parent`.
+            if self.get_parent(new_child) == Some(parent) {
+                return Ok(());
+            }
+        }
+        let children = self
+            .get_children(parent)
+            .ok_or_else(|| Error::Dom("Parent cannot have children".to_string()))?;
+        if !children.contains(&ref_id) {
+            return Err(Error::Dom(
+                "NotFoundError: reference child is not a child of parent".to_string(),
+            ));
+        }
+        self.detach_from_parent(new_child);
+        let pos = self
+            .get_children(parent)
+            .and_then(|list| list.iter().position(|&c| c == ref_id))
+            .ok_or_else(|| {
+                Error::Dom("NotFoundError: reference child is not a child of parent".to_string())
+            })?;
+        self.insert_child(parent, pos, new_child)
+    }
+
+    /// Replace `old_child` in `parent` with `new_child`, returning
+    /// `old_child`. Rejects cyclic replacements.
+    pub fn replace_child(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        old_child: NodeId,
+    ) -> Result<NodeId> {
+        if parent >= self.nodes.len()
+            || new_child >= self.nodes.len()
+            || old_child >= self.nodes.len()
+        {
+            return Err(Error::Dom("Invalid node ID".to_string()));
+        }
+        if self.is_inclusive_ancestor(new_child, parent) {
+            return Err(Error::Dom(
+                "HierarchyRequestError: cannot insert an ancestor as a child".to_string(),
+            ));
+        }
+        if new_child == old_child {
+            let children = self
+                .get_children(parent)
+                .ok_or_else(|| Error::Dom("Parent cannot have children".to_string()))?;
+            if !children.contains(&old_child) {
+                return Err(Error::Dom(
+                    "NotFoundError: old child is not a child of parent".to_string(),
+                ));
+            }
+            return Ok(old_child);
+        }
+        let children = self
+            .get_children(parent)
+            .ok_or_else(|| Error::Dom("Parent cannot have children".to_string()))?;
+        if !children.contains(&old_child) {
+            return Err(Error::Dom(
+                "NotFoundError: old child is not a child of parent".to_string(),
+            ));
+        }
+        self.detach_from_parent(new_child);
+        let pos = self
+            .get_children(parent)
+            .and_then(|list| list.iter().position(|&c| c == old_child))
+            .ok_or_else(|| {
+                Error::Dom("NotFoundError: old child is not a child of parent".to_string())
+            })?;
+        self.remove_child(parent, old_child)?;
+        self.insert_child(parent, pos, new_child)?;
+        Ok(old_child)
+    }
+
+    /// Remove all children of `parent` (clearing their parent pointers).
+    pub fn clear_children(&mut self, parent: NodeId) -> Result<()> {
+        let children = self
+            .get_children(parent)
+            .ok_or_else(|| Error::Dom("Parent cannot have children".to_string()))?;
+        for child in children {
+            self.remove_child(parent, child)?;
+        }
+        Ok(())
+    }
+
+    /// Clone node `id` (and iteratively all its descendants when
+    /// `deep` is true). Stack-safe for arbitrarily deep subtrees.
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Result<NodeId> {
+        let root_clone = self.clone_shallow(id)?;
+        if !deep {
+            return Ok(root_clone);
+        }
+        let mut stack: Vec<(NodeId, NodeId)> = vec![(id, root_clone)];
+        while let Some((orig_id, clone_id)) = stack.pop() {
+            if let Some(children) = self.get_children(orig_id) {
+                for orig_child in children {
+                    let child_clone = self.clone_shallow(orig_child)?;
+                    self.append_child(clone_id, child_clone)?;
+                    stack.push((orig_child, child_clone));
+                }
+            }
+        }
+        Ok(root_clone)
+    }
+
+    fn clone_shallow(&mut self, id: NodeId) -> Result<NodeId> {
+        match self.nodes.get(id).and_then(|n| n.as_ref()) {
+            Some(NodeRecord::Node(Node::Element(el))) => {
+                let tag = el.tag.clone();
+                let attrs = el.attributes.clone();
+                let cloned = self.create_element(&tag);
+                if let Some(NodeRecord::Node(Node::Element(target))) = &mut self.nodes[cloned] {
+                    target.attributes = attrs;
+                }
+                Ok(cloned)
+            }
+            Some(NodeRecord::Node(Node::Text(t))) => {
+                let content = t.content.clone();
+                Ok(self.create_text(&content))
+            }
+            Some(NodeRecord::Node(Node::Comment(c))) => {
+                let content = c.content.clone();
+                Ok(self.create_comment(&content))
+            }
+            Some(NodeRecord::DocumentFragment(_)) => Ok(self.create_document_fragment()),
+            Some(NodeRecord::DocumentType(dt)) => {
+                let name = dt.name.clone();
+                let pub_id = dt.public_id.clone();
+                let sys_id = dt.system_id.clone();
+                Ok(self.create_document_type(&name, &pub_id, &sys_id))
+            }
+            Some(NodeRecord::Node(Node::Document(_))) => Err(Error::Dom(
+                "NotSupportedError: cannot clone Document node".to_string(),
+            )),
+            None => Err(Error::Dom("Invalid node ID".to_string())),
+        }
+    }
+
     /// Returns an iterator over all descendants of `id` in document order.
     #[must_use]
     pub fn descendants(&self, id: NodeId) -> Descendants<'_> {
@@ -2114,5 +2286,41 @@ mod tests {
                 "sys.dtd".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn test_insert_before_replace_child_and_clone_node() {
+        let mut dom = Dom::new();
+        let parent = dom.create_element("div");
+        let a = dom.create_element("a");
+        let b = dom.create_element("b");
+        let c = dom.create_element("c");
+        dom.append_child(dom.root, parent).unwrap();
+        dom.append_child(parent, a).unwrap();
+        dom.append_child(parent, c).unwrap();
+        dom.insert_before(parent, b, Some(c)).unwrap();
+        assert_eq!(dom.get_children(parent).unwrap(), vec![a, b, c]);
+
+        let d = dom.create_element("d");
+        dom.set_attribute(d, "id", "replaced").unwrap();
+        let old = dom.replace_child(parent, d, b).unwrap();
+        assert_eq!(old, b);
+        assert_eq!(dom.get_parent(b), None);
+        assert_eq!(dom.get_children(parent).unwrap(), vec![a, d, c]);
+
+        // Cyclic insertion fails cleanly.
+        assert!(dom.insert_before(d, parent, None).is_err());
+
+        // Deep clone of a 2,000-node chain is stack-safe.
+        let deep_root = dom.create_element("section");
+        let mut cur = deep_root;
+        for _ in 0..2000 {
+            let next = dom.create_element("span");
+            dom.append_child(cur, next).unwrap();
+            cur = next;
+        }
+        let cloned = dom.clone_node(deep_root, true).unwrap();
+        assert_ne!(cloned, deep_root);
+        assert_eq!(dom.descendants_by_tag(cloned, "span").len(), 2000);
     }
 }

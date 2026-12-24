@@ -63,6 +63,8 @@ pub fn parse_statement(p: &mut Parser) -> VortexResult<Stmt> {
         TokenKind::Continue => parse_continue_statement(p, line, col),
         TokenKind::Throw => parse_throw_statement(p, line, col),
         TokenKind::Try => parse_try_statement(p, line, col),
+        TokenKind::Import if p.is_module => parse_import_statement(p, line, col),
+        TokenKind::Export if p.is_module => parse_export_statement(p, line, col),
         TokenKind::LeftBrace => {
             let stmts = p.parse_block()?;
             Ok(stmt(StmtKind::Block(stmts), line, col))
@@ -90,6 +92,206 @@ pub fn parse_statement(p: &mut Parser) -> VortexResult<Stmt> {
             p.eat_semicolon();
             Ok(stmt(StmtKind::Expr(expr), line, col))
         }
+    }
+}
+
+fn expect_module_specifier(p: &mut Parser) -> VortexResult<String> {
+    match p.current_kind().clone() {
+        TokenKind::String(s) => {
+            p.advance();
+            Ok(s)
+        }
+        _ => Err(parse_error("expected module specifier string", p)),
+    }
+}
+
+fn expect_from_keyword(p: &mut Parser) -> VortexResult<()> {
+    match p.current_kind() {
+        TokenKind::From => {
+            p.advance();
+            Ok(())
+        }
+        TokenKind::Identifier(name) if name == "from" => {
+            p.advance();
+            Ok(())
+        }
+        _ => Err(parse_error("expected 'from'", p)),
+    }
+}
+
+fn expect_as_keyword(p: &mut Parser) -> bool {
+    if matches!(p.current_kind(), TokenKind::Identifier(name) if name == "as") {
+        p.advance();
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_ident_name(p: &mut Parser) -> VortexResult<String> {
+    match p.current_kind().clone() {
+        TokenKind::Identifier(name) => {
+            p.advance();
+            Ok(name)
+        }
+        TokenKind::Default => {
+            p.advance();
+            Ok("default".to_string())
+        }
+        _ => Err(parse_error("expected identifier", p)),
+    }
+}
+
+fn parse_binding_ident(p: &mut Parser) -> VortexResult<String> {
+    let name = binding_name(p.current_kind())
+        .ok_or_else(|| parse_error("expected binding identifier", p))?;
+    p.advance();
+    Ok(name)
+}
+
+fn parse_named_imports(p: &mut Parser, specifiers: &mut Vec<ImportSpecifier>) -> VortexResult<()> {
+    p.expect(&TokenKind::LeftBrace)?;
+    while !matches!(p.current_kind(), TokenKind::RightBrace | TokenKind::Eof) {
+        let imported = parse_ident_name(p)?;
+        let local = if expect_as_keyword(p) {
+            parse_binding_ident(p)?
+        } else {
+            imported.clone()
+        };
+        specifiers.push(ImportSpecifier::Named { imported, local });
+        if matches!(p.current_kind(), TokenKind::Comma) {
+            p.advance();
+        } else {
+            break;
+        }
+    }
+    p.expect(&TokenKind::RightBrace)?;
+    Ok(())
+}
+
+fn parse_import_statement(p: &mut Parser, line: u32, col: u32) -> VortexResult<Stmt> {
+    p.advance(); // consume `import`
+    if let TokenKind::String(source) = p.current_kind().clone() {
+        p.advance();
+        p.eat_semicolon();
+        return Ok(stmt(
+            StmtKind::Import {
+                specifiers: Vec::new(),
+                source,
+            },
+            line,
+            col,
+        ));
+    }
+    let mut specifiers = Vec::new();
+    match p.current_kind().clone() {
+        TokenKind::LeftBrace => parse_named_imports(p, &mut specifiers)?,
+        TokenKind::Star => {
+            p.advance();
+            if !expect_as_keyword(p) {
+                return Err(parse_error("expected 'as' after '*'", p));
+            }
+            let local = parse_binding_ident(p)?;
+            specifiers.push(ImportSpecifier::Namespace { local });
+        }
+        TokenKind::Identifier(_) => {
+            let local = parse_binding_ident(p)?;
+            specifiers.push(ImportSpecifier::Default { local });
+            if matches!(p.current_kind(), TokenKind::Comma) {
+                p.advance();
+                match p.current_kind() {
+                    TokenKind::LeftBrace => parse_named_imports(p, &mut specifiers)?,
+                    TokenKind::Star => {
+                        p.advance();
+                        if !expect_as_keyword(p) {
+                            return Err(parse_error("expected 'as' after '*'", p));
+                        }
+                        let ns = parse_binding_ident(p)?;
+                        specifiers.push(ImportSpecifier::Namespace { local: ns });
+                    }
+                    _ => return Err(parse_error("expected '{' or '*' after ','", p)),
+                }
+            }
+        }
+        _ => return Err(parse_error("invalid import clause", p)),
+    }
+    expect_from_keyword(p)?;
+    let source = expect_module_specifier(p)?;
+    p.eat_semicolon();
+    Ok(stmt(StmtKind::Import { specifiers, source }, line, col))
+}
+
+fn parse_export_statement(p: &mut Parser, line: u32, col: u32) -> VortexResult<Stmt> {
+    p.advance(); // consume `export`
+    match p.current_kind().clone() {
+        TokenKind::Default => {
+            p.advance();
+            let expr = parse_expression(p, 0)?;
+            p.eat_semicolon();
+            Ok(stmt(
+                StmtKind::Export {
+                    declaration: ExportDeclaration::Default(expr),
+                },
+                line,
+                col,
+            ))
+        }
+        TokenKind::Star => {
+            p.advance();
+            expect_from_keyword(p)?;
+            let source = expect_module_specifier(p)?;
+            p.eat_semicolon();
+            Ok(stmt(
+                StmtKind::Export {
+                    declaration: ExportDeclaration::AllFrom(source),
+                },
+                line,
+                col,
+            ))
+        }
+        TokenKind::LeftBrace => {
+            p.advance();
+            let mut specs = Vec::new();
+            while !matches!(p.current_kind(), TokenKind::RightBrace | TokenKind::Eof) {
+                let local = parse_ident_name(p)?;
+                let exported = if expect_as_keyword(p) {
+                    parse_ident_name(p)?
+                } else {
+                    local.clone()
+                };
+                specs.push(ExportSpecifier { local, exported });
+                if matches!(p.current_kind(), TokenKind::Comma) {
+                    p.advance();
+                } else {
+                    break;
+                }
+            }
+            p.expect(&TokenKind::RightBrace)?;
+            p.eat_semicolon();
+            Ok(stmt(
+                StmtKind::Export {
+                    declaration: ExportDeclaration::Named(specs),
+                },
+                line,
+                col,
+            ))
+        }
+        TokenKind::Var
+        | TokenKind::Let
+        | TokenKind::Const
+        | TokenKind::Function
+        | TokenKind::Async
+        | TokenKind::Class => {
+            let decl = parse_statement(p)?;
+            Ok(stmt(
+                StmtKind::Export {
+                    declaration: ExportDeclaration::Decl(Box::new(decl.kind)),
+                },
+                line,
+                col,
+            ))
+        }
+        _ => Err(parse_error("invalid export declaration", p)),
     }
 }
 

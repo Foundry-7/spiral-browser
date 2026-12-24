@@ -98,6 +98,48 @@ impl Vortex {
         self.interpreter.set_pump_deadline(deadline);
     }
 
+    /// Set (or clear, with `None`) the host deadline for
+    /// script execution (M3-45): tight loops abort with a
+    /// non-catchable internal error once past it.
+    pub fn set_execution_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.interpreter.set_exec_deadline(deadline);
+    }
+
+    /// Parse an ES module's static `import` / `export * from`
+    /// specifiers so the host can fetch the module graph.
+    pub fn parse_module_imports(source: &str) -> VortexResult<Vec<String>> {
+        let tokens = lexer::lex(source);
+        let program = parser::parse_module(&tokens)?;
+        let mut specs = Vec::new();
+        for stmt in &program.body {
+            match &stmt.kind {
+                crate::ast::stmt::StmtKind::Import { source, .. } => specs.push(source.clone()),
+                crate::ast::stmt::StmtKind::Export {
+                    declaration: crate::ast::stmt::ExportDeclaration::AllFrom(source),
+                } => specs.push(source.clone()),
+                _ => {}
+            }
+        }
+        Ok(specs)
+    }
+
+    /// Evaluate an ES module identified by `module_url`,
+    /// resolving its static imports via `resolve`.
+    pub fn execute_module(
+        &mut self,
+        module_url: &str,
+        source: &str,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> VortexResult<()> {
+        if !self.initialized {
+            self.init()?;
+        }
+        let tokens = lexer::lex(source);
+        let program = parser::parse_module(&tokens)?;
+        let _ = self.interpreter.run_module(module_url, &program, resolve)?;
+        Ok(())
+    }
+
     /// Set the CSP `'unsafe-eval'` verdict for this realm
     /// (M3-24): when false, `new Function` refuses to build
     /// code. Untrusted-page hosts pass the document
@@ -297,5 +339,48 @@ mod tests {
             other => panic!("expected count, got {other:?}"),
         };
         assert_eq!(before, after_clear, "cleared interval must not fire again");
+    }
+
+    #[test]
+    fn module_execution_and_runaway_execution_budget() {
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        let dep_src = "const secret = 99; export const base = 10; export default function add(x) { return base + x; }";
+        let main_src = "import add, { base as b } from './dep.js'; import * as ns from './dep.js'; globalThis.modOut = add(b) + ns.base;";
+        assert_eq!(
+            Vortex::parse_module_imports(main_src).unwrap(),
+            vec!["./dep.js".to_string(), "./dep.js".to_string()]
+        );
+        vortex
+            .execute_module("https://example.test/dep.js", dep_src, &|_| None)
+            .unwrap();
+        vortex
+            .execute_module("https://example.test/main.js", main_src, &|spec| {
+                if spec == "./dep.js" {
+                    Some("https://example.test/dep.js".to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            vortex.execute("globalThis.modOut").unwrap(),
+            JsValue::Number(30.0)
+        );
+        // Module top-level `const secret` does not leak to globalThis.
+        assert_eq!(
+            vortex.execute("typeof secret").unwrap(),
+            JsValue::String("undefined".to_string())
+        );
+
+        // Runaway loop terminates cleanly even inside try/finally.
+        vortex.set_execution_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(30),
+        ));
+        let err = vortex
+            .execute("try { while (true) {} } finally { while (true) {} }")
+            .unwrap_err();
+        assert!(matches!(err, VortexError::Internal(_)), "got {err:?}");
+        vortex.set_execution_deadline(None);
     }
 }

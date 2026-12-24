@@ -1,7 +1,7 @@
 ---
 id: M3-45
 title: Page script execution depth (modules, cross-origin scripts, retained event loop)
-status: claimed
+status: done
 branch: task/M3-45
 agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
@@ -96,12 +96,40 @@ dispatch (ADR 0033 serialised-contract rule).
 
 ## Reachability
 
-`page_script.rs` grows per item: a CSP-allowed
-cross-origin script (second loopback origin) mutates the
-presented frame; a module script's deferred mutation
-lands; a timer past the first paint presents an updated
-frame without a new navigation.
+`spiral-renderer` (`serve_navigation` -> `Session::navigate` ->
+`run_page_scripts`) drives `Vortex`: cross-origin external
+classic scripts and `type="module"` dependency graphs fetch
+through `self.client` under the document `SecurityContext`;
+immediate/`async` scripts run first (draining dynamically
+inserted scripts), followed by `defer` classic and module
+scripts, `DOMContentLoaded`, timers, `load`, `window.onload`,
+and `<body onload>`. `page_script.rs` proves cross-origin
+execution and `script-src 'self'` redirect blocking, module
+import/export deferred execution, `defer` + dynamic `<script>` +
+`querySelector`/`innerHTML` + `<body onload>`, and runaway
+loop budget recovery. Retained post-first-paint timer frames
+require `window.rs` worker polling (outside `owns:`).
 
 ## Result
 
-_Not started._
+Implemented the in-`owns:` page-script depth items across `spiral-dom`, `spiral-vortex`, `spiral-renderer.rs`, and `page_script.rs`:
+
+- **Cross-origin external classic scripts** (`crates/spiral-browser/src/bin/spiral-renderer.rs`): lifted the M3-24 `same_origin` gate in `run_page_scripts` and `fetch_script_text`; cross-origin fetches and redirects ride the installed `SecurityContext` (`CspFetchKind::ScriptElem`, mixed content, egress policy). Note: `spiral-network`'s `csp_allows` takes no nonce parameter (outside `owns:`), so nonce-only policies continue to fail closed on external scripts.
+- **ES modules (`type="module"`)** (`crates/spiral-vortex/src/parser/`, `vm/interpreter.rs`, `runtime/mod.rs`, `spiral-renderer.rs`): parsed `import`/`export` in module mode (`parse_module`), added isolated module-scope evaluation (`Vortex::parse_module_imports`, `Vortex::execute_module`) with default/named/namespace/`export * from` bindings, and wired post-order module graph fetching and deferred execution in `spiral-renderer.rs`.
+- **`async`/`defer`, dynamic `<script>` insertion, and `<body onload>`** (`spiral-renderer.rs`): two-phase scheduling (immediate/`async` with dynamic `<script>` drain, then `defer` classic and non-`async` module scripts before `DOMContentLoaded`), plus `<body onload="...">` gated by `CspFetchKind::ScriptAttr`. `document.write` remains unsupported against `spiral-fmt`'s whole-document parser (outside `owns:`).
+- **DOM API depth & stack safety** (`crates/spiral-dom/src/lib.rs`, `crates/spiral-vortex/src/value/object.rs`, `crates/spiral-vortex/src/dom_bindings/`): added `insert_before`, `replace_child`, `clone_node` (iterative), and `clear_children` on `Dom`; replaced observable `__spiralNodeId` with an internal `JsObject::node_id` slot; unified `window === globalThis`; added Proxy-backed live `NodeList`/`HTMLCollection`, `insertBefore`/`replaceChild`/`cloneNode`, CSS selector engine (`querySelector`/`querySelectorAll`), and iterative HTML fragment serialiser/parser (`innerHTML`); made `collect_text_into` and `find_element_by_id` iterative.
+- **Runaway script budget** (`crates/spiral-vortex/src/vm/interpreter.rs`, `vm/stack_vm.rs`, `runtime/mod.rs`, `spiral-renderer.rs`): added `Vortex::set_execution_deadline` checked in both the interpreter and stack VM, returning non-catchable `VortexError::Internal` so tight loops (even inside `try/finally`) abort within `PAGE_EXEC_BUDGET` (2s).
+
+### Verification
+- `bash scripts/doctor.sh` — exit 0 (`doctor: healthy`).
+- `just test-fast spiral-dom` — exit 0 (29 unit + 3 integration tests passed).
+- `just test-fast spiral-vortex` — exit 0 (199 unit passed, 2 ignored, 38 surface tests passed).
+- `cargo test -p spiral-browser --test page_script` — exit 0 (9 passed, 0 failed).
+- `just check` — exit 0 (`cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `audit-orphan-exports.sh` 0 orphans across 23 crates, `audit-doc-drift.sh` 0 findings).
+
+### Left open (outside `owns:`)
+- Retained post-first-paint event loop across frames (requires `crates/spiral-browser/src/window.rs` worker loop to poll unsolicited `RendererToBrowser::Frame` messages; `M3-60` / follow-up).
+- Script error reporting over IPC (requires `crates/spiral-core` `RendererToBrowser` contract update, ADR 0033).
+- Broker-attested agent session origin and agent renderer profile persistence (requires `crates/spiral-browser/src/agent_renderer.rs`, M3-27 leftovers).
+- Nonce-authorised external scripts (`crates/spiral-network/src/lib.rs` `csp_allows` nonce parameter).
+- Deep-tree stack safety in layout (`crates/spiral-gyre/`).

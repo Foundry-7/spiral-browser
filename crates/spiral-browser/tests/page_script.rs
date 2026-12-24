@@ -81,6 +81,15 @@ const CSP_BLOCKED_HTML: &str = "<html><head><title>CSP Fixture</title></head>\
 
 const CROSS_ORIGIN_JS: &str = "document.getElementById('app').textContent = 'CrossOrigin';";
 
+/// A page on origin A loading a cross-origin script on origin B.
+fn cross_origin_page_html(script_url: &str, app_text: &str) -> String {
+    format!(
+        "<html><head><title>Cross Origin Fixture</title>\
+         <script src=\"{script_url}\"></script></head>\
+         <body><div id=\"app\">{app_text}</div></body></html>"
+    )
+}
+
 const SLOW_JS: &str = "// deliberately slow external script\n";
 
 fn slow_page_html(app_text: &str) -> String {
@@ -125,21 +134,27 @@ struct RoutingServer {
 
 impl RoutingServer {
     fn start() -> Self {
-        Self::start_inner(None)
+        Self::start_inner(None, None)
     }
 
     /// A server whose `/redir.js` answers a 302 to
-    /// `redirect_target` (the cross-origin redirect case).
-    fn start_with_redirect(redirect_target: String) -> Self {
-        Self::start_inner(Some(redirect_target))
+    /// `redirect_target`, and whose `/redir-page` optionally
+    /// sends a `Content-Security-Policy` header.
+    fn start_with_redirect(redirect_target: String, csp: Option<String>) -> Self {
+        Self::start_inner(Some(redirect_target), csp)
     }
 
-    fn start_inner(redirect_target: Option<String>) -> Self {
+    /// A server whose `/cross-page` embeds `<script src="{script_url}">`
+    /// with an optional `Content-Security-Policy` header.
+    fn start_with_cross_script(script_url: String, csp: Option<String>) -> Self {
+        Self::start_inner(Some(script_url), csp)
+    }
+
+    fn start_inner(target_url: Option<String>, csp: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind routing server");
         let port = listener.local_addr().expect("routing addr").port();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&paths);
-        let redirect_target = redirect_target.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -203,7 +218,61 @@ impl RoutingServer {
                         "text/javascript",
                         String::new(),
                     ),
-                    "/redir.js" => match &redirect_target {
+                    "/mod-dep.js" => (
+                        "200 OK",
+                        "export const prefix = 'Mod'; export default function join(v) { return prefix + ':' + v; }".to_string(),
+                        "text/javascript",
+                        String::new(),
+                    ),
+                    "/mod-main.js" => (
+                        "200 OK",
+                        "import join from '/mod-dep.js'; const el = document.getElementById('app'); el.textContent = join(el.textContent);".to_string(),
+                        "text/javascript",
+                        String::new(),
+                    ),
+                    "/module-page" => (
+                        "200 OK",
+                        "<html><head><title>Module Fixture</title>\
+                         <script type=\"module\" src=\"/mod-main.js\"></script></head>\
+                         <body><div id=\"app\">Original</div>\
+                         <script>document.getElementById('app').textContent = 'Sync';</script>\
+                         </body></html>".to_string(),
+                        "text/html",
+                        String::new(),
+                    ),
+                    "/defer-dyn-js.js" => (
+                        "200 OK",
+                        "document.getElementById('order').textContent += ':Defer';".to_string(),
+                        "text/javascript",
+                        String::new(),
+                    ),
+                    "/depth-page" => (
+                        "200 OK",
+                        "<html><head><title>Depth Fixture</title>\
+                         <script defer src=\"/defer-dyn-js.js\"></script></head>\
+                         <body onload=\"document.getElementById('order').textContent += ':BodyOnload';\">\
+                         <div id=\"order\">Start</div>\
+                         <div id=\"box\"></div>\
+                         <script>\
+                         const s = document.createElement('script');\
+                         s.textContent = \"document.getElementById('order').textContent += ':Dyn';\";\
+                         document.body.appendChild(s);\
+                         document.querySelector('#box').innerHTML = '<b>OK</b>';\
+                         </script></body></html>".to_string(),
+                        "text/html",
+                        String::new(),
+                    ),
+                    "/runaway-page" => (
+                        "200 OK",
+                        "<html><head><title>Runaway Fixture</title></head>\
+                         <body><div id=\"app\">Original</div>\
+                         <script>try { while (true) {} } finally { while (true) {} }</script>\
+                         <script>document.getElementById('app').textContent = 'Recovered';</script>\
+                         </body></html>".to_string(),
+                        "text/html",
+                        String::new(),
+                    ),
+                    "/redir.js" => match &target_url {
                         Some(target) => (
                             "302 Found",
                             String::new(),
@@ -212,12 +281,29 @@ impl RoutingServer {
                         ),
                         None => ("404 Not Found", String::new(), "text/plain", String::new()),
                     },
-                    "/redir-page" => (
-                        "200 OK",
-                        redirect_page_html("Original"),
-                        "text/html",
-                        String::new(),
-                    ),
+                    "/redir-page" => {
+                        let extra = csp
+                            .as_deref()
+                            .map(|c| format!("content-security-policy: {c}\r\n"))
+                            .unwrap_or_default();
+                        (
+                            "200 OK",
+                            redirect_page_html("Original"),
+                            "text/html",
+                            extra,
+                        )
+                    }
+                    "/cross-page" => {
+                        let extra = csp
+                            .as_deref()
+                            .map(|c| format!("content-security-policy: {c}\r\n"))
+                            .unwrap_or_default();
+                        let body = target_url
+                            .as_deref()
+                            .map(|u| cross_origin_page_html(u, "Original"))
+                            .unwrap_or_default();
+                        ("200 OK", body, "text/html", extra)
+                    }
                     "/csp" => (
                         "200 OK",
                         CSP_HTML.to_string(),
@@ -336,14 +422,46 @@ fn csp_script_src_none_blocks_inline_page_script() {
     );
 }
 
-/// Review round 1 regression: a same-origin `src` that
-/// redirects cross-origin must not execute the
-/// cross-origin body (the same-origin subset applies to
-/// the redirect-final URL, not just the initial `src`).
+/// M3-45: A cross-origin external script allowed by the
+/// document CSP executes and mutates the presented frame.
 #[test]
-fn cross_origin_redirect_of_external_script_is_not_executed() {
+fn cross_origin_script_allowed_by_csp_executes() {
     let origin_b = RoutingServer::start();
-    let server_a = RoutingServer::start_with_redirect(origin_b.url("/x.js"));
+    let script_url = origin_b.url("/x.js");
+    let origin_b_origin = format!("http://127.0.0.1:{}", origin_b.port);
+    let server_a = RoutingServer::start_with_cross_script(
+        script_url.clone(),
+        Some(format!("script-src 'self' {origin_b_origin}")),
+    );
+    let mut app = shell();
+    app.navigate_to(&server_a.url("/cross-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    assert!(
+        origin_b.saw("/x.js"),
+        "cross-origin script must be fetched; B saw: {:?}",
+        origin_b.paths.lock().expect("paths lock")
+    );
+    let expected = expected_frame(cross_origin_page_html(&script_url, "CrossOrigin"));
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "CSP-allowed cross-origin script must execute"
+    );
+}
+
+/// M3-45: A same-origin `src` that redirects cross-origin
+/// is blocked when `Content-Security-Policy: script-src 'self'`
+/// is set (per-hop SecurityContext enforcement).
+#[test]
+fn cross_origin_redirect_of_external_script_is_blocked_by_csp_self() {
+    let origin_b = RoutingServer::start();
+    let server_a = RoutingServer::start_with_redirect(
+        origin_b.url("/x.js"),
+        Some("script-src 'self'".to_string()),
+    );
     let mut app = shell();
     app.navigate_to(&server_a.url("/redir-page"))
         .expect("navigate");
@@ -351,21 +469,15 @@ fn cross_origin_redirect_of_external_script_is_not_executed() {
     drive_until_presented(&mut app);
 
     assert!(
-        origin_b.saw("/x.js"),
-        "control: the redirect must actually have been followed; B saw: {:?}",
+        !origin_b.saw("/x.js"),
+        "CSP script-src 'self' must block the cross-origin redirect hop before dialling B; B saw: {:?}",
         origin_b.paths.lock().expect("paths lock")
     );
     let expected = expected_frame(redirect_page_html("Original"));
     assert_eq!(
         app.frame().pixels(),
         expected.pixels(),
-        "cross-origin redirect body must not execute"
-    );
-    let mutated = expected_frame(redirect_page_html("CrossOrigin"));
-    assert_ne!(
-        app.frame().pixels(),
-        mutated.pixels(),
-        "control: had the redirected body run, the frame would show its text"
+        "cross-origin redirect blocked by CSP must not execute"
     );
 }
 
@@ -412,5 +524,75 @@ fn throwing_timers_do_not_stop_later_timers() {
         app.frame().pixels(),
         original.pixels(),
         "control: the writing timer must have run"
+    );
+}
+
+/// M3-45: `type="module"` fetches its static import graph
+/// through the renderer client and runs deferred (after
+/// synchronous classic scripts).
+#[test]
+fn module_script_fetches_imports_and_runs_deferred() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/module-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    assert!(server.saw("/mod-main.js"));
+    assert!(server.saw("/mod-dep.js"));
+    let expected = expected_frame(
+        "<html><head><title>Module Fixture</title></head>\
+         <body><div id=\"app\">Mod:Sync</div></body></html>",
+    );
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "module must run after sync script and combine imported default with Sync"
+    );
+}
+
+/// M3-45: `defer` scripts, dynamically inserted scripts,
+/// `querySelector` + `innerHTML`, and `<body onload>` run in order.
+#[test]
+fn defer_dynamic_script_dom_depth_and_body_onload() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/depth-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    let expected = expected_frame(
+        "<html><head><title>Depth Fixture</title></head>\
+         <body><div id=\"order\">Start:Dyn:Defer:BodyOnload</div>\
+         <div id=\"box\"><b>OK</b></div></body></html>",
+    );
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "dynamic, defer, querySelector/innerHTML, and body onload must all land"
+    );
+}
+
+/// M3-45: A tight infinite loop hits the execution budget
+/// without hanging the renderer, and later scripts still run.
+#[test]
+fn runaway_script_hits_budget_and_later_script_runs() {
+    let server = RoutingServer::start();
+    let mut app = shell();
+    app.navigate_to(&server.url("/runaway-page"))
+        .expect("navigate");
+
+    drive_until_presented(&mut app);
+
+    let expected = expected_frame(
+        "<html><head><title>Runaway Fixture</title></head>\
+         <body><div id=\"app\">Recovered</div></body></html>",
+    );
+    assert_eq!(
+        app.frame().pixels(),
+        expected.pixels(),
+        "script after runaway loop must still execute"
     );
 }
