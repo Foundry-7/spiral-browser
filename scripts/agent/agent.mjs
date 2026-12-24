@@ -49,6 +49,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -1572,8 +1573,15 @@ async function run(
  * tree carrying every staged change except the candidates themselves. A candidate the audit names there is a
  * line the agent had to correct alongside its task (AGENTS.md section 4.3); a candidate it does not name is
  * scope creep and stays out of scope. Best-effort: any failure to replay yields no exemptions (hand-in then
- * refuses as before), never a broader allowance. */
-function driftNamedPaths(wt, candidates) {
+ * refuses as before), never a broader allowance.
+ *
+ * The replay tree is DATA ONLY: it carries agent-authored files and the scope check has not passed yet, so
+ * nothing from the diff may execute. The audit that runs is the BASE copy — every file it could execute is
+ * restored from base afterwards (`scripts/` wholesale plus tracked `.py`), untracked root `.py` plants the
+ * audit's inline python could import are deleted, python runs with `PYTHONSAFEPATH=1` (no cwd/script-dir
+ * imports), the child env is scrubbed to PATH + python flags (no tokens), and a timeout bounds the run.
+ * Only markdown/code data the audit reads (task statuses, doc lines) carries over from the diff. */
+export function driftNamedPaths(wt, candidates) {
   if (!candidates.length) return [];
   let tmp;
   try {
@@ -1603,17 +1611,36 @@ function driftNamedPaths(wt, candidates) {
       { maxBuffer: 256 * 1024 * 1024 },
     ).stdout;
     if (patch?.length) {
-      const applied = spawnSync('git', ['-C', tmp, 'apply', '-'], {
+      const applied = spawnSync('git', ['-C', tmp, 'apply', '--index', '-'], {
         input: patch,
         maxBuffer: 64 * 1024 * 1024,
       });
       if (applied.status !== 0) return [];
     }
+    // Restore every executable the audit might run from base, and drop untracked root .py plants.
+    sh('git', ['-C', tmp, 'checkout', base, '--', 'scripts'], { check: false });
+    sh('git', ['-C', tmp, 'clean', '-fdx', 'scripts'], { check: false });
+    sh('git', ['-C', tmp, 'checkout', base, '--', '*.py'], { check: false });
+    const baseRootPy = new Set(
+      sh('git', ['-C', wt, 'ls-tree', '--name-only', base], { check: false })
+        .split('\n')
+        .filter((n) => n.endsWith('.py')),
+    );
+    for (const name of readdirSync(tmp))
+      if (name.endsWith('.py') && !baseRootPy.has(name)) rmSync(join(tmp, name), { force: true });
     const audit = spawnSync('bash', ['scripts/audit-doc-drift.sh'], {
       cwd: tmp,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
+      timeout: 120_000,
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: tmp,
+        PYTHONSAFEPATH: '1',
+        PYTHONNOUSERSITE: '1',
+      },
     });
+    if (audit.error) return [];
     const out = `${audit.stdout ?? ''}\n${audit.stderr ?? ''}`;
     return candidates.filter((p) => {
       const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1652,7 +1679,10 @@ function handIn(h, wt, fm, file) {
     // driftNamedPaths replays the audit on the base tree plus every non-candidate change, so only paths the
     // audit actually names without the candidate edits are exempted; anything else still refuses hand-in.
     const named = driftNamedPaths(wt, stray.filter(isDriftCandidate));
-    if (named.length) stray = outOfScope(changed, fm.owns ?? [], file, named);
+    if (named.length) {
+      stray = outOfScope(changed, fm.owns ?? [], file, named);
+      log(`drift-audit exemption (AGENTS.md 4.3): ${named.join(', ')}`);
+    }
   }
   if (stray.length)
     fail(`changes outside owns: ${stray.join(', ')}; nothing pushed, worktree kept at ${wt}`);

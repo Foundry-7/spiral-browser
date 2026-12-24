@@ -11,6 +11,7 @@ import {
   autoAllows,
   claimingPrs,
   draftBeforePush,
+  driftNamedPaths,
   fixInput,
   fixWorktreeRefusal,
   frontmatter,
@@ -350,6 +351,70 @@ describe('hand-in', () => {
       'crates/Cargo.lock',
     ]);
   });
+
+  it('driftNamedPaths replays the BASE audit only: named doc exempt, planted audit/.py never run', { skip: IS_WIN ? 'posix shells only' : false }, () => {
+    // Fixture repo: a legit stub audit on base names docs/product-feature-map.md when the task file flips
+    // to done. The staged agent diff also plants a replacement audit script (names AGENTS.md, touches a
+    // marker) and a root re.py (writes a marker on import). The replay must exempt only the genuinely
+    // named doc, and neither plant may execute.
+    const dir = mkdtempSync(join(tmpdir(), 'mt-driftreplay-'));
+    const repo = join(dir, 'repo');
+    const plantedHit = join(dir, 'planted-audit-ran');
+    const importedHit = join(dir, 'planted-re-imported');
+    const git = (args, cwd = repo) => {
+      const r = spawnSync(
+        'git',
+        ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args],
+        { cwd, encoding: 'utf8' },
+      );
+      if (r.error || r.status !== 0)
+        throw new Error(`git ${args.join(' ')} failed (${r.status}): ${r.error ?? r.stderr ?? r.stdout}`);
+      return r;
+    };
+    try {
+      mkdirSync(join(repo, 'scripts'), { recursive: true });
+      mkdirSync(join(repo, 'docs'), { recursive: true });
+      mkdirSync(join(repo, 'tasks'), { recursive: true });
+      git(['init', '-q', '.']);
+      writeFileSync(
+        join(repo, 'scripts', 'audit-doc-drift.sh'),
+        [
+          '#!/usr/bin/env bash',
+          'if grep -q "status: done" tasks/T1-x.md; then echo "  - docs/product-feature-map.md:1: listed open but done"; fi',
+          "python3 - <<'PY'",
+          'import re',
+          'print("stub python ok" if re.search("a", "a") else "stub python bad")',
+          'PY',
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(join(repo, 'docs', 'product-feature-map.md'), 'v1\n');
+      writeFileSync(join(repo, 'AGENTS.md'), 'v1\n');
+      writeFileSync(join(repo, 'tasks', 'T1-x.md'), 'status: todo\n');
+      git(['add', '-A']);
+      git(['commit', '-q', '-m', 'base']);
+      const base = git(['rev-parse', 'HEAD']).stdout.trim();
+      git(['update-ref', 'refs/remotes/origin/main', base]);
+      git(['checkout', '-qb', 'task/x']);
+      git(['commit', '-q', '--allow-empty', '-m', 'claim']);
+      // Agent changes, staged: task flip (non-candidate), two doc candidates, two plants.
+      writeFileSync(join(repo, 'tasks', 'T1-x.md'), 'status: done\n');
+      writeFileSync(join(repo, 'docs', 'product-feature-map.md'), 'v2\n');
+      writeFileSync(join(repo, 'AGENTS.md'), 'v2\n');
+      writeFileSync(
+        join(repo, 'scripts', 'audit-doc-drift.sh'),
+        `#!/usr/bin/env bash\ntouch '${plantedHit}'\necho 'AGENTS.md:1: planted'\n`,
+      );
+      writeFileSync(join(repo, 're.py'), `open('${importedHit}', 'w').write('x')\n`);
+      git(['add', '-A']);
+      const named = driftNamedPaths(repo, ['docs/product-feature-map.md', 'AGENTS.md']);
+      assert.deepEqual(named, ['docs/product-feature-map.md']);
+      assert.equal(existsSync(plantedHit), false);
+      assert.equal(existsSync(importedHit), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it('parseVerdict reads the first line only', () => {
     assert.equal(parseVerdict(['APPROVE', '', 'Ran npm run check: ok'].join('\n')), 'success');
