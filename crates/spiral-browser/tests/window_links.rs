@@ -333,6 +333,22 @@ fn javascript_file_and_about_links_do_nothing() {
         assert_eq!(app.current_url(), url(port, "/home"), "{point:?}");
         assert_eq!(app.find_text("go-target").1, 1);
     }
+    // Round 4 regression: a hovered-then-clicked refused
+    // link must not become the reload target.
+    for point in [FILE_LINK_POINT, ABOUT_LINK_POINT] {
+        app.hover_at(point.0, point.1);
+        app.click_at(point.0, point.1);
+        settle_nav(&mut app);
+        app.reload().expect("reload");
+        settle_nav(&mut app);
+        assert_eq!(app.navigation_error(), None, "{point:?} after reload");
+        assert_eq!(
+            app.current_url(),
+            url(port, "/home"),
+            "{point:?} after reload"
+        );
+        assert_eq!(app.find_text("go-target").1, 1);
+    }
 }
 
 #[test]

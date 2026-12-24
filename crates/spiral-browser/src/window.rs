@@ -386,6 +386,23 @@ struct HistoryEntry {
     scroll_y: f32,
 }
 
+/// A frame-channel failure (M3-54 round 4): navigation
+/// failures as before, or a click outcome carrying the
+/// browser-validated URL/initiator when (and only when)
+/// the click passed validation and a navigation was
+/// attempted — refused/missed clicks carry neither, so
+/// nothing renderer-proposed can become a reload target.
+enum FrameFailure {
+    Navigation(McpSessionError),
+    Click {
+        error: McpSessionError,
+        url: Option<String>,
+        initiator: Option<String>,
+    },
+}
+
+type FrameResult = Result<PresentedFrame, FrameFailure>;
+
 /// A finished remote frame handed back by a navigation worker.
 struct PresentedFrame {
     url: String,
@@ -541,7 +558,7 @@ fn renderer_runtime_dir() -> PathBuf {
 /// runtimes, and the renderer only speaks when spoken to.
 fn host_worker(
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
-    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
+    frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
     profile_dir: Option<PathBuf>,
     permissions: LocalNetworkAccess,
@@ -555,7 +572,13 @@ fn host_worker(
     ) {
         Ok(host) => host,
         Err(err) => {
-            let _ = frame_tx.send((0, Err(worker_error("renderer host unavailable", &err))));
+            let _ = frame_tx.send((
+                0,
+                Err(FrameFailure::Navigation(worker_error(
+                    "renderer host unavailable",
+                    &err,
+                ))),
+            ));
             return;
         }
     };
@@ -567,7 +590,13 @@ fn host_worker(
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            let _ = frame_tx.send((0, Err(worker_error("renderer runtime", &err))));
+            let _ = frame_tx.send((
+                0,
+                Err(FrameFailure::Navigation(worker_error(
+                    "renderer runtime",
+                    &err,
+                ))),
+            ));
             return;
         }
     };
@@ -583,7 +612,7 @@ fn worker_error(context: &str, err: &dyn std::fmt::Display) -> McpSessionError {
 async fn host_command_loop(
     mut host: RendererHost,
     cmd_rx: std::sync::mpsc::Receiver<HostCommand>,
-    frame_tx: std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
+    frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
 ) {
     let mut last_site: Option<String> = None;
@@ -601,7 +630,7 @@ async fn host_command_loop(
                 if let Ok(frame) = &result {
                     presented_url = Some(frame.url.clone());
                 }
-                let _ = frame_tx.send((generation, result));
+                let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
             }
             HostCommand::Scroll {
                 scroll_y,
@@ -612,7 +641,7 @@ async fn host_command_loop(
                     scroll_y,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
-                let _ = frame_tx.send((generation, result));
+                let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
             }
             HostCommand::Resize {
                 width,
@@ -628,7 +657,7 @@ async fn host_command_loop(
                     respond: true,
                 });
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
-                let _ = frame_tx.send((generation, result));
+                let _ = frame_tx.send((generation, result.map_err(FrameFailure::Navigation)));
             }
             HostCommand::Click {
                 generation,
@@ -839,10 +868,15 @@ async fn drive_click(
     x: f32,
     y: f32,
     viewport: (f32, f32, f32),
-) -> Result<PresentedFrame, McpSessionError> {
+) -> FrameResult {
+    let miss = |error: McpSessionError| FrameFailure::Click {
+        error,
+        url: None,
+        initiator: None,
+    };
     let site = last_site
         .clone()
-        .ok_or_else(|| McpSessionError::NoMatch("no page to click".to_string()))?;
+        .ok_or_else(|| miss(McpSessionError::NoMatch("no page to click".to_string())))?;
     host.set_viewport_scale(viewport.2);
     host.queue_message(
         SHELL_TAB_ID,
@@ -852,24 +886,24 @@ async fn drive_click(
             y,
         }),
     )
-    .map_err(|err| worker_error("renderer", &err))?;
+    .map_err(|err| miss(worker_error("renderer", &err)))?;
     host.flush(SHELL_TAB_ID)
         .await
-        .map_err(|err| worker_error("renderer", &err))?;
+        .map_err(|err| miss(worker_error("renderer", &err)))?;
     let wait = async {
         loop {
             let incoming = host
                 .next_message(&site)
                 .await
-                .map_err(|err| worker_error("renderer", &err))?;
+                .map_err(|err| miss(worker_error("renderer", &err)))?;
             match incoming {
                 IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
                     url, ..
                 }) => {
                     if !page_started_url_allowed(&url) {
-                        return Err(McpSessionError::NoMatch(format!(
+                        return Err(miss(McpSessionError::NoMatch(format!(
                             "refused page-started navigation to {url:?}"
-                        )));
+                        ))));
                     }
                     let initiator = click_initiator(
                         host.navigation_target(SHELL_TAB_ID),
@@ -884,18 +918,28 @@ async fn drive_click(
                             Some(initiator.as_str()),
                         )
                         .await
-                        .map_err(|err| worker_error("renderer", &err))?;
+                        .map_err(|err| FrameFailure::Click {
+                            error: worker_error("renderer", &err),
+                            url: Some(url.clone()),
+                            initiator: Some(initiator.clone()),
+                        })?;
                     let new_site = match outcome {
                         EnsureOutcome::Spawned { site, .. }
                         | EnsureOutcome::Reused { site, .. } => site,
                         EnsureOutcome::SharedTrusted { .. } => {
-                            return Err(McpSessionError::NoMatch(
+                            return Err(miss(McpSessionError::NoMatch(
                                 "page-started navigation classified shared-trusted".to_string(),
-                            ));
+                            )));
                         }
                     };
                     *last_site = Some(new_site.clone());
-                    let mut frame = await_navigation_frame(host, &new_site, &url).await?;
+                    let mut frame = await_navigation_frame(host, &new_site, &url)
+                        .await
+                        .map_err(|error| FrameFailure::Click {
+                            error,
+                            url: Some(url.clone()),
+                            initiator: Some(initiator.clone()),
+                        })?;
                     // Display/find keep the final URL; the
                     // browser-validated request is recorded
                     // separately for history (round 2).
@@ -907,9 +951,9 @@ async fn drive_click(
                 // stray traffic: the click simply did nothing.
                 IPCMessage::RendererToBrowser(RendererToBrowser::LinkHover { .. })
                 | IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(McpSessionError::NoMatch(
+                    return Err(miss(McpSessionError::NoMatch(
                         "no link at click point".to_string(),
-                    ));
+                    )));
                 }
                 _ => continue,
             }
@@ -917,7 +961,9 @@ async fn drive_click(
     };
     match tokio::time::timeout(Duration::from_secs(30), wait).await {
         Ok(result) => result,
-        Err(_) => Err(McpSessionError::NoMatch("click timed out".to_string())),
+        Err(_) => Err(miss(McpSessionError::NoMatch(
+            "click timed out".to_string(),
+        ))),
     }
 }
 
@@ -1032,7 +1078,7 @@ async fn exchange_find(
     last_site: &Option<String>,
     msg: IPCMessage,
     request_id: u64,
-    frame_tx: &std::sync::mpsc::Sender<(u64, Result<PresentedFrame, McpSessionError>)>,
+    frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
 ) -> Option<(usize, usize)> {
     let site = last_site.as_deref()?;
     host.queue_message(SHELL_TAB_ID, msg).ok()?;
@@ -1101,7 +1147,7 @@ pub struct ShellApp {
     host_cmd: Option<std::sync::mpsc::Sender<HostCommand>>,
     /// Navigation results posted by the host worker, tagged
     /// with the generation that requested them.
-    frame_rx: std::sync::mpsc::Receiver<(u64, Result<PresentedFrame, McpSessionError>)>,
+    frame_rx: std::sync::mpsc::Receiver<(u64, FrameResult)>,
     /// Hover answers (link URL under the pointer) from
     /// the host worker (M3-54).
     hover_rx: std::sync::mpsc::Receiver<Option<String>>,
@@ -1152,11 +1198,6 @@ pub struct ShellApp {
     hover_outstanding: bool,
     /// Latest hover point waiting for the outstanding reply.
     pending_hover: Option<(f32, f32)>,
-    /// Point the outstanding hover exchange was sent for.
-    hover_reply_point: Option<(f32, f32)>,
-    /// Last hovered link (point + resolved URL), for
-    /// recording a click's pending navigation (round 2).
-    last_hover: Option<(f32, f32, String)>,
     /// Last pointer position (viewport-logical pixels).
     cursor_pos: (f32, f32),
     /// Cached status-strip frame keyed by its inputs.
@@ -1412,8 +1453,6 @@ impl ShellApp {
             status_line: String::new(),
             hover_outstanding: false,
             pending_hover: None,
-            hover_reply_point: None,
-            last_hover: None,
             cursor_pos: (0.0, 0.0),
             status_cache: None,
             viewport,
@@ -1820,7 +1859,6 @@ impl ShellApp {
     /// reported page height (M3-53). The repaint arrives
     /// as a view frame; poll with [`Self::poll_renderer`].
     pub fn scroll_to(&mut self, y: f32) {
-        self.last_hover = None;
         let target = self.clamp_scroll(y);
         if target == self.scroll_y {
             return;
@@ -1871,7 +1909,6 @@ impl ShellApp {
         } else {
             self.scale_factor
         };
-        self.last_hover = None;
         self.viewport = (width, height);
         self.scale_factor = scale;
         self.scroll_y = self.clamp_scroll(self.scroll_y);
@@ -1944,11 +1981,6 @@ impl ShellApp {
         while let Ok(url) = self.hover_rx.try_recv() {
             any = true;
             self.hover_outstanding = false;
-            if let Some(link) = &url {
-                if let Some((hx, hy)) = self.hover_reply_point {
-                    self.last_hover = Some((hx, hy, link.clone()));
-                }
-            }
             self.status_line = url.unwrap_or_default();
             self.update_cursor();
             if let Some((x, y)) = self.pending_hover.take() {
@@ -1965,7 +1997,6 @@ impl ShellApp {
             .is_some_and(|cmd_tx| cmd_tx.send(HostCommand::Hover { x, y }).is_ok());
         if sent {
             self.hover_outstanding = true;
-            self.hover_reply_point = Some((x, y));
         }
     }
 
@@ -2026,18 +2057,9 @@ impl ShellApp {
         if self.kind != PageKind::Remote || self.navigation_in_flight {
             return;
         }
-        // Record the clicked navigation shell-side (round 2):
-        // failure pages, download offers and retries use it.
-        if let Some((hx, hy, link)) = self
-            .last_hover
-            .clone()
-            .filter(|(hx, hy, _)| *hx == x && *hy == y)
-        {
-            let _ = (hx, hy);
-            self.pending_url = Some(link.clone());
-            self.pending_entry_url = Some(link);
-            self.pending_initiator = Some(CROSS_SITE_INITIATOR.to_string());
-        }
+        // The clicked URL is recorded only from the worker's
+        // validated outcome on failure (round 4), never from
+        // the renderer's hover answer.
         self.save_history_scroll();
         let Some(cmd) = &self.host_cmd else {
             return;
@@ -2212,7 +2234,6 @@ impl ShellApp {
                 }
                 if navigation {
                     self.failure_shown = false;
-                    self.last_hover = None;
                     let entry_url = frame
                         .requested_url
                         .clone()
@@ -2305,12 +2326,31 @@ impl ShellApp {
                         Ok(frame) => {
                             presented |= self.adopt_frame(frame, true);
                         }
-                        Err(McpSessionError::NoMatch(_)) => {
+                        Err(FrameFailure::Navigation(McpSessionError::NoMatch(_))) => {
                             // Click miss/refusal (M3-54): the
                             // page simply stays presented.
                         }
-                        Err(err) => {
+                        Err(FrameFailure::Navigation(err)) => {
                             self.show_failure(&err);
+                        }
+                        Err(FrameFailure::Click {
+                            error,
+                            url,
+                            initiator,
+                        }) => {
+                            // Round 4: only a validated, attempted
+                            // click records pending state (for the
+                            // failure page/download offer/retry);
+                            // misses and refusals carry neither
+                            // and leave the reload target intact.
+                            if let (Some(url), Some(initiator)) = (url, initiator) {
+                                self.pending_url = Some(url.clone());
+                                self.pending_entry_url = Some(url);
+                                self.pending_initiator = Some(initiator);
+                            }
+                            if !matches!(error, McpSessionError::NoMatch(_)) {
+                                self.show_failure(&error);
+                            }
                         }
                     }
                 }

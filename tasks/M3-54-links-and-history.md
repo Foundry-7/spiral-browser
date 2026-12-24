@@ -130,6 +130,15 @@ and history loads refuse while one is in flight.
 Regression tests cover the pooled-bounce second
 visit, failed/download clicks, and double-Back.
 
+Review round 4 (cross-vendor) closed the hover route:
+pending navigation state is no longer written from
+renderer hover answers at all. The worker returns a
+validated URL/initiator with failed clicks (and
+neither for misses/refusals), recorded only then for
+failure/download/retry paths — a refused `file:` or
+`about:` link followed by Reload stays on the current
+page (regression-tested with hover-then-click).
+
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_links` —
@@ -140,7 +149,7 @@ Commands run (in this worktree, macOS):
   repeats the navigation (server hit count 1 → 2);
   same-site link click sends the Strict cookie,
   cross-site link click withholds it (server echo);
-  trusted fixture surface scrolls/resizes; a clicked
+  trusted fixture surface scrolls/resizes; hovered-then-clicked\n  refused links never become the reload target; a clicked
   redirect shows the final URL; pooled and dialled
   redirect chains fail closed on Strict cookies;
   failed/download link clicks name and retry the
