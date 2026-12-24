@@ -1,9 +1,9 @@
 ---
 id: M3-45
 title: Page script execution depth (modules, cross-origin scripts, retained event loop)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-45
+agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
   - M3-24
 owns:
