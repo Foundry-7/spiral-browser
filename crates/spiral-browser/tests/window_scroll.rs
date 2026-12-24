@@ -174,9 +174,9 @@ fn scroll_moves_the_viewport_within_the_page() {
     let before = app.scroll_offset();
     app.page_down();
     wait_view(&mut app, |app| app.scroll_offset() > before);
-    assert!((app.scroll_offset() - before - 768.0).abs() < 1.0);
+    assert!((app.scroll_offset() - before - 740.0).abs() < 1.0);
     app.scroll_to(f32::MAX);
-    let max_scroll = app.page_height() - 768.0;
+    let max_scroll = app.page_height() - 740.0;
     wait_view(&mut app, |app| {
         (app.scroll_offset() - max_scroll).abs() < 1.0
     });
@@ -193,14 +193,14 @@ fn resize_relays_out_and_hidpi_paints_at_device_scale() {
 
     app.resize_to(512.0, 384.0, 1.0);
     wait_view(&mut app, |app| {
-        app.frame().width() == 512 && app.frame().height() == 384
+        app.frame().width() == 512 && app.frame().height() == 356
     });
     assert_eq!(app.viewport_size(), (512.0, 384.0, 1.0));
 
     // Same logical size at 2x: device-pixel frame doubles.
     app.resize_to(512.0, 384.0, 2.0);
     wait_view(&mut app, |app| {
-        app.frame().width() == 1024 && app.frame().height() == 768
+        app.frame().width() == 1024 && app.frame().height() == 712
     });
     assert_eq!(app.viewport_size(), (512.0, 384.0, 2.0));
     assert_eq!(pixel_at(&app, 4, 4), RED, "content still paints at 2x");
@@ -231,7 +231,7 @@ fn find_scrolls_its_match_into_view() {
     // The match sits at y=1200 of a 1260px page: the
     // clamped scroll puts the last viewport over it.
     wait_view(&mut app, |app| {
-        (app.scroll_offset() - (app.page_height() - app.viewport_size().1)).abs() < 1.0
+        (app.scroll_offset() - (app.page_height() - 740.0)).abs() < 1.0
     });
     assert!(app.scroll_offset() > 400.0);
 }
@@ -249,11 +249,11 @@ fn frames_stay_bounded_however_tall_the_page() {
     assert_eq!(app.frame().width(), 1024);
     assert_eq!(
         app.frame().height(),
-        768,
+        740,
         "frame is the viewport, not the page"
     );
     app.scroll_to(f32::MAX);
-    let max_scroll = app.page_height() - 768.0;
+    let max_scroll = app.page_height() - 740.0;
     wait_view(&mut app, |app| {
         (app.scroll_offset() - max_scroll).abs() < 1.0
     });
@@ -268,7 +268,7 @@ fn scale_set_before_first_navigation_reaches_the_renderer() {
     app.resize_to(1024.0, 768.0, 2.0);
     open(&mut app, &url(port, "/tall"));
     assert_eq!(app.frame().width(), 2048);
-    assert_eq!(app.frame().height(), 1536);
+    assert_eq!(app.frame().height(), 1480);
     assert_eq!(app.viewport_size(), (1024.0, 768.0, 2.0));
 }
 
@@ -284,7 +284,7 @@ fn resize_applies_to_a_later_navigation_on_a_reused_renderer() {
     app.resize_to(512.0, 384.0, 1.0);
     open(&mut app, &url(port, "/tall"));
     assert_eq!(app.frame().width(), 512);
-    assert_eq!(app.frame().height(), 384);
+    assert_eq!(app.frame().height(), 356);
 }
 
 #[test]
@@ -374,9 +374,9 @@ fn three_page_downs_with_a_reply_between_land_on_the_third() {
     // the second target stays pending and optimistic.
     wait_view(&mut app, |app| pixel_at(app, 2, 100) == [0, 0, 255, 255]);
     app.page_down();
-    // Band 38 at the top (2304/60) is blue.
+    // Band 37 at the top (2220/60) is green.
     wait_view(&mut app, |app| {
-        (app.scroll_offset() - 2304.0).abs() < 1.0 && pixel_at(app, 2, 2) == [0, 0, 255, 255]
+        (app.scroll_offset() - 2220.0).abs() < 1.0 && pixel_at(app, 2, 2) == [0, 170, 0, 255]
     });
 }
 

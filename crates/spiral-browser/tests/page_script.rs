@@ -19,7 +19,28 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use spiral_browser::{fixture_by_name, render_html_frame, ShellApp, WindowConfig};
+use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
+
+/// Expected presented frame (M3-54): remote pages paint
+/// the strip-subtracted viewport (1024x740 of the default
+/// 1024x768 window), so expectations render at that size.
+fn expected_frame(html: impl AsRef<str>) -> spiral_render::SoftwareRenderer {
+    let dom = spiral_fmt::parse_html(html.as_ref()).expect("parse expected page");
+    spiral_browser::slice::render_dom_frame_view(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &spiral_browser::slice::RenderImages::default(),
+        &spiral_browser::slice::PageView {
+            width: 1024.0,
+            height: 740.0,
+            scroll_y: 0.0,
+            scale: 1.0,
+            fragment: None,
+        },
+    )
+    .expect("render expected page")
+    .renderer
+}
 
 const INLINE_SCRIPT: &str = "const app = document.getElementById('app');\
     const h = document.createElement('h2');\
@@ -279,18 +300,13 @@ fn page_scripts_run_in_renderer_and_mutate_the_presented_frame() {
         server.paths.lock().expect("paths lock")
     );
     let expected_html = page_html("Timer", "DCL", true);
-    let expected = render_html_frame(&expected_html, "http://fixture/")
-        .expect("render statically mutated page");
+    let expected = expected_frame(expected_html);
     assert_eq!(
         app.frame().pixels(),
         expected.pixels(),
         "presented frame must show the script-mutated page (timer text, insert, DCL)"
     );
-    let original = render_html_frame(
-        &page_html("Original", "ExternalOriginal", false),
-        "http://fixture/",
-    )
-    .expect("render original page");
+    let original = expected_frame(page_html("Original", "ExternalOriginal", false));
     assert_ne!(
         app.frame().pixels(),
         original.pixels(),
@@ -306,15 +322,13 @@ fn csp_script_src_none_blocks_inline_page_script() {
 
     drive_until_presented(&mut app);
 
-    let expected =
-        render_html_frame(CSP_HTML, "http://fixture/").expect("render CSP page as served");
+    let expected = expected_frame(CSP_HTML);
     assert_eq!(
         app.frame().pixels(),
         expected.pixels(),
         "CSP script-src 'none' must leave the original page presented"
     );
-    let blocked =
-        render_html_frame(CSP_BLOCKED_HTML, "http://fixture/").expect("render mutated page");
+    let blocked = expected_frame(CSP_BLOCKED_HTML);
     assert_ne!(
         app.frame().pixels(),
         blocked.pixels(),
@@ -341,15 +355,13 @@ fn cross_origin_redirect_of_external_script_is_not_executed() {
         "control: the redirect must actually have been followed; B saw: {:?}",
         origin_b.paths.lock().expect("paths lock")
     );
-    let expected = render_html_frame(&redirect_page_html("Original"), "http://fixture/")
-        .expect("render redirect page as served");
+    let expected = expected_frame(redirect_page_html("Original"));
     assert_eq!(
         app.frame().pixels(),
         expected.pixels(),
         "cross-origin redirect body must not execute"
     );
-    let mutated = render_html_frame(&redirect_page_html("CrossOrigin"), "http://fixture/")
-        .expect("render mutated page");
+    let mutated = expected_frame(redirect_page_html("CrossOrigin"));
     assert_ne!(
         app.frame().pixels(),
         mutated.pixels(),
@@ -369,8 +381,7 @@ fn slow_external_script_does_not_starve_later_timers() {
 
     drive_until_presented(&mut app);
 
-    let expected =
-        render_html_frame(&slow_page_html("Ready"), "http://fixture/").expect("render ready page");
+    let expected = expected_frame(slow_page_html("Ready"));
     assert_eq!(
         app.frame().pixels(),
         expected.pixels(),
@@ -390,15 +401,13 @@ fn throwing_timers_do_not_stop_later_timers() {
 
     drive_until_presented(&mut app);
 
-    let expected = render_html_frame(&throw_page_html("AfterThrow"), "http://fixture/")
-        .expect("render after-throw page");
+    let expected = expected_frame(throw_page_html("AfterThrow"));
     assert_eq!(
         app.frame().pixels(),
         expected.pixels(),
         "timer after two throwing timers must still fire"
     );
-    let original = render_html_frame(&throw_page_html("Original"), "http://fixture/")
-        .expect("render original");
+    let original = expected_frame(throw_page_html("Original"));
     assert_ne!(
         app.frame().pixels(),
         original.pixels(),

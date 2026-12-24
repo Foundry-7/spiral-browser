@@ -113,7 +113,8 @@ fn remote_page_renders_in_renderer_process_not_the_shell() {
     assert_eq!(app.current_url(), url);
     assert_eq!(app.document_title().as_deref(), Some("Remote Fixture"));
     let frame = app.frame();
-    assert_eq!((frame.width(), frame.height()), (1024, 768));
+    // Remote pages paint the strip-subtracted viewport (M3-54).
+    assert_eq!((frame.width(), frame.height()), (1024, 740));
     assert!(
         frame.pixels().contains(&[0x33, 0x66, 0xcc, 255]),
         "presented frame should carry the page's styled background"

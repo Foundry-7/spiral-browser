@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use spiral_browser::mcp::{located_renderer_program, AgentPageSession, AgentRendererConfig};
 use spiral_browser::{
-    fetch_and_render, fixture_by_name, render_html, render_html_frame, McpSessionError, ShellApp,
-    SliceError, WindowConfig,
+    fetch_and_render, fixture_by_name, render_html, McpSessionError, ShellApp, SliceError,
+    WindowConfig,
 };
 use spiral_core::LoadFailure;
 use spiral_net::EgressPolicy;
@@ -166,8 +166,23 @@ fn only_html_is_parsed_and_scripted() {
     }
     let page = app.frame().pixels().to_vec();
     let scripted = SCRIPTED.replace(">Original<", ">Scripted<");
-    let expected = render_html_frame(&scripted, "http://fixture/").expect("render");
-    assert_eq!(page, expected.pixels());
+    // The remote page viewport subtracts the 28px status
+    // strip (M3-54), so the expected frame is 1024x740.
+    let dom = spiral_fmt::parse_html(&scripted).expect("parse scripted");
+    let expected = spiral_browser::slice::render_dom_frame_view(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &spiral_browser::slice::RenderImages::default(),
+        &spiral_browser::slice::PageView {
+            width: 1024.0,
+            height: 740.0,
+            scroll_y: 0.0,
+            scale: 1.0,
+            fragment: None,
+        },
+    )
+    .expect("render");
+    assert_eq!(page, expected.renderer.pixels());
     for path in ["/plain", "/bare-nosniff"] {
         open(&mut app, &url(port, path));
         assert_eq!(app.navigation_error(), None, "{path}");
