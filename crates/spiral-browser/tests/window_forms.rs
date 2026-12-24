@@ -195,6 +195,45 @@ fn respond(
             )
         }
         ("GET", "/echo-final") => ("200 OK".into(), html, html_page("<p>final-ok</p>")),
+        ("GET", "/bounce-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"http://localhost:{port}/bounce-target\" method=\"post\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"user\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"Bounce\">"),
+            )),
+        ),
+        ("POST", "/bounce-target") => (
+            "303 See Other".into(),
+            format!("{html}location: http://127.0.0.1:{port}/echo-after303\r\n"),
+            Vec::new(),
+        ),
+        ("GET", "/echo-after303") => ("200 OK".into(), html, html_page("<p>bounced-ok</p>")),
+        ("GET", "/bounce307-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"http://localhost:{port}/bounce-target307\" method=\"post\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"user\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"Bounce307\">"),
+            )),
+        ),
+        ("POST", "/bounce-target307") => (
+            "307 Temporary Redirect".into(),
+            format!("{html}location: http://127.0.0.1:{port}/echo-post-final\r\n"),
+            Vec::new(),
+        ),
+        ("POST", "/echo-post-final") => {
+            *hits.last_post_body.lock().expect("hits lock") = body.to_string();
+            ("200 OK".into(), html, html_page("<p>final-post-ok</p>"))
+        }
         ("GET", "/post303-form") => (
             "200 OK".into(),
             html,
@@ -718,6 +757,57 @@ fn cross_site_get_withholds_strict_and_failed_get_surfaces() {
     app.type_into_field("x");
     app.press_field_key(FieldKey::Enter);
     wait_until(&mut app, |app| app.navigation_error().is_some());
+}
+
+#[test]
+fn bounce_back_redirect_withholds_strict() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    // Plant the 127.0.0.1 Strict cookie, then submit cross-site
+    // to a partner that 303s back to the submitting origin.
+    open(&mut app, &url(port, "/post-form"));
+    open(&mut app, &url(port, "/bounce-form"));
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("carol");
+    let (sx, sy) = line_point(1.0, 20.0);
+    app.click_at(sx, sy);
+
+    let landed = url(port, "/echo-after303");
+    wait_until(&mut app, |app| app.current_url() == landed);
+    let cookie = recorded_cookie(&hits, "/echo-after303").unwrap_or_default();
+    assert!(
+        !cookie.contains("strict=1"),
+        "A->B->A bounce must not resend A's Strict cookies: {cookie:?}"
+    );
+}
+
+#[test]
+fn bounce_back_307_replay_withholds_strict_and_keeps_body() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/post-form"));
+    open(&mut app, &url(port, "/bounce307-form"));
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("dave");
+    let (sx, sy) = line_point(1.0, 20.0);
+    app.click_at(sx, sy);
+
+    let landed = url(port, "/echo-post-final");
+    wait_until(&mut app, |app| app.current_url() == landed);
+    let body = hits.last_post_body.lock().expect("hits lock").clone();
+    assert!(
+        body.contains("user=dave"),
+        "307 replay must keep the browser's own body: {body:?}"
+    );
+    let cookie = recorded_cookie(&hits, "/echo-post-final").unwrap_or_default();
+    assert!(
+        !cookie.contains("strict=1"),
+        "A->B->A 307 replay must not send A's Strict cookies: {cookie:?}"
+    );
 }
 
 /// Rendered-output evidence capture (as in `window_links`):

@@ -75,7 +75,11 @@ carried in the plan, navigation-purpose fetch with
 manual per-hop mixed-content/form-action checks and
 redirect handling: same-site hops stay in-process with
 truthful final URLs, cross-site hops hand back to the
-browser to re-drive). Failures surface through the
+browser to re-drive, with the initiator downgraded to
+the fail-closed sentinel after any cross-site hop so a
+bounce back to the submitting site cannot resend its
+Strict cookies, and 307/308 replays resend the browser's
+own body). Failures surface through the
 click-failure path (failure page / download offer). Gyre sizes
 controls as replaced boxes (`size`/`cols`/`rows`,
 selects from their widest option, checkbox/radio a
@@ -97,7 +101,7 @@ previews are not painted (commits land whole).
 Commands run (in this worktree, macOS):
 
 - `cargo test -p spiral-browser --test window_forms` —
-  9 passed (1 ignored capture): typed GET submission
+  11 passed (1 ignored capture): typed GET submission
   (`q=hello+world`) via Enter; Tab focus order through
   user/password/checkbox/radio with Space toggles,
   masked-password ink proof, and click-submit POST body
@@ -107,8 +111,10 @@ Commands run (in this worktree, macOS):
   in the POST body; Strict same-site/cross-site POST and
   GET cookie tests, cross-site 307 replay in the
   destination renderer, same-site 303-to-GET landing,
-  `form-action 'none'` blocking, and failed GET/POST
-  surfacing. Screenshot evidence in
+  `form-action 'none'` blocking, failed GET/POST
+  surfacing, and A→B→A bounce-back redirects (303 and
+  307) proving the submitting site's Strict cookies stay
+  home when a partner redirects back. Screenshot evidence in
   `crates/spiral-browser/tests/fixtures/page-forms.png`
   (ignored `capture_forms_screenshot`): alice typed,
   `••••••` masked, checkbox checked with focus ring.
@@ -177,6 +183,15 @@ overflowing Windows' 1 MiB default stack on the AVIF
 image page (layout/paint recursion depth); the renderer
 now runs its runtime on an explicit 8 MiB-stack thread,
 matching the macOS/Linux default headroom.
+
+Review round 3 (cross-vendor) caught an A→B→A bounce
+re-samesiting the initiator (partner-chosen URL/body
+with the submitting site's Strict cookies): every
+cross-site hop now downgrades the chain initiator to
+the fail-closed sentinel and 307/308 replays resend the
+browser's own body (bounce-back tests above). Also
+fixed there: AltGr typing allowance, and the PR-body
+test count.
 
 Leftovers (each names its owner):
 

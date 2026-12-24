@@ -1129,7 +1129,7 @@ async fn drive_field(
                 failure: None,
             };
         }
-        let initiator = click_initiator(
+        let mut initiator = click_initiator(
             host.navigation_target(SHELL_TAB_ID),
             presented_url,
             host.navigation_document(SHELL_TAB_ID).is_some(),
@@ -1319,8 +1319,18 @@ async fn drive_field(
                     PostWait::Redirect {
                         url: next_url,
                         post_replay,
-                        body: next_body,
+                        body: _,
                     } => {
+                        // Every FormRedirect is a cross-site
+                        // hop (round 3): the chain's initiator
+                        // becomes the fail-closed sentinel for
+                        // the rest of the chain, so a bounce
+                        // back to the submitting site (A->B->A)
+                        // cannot re-samesite its Strict cookies
+                        // on a URL the redirector chose. POST
+                        // replays keep the browser's own body,
+                        // never the redirecting renderer's.
+                        initiator = CROSS_SITE_INITIATOR.to_string();
                         redirects += 1;
                         if redirects > 5
                             || !page_started_url_allowed(&next_url)
@@ -1341,7 +1351,6 @@ async fn drive_field(
                         }
                         if post_replay {
                             current_url = next_url;
-                            current_body = next_body;
                             continue;
                         }
                         let url = next_url;
@@ -3732,8 +3741,14 @@ impl ShellApp {
                 // the physical US mapping when there is
                 // none. Command chords never type. Routes to
                 // the focused page field, else the chrome
-                // editor in UrlBar/Find modes.
-                if !command {
+                // editor in UrlBar/Find modes. Ctrl+Alt with
+                // a character is AltGr on layouts winit does
+                // not filter (round 3 note): typing the
+                // third-level character is intended there.
+                let altgr_typing = self.modifiers.control_key()
+                    && self.modifiers.alt_key()
+                    && !self.modifiers.super_key();
+                if !command || altgr_typing {
                     let logical = match &key_event.logical_key {
                         Key::Character(text) => Some(text.as_str()),
                         _ => None,
