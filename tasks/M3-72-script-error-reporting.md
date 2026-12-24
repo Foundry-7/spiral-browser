@@ -10,6 +10,7 @@ owns:
   - crates/spiral-core/src/lib.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/window.rs
+  - crates/spiral-browser/src/event_loop.rs
   - crates/spiral-browser/src/error_page.rs
   - crates/spiral-browser/tests/script_error_reporting.rs
   - docs/product-feature-map.md

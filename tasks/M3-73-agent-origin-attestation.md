@@ -8,6 +8,8 @@ depends_on:
   - M3-27
 owns:
   - crates/spiral-browser/src/broker.rs
+  - crates/spiral-browser/src/mcp.rs
+  - crates/spiral-browser/src/renderer_host.rs
   - crates/spiral-browser/src/agent.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/tests/agent_origin_attestation.rs
@@ -47,10 +49,14 @@ page controls.
 
 ## Integration sketch
 
-`agent.rs` session bind → broker records
-(`broker.rs` per-spawn token, spawn/target sites, M3-56
-dial records) → attested origin handed to the gate with
-the session. Boundary crossed: renderer → browser (the
+`mcp.rs` session bind (`AgentPageSession`, whose
+`current_origin()` today feeds `McpBridge` trust
+classification) → attested origin derived browser-side
+from `RendererHost::navigation_document` and the broker
+records (`broker.rs` per-spawn token, spawn/target sites,
+M3-56 dial records) → the attested origin, not
+`current_origin()`, is handed to the gate with the
+session. Boundary crossed: renderer → browser (the
 session request itself); the attestation never travels
 renderer→browser as a claim — it is computed browser-side
 from records the broker already keeps, so a compromised
@@ -58,8 +64,9 @@ renderer gains nothing by lying.
 
 ## Reachability
 
-`main.rs --window` / MCP session → `agent.rs` binds the
-session to the broker-attested origin → gate judges by
+`main.rs --window` / MCP session → `mcp.rs` binds the
+`AgentPageSession` to the broker-attested origin (via
+`RendererHost::navigation_document`) → gate judges by
 it. `agent_origin_attestation.rs` covers: an honest
 session binds to the presented origin, a forged origin
 claim fails closed, and ephemeral profiles leave nothing

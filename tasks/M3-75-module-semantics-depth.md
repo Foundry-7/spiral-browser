@@ -8,6 +8,7 @@ depends_on:
   - M3-45
 owns:
   - crates/spiral-vortex/
+  - docs/decisions/
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/tests/page_script.rs
   - docs/product-feature-map.md
