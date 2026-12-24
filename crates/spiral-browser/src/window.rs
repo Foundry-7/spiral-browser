@@ -1147,7 +1147,7 @@ async fn drive_field(
                 .map(str::to_string)
                 .unwrap_or_else(|| plan.source_url.clone());
             let mut current_url = plan.url.clone();
-            let mut current_body = plan.body.clone();
+            let current_body = plan.body.clone();
             let mut redirects = 0usize;
             loop {
                 let dest = match host
@@ -1214,11 +1214,7 @@ async fn drive_field(
                 }
                 enum PostWait {
                     Frame(PresentedFrame),
-                    Redirect {
-                        url: String,
-                        post_replay: bool,
-                        body: String,
-                    },
+                    Redirect { url: String, post_replay: bool },
                 }
                 let wait = async {
                     loop {
@@ -1254,14 +1250,13 @@ async fn drive_field(
                             IPCMessage::RendererToBrowser(RendererToBrowser::FormRedirect {
                                 url,
                                 post_replay,
-                                body,
                                 ..
                             }) => {
-                                return Some(Ok(PostWait::Redirect {
-                                    url,
-                                    post_replay,
-                                    body,
-                                }));
+                                // The replayed body is the
+                                // browser's own (round 3): the
+                                // redirecting renderer's copy
+                                // is deliberately not read.
+                                return Some(Ok(PostWait::Redirect { url, post_replay }));
                             }
                             IPCMessage::RendererToBrowser(
                                 RendererToBrowser::NavigateComplete { .. },
@@ -1319,7 +1314,6 @@ async fn drive_field(
                     PostWait::Redirect {
                         url: next_url,
                         post_replay,
-                        body: _,
                     } => {
                         // Every FormRedirect is a cross-site
                         // hop (round 3): the chain's initiator
