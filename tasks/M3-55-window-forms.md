@@ -123,6 +123,39 @@ beside the owned test. The bundle subset gained
 U+25A0–25FF (geometric shapes for select/radio paint;
 hashes in the assets README updated).
 
+Review round 1 (cross-vendor, REQUEST CHANGES) reworked
+submission routing: POSTs now run in the destination
+site's renderer (`RendererHost::ensure_renderer_for_submit`
+opens browser-recorded grants and attaches without a
+`Navigate`; the plan carries the submitting document's
+CSP/referrer context for the fetch), fixing per-site
+isolation and broker `SameSite`/first-party mediation
+for same-site and cross-site POSTs alike (tested at the
+wire: Strict withheld cross-site, first-party `loc`
+stored and sent after). Failed GET/POST submissions
+surface through the click-failure path (`show_failure`
+with the validated URL/initiator, downloads included)
+instead of wedging the tab on an empty renderer, and
+the renderer snapshots/rolls back session state when a
+POST page fails to present. `field_focused` clears (with
+IME sync) on every navigation, fixture load and
+built-in page. Also fixed: dead-key fallback skipped,
+blur repaints, Enter on push/reset buttons activates
+instead of submitting, chrome paste strips newlines, and
+the assets README hashes regenerated. Round-2 addenda
+in this round: `BrokerPolicy` records the adopted POST
+document (`NavigationGrants::note_document`) so the next
+click's initiator chain establishes, and the destination
+renderer's LNA tracker seeds from the submitting
+document (`Initiator::seed_document`) — both in
+`broker.rs`/`local_network.rs`, outside `owns:` for the
+reasons above. Mixed-content verdicts ride the same
+client Form-kind path the agent POST uses (existing
+`spiral-network` coverage); `Client::post`'s
+`application/octet-stream` content type (also the agent
+path's) is pre-existing network-crate behaviour →
+M3-47.
+
 Leftovers (each names its owner):
 
 - IME composition previews, text selection/clipboard

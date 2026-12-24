@@ -44,13 +44,13 @@ All faces share units-per-em 1000 (asserted in
 
 ## File hashes (vendored subsets)
 
-- `a668d2d96eccdb862929398b4268259089c0ada48109c8ad5a22fa4be37868ee` NotoSans-Bold.ttf
-- `f8777a34aac2d74685cdc056ccdebe1f3106e1a60179176dbf04508c206200eb` NotoSans-BoldItalic.ttf
-- `b1fd4992180cf1ca53646b996ce675513d8ceb56b95a4998e84a8ffc7c4bbfce` NotoSans-Italic.ttf
-- `077858535178b82dd0a3635a26ae1ea82d6ac7db51bb1c4e28f8d03ec81ac624` NotoSans.ttf
-- `f7e4ac2031084fc61f7d7ee675bcd76b6112adf2f43163ca3ca903d23dcc0da6` NotoSansMono-Bold.ttf
-- `aa2dc61ab28d1cfe4d83cd52d857c7abf6ed7a3850cea7a54358efd6bf4843a9` NotoSansMono.ttf
-- `ea5fac96568d2e65f1daaf1b67c12c678ef4216e254ea23789ce6f4904774731` NotoSerif-Bold.ttf
-- `4ba9eb38cbbd6b0786e25db599d75ef955a8772b3401578ba8d7cb65a9fdb276` NotoSerif-BoldItalic.ttf
-- `71d4bbdf8fe6166c04f487157b3ce758e410cb7faaf48126891a36172eaa2d22` NotoSerif-Italic.ttf
-- `4e04a229e4f82bdbb5843dce3bb9b5cacae9cd96cfca68b4f15a1f88f8f25d0a` NotoSerif.ttf
+- `1e063814a4a53e65cc9055d3136c4ca52e58c09b9e27369be80306f68452d50a` NotoSans-Bold.ttf
+- `064ffdbc470a80191f23cbc084b19f9e195b0ba5846b788bc11148e3610496ac` NotoSans-BoldItalic.ttf
+- `b26897eaf5f9ffd3f0c7402267c21bafc49f083589c7039632484008619643f2` NotoSans-Italic.ttf
+- `a4b37c1e36621736d4ff8f0c57cca09385e481a5b19fbec9c97633d83dbaeb5a` NotoSans.ttf
+- `e4a3a0675bbdd58426d7e75bdf5c19fdc2f5a28c8f7e6f710630b3a5df0e4411` NotoSansMono-Bold.ttf
+- `fe689171163c6ace40822198eea099ce6e44cb7d3db2c45634a4f717c3c72597` NotoSansMono.ttf
+- `9db5f2b64a44abdbcbb029becaedb7b1a8332a3cb254b225fbfa36e476a2e9c8` NotoSerif-Bold.ttf
+- `cab89e24a90e0a0d7ea896d72716ea8ba677d477fc54d40ed1d9e491db4e140b` NotoSerif-BoldItalic.ttf
+- `ff08a4c024bf5e0225a1110ecf999d202ed3fdad0e5a7abafc40e773f0998a60` NotoSerif-Italic.ttf
+- `a12f6a635de37113d8fdab1a4064821fc342d6e2493d923e34aeb7500104af8d` NotoSerif.ttf

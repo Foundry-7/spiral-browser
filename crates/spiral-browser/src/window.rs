@@ -523,6 +523,9 @@ struct FieldReply {
     focused: bool,
     /// The frame to present, if the page changed on screen.
     outcome: Option<FieldOutcome>,
+    /// A submission failure to surface like a click failure
+    /// (error, validated URL, initiator) -- round 2.
+    failure: Option<(McpSessionError, String, String)>,
 }
 
 /// Locate the `spiral-renderer` binary for this executable.
@@ -1051,6 +1054,7 @@ async fn drive_field(
         handled: false,
         focused: false,
         outcome: None,
+        failure: None,
     };
     let Some(site) = last_site.clone() else {
         return unfocused;
@@ -1089,6 +1093,7 @@ async fn drive_field(
             handled: false,
             focused,
             outcome: None,
+            failure: None,
         };
     }
     if let Some(plan) = submit {
@@ -1102,6 +1107,7 @@ async fn drive_field(
                 handled: true,
                 focused,
                 outcome: None,
+                failure: None,
             };
         }
         let initiator = click_initiator(
@@ -1110,32 +1116,83 @@ async fn drive_field(
             host.navigation_document(SHELL_TAB_ID).is_some(),
         );
         if plan.method == "post" {
-            if host
-                .queue_message(
+            // Destination-renderer routing (round 2):
+            // open grants and attach the tab to the target
+            // site's renderer first (no Navigate), then POST
+            // inside it under the submitting document's
+            // policy context carried by the plan. Same-site
+            // stays in the reused renderer; cross-site spawns
+            // the destination's own process.
+            let dest = match host
+                .ensure_renderer_for_submit(
                     SHELL_TAB_ID,
-                    IPCMessage::BrowserToRenderer(BrowserToRenderer::WindowSubmitPost {
-                        tab_id: SHELL_TAB_ID,
-                        url: plan.url.clone(),
-                        body: plan.body,
-                    }),
+                    &plan.url,
+                    (viewport.0, viewport.1),
+                    Some(initiator.as_str()),
                 )
-                .is_err()
+                .await
             {
+                Ok(EnsureOutcome::Spawned { site, .. })
+                | Ok(EnsureOutcome::Reused { site, .. }) => site,
+                Ok(EnsureOutcome::SharedTrusted { .. }) => {
+                    return FieldReply {
+                        handled: true,
+                        focused,
+                        outcome: None,
+                        failure: Some((
+                            McpSessionError::Network(format!(
+                                "refusing shared-trusted form target {:?}",
+                                plan.url
+                            )),
+                            plan.url.clone(),
+                            initiator,
+                        )),
+                    };
+                }
+                Err(err) => {
+                    return FieldReply {
+                        handled: true,
+                        focused,
+                        outcome: None,
+                        failure: Some((
+                            worker_error("renderer", &err),
+                            plan.url.clone(),
+                            initiator,
+                        )),
+                    };
+                }
+            };
+            *last_site = Some(dest.clone());
+            let queued = host.queue_message(
+                SHELL_TAB_ID,
+                IPCMessage::BrowserToRenderer(BrowserToRenderer::WindowSubmitPost {
+                    tab_id: SHELL_TAB_ID,
+                    url: plan.url.clone(),
+                    body: plan.body,
+                    source_url: plan.source_url.clone(),
+                    csp_policies: plan.csp_policies.clone(),
+                    referrer_policy: plan.referrer_policy.clone(),
+                }),
+            );
+            if queued.is_err() || host.flush(SHELL_TAB_ID).await.is_err() {
                 return FieldReply {
                     handled: true,
                     focused,
                     outcome: None,
+                    failure: Some((
+                        McpSessionError::Network("renderer queue failed".to_string()),
+                        plan.url.clone(),
+                        initiator,
+                    )),
                 };
             }
-            if host.flush(SHELL_TAB_ID).await.is_err() {
-                return FieldReply {
-                    handled: true,
-                    focused,
-                    outcome: None,
-                };
-            }
-            return match await_navigation_frame(host, &site, &plan.url).await {
+            return match await_navigation_frame(host, &dest, &plan.url).await {
                 Ok(mut frame) => {
+                    // The POST adopted this document without
+                    // a navigation dial (round 2): record it
+                    // so the next click's initiator chain
+                    // derivation sees the established document.
+                    host.note_document(SHELL_TAB_ID, &frame.url);
                     frame.requested_url = Some(plan.url.clone());
                     frame.initiator = Some(initiator);
                     FieldReply {
@@ -1145,16 +1202,15 @@ async fn drive_field(
                             frame,
                             navigation: true,
                         }),
+                        failure: None,
                     }
                 }
-                Err(err) => {
-                    log::warn!("window POST form failed: {err}");
-                    FieldReply {
-                        handled: true,
-                        focused,
-                        outcome: None,
-                    }
-                }
+                Err(err) => FieldReply {
+                    handled: true,
+                    focused,
+                    outcome: None,
+                    failure: Some((err, plan.url.clone(), initiator)),
+                },
             };
         }
         let url = form_get_url(&plan);
@@ -1175,6 +1231,13 @@ async fn drive_field(
                     handled: true,
                     focused,
                     outcome: None,
+                    failure: Some((
+                        McpSessionError::Network(format!(
+                            "form navigation to {url:?} could not start"
+                        )),
+                        url,
+                        initiator,
+                    )),
                 };
             }
         };
@@ -1184,6 +1247,7 @@ async fn drive_field(
                 frame.requested_url = Some(url);
                 frame.initiator = Some(initiator);
                 FieldReply {
+                    failure: None,
                     handled: true,
                     focused: false,
                     outcome: Some(FieldOutcome {
@@ -1192,14 +1256,12 @@ async fn drive_field(
                     }),
                 }
             }
-            Err(err) => {
-                log::warn!("window GET form navigation failed: {err}");
-                FieldReply {
-                    handled: true,
-                    focused,
-                    outcome: None,
-                }
-            }
+            Err(err) => FieldReply {
+                handled: true,
+                focused,
+                outcome: None,
+                failure: Some((err, url, initiator)),
+            },
         };
     }
     // Plain field interaction: repaint at the current offset.
@@ -1215,10 +1277,12 @@ async fn drive_field(
                 frame,
                 navigation: false,
             }),
+            failure: None,
         },
         Err(err) => {
             log::warn!("window field repaint failed: {err}");
             FieldReply {
+                failure: None,
                 handled: true,
                 focused,
                 outcome: None,
@@ -1828,6 +1892,8 @@ impl ShellApp {
     /// Load a corpus fixture as the current page (no fetch),
     /// record it in history, and present its frame.
     fn open_fixture(&mut self, fixture: &'static FixturePage) -> WindowResult<()> {
+        self.field_focused = false;
+        self.sync_ime();
         self.session
             .load_document(fixture.url, fixture.html)
             .map_err(|err| WindowError::Session(err.to_string()))?;
@@ -1884,6 +1950,8 @@ impl ShellApp {
     }
 
     fn navigate_to_initiated(&mut self, url: &str, initiator: Option<String>) -> WindowResult<()> {
+        self.field_focused = false;
+        self.sync_ime();
         self.navigation_error = None;
         self.status_line.clear();
         if let Some(name) = url
@@ -2344,16 +2412,36 @@ impl ShellApp {
         }
         match reply_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(reply) => {
+                let was_focused = self.field_focused;
                 self.field_focused = reply.focused;
                 self.sync_ime();
+                let handled = reply.handled;
+                // Submission failures surface exactly like
+                // click failures (round 2): failure page /
+                // download offer via the validated URL and
+                // initiator recorded for retry.
+                if let Some((err, furl, finit)) = reply.failure {
+                    self.pending_url = Some(furl.clone());
+                    self.pending_entry_url = Some(furl);
+                    self.pending_initiator = Some(finit);
+                    self.show_failure(&err);
+                    return handled;
+                }
                 if let Some(outcome) = reply.outcome {
                     if outcome.navigation {
                         self.save_history_scroll();
                     }
                     self.adopt_frame(outcome.frame, outcome.navigation);
                     self.request_redraw();
+                } else if was_focused && !self.field_focused {
+                    // Blurred by clicking non-interactive page
+                    // (round 2): repaint so the focus ring goes.
+                    self.send_view_command(HostCommand::Scroll {
+                        scroll_y: self.scroll_y,
+                        generation: 0,
+                    });
                 }
-                reply.handled
+                handled
             }
             Err(_) => false,
         }
@@ -2599,6 +2687,12 @@ impl ShellApp {
     /// view frames (scroll/resize/find repaints) only
     /// replace the pixels and the scroll facts.
     fn adopt_frame(&mut self, frame: PresentedFrame, navigation: bool) -> bool {
+        if navigation {
+            // A new page has no focused field (round 2):
+            // never route keys into a stale focus.
+            self.field_focused = false;
+            self.sync_ime();
+        }
         match frame_to_renderer(frame.width, frame.height, &frame.rgba) {
             Ok(renderer) => {
                 self.frame = renderer;
@@ -2802,6 +2896,8 @@ impl ShellApp {
     /// Present browser-written `html` in place of the page at `url`.
     /// Not a visit, so not history.
     fn show_built_in(&mut self, url: &str, html: &str) {
+        self.field_focused = false;
+        self.sync_ime();
         self.loading_history = false;
         self.pending_history_index = None;
         self.pending_history_scroll = None;
@@ -3071,6 +3167,9 @@ impl ShellApp {
         if self.field_focused && self.mode == ChromeMode::Normal {
             self.type_into_field(&text);
         } else if self.mode != ChromeMode::Normal {
+            // Chrome editors are single-line (round 2):
+            // pasted line breaks never enter them.
+            let text: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
             self.chrome_text.push_str(&text);
             self.sync_chrome();
         }
@@ -3451,14 +3550,19 @@ impl ShellApp {
                         Key::Character(text) => Some(text.as_str()),
                         _ => None,
                     };
+                    // Dead keys compose via the following IME
+                    // commit; the physical fallback must not
+                    // insert a literal early (round 2).
+                    let dead = matches!(key_event.logical_key, Key::Dead(_));
                     if self.field_focused && self.mode == ChromeMode::Normal {
                         match logical {
                             Some(text) => self.type_into_field(text),
-                            None => {
+                            None if !dead => {
                                 if let Some(ch) = char_for_code(*code, shift) {
                                     self.type_into_field(&ch.to_string());
                                 }
                             }
+                            None => {}
                         }
                     } else if self.mode != ChromeMode::Normal {
                         match logical {
@@ -3467,11 +3571,12 @@ impl ShellApp {
                                     self.type_char(ch);
                                 }
                             }
-                            None => {
+                            None if !dead => {
                                 if let Some(ch) = char_for_code(*code, shift) {
                                     self.type_char(ch);
                                 }
                             }
+                            None => {}
                         }
                     }
                 }

@@ -1653,7 +1653,7 @@ impl RendererSession {
         target: &str,
         encoded: &str,
     ) -> Result<(String, String, String), McpSessionError> {
-        self.submit_post_core(target, encoded).await
+        self.submit_post_core(target, encoded, None).await
     }
 
     /// Shared POST-and-adopt core for agent and window
@@ -1664,24 +1664,50 @@ impl RendererSession {
         &mut self,
         target: &str,
         encoded: &str,
+        source: Option<&WindowSubmitPlan>,
     ) -> Result<(String, String, String), McpSessionError> {
         let target_url = Url::parse(target).map_err(|e| McpSessionError::Network(e.to_string()))?;
         // Swap the installed document context's fetch kind
         // to Form for the POST: the client then applies the
         // `form-action` chain (not `script-src`) and reports
         // a subresource purpose to the broker. The previous
-        // context is restored on any failure below.
-        let previous_context = self
-            .client
-            .security_context()
-            .ok_or(McpSessionError::NoPage)?;
-        let mut form_context = previous_context.clone();
+        // context is restored on any failure below. Window
+        // submissions run in the destination renderer
+        // (round 2), which has no submitting-document context
+        // installed: the plan carries one (source URL + CSP
+        // header values) and it is synthesized here instead.
+        let previous_context = self.client.security_context();
+        let (mut form_context, initiator_url) = match source {
+            Some(plan) => {
+                let document_url = Url::parse(&plan.source_url)
+                    .map_err(|e| McpSessionError::Network(e.to_string()))?;
+                let mut headers: Vec<(String, String)> = plan
+                    .csp_policies
+                    .iter()
+                    .map(|value| ("content-security-policy".to_string(), value.clone()))
+                    .collect();
+                if let Some(referrer) = &plan.referrer_policy {
+                    headers.push(("referrer-policy".to_string(), referrer.clone()));
+                }
+                let bundle = ResponseSecurityHeaders::collect(&headers);
+                let mut context =
+                    spiral_network::document_security_context(&document_url, &bundle, &[], None);
+                context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
+                (context, plan.source_url.clone())
+            }
+            None => {
+                let mut previous = previous_context.clone().ok_or(McpSessionError::NoPage)?;
+                let initiator = previous.document_url.to_string();
+                previous.fetch_kind = spiral_network::policy::CspFetchKind::Form;
+                (previous, initiator)
+            }
+        };
         form_context.fetch_kind = spiral_network::policy::CspFetchKind::Form;
         self.client.set_security_context(Some(form_context));
         let response = match self.client.post(target, encoded.as_bytes()).await {
             Ok(response) => response,
             Err(err) => {
-                self.client.set_security_context(Some(previous_context));
+                self.client.set_security_context(previous_context.clone());
                 return Err(err.into());
             }
         };
@@ -1693,7 +1719,7 @@ impl RendererSession {
         let dom = match document_from_response(response.status, &response.headers, &response.body) {
             Ok(dom) => dom,
             Err(err) => {
-                self.client.set_security_context(Some(previous_context));
+                self.client.set_security_context(previous_context.clone());
                 return Err(McpSessionError::from_document(target, err));
             }
         };
@@ -1720,7 +1746,7 @@ impl RendererSession {
         self.scroll_y = 0.0;
         self.forms = spiral_paint::FormState::default();
         self.last_navigation_error = None;
-        self.initiator = Some(previous_context.document_url.to_string());
+        self.initiator = Some(initiator_url);
         self.url = Some(target.to_string());
         self.final_url = Some(target.to_string());
         self.status = response.status;
@@ -2128,6 +2154,14 @@ impl RendererSession {
             eprintln!("spiral-renderer: window form blocked by form-action: {target}");
             return None;
         }
+        let (source_url, csp_policies, referrer_policy) = match self.client.security_context() {
+            Some(context) => (
+                context.document_url.to_string(),
+                context.document_headers.content_security_policies.clone(),
+                context.document_headers.referrer_policy.clone(),
+            ),
+            None => (target.clone(), Vec::new(), None),
+        };
         Some(WindowSubmitPlan {
             method: if method == "post" {
                 "post".to_string()
@@ -2136,6 +2170,9 @@ impl RendererSession {
             },
             url: target,
             body: encoded,
+            source_url,
+            csp_policies,
+            referrer_policy,
         })
     }
 
@@ -2412,7 +2449,11 @@ impl RendererSession {
                     let (handled, focused) = self.field_text("\n");
                     return (handled, focused, None);
                 }
-                if kind == spiral_gyre::ControlKind::Submit {
+                if kind == spiral_gyre::ControlKind::Submit
+                    || kind == spiral_gyre::ControlKind::Button
+                {
+                    // Enter activates buttons (submit, push,
+                    // reset) rather than implicitly submitting.
                     let (_, plan) = self.activate_control(id);
                     return (true, true, plan);
                 }
@@ -2807,12 +2848,12 @@ async fn present_adopted_page(
     session: &mut RendererSession,
     tab_id: TabId,
     url: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), String> {
     let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
     let title = session.document_title();
     let rendered = {
         let Some(dom) = session.dom.as_ref() else {
-            return send_bare_complete(transport, tab_id, url.to_string()).await;
+            return Err("no adopted page to present".to_string());
         };
         let mut loader = spiral_browser::subresource::SubresourceLoader::default();
         let (stylesheet, mut images) = match Url::parse(&final_url) {
@@ -2847,7 +2888,7 @@ async fn present_adopted_page(
         Ok(frame) => frame,
         Err(err) => {
             eprintln!("spiral-renderer: render adopted POST page {url} failed: {err}");
-            return send_bare_complete(transport, tab_id, url.to_string()).await;
+            return Err(format!("render adopted POST page {url} failed: {err}"));
         }
     };
     session.scroll_y = frame.scroll_y;
@@ -2861,8 +2902,8 @@ async fn present_adopted_page(
     for pixel in frame.renderer.pixels() {
         rgba.extend_from_slice(pixel);
     }
-    if validate_frame_rgba(width, height, &rgba).is_err() {
-        return send_bare_complete(transport, tab_id, url.to_string()).await;
+    if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        return Err(format!("invalid adopted POST frame for {url}: {err}"));
     }
     transport
         .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
@@ -2875,7 +2916,8 @@ async fn present_adopted_page(
             page_height: frame.page_height,
             scroll_y: frame.scroll_y,
         }))
-        .await?;
+        .await
+        .map_err(|err| err.to_string())?;
     transport
         .send(&IPCMessage::RendererToBrowser(
             RendererToBrowser::NavigateComplete {
@@ -2884,7 +2926,8 @@ async fn present_adopted_page(
                 title,
             },
         ))
-        .await?;
+        .await
+        .map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -3268,16 +3311,92 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 tab_id,
                 url,
                 body,
+                source_url,
+                csp_policies,
+                referrer_policy,
             }) => {
-                let session = sessions.get_mut(&tab_id);
-                let submitted = match session {
-                    Some(session) => session.submit_post_core(&url, &body).await,
-                    None => Err(McpSessionError::NoPage),
+                // Snapshot for rollback (round 2): a failed
+                // present after adoption must not leave the new
+                // DOM described by the old page's facts (or the
+                // reverse) -- mirror serve_navigation.
+                let snapshot = sessions.get(&tab_id).map(|session| {
+                    (
+                        session.dom.clone(),
+                        session.url.clone(),
+                        session.final_url.clone(),
+                        session.initiator.clone(),
+                        session.retained.clone(),
+                        session.scroll_y,
+                        session.status,
+                        session.client.security_context(),
+                        session.forms.clone(),
+                    )
+                });
+                let plan = WindowSubmitPlan {
+                    method: "post".to_string(),
+                    url: url.clone(),
+                    body: body.clone(),
+                    source_url,
+                    csp_policies,
+                    referrer_policy,
                 };
+                // A freshly spawned destination renderer has
+                // no session until its first Navigate (round
+                // 2): create it here like serve_navigation.
+                let viewport = pending_viewports.remove(&tab_id).unwrap_or((
+                    args.width,
+                    args.height,
+                    args.scale,
+                ));
+                let session = match sessions.entry(tab_id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        match make_session(&args.profile_dir, &broker, tab_id, viewport) {
+                            Ok(session) => entry.insert(session),
+                            Err(_) => {
+                                send_bare_complete(&mut transport, tab_id, url).await?;
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let submitted = session.submit_post_core(&url, &body, Some(&plan)).await;
                 match submitted {
                     Ok(_) => {
-                        if let Some(session) = sessions.get_mut(&tab_id) {
-                            present_adopted_page(&mut transport, session, tab_id, &url).await?;
+                        let presented = match sessions.get_mut(&tab_id) {
+                            Some(session) => {
+                                present_adopted_page(&mut transport, session, tab_id, &url).await
+                            }
+                            None => Err("no session to present".to_string()),
+                        };
+                        if let Err(err) = presented {
+                            if let (Some(session), Some(snap)) =
+                                (sessions.get_mut(&tab_id), snapshot.clone())
+                            {
+                                let (
+                                    dom,
+                                    page_url,
+                                    final_url,
+                                    initiator,
+                                    retained,
+                                    scroll_y,
+                                    status,
+                                    context,
+                                    forms,
+                                ) = snap;
+                                session.dom = dom;
+                                session.url = page_url;
+                                session.final_url = final_url;
+                                session.initiator = initiator;
+                                session.retained = retained;
+                                session.scroll_y = scroll_y;
+                                session.status = status;
+                                session.client.set_security_context(context);
+                                session.forms = forms;
+                                session.last_navigation_error =
+                                    Some(McpSessionError::Network(err.clone()));
+                            }
+                            send_bare_complete(&mut transport, tab_id, url).await?;
                         }
                     }
                     Err(err) => {

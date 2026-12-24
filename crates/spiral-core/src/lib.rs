@@ -558,6 +558,15 @@ pub enum BrowserToRenderer {
         url: String,
         /// Form-encoded body.
         body: String,
+        /// Submitting document URL (the page that started
+        /// the submission; its policies travel with the plan
+        /// so the destination renderer judges the fetch
+        /// under them — round 2).
+        source_url: String,
+        /// Submitting document's CSP header values.
+        csp_policies: Vec<String>,
+        /// Submitting document's Referrer-Policy, if any.
+        referrer_policy: Option<String>,
     },
     /// Scroll the laid-out page so `scroll_y` (logical
     /// pixels from the page top) is the viewport's top
@@ -833,6 +842,13 @@ pub struct WindowSubmitPlan {
     pub url: String,
     /// Form-encoded successful-control fields.
     pub body: String,
+    /// Submitting document URL (for POST policy context in
+    /// the destination renderer; round 2).
+    pub source_url: String,
+    /// Submitting document's CSP header values.
+    pub csp_policies: Vec<String>,
+    /// Submitting document's Referrer-Policy, if any.
+    pub referrer_policy: Option<String>,
 }
 
 /// One agent/MCP tool effect over a renderer's parsed DOM

@@ -23,6 +23,18 @@ struct Hits {
     gets: Mutex<Vec<String>>,
     /// Last POST body.
     last_post_body: Mutex<String>,
+    /// `(path, Cookie header)` per request.
+    cookies: Mutex<Vec<(String, String)>>,
+}
+
+fn recorded_cookie(hits: &Hits, path_contains: &str) -> Option<String> {
+    hits.cookies
+        .lock()
+        .expect("hits lock")
+        .iter()
+        .rev()
+        .find(|(path, _)| path.contains(path_contains))
+        .map(|(_, cookie)| cookie.clone())
 }
 
 fn html_page(body: &str) -> Vec<u8> {
@@ -82,35 +94,89 @@ fn post_form() -> Vec<u8> {
     ))
 }
 
-fn respond(path_with_query: &str, method: &str, body: &str, hits: &Hits) -> (String, Vec<u8>) {
-    let html = "content-type: text/html\r\n";
-    match (
-        method,
-        path_with_query.split('?').next().unwrap_or(path_with_query),
-    ) {
-        ("GET", "/search-form") => ("200 OK".into(), search_form()),
-        ("GET", "/post-form") => {
-            let _ = html;
-            ("200 OK".into(), post_form())
-        }
+fn respond(
+    path_with_query: &str,
+    method: &str,
+    body: &str,
+    hits: &Hits,
+    port: u16,
+    dead_port: u16,
+) -> (String, String, Vec<u8>) {
+    let html = "content-type: text/html\r\n".to_string();
+    let path = path_with_query.split('?').next().unwrap_or(path_with_query);
+    match (method, path) {
+        ("GET", "/search-form") => ("200 OK".into(), html, search_form()),
+        ("GET", "/post-form") => (
+            "200 OK".into(),
+            format!("{html}set-cookie: strict=1; Path=/; SameSite=Strict\r\n"),
+            post_form(),
+        ),
+        ("GET", "/xsite-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"http://localhost:{port}/echo-post\" method=\"post\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"user\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"SendX\">"),
+            )),
+        ),
+        ("GET", "/csp-form") => (
+            "200 OK".into(),
+            format!("{html}content-security-policy: form-action 'none'\r\n"),
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"/echo-get\" method=\"get\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"q\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"Go\">"),
+            )),
+        ),
+        ("GET", "/post-fail-form") => (
+            "200 OK".into(),
+            html,
+            html_page(&format!(
+                "<form style=\"display:block\" action=\"http://127.0.0.1:{dead_port}/echo-post\" method=\"post\">\
+                 {}\
+                 {}\
+                 </form>",
+                band("<input name=\"user\" style=\"display:block;width:200px;height:40px\">"),
+                band("<input type=\"submit\" name=\"go\" value=\"Send\">"),
+            )),
+        ),
         ("GET", "/echo-get") => {
             hits.gets
                 .lock()
                 .expect("hits lock")
                 .push(path_with_query.to_string());
-            ("200 OK".into(), html_page("<p>echo-get-ok</p>"))
+            ("200 OK".into(), html, html_page("<p>echo-get-ok</p>"))
         }
         ("POST", "/echo-post") => {
             *hits.last_post_body.lock().expect("hits lock") = body.to_string();
-            ("200 OK".into(), html_page("<p>post-ok</p>"))
+            (
+                "200 OK".into(),
+                format!("{html}set-cookie: loc=1; Path=/; SameSite=Strict\r\n"),
+                html_page(
+                    "<a href=\"/echo-after\" style=\"display:block;height:60px;\
+                     background-color:#00aa00\">next</a>",
+                ),
+            )
         }
-        _ => ("404 Not Found".into(), Vec::new()),
+        ("GET", "/echo-after") => ("200 OK".into(), html, html_page("<p>after-ok</p>")),
+        _ => ("404 Not Found".into(), html, Vec::new()),
     }
 }
 
 fn start_server() -> (u16, Arc<Hits>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let dead_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        probe.local_addr().expect("addr").port()
+    };
     let hits = Arc::new(Hits::default());
     let thread_hits = Arc::clone(&hits);
     std::thread::spawn(move || {
@@ -152,9 +218,19 @@ fn start_server() -> (u16, Arc<Hits>) {
                     let mut head_parts = head.split_whitespace();
                     let method = head_parts.next().unwrap_or("GET").to_string();
                     let path = head_parts.next().unwrap_or("/").to_string();
-                    let (status, response_body) = respond(&path, &method, body, &hits);
+                    let cookie = head
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
+                        .map(|line| line[("cookie:").len()..].trim().to_string())
+                        .unwrap_or_default();
+                    hits.cookies
+                        .lock()
+                        .expect("hits lock")
+                        .push((path.clone(), cookie));
+                    let (status, headers, response_body) =
+                        respond(&path, &method, body, &hits, port, dead_port);
                     let response_head = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n",
+                        "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\n\r\n",
                         response_body.len()
                     );
                     if stream.write_all(response_head.as_bytes()).is_err()
@@ -345,6 +421,96 @@ fn tab_password_post_and_submit_button() {
         !body.contains("choice=b"),
         "radio A must replace B in the submission: {body:?}"
     );
+    // Same-site POST sends the Strict cookie the form page set.
+    let cookie = recorded_cookie(&hits, "/echo-post").unwrap_or_default();
+    assert!(
+        cookie.contains("strict=1"),
+        "same-site POST must send Strict cookies: {cookie:?}"
+    );
+}
+
+#[test]
+fn cross_site_post_withholds_strict_and_isolates_renderer() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    // Plant a Strict cookie for 127.0.0.1 via /post-form
+    // (its response sets it), then leave without submitting.
+    open(&mut app, &url(port, "/post-form"));
+    open(&mut app, &url(port, "/xsite-form"));
+    let before = app.renderer_count();
+
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("eve");
+    let (sx, sy) = line_point(1.0, 20.0);
+    app.click_at(sx, sy);
+
+    let target_prefix = format!("http://localhost:{port}/echo-post");
+    wait_until(&mut app, |app| {
+        app.current_url().starts_with(&target_prefix)
+    });
+    // Cross-site POST to localhost must withhold the
+    // 127.0.0.1 Strict cookie.
+    let cookie = recorded_cookie(&hits, "/echo-post").unwrap_or_default();
+    assert!(
+        !cookie.contains("strict=1"),
+        "cross-site POST must withhold Strict cookies: {cookie:?}"
+    );
+    // The destination site's page runs in its own renderer.
+    assert!(
+        app.renderer_count() > before,
+        "cross-site POST must spawn the destination renderer (before {before}, now {})",
+        app.renderer_count()
+    );
+    // Its Set-Cookie stored first-party: the follow-up link
+    // click on the adopted page navigates and sends loc=1.
+    app.click_at(30.0, 38.0);
+    let after_prefix = format!("http://localhost:{port}/echo-after");
+    wait_until(&mut app, |app| app.current_url().starts_with(&after_prefix));
+    let cookie = recorded_cookie(&hits, "/echo-after").unwrap_or_default();
+    assert!(
+        cookie.contains("loc=1"),
+        "first-party cookie from the POST response must send afterwards: {cookie:?}"
+    );
+}
+
+#[test]
+fn form_action_none_blocks_submission() {
+    let (port, hits) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/csp-form"));
+    let (x, y) = mid(0.0);
+    app.click_at(x, y);
+    assert!(app.field_focused());
+    app.type_into_field("x");
+    app.press_field_key(FieldKey::Enter);
+    // Give any (buggy) submission time to land, then prove
+    // the page never moved and no GET was made.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        app.current_url().contains("/csp-form"),
+        "form-action 'none' must keep the page put, at {}",
+        app.current_url()
+    );
+    assert!(
+        hits.gets.lock().expect("hits lock").is_empty(),
+        "no GET submission may reach the echo endpoint"
+    );
+}
+
+#[test]
+fn failed_post_surfaces_an_error() {
+    let (port, _) = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/post-fail-form"));
+    let (sx, sy) = line_point(1.0, 20.0);
+    app.click_at(sx, sy);
+    wait_until(&mut app, |app| app.navigation_error().is_some());
 }
 
 #[test]

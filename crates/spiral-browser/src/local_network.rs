@@ -164,6 +164,28 @@ impl Initiator {
         }
     }
 
+    /// Seed the space from a submitting document's URL
+    /// (M3-55 round 2): a form POST runs in the destination
+    /// renderer, which has dialled no navigation yet, so its
+    /// tracker would otherwise deny every subresource dial —
+    /// including the POST itself. The space merges like
+    /// `record_navigation` (least private wins); the site
+    /// stays this renderer's own, so later navigation
+    /// recording (foreign-endpoint detection) is unaffected.
+    pub fn seed_document(&self, url: &str) {
+        let Some(parsed) = spiral_core::Url::parse(url).ok() else {
+            return;
+        };
+        let host = parsed.host_str().unwrap_or_default();
+        let space = match host.parse::<IpAddr>() {
+            Ok(ip) => AddressSpace::of_target(ip).unwrap_or(AddressSpace::Public),
+            Err(_) if host.eq_ignore_ascii_case("localhost") => AddressSpace::Loopback,
+            Err(_) => AddressSpace::Public,
+        };
+        let mut state = lock(&self.state);
+        state.space = Some(state.space.map_or(space, |known| known.min(space)));
+    }
+
     /// The browser connected one of this renderer's navigations to
     /// `host:port` at `ip`. Call before handing the socket over.
     pub fn record_navigation(&self, host: &str, port: u16, ip: IpAddr) {
