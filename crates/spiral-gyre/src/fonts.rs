@@ -141,23 +141,53 @@ impl TextFont {
 /// resolve to `None` (the caller keeps the default).
 fn generic_family(value: &Value) -> Option<GenericFamily> {
     match value {
-        Value::List(parts) => parts.iter().find_map(generic_family),
+        Value::List(parts) => {
+            // The CSS parser drops commas and splits
+            // unquoted multi-word names into one keyword
+            // per word (`Times New Roman` arrives as
+            // three keywords), so retry with adjacent
+            // names joined by spaces before giving up
+            // (M3-57 review round 1).
+            if let Some(found) = parts.iter().find_map(generic_family) {
+                return Some(found);
+            }
+            let names: Vec<String> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    Value::Keyword(name) | Value::String(name) => Some(
+                        name.trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_ascii_lowercase(),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            for start in 0..names.len() {
+                let joined = names[start..].join(" ");
+                if let Some(found) = known_family(&joined) {
+                    return Some(found);
+                }
+            }
+            None
+        }
         Value::Keyword(name) | Value::String(name) => {
             let name = name.trim().trim_matches('"').trim_matches('\'');
-            let lower = name.to_ascii_lowercase();
-            match lower.as_str() {
-                "serif" | "times" | "times new roman" | "georgia" | "garamond"
-                | "libre baskerville" | "playfair display" | "merriweather" => {
-                    Some(GenericFamily::Serif)
-                }
-                "monospace" | "ui-monospace" | "courier" | "courier new" | "consolas" | "menlo"
-                | "monaco" | "dejavu sans mono" => Some(GenericFamily::Mono),
-                "sans-serif" | "sansserif" | "system-ui" | "ui-sans-serif" | "arial"
-                | "helvetica" | "verdana" | "tahoma" | "segoe ui" | "dejavu sans" | "ubuntu"
-                | "roboto" | "open sans" | "noto sans" => Some(GenericFamily::Sans),
-                _ => None,
-            }
+            known_family(&name.to_ascii_lowercase())
         }
+        _ => None,
+    }
+}
+
+fn known_family(lower: &str) -> Option<GenericFamily> {
+    match lower {
+        "serif" | "times" | "times new roman" | "georgia" | "garamond" | "libre baskerville"
+        | "playfair display" | "merriweather" => Some(GenericFamily::Serif),
+        "monospace" | "ui-monospace" | "courier" | "courier new" | "consolas" | "menlo"
+        | "monaco" | "dejavu sans mono" => Some(GenericFamily::Mono),
+        "sans-serif" | "sansserif" | "system-ui" | "ui-sans-serif" | "arial" | "helvetica"
+        | "verdana" | "tahoma" | "segoe ui" | "dejavu sans" | "ubuntu" | "roboto" | "open sans"
+        | "noto sans" => Some(GenericFamily::Sans),
         _ => None,
     }
 }
@@ -179,6 +209,37 @@ fn is_italic_style(value: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// (ascent, descent) of `font`'s exact face in ems, from
+/// the face's scaled metrics (M3-57 review round 1):
+/// paint sizes `DrawText` bounds from these so outline
+/// ink — ascenders above the band top origin's baseline
+/// and descenders below it — stays inside the bounds
+/// tile filtering uses. Cached per face index.
+#[must_use]
+pub fn ascent_descent_em(font: TextFont) -> (f32, f32) {
+    use skrifa::MetadataProvider;
+    static EXTENTS: OnceLock<[(f32, f32); 12]> = OnceLock::new();
+    let extents = EXTENTS.get_or_init(|| {
+        let mut out = [(0.8f32, 0.2f32); 12];
+        for (idx, bytes) in FACES.iter().enumerate() {
+            if let Ok(face) = skrifa::FontRef::new(bytes) {
+                let metrics = face.metrics(
+                    skrifa::instance::Size::new(UNITS_PER_EM),
+                    skrifa::instance::LocationRef::default(),
+                );
+                if metrics.units_per_em > 0 {
+                    out[idx] = (
+                        metrics.ascent / f32::from(metrics.units_per_em),
+                        metrics.descent.abs() / f32::from(metrics.units_per_em),
+                    );
+                }
+            }
+        }
+        out
+    });
+    extents[font.face_index()]
 }
 
 /// Shaped width of `text` in ems (font units divided by
@@ -335,6 +396,47 @@ mod tests {
             Some(&Value::Keyword("normal".to_string())),
         );
         assert_eq!(light, TextFont::default());
+        // Unquoted multi-word names arrive as one keyword
+        // per word (review round 1): joined matching must
+        // still resolve them.
+        let unquoted = Value::List(vec![
+            Value::Keyword("dejavu".to_string()),
+            Value::Keyword("sans".to_string()),
+            Value::Keyword("mono".to_string()),
+        ]);
+        assert_eq!(
+            TextFont::from_values(Some(&unquoted), None, None).family,
+            GenericFamily::Mono
+        );
+        let times = Value::List(vec![
+            Value::Keyword("times".to_string()),
+            Value::Keyword("new".to_string()),
+            Value::Keyword("roman".to_string()),
+        ]);
+        assert_eq!(
+            TextFont::from_values(Some(&times), None, None).family,
+            GenericFamily::Serif
+        );
+    }
+
+    #[test]
+    fn ascent_descent_cover_outline_extents() {
+        for family in [
+            GenericFamily::Sans,
+            GenericFamily::Serif,
+            GenericFamily::Mono,
+        ] {
+            let (ascent, descent) = ascent_descent_em(TextFont {
+                family,
+                ..TextFont::default()
+            });
+            assert!(ascent > 0.7 && ascent < 1.1, "ascent {ascent}");
+            assert!(descent > 0.15 && descent < 0.45, "descent {descent}");
+            assert!(
+                ascent + descent > 1.05,
+                "extent must exceed the old 1em box: {ascent}+{descent}"
+            );
+        }
     }
 
     #[test]

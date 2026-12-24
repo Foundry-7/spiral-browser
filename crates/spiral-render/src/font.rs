@@ -267,13 +267,66 @@ impl skrifa::outline::OutlinePen for CollectPen {
     }
 }
 
+/// Raster sizes are computed at most at this em size;
+/// larger requests upscale the capped raster with a
+/// bounded output (M3-57 review round 1: `font-size` is
+/// page-controlled, so raster cost and mask size must
+/// not grow without bound).
+pub const MAX_RASTER_PX: f32 = 512.0;
+/// Upper bound on pixels in one glyph mask.
+pub const MAX_MASK_PIXELS: usize = 4_194_304;
+
 /// Rasterise one outline glyph from font `bytes` at
-/// `px_size` (the em size in pixels), unhinted, with 4×4
-/// supersampled coverage. Returns `None` when the font or
-/// glyph cannot be read; a glyph with no outline (space)
-/// yields an empty bitmap.
+/// `px_size` (the em size in pixels), unhinted, with 4×
+/// vertical supersampling and exact horizontal coverage.
+/// Requests above [`MAX_RASTER_PX`] rasterise at the cap
+/// and nearest-neighbour upscale within
+/// [`MAX_MASK_PIXELS`], so huge page-controlled sizes
+/// stay quick and bounded (the glyph draws visibly,
+/// coarsely, never silently blank). Returns `None` when
+/// the font or glyph cannot be read; a glyph with no
+/// outline (space) yields an empty bitmap.
 #[must_use]
 pub fn rasterize_outline(bytes: &[u8], glyph_id: u32, px_size: f32) -> Option<OutlineGlyphBitmap> {
+    if !px_size.is_finite() || px_size <= 0.0 {
+        return None;
+    }
+    if px_size <= MAX_RASTER_PX {
+        return rasterize_at_size(bytes, glyph_id, px_size);
+    }
+    let base = rasterize_at_size(bytes, glyph_id, MAX_RASTER_PX)?;
+    if base.width == 0 || base.height == 0 {
+        return Some(base);
+    }
+    let mut scale = px_size / MAX_RASTER_PX;
+    while (f64::from(base.width) * f64::from(scale)) * (f64::from(base.height) * f64::from(scale))
+        > MAX_MASK_PIXELS as f64
+        || (base.width as f32 * scale) > 4096.0
+        || (base.height as f32 * scale) > 4096.0
+    {
+        scale *= 0.5;
+    }
+    let out_w = ((base.width as f32) * scale).ceil() as u32;
+    let out_h = ((base.height as f32) * scale).ceil() as u32;
+    let mut coverage = vec![0u8; (out_w as usize) * (out_h as usize)];
+    for row in 0..out_h {
+        let src_row = ((row as f32 / scale) as usize).min((base.height - 1) as usize);
+        for col in 0..out_w {
+            let src_col = ((col as f32 / scale) as usize).min((base.width - 1) as usize);
+            coverage[(row as usize) * (out_w as usize) + col as usize] =
+                base.coverage[src_row * (base.width as usize) + src_col];
+        }
+    }
+    Some(OutlineGlyphBitmap {
+        width: out_w,
+        height: out_h,
+        left: (base.left as f32 * scale).round() as i32,
+        top: (base.top as f32 * scale).round() as i32,
+        coverage: std::sync::Arc::from(coverage),
+    })
+}
+
+fn rasterize_at_size(bytes: &[u8], glyph_id: u32, px_size: f32) -> Option<OutlineGlyphBitmap> {
     use skrifa::outline::DrawSettings;
     use skrifa::{FontRef, GlyphId, MetadataProvider};
 
@@ -344,37 +397,43 @@ pub fn rasterize_outline(bytes: &[u8], glyph_id: u32, px_size: f32) -> Option<Ou
         });
     }
 
-    const SS: i32 = 4;
-    let inside = |x: f32, y: f32| -> bool {
-        let mut crossings = 0u32;
-        for &(x1, y1, x2, y2) in &segments {
-            if (y1 > y) != (y2 > y) {
-                let x_at_y = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
-                if x < x_at_y {
-                    crossings += 1;
-                }
-            }
-        }
-        crossings % 2 == 1
-    };
-
-    let mut coverage = vec![0u8; (width as usize) * (height as usize)];
+    // Scanline fill (M3-57 review round 1): per sub-row,
+    // collect segment crossings once, sort, and add exact
+    // horizontal overlap per span — cost is proportional
+    // to covered area, not pixels × sub-samples ×
+    // segments. Even-odd pairing handles holes (counters).
+    const SS: usize = 4;
+    let mut accum = vec![0f32; (width as usize) * (height as usize)];
+    let mut crossings: Vec<f32> = Vec::new();
     for row in 0..height {
-        for col in 0..width {
-            let mut hits = 0u32;
-            for sub_y in 0..SS {
-                let sample_y = top as f32 - (row as f32 + (sub_y as f32 + 0.5) / SS as f32);
-                for sub_x in 0..SS {
-                    let sample_x = left as f32 + (col as f32 + (sub_x as f32 + 0.5) / SS as f32);
-                    if inside(sample_x, sample_y) {
-                        hits += 1;
-                    }
+        for sub in 0..SS {
+            let y = top as f32 - (row as f32 + (sub as f32 + 0.5) / SS as f32);
+            crossings.clear();
+            for &(x1, y1, x2, y2) in &segments {
+                if (y1 <= y && y < y2) || (y2 <= y && y < y1) {
+                    crossings.push(x1 + (y - y1) * (x2 - x1) / (y2 - y1));
                 }
             }
-            coverage[(row as usize) * (width as usize) + col as usize] =
-                (hits * 255 / (SS * SS) as u32) as u8;
+            crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in crossings.chunks(2) {
+                if pair.len() < 2 {
+                    break;
+                }
+                let (x0, x1) = (pair[0], pair[1]);
+                let col0 = ((x0 - left as f32).floor().max(0.0)) as i32;
+                let col1 = ((x1 - left as f32).ceil().min(width as f32)) as i32;
+                for col in col0..col1 {
+                    let px0 = left as f32 + col as f32;
+                    let overlap = (x1.min(px0 + 1.0) - x0.max(px0)).max(0.0);
+                    accum[(row as usize) * (width as usize) + col as usize] += overlap / SS as f32;
+                }
+            }
         }
     }
+    let coverage: Vec<u8> = accum
+        .iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
     Some(OutlineGlyphBitmap {
         width: width as u32,
         height: height as u32,
@@ -458,5 +517,38 @@ mod tests {
             small.width
         );
         assert!(rasterize_outline(b"not a font", 1, 16.0).is_none());
+    }
+
+    #[test]
+    fn huge_sizes_are_bounded_and_still_visible() {
+        // M3-57 review round 1: page-controlled font-size
+        // must not allocate quadratically or blank out.
+        // The scanline fill plus the 512px raster cap with
+        // bounded upscale keeps 2048px/4096px requests
+        // quick, capped, and drawn.
+        use skrifa::MetadataProvider;
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let font = skrifa::FontRef::new(bytes).expect("bundled face parses");
+        let h = font.charmap().map('H').expect("bundle covers H");
+        let at_cap = rasterize_outline(bytes, h.to_u32(), MAX_RASTER_PX).expect("cap rasterises");
+        for px in [2048.0f32, 4096.0, 100_000.0] {
+            let bitmap = rasterize_outline(bytes, h.to_u32(), px).expect("huge rasterises");
+            assert!(
+                (bitmap.width as usize) * (bitmap.height as usize) <= MAX_MASK_PIXELS,
+                "{px}px mask {}x{} exceeds pixel cap",
+                bitmap.width,
+                bitmap.height
+            );
+            assert!(
+                bitmap.width > at_cap.width,
+                "{px}px must draw larger than the 512px cap raster ({} vs {})",
+                bitmap.width,
+                at_cap.width
+            );
+            assert!(
+                bitmap.coverage.iter().any(|&c| c > 0),
+                "{px}px must draw visible ink, not blank"
+            );
+        }
     }
 }

@@ -103,11 +103,12 @@ impl RenderOp {
     ///
     /// Bounds are conservative where the paint engine
     /// cannot know exact coverage: text assumes every
-    /// byte advances a full `font_size` (the software
-    /// renderer's bitmap advance is `6/7` of that) plus
-    /// a pixel of slack, and strokes expand by half
-    /// their width, matching how the renderer draws
-    /// them centred on the path.
+    /// byte advances a full `font_size`, covers the
+    /// face's ascent-plus-descent extent (outline ink
+    /// reaches past the 1em band in both directions;
+    /// M3-57 review round 1) plus italic-overhang slack,
+    /// and strokes expand by half their width, matching
+    /// how the renderer draws them centred on the path.
     #[must_use]
     pub fn bounds(&self) -> Option<PaintRect> {
         fn non_empty(rect: PaintRect) -> Option<PaintRect> {
@@ -158,14 +159,25 @@ impl RenderOp {
                 y,
                 text,
                 font_size,
+                font,
                 ..
             } => {
                 let size = font_size.max(0.0);
+                let (ascent, descent) = spiral_gyre::fonts::ascent_descent_em(*font);
+                // Width: a full em per byte (an
+                // overestimate for narrow glyphs and
+                // multi-byte chars), plus half an em of
+                // right-overhang slack for italic glyphs
+                // and bearings. Height: the face's
+                // ascent + descent extent from the band
+                // top, plus a pixel — bounds must contain
+                // every inked pixel or tile filtering
+                // clips descenders at tile edges.
                 non_empty(PaintRect::new(
                     *x,
-                    *y,
-                    text.len() as f32 * size + 1.0,
-                    size + 1.0,
+                    *y - size * 0.25,
+                    text.len() as f32 * size + size * 0.5 + 1.0,
+                    (ascent + descent) * size + size * 0.25 + 1.0,
                 ))
             }
             RenderOp::DrawImage {
@@ -1291,6 +1303,13 @@ mod tests {
         };
         let b = text.bounds().unwrap();
         assert!(b.width >= 3.0 * 6.0 / 7.0 * 10.0, "width {b:?}");
+        // Outline extent (M3-57 review round 1): bounds
+        // must cover ascent+descent past the 1em band or
+        // tile filtering clips descenders at boundaries.
+        assert!(
+            b.height > 12.0 && b.y < 0.0,
+            "text bounds must exceed the old 1em box upward and downward: {b:?}"
+        );
         let moved = RenderOp::Transform {
             matrix: [1.0, 0.0, 0.0, 1.0, 100.0, 50.0],
             ops: vec![fill(0.0, 0.0, 10.0, 10.0, 1)],

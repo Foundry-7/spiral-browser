@@ -116,6 +116,23 @@ at `crates/spiral-browser/tests/fixtures/page-fonts.png`
 The M3 gate's fonts row stays pending on M3-46's reviewed
 pictures; no gate line changed (doc-drift green).
 
+Review round 1 (cross-vendor) returned REQUEST CHANGES
+with two blockers, both fixed: `RenderOp::bounds` for
+`DrawText` now covers the face's ascent+descent extent
+(plus slack), with a descender-crossing tile regression
+test proving tiled == direct renders; and the rasteriser
+is a scanline fill capped at a 512px em raster with
+bounded upscale to a pixel-capped mask (huge sizes are
+tested for bounded, visible output), with the glyph
+cache capped at 512 entries. Nits fixed too: stale
+fixed-model docs in `text.rs`/`measure.rs`, unquoted
+multi-word family names joined before matching, and
+`word_width`'s zero-advance fallback removed so layout
+and draw cannot diverge. PR size is ~1.3k counted lines:
+the shaping → measure → paint → rasterise chain only
+exists whole, so splitting would strand half-wired
+slices; it stays one task under the 1,500 split line.
+
 Leftovers (each names its owner):
 
 - `@font-face` downloads, system/bundled fallback for

@@ -18,10 +18,6 @@ use crate::style::ResolvedStyle;
 use spiral_dom::{Dom, Node, NodeId};
 use spiral_fmt::{Stylesheet, Value};
 
-/// Width of one text column as a fraction of the font size. The
-/// software renderer advances by the same amount.
-pub const CHAR_WIDTH_EM: f32 = 0.5;
-
 /// Text metrics for a node: space advance, line height,
 /// font size and the resolved bundled font (M3-57) word
 /// widths are shaped in (`word_width`).
@@ -172,18 +168,14 @@ pub fn collapsed_words(content: &str) -> Vec<Word> {
 
 /// Width of one word under `metrics`: the shaped advance
 /// sum in the metrics' bundled font (M3-57), so layout
-/// measures with the face the rasteriser draws. A word
-/// shaping to zero width (no glyphs at all) falls back to
-/// the pre-M3-57 column model (East Asian Width columns at
-/// half an em each), keeping the function total.
+/// measures with the face the rasteriser draws — including
+/// zero for zero-advance runs (zero-width spaces,
+/// combining-only), which draw with no advance either
+/// (M3-57 review round 1: no separate fallback model to
+/// diverge from the draw).
 #[must_use]
 pub fn word_width(word: &str, metrics: TextMetrics) -> f32 {
-    let shaped = crate::fonts::shaped_width_px(word, metrics.font, metrics.font_size);
-    if shaped > 0.0 {
-        shaped
-    } else {
-        crate::text::display_columns(word) as f32 * metrics.font_size * CHAR_WIDTH_EM
-    }
+    crate::fonts::shaped_width_px(word, metrics.font, metrics.font_size)
 }
 
 /// Horizontal border-plus-padding extras of a style, and the

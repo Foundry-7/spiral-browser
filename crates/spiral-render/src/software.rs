@@ -454,6 +454,12 @@ impl SoftwareRenderer {
                 glyph.glyph_id,
                 px_size.to_bits(),
             );
+            // Bound the cache (M3-57 review round 1):
+            // page-controlled distinct sizes/glyphs must
+            // not grow it for the renderer's lifetime.
+            if self.glyph_cache.len() >= 512 && !self.glyph_cache.contains_key(&key) {
+                self.glyph_cache.clear();
+            }
             if let std::collections::hash_map::Entry::Vacant(entry) = self.glyph_cache.entry(key) {
                 match font::rasterize_outline(face, glyph.glyph_id, px_size) {
                     Some(bitmap) => {

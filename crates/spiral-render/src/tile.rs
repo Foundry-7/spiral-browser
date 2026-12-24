@@ -458,6 +458,37 @@ mod tests {
         assert_pixels_equal(&direct(&list, 64, 32, bg), tiled.pixels(), 64);
     }
 
+    /// Descenders crossing a tile boundary must survive
+    /// tiled rendering (M3-57 review round 1): at 16px the
+    /// ink bottom reaches ~y + 1.16em, past the old
+    /// `y + font_size + 1` bound, so a tile starting in
+    /// that band filtered the op out entirely.
+    #[test]
+    fn descender_crossing_tile_boundary_matches_direct() {
+        let list = DisplayList {
+            ops: vec![RenderOp::DrawText {
+                x: 5.0,
+                y: 15.0,
+                text: "gypq".to_string(),
+                font_size: 16.0,
+                font: spiral_gyre::TextFont::default(),
+                color: opaque(0, 0, 0),
+            }],
+        };
+        let bg = [255, 255, 255, 255];
+        let mut cache = TileCache::new(32, 8).unwrap();
+        let tiled = cache.render(&list, 64, 48, bg, &dirty_all(64, 48)).unwrap();
+        assert_pixels_equal(&direct(&list, 64, 48, bg), tiled.pixels(), 64);
+        // The descender ink really is below the y=32 tile
+        // boundary in the tiled frame (not matched by
+        // both renders clipping it equally).
+        let below = (32..48)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .filter(|&(x, y)| tiled.pixels()[(y * 64 + x) as usize] != bg)
+            .count();
+        assert!(below > 0, "descender ink must cross the tile boundary");
+    }
+
     #[test]
     fn second_render_hits_cache() {
         let list = rich_list();
