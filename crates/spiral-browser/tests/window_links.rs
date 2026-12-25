@@ -434,14 +434,13 @@ fn same_site_link_click_sends_strict_cookies_cross_site_withholds() {
 }
 
 #[test]
-fn redirect_document_link_fails_closed_on_strict_cookies() {
-    // Round 2 regression: the typed navigation targets
-    // 127.0.0.1 but redirects to localhost. The chain
-    // left the target's site, so the browser cannot
-    // establish the shown document's origin from dial
-    // records alone (a later pooled hop could be
-    // invisible): the click initiator fails closed
-    // cross-site and Strict is withheld.
+fn redirect_swapped_document_link_sends_strict_cookies() {
+    // M3-37 post-swap behaviour: the typed navigation targets
+    // 127.0.0.1/redir-to-loc and cross-site redirects to
+    // localhost/redir-landed. The browser swaps the navigation
+    // into localhost's own renderer, so clicking the same-site
+    // /target-echo link from localhost/redir-landed sends
+    // SameSite=Strict cookies.
     let (port, _) = start_server();
     let mut app = shell();
     open(&mut app, &format!("http://localhost:{port}/loc-login"));
@@ -453,8 +452,8 @@ fn redirect_document_link_fails_closed_on_strict_cookies() {
     app.click_at(20.0, 30.0);
     settle_nav(&mut app);
     assert_eq!(app.navigation_error(), None);
-    assert_eq!(app.find_text("cookie: missing").1, 1);
-    assert_eq!(app.find_text("loc=1").1, 0);
+    assert_eq!(app.find_text("loc=1").1, 1);
+    assert_eq!(app.find_text("cookie: missing").1, 0);
 }
 
 #[test]

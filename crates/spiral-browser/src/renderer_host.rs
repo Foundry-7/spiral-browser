@@ -214,6 +214,67 @@ pub fn site_key(url: &str) -> Option<String> {
     ))
 }
 
+/// Fail-closed cross-site initiator sentinel: when a renderer's
+/// claimed `redirecting_url` does not match its own spawn site,
+/// the browser substitutes this so SameSite=Strict cookies are
+/// never released on a forged claim.
+pub(crate) const CROSS_SITE_INITIATOR: &str = "http://initiator.invalid/";
+
+/// Validate a renderer-reported `redirecting_url` against the
+/// reporting renderer's `current_site`. Returns `redirecting_url`
+/// only when its site key matches `current_site`; otherwise fails
+/// closed to [`CROSS_SITE_INITIATOR`] (M3-37).
+#[must_use]
+pub(crate) fn redirect_initiator(current_site: &str, redirecting_url: &str) -> String {
+    if site_key(redirecting_url).as_deref() == Some(current_site) {
+        redirecting_url.to_string()
+    } else {
+        CROSS_SITE_INITIATOR.to_string()
+    }
+}
+
+/// Compute the navigation initiator to carry across a renderer swap
+/// on `NavigationRedirect` without laundering an earlier cross-site
+/// initiator into a same-site one.
+///
+/// - If `redirecting_url` fails [`redirect_initiator`] against
+///   `current_site`, fails closed to [`CROSS_SITE_INITIATOR`].
+/// - If the chain started with `None` (typed address bar), the first
+///   cross-origin hop records the validated `redirecting_url`.
+/// - If the chain already has an initiator `orig`, it survives as
+///   `orig` only while `redirecting_url` remains same-site with `orig`;
+///   once the chain crosses a site boundary it fails closed to
+///   [`CROSS_SITE_INITIATOR`] so `A -> B -> A` or
+///   `attacker -> www.victim -> victim` cannot re-samesite Strict
+///   cookies.
+#[must_use]
+pub(crate) fn next_chain_initiator(
+    current_site: &str,
+    redirecting_url: &str,
+    chain_initiator: Option<&str>,
+) -> String {
+    let hop = redirect_initiator(current_site, redirecting_url);
+    if hop == CROSS_SITE_INITIATOR {
+        return CROSS_SITE_INITIATOR.to_string();
+    }
+    let Some(orig) = chain_initiator else {
+        return hop;
+    };
+    let (Ok(orig_url), Ok(hop_url)) = (Url::parse(orig), Url::parse(&hop)) else {
+        return CROSS_SITE_INITIATOR.to_string();
+    };
+    if spiral_network::policy::is_same_site(&orig_url, &hop_url) {
+        orig.to_string()
+    } else {
+        CROSS_SITE_INITIATOR.to_string()
+    }
+}
+
+enum InitialNavigation {
+    None,
+    Navigate { max_redirects: u8 },
+}
+
 /// What an [`RendererHost::ensure_renderer`] call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnsureOutcome {
@@ -660,8 +721,34 @@ impl RendererHost {
         viewport: (f32, f32),
         initiator: Option<&str>,
     ) -> Result<EnsureOutcome> {
-        self.ensure_inner(tab_id, url, viewport, initiator, true)
-            .await
+        self.ensure_inner(
+            tab_id,
+            url,
+            viewport,
+            initiator,
+            InitialNavigation::Navigate { max_redirects: 5 },
+        )
+        .await
+    }
+
+    /// Like [`Self::ensure_renderer_from`] with an explicit cumulative
+    /// `max_redirects` budget for the destination renderer (M3-37).
+    pub async fn ensure_renderer_with_redirects(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        viewport: (f32, f32),
+        initiator: Option<&str>,
+        max_redirects: u8,
+    ) -> Result<EnsureOutcome> {
+        self.ensure_inner(
+            tab_id,
+            url,
+            viewport,
+            initiator,
+            InitialNavigation::Navigate { max_redirects },
+        )
+        .await
     }
 
     /// Like [`Self::ensure_renderer_from`] but without
@@ -677,7 +764,7 @@ impl RendererHost {
         viewport: (f32, f32),
         initiator: Option<&str>,
     ) -> Result<EnsureOutcome> {
-        self.ensure_inner(tab_id, url, viewport, initiator, false)
+        self.ensure_inner(tab_id, url, viewport, initiator, InitialNavigation::None)
             .await
     }
 
@@ -687,7 +774,7 @@ impl RendererHost {
         url: &str,
         viewport: (f32, f32),
         initiator: Option<&str>,
-        send_navigate: bool,
+        initial_nav: InitialNavigation,
     ) -> Result<EnsureOutcome> {
         self.state.last_failure_kind = None;
         if self.classification(url) == IsolationClass::SharedTrusted {
@@ -730,17 +817,27 @@ impl RendererHost {
                         respond: false,
                     }))
                     .await;
-                if res.is_ok() && send_navigate {
-                    res = handle
-                        .transport
-                        .send(&IPCMessage::BrowserToRenderer(
+                if res.is_ok() {
+                    if let InitialNavigation::Navigate { max_redirects } = initial_nav {
+                        let nav = if max_redirects == 5 {
                             BrowserToRenderer::Navigate {
                                 tab_id,
                                 url: url.to_string(),
                                 initiator: initiator.map(str::to_string),
-                            },
-                        ))
-                        .await;
+                            }
+                        } else {
+                            BrowserToRenderer::NavigateWithRedirects {
+                                tab_id,
+                                url: url.to_string(),
+                                initiator: initiator.map(str::to_string),
+                                max_redirects,
+                            }
+                        };
+                        res = handle
+                            .transport
+                            .send(&IPCMessage::BrowserToRenderer(nav))
+                            .await;
+                    }
                 }
                 res
             };
@@ -760,7 +857,7 @@ impl RendererHost {
             )));
         }
         self.enforce_renderer_cap(tab_id).await?;
-        self.spawn_renderer(site, tab_id, url, viewport, initiator, send_navigate)
+        self.spawn_renderer(site, tab_id, url, viewport, initiator, initial_nav)
             .await
     }
 
@@ -943,7 +1040,7 @@ impl RendererHost {
         url: &str,
         viewport: (f32, f32),
         initiator: Option<&str>,
-        send_navigate: bool,
+        initial_nav: InitialNavigation,
     ) -> Result<EnsureOutcome> {
         self.state.spawn_counter += 1;
         let counter = self.state.spawn_counter;
@@ -1180,7 +1277,7 @@ impl RendererHost {
                 tab_id,
                 url,
                 initiator,
-                send_navigate,
+                initial_nav,
             )
             .await
         {
@@ -1225,7 +1322,7 @@ impl RendererHost {
         tab_id: TabId,
         url: &str,
         initiator: Option<&str>,
-        send_navigate: bool,
+        initial_nav: InitialNavigation,
     ) -> Result<Box<dyn IpcTransport>> {
         let (mut transport, (width, height)) =
             self.accept_and_hello(listener, child, tab_id).await?;
@@ -1242,17 +1339,22 @@ impl RendererHost {
             kill_child(child);
             return Err(err);
         }
-        if send_navigate {
-            if let Err(err) = transport
-                .send(&IPCMessage::BrowserToRenderer(
-                    BrowserToRenderer::Navigate {
-                        tab_id,
-                        url: url.to_string(),
-                        initiator: initiator.map(str::to_string),
-                    },
-                ))
-                .await
-            {
+        if let InitialNavigation::Navigate { max_redirects } = initial_nav {
+            let nav = if max_redirects == 5 {
+                BrowserToRenderer::Navigate {
+                    tab_id,
+                    url: url.to_string(),
+                    initiator: initiator.map(str::to_string),
+                }
+            } else {
+                BrowserToRenderer::NavigateWithRedirects {
+                    tab_id,
+                    url: url.to_string(),
+                    initiator: initiator.map(str::to_string),
+                    max_redirects,
+                }
+            };
+            if let Err(err) = transport.send(&IPCMessage::BrowserToRenderer(nav)).await {
                 kill_child(child);
                 return Err(err);
             }
@@ -1342,10 +1444,10 @@ impl RendererHost {
         };
         match recv_res {
             Ok(msg) => {
-                if let IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
-                    tab_id,
-                    ..
-                }) = &msg
+                if let IPCMessage::RendererToBrowser(
+                    RendererToBrowser::NavigateComplete { tab_id, .. }
+                    | RendererToBrowser::NavigationRedirect { tab_id, .. },
+                ) = &msg
                 {
                     if let Some(handle) = self.state.renderers.get(site) {
                         handle.grants.complete(*tab_id);
@@ -1413,12 +1515,19 @@ impl RendererHost {
             // sent no initiator for them, matching the typed
             // case in the renderer).
             let queued_nav = match &msg {
-                IPCMessage::BrowserToRenderer(BrowserToRenderer::Navigate {
-                    tab_id,
-                    initiator,
-                    url,
-                    ..
-                }) => Some((
+                IPCMessage::BrowserToRenderer(
+                    BrowserToRenderer::Navigate {
+                        tab_id,
+                        initiator,
+                        url,
+                    }
+                    | BrowserToRenderer::NavigateWithRedirects {
+                        tab_id,
+                        initiator,
+                        url,
+                        ..
+                    },
+                ) => Some((
                     *tab_id,
                     initiator
                         .as_deref()
@@ -1494,6 +1603,7 @@ impl RendererHost {
         self.local_network.withdraw(tab_id);
         if let Some(handle) = self.state.renderers.get(&site) {
             handle.grants.revoke(tab_id);
+            handle.grants.clear_dials(tab_id);
         }
         if self.state.tab_sites.values().any(|s| s == &site) {
             return Ok(true);
@@ -1842,6 +1952,60 @@ mod tests {
         assert_ne!(
             site_key("https://example.com/"),
             site_key("http://example.com/")
+        );
+    }
+
+    #[test]
+    fn redirect_initiator_fails_closed_on_mismatched_site() {
+        assert_eq!(
+            redirect_initiator("http://a.example:80", "http://a.example/hop"),
+            "http://a.example/hop"
+        );
+        assert_eq!(
+            redirect_initiator("http://a.example:80", "https://b.example/forged"),
+            CROSS_SITE_INITIATOR
+        );
+        assert_eq!(
+            redirect_initiator("http://a.example:80", "not-a-url"),
+            CROSS_SITE_INITIATOR
+        );
+    }
+
+    #[test]
+    fn next_chain_initiator_prevents_laundering_across_swaps() {
+        // Typed navigation (None) records the first cross-origin hop.
+        assert_eq!(
+            next_chain_initiator("http://a.example:80", "http://a.example/hop", None),
+            "http://a.example/hop"
+        );
+        // Attacker link -> www.victim -> victim: www.victim is cross-site
+        // to attacker, so it fails closed rather than laundering www.victim.
+        assert_eq!(
+            next_chain_initiator(
+                "http://www.victim.example:80",
+                "http://www.victim.example/bounce",
+                Some("http://attacker.example/page"),
+            ),
+            CROSS_SITE_INITIATOR
+        );
+        // Victim -> attacker -> victim (A -> B -> A) also fails closed.
+        assert_eq!(
+            next_chain_initiator(
+                "http://attacker.example:80",
+                "http://attacker.example/bounce",
+                Some("http://victim.example/start"),
+            ),
+            CROSS_SITE_INITIATOR
+        );
+        // Same-site origin swap (e.g. different port/subdomain) preserves
+        // the original initiator.
+        assert_eq!(
+            next_chain_initiator(
+                "http://sub.victim.example:80",
+                "http://sub.victim.example/hop",
+                Some("http://victim.example/start"),
+            ),
+            "http://victim.example/start"
         );
     }
 }

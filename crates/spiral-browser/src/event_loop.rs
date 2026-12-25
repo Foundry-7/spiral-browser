@@ -84,11 +84,12 @@ fn handle_event(registry: &mut TabRegistry, ev: RendererToBrowser) -> ProcessOut
         // Hover answers are consumed by the window shell's
         // worker exchange, never by this chrome-state loop.
         RendererToBrowser::LinkHover { .. } => ProcessOutcome::Idle,
-        // Field acknowledgements are consumed by the window
-        // shell's worker exchange (M3-55), never here.
-        RendererToBrowser::FieldAck { .. } | RendererToBrowser::FormRedirect { .. } => {
-            ProcessOutcome::Idle
-        }
+        // Field acknowledgements and redirect hand-offs are
+        // consumed by the window/agent worker exchange
+        // (M3-55, M3-37), never here.
+        RendererToBrowser::FieldAck { .. }
+        | RendererToBrowser::FormRedirect { .. }
+        | RendererToBrowser::NavigationRedirect { .. } => ProcessOutcome::Idle,
         RendererToBrowser::RendererReady { tab_id } => {
             info!("renderer ready for tab {tab_id}");
             ProcessOutcome::Idle

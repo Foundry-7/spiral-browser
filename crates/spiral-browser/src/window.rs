@@ -1136,41 +1136,59 @@ async fn drive_navigation(
         }
     };
     *last_site = Some(site.clone());
-    let mut frame = await_navigation_frame(host, &site, url).await?;
+    let mut frame = await_navigation_frame(
+        host,
+        last_site,
+        &site,
+        url,
+        (viewport.0, viewport.1),
+        (0, initiator.clone()),
+        None,
+    )
+    .await?;
     frame.initiator = initiator;
     frame.requested_url = Some(url.to_string());
     Ok(frame)
 }
 
-/// Await one navigation's `Frame` from `site` (a bare
-/// completion is the renderer's failure answer, so it is
-/// asked why), draining the trailing `NavigateComplete`
-/// so reuse never misreads it.
+/// Await one navigation's `Frame` from `initial_site` (a
+/// bare completion is the renderer's failure answer, so it is
+/// asked why), swapping renderer processes on any
+/// `NavigationRedirect` (M3-37) up to the cumulative
+/// 5-redirect budget and draining the trailing
+/// `NavigateComplete` so reuse never misreads it.
 async fn await_navigation_frame(
     host: &mut RendererHost,
-    site: &str,
-    url: &str,
+    last_site: &mut Option<String>,
+    initial_site: &str,
+    initial_url: &str,
+    viewport: (f32, f32),
+    initial_chain: (usize, Option<String>),
+    form_action: Option<(&[String], &str)>,
 ) -> Result<PresentedFrame, McpSessionError> {
-    let wait = async {
-        loop {
-            let msg = host
-                .next_message(site)
-                .await
-                .map_err(|err| worker_error("renderer", &err))?;
-            match msg {
-                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
-                    tab_id: _,
-                    url,
-                    title,
-                    width,
-                    height,
-                    rgba,
-                    page_height,
-                    scroll_y,
-                }) => {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(1), host.next_message(site)).await;
-                    return Ok(PresentedFrame {
+    let mut current_site = initial_site.to_string();
+    let mut current_url = initial_url.to_string();
+    let (mut redirects, mut chain_initiator) = initial_chain;
+    loop {
+        let site_for_wait = current_site.clone();
+        let url_for_wait = current_url.clone();
+        enum WaitStep {
+            Frame(PresentedFrame),
+            Redirect {
+                next_url: String,
+                redirecting_url: String,
+                hops: u8,
+            },
+        }
+        let wait = async {
+            loop {
+                let msg = host
+                    .next_message(&site_for_wait)
+                    .await
+                    .map_err(|err| worker_error("renderer", &err))?;
+                match msg {
+                    IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                        tab_id: _,
                         url,
                         title,
                         width,
@@ -1178,22 +1196,119 @@ async fn await_navigation_frame(
                         rgba,
                         page_height,
                         scroll_y,
-                        initiator: None,
-                        requested_url: None,
-                    });
+                    }) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            host.next_message(&site_for_wait),
+                        )
+                        .await;
+                        return Ok(WaitStep::Frame(PresentedFrame {
+                            url,
+                            title,
+                            width,
+                            height,
+                            rgba,
+                            page_height,
+                            scroll_y,
+                            initiator: None,
+                            requested_url: None,
+                        }));
+                    }
+                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
+                        url: next_url,
+                        redirecting_url,
+                        hops,
+                        ..
+                    }) => {
+                        return Ok(WaitStep::Redirect {
+                            next_url,
+                            redirecting_url,
+                            hops,
+                        });
+                    }
+                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+                        ..
+                    }) => {
+                        return Err(last_navigation_error(
+                            host,
+                            SHELL_TAB_ID,
+                            &site_for_wait,
+                            &url_for_wait,
+                        )
+                        .await);
+                    }
+                    _ => continue,
                 }
-                IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(last_navigation_error(host, SHELL_TAB_ID, site, url).await);
+            }
+        };
+        let step = match tokio::time::timeout(Duration::from_secs(30), wait).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(McpSessionError::Network(
+                    "renderer navigation timed out".to_string(),
+                ));
+            }
+        };
+        match step {
+            WaitStep::Frame(frame) => {
+                host.note_document(SHELL_TAB_ID, &frame.url);
+                return Ok(frame);
+            }
+            WaitStep::Redirect {
+                next_url,
+                redirecting_url,
+                hops,
+            } => {
+                redirects += usize::from(hops.max(1));
+                if redirects > 5 {
+                    return Err(McpSessionError::Network(format!(
+                        "too many redirects (max 5) for {next_url}"
+                    )));
                 }
-                _ => continue,
+                if !page_started_url_allowed(&next_url) {
+                    return Err(McpSessionError::Network(format!(
+                        "refused redirect to {next_url:?}"
+                    )));
+                }
+                if let Some((csp_policies, source_url)) = form_action {
+                    if !form_action_allows(csp_policies, source_url, &next_url) {
+                        return Err(McpSessionError::Network(format!(
+                            "refused form redirect to {next_url:?}"
+                        )));
+                    }
+                }
+                let next_initiator = crate::renderer_host::next_chain_initiator(
+                    &current_site,
+                    &redirecting_url,
+                    chain_initiator.as_deref(),
+                );
+                chain_initiator = Some(next_initiator.clone());
+                let remaining_redirects = 5usize.saturating_sub(redirects) as u8;
+                let outcome = host
+                    .ensure_renderer_with_redirects(
+                        SHELL_TAB_ID,
+                        &next_url,
+                        viewport,
+                        Some(next_initiator.as_str()),
+                        remaining_redirects,
+                    )
+                    .await
+                    .map_err(|err| worker_error("renderer", &err))?;
+                let new_site = match outcome {
+                    EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => {
+                        site
+                    }
+                    EnsureOutcome::SharedTrusted { .. } => {
+                        return Err(McpSessionError::Network(
+                            "redirect classified shared-trusted in worker".to_string(),
+                        ));
+                    }
+                };
+                *last_site = Some(new_site.clone());
+                current_site = new_site;
+                current_url = next_url;
             }
         }
-    };
-    match tokio::time::timeout(Duration::from_secs(30), wait).await {
-        Ok(result) => result,
-        Err(_) => Err(McpSessionError::Network(
-            "renderer navigation timed out".to_string(),
-        )),
     }
 }
 
@@ -1340,14 +1455,22 @@ async fn drive_click(
                         }
                     };
                     *last_site = Some(new_site.clone());
-                    let mut frame = await_navigation_frame(host, &new_site, &url)
-                        .await
-                        .map_err(|error| FrameFailure::Click {
-                            error,
-                            crash: host.take_last_failure_kind().map(CrashKind::from_host),
-                            url: Some(url.clone()),
-                            initiator: Some(initiator.clone()),
-                        })?;
+                    let mut frame = await_navigation_frame(
+                        host,
+                        last_site,
+                        &new_site,
+                        &url,
+                        (viewport.0, viewport.1),
+                        (0, Some(initiator.clone())),
+                        None,
+                    )
+                    .await
+                    .map_err(|error| FrameFailure::Click {
+                        error,
+                        crash: host.take_last_failure_kind().map(CrashKind::from_host),
+                        url: Some(url.clone()),
+                        initiator: Some(initiator.clone()),
+                    })?;
                     // Display/find keep the final URL; the
                     // browser-validated request is recorded
                     // separately for history (round 2).
@@ -1729,11 +1852,12 @@ async fn drive_form_submit(
                     }
                     let url = next_url;
                     let outcome = host
-                        .ensure_renderer_from(
+                        .ensure_renderer_with_redirects(
                             SHELL_TAB_ID,
                             &url,
                             (viewport.0, viewport.1),
                             Some(initiator.as_str()),
+                            5usize.saturating_sub(redirects) as u8,
                         )
                         .await;
                     let new_site = match outcome {
@@ -1751,7 +1875,17 @@ async fn drive_form_submit(
                         }
                     };
                     *last_site = Some(new_site.clone());
-                    return match await_navigation_frame(host, &new_site, &url).await {
+                    return match await_navigation_frame(
+                        host,
+                        last_site,
+                        &new_site,
+                        &url,
+                        (viewport.0, viewport.1),
+                        (redirects, Some(initiator.clone())),
+                        Some((&plan.csp_policies, &source_url)),
+                    )
+                    .await
+                    {
                         Ok(mut frame) => {
                             frame.requested_url = Some(url);
                             frame.initiator = Some(initiator);
@@ -1784,7 +1918,18 @@ async fn drive_form_submit(
         }
     };
     *last_site = Some(new_site.clone());
-    match await_navigation_frame(host, &new_site, &url).await {
+    let get_source_url = presented_url.unwrap_or(&plan.source_url);
+    match await_navigation_frame(
+        host,
+        last_site,
+        &new_site,
+        &url,
+        (viewport.0, viewport.1),
+        (0, Some(initiator.clone())),
+        Some((&plan.csp_policies, get_source_url)),
+    )
+    .await
+    {
         Ok(mut frame) => {
             frame.requested_url = Some(url);
             frame.initiator = Some(initiator);

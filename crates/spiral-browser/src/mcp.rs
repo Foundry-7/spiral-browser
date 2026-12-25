@@ -62,7 +62,10 @@ use thiserror::Error;
 
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
-use crate::renderer_host::{EnsureOutcome, RendererHost};
+use crate::renderer_host::{
+    classify_url, next_chain_initiator, shared_trusted_hosts, EnsureOutcome, IsolationClass,
+    RendererHost,
+};
 use crate::slice::{document_from_response, read_document, DocumentError};
 
 /// Gate/ledger grant id presented for MCP-originated calls.
@@ -1227,7 +1230,7 @@ async fn drive_to_report(
         .ensure_renderer_from(AGENT_TAB_ID, url, AGENT_VIEWPORT, initiator.as_deref())
         .await
         .map_err(|err| McpSessionError::Network(format!("renderer spawn failed: {err}")))?;
-    let site = match outcome {
+    let mut site = match outcome {
         EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => site,
         EnsureOutcome::SharedTrusted { .. } => {
             return Err(McpSessionError::Network(format!(
@@ -1235,53 +1238,138 @@ async fn drive_to_report(
             )));
         }
     };
-    let wait = async {
-        loop {
-            let msg = host
-                .next_message(&site)
-                .await
-                .map_err(|err| McpSessionError::Network(err.to_string()))?;
-            match msg {
-                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
-                    url: final_url,
-                    title,
-                    width,
-                    height,
-                    rgba,
-                    ..
-                }) => {
-                    validate_frame_rgba(width, height, &rgba)
-                        .map_err(|err| McpSessionError::Network(err.to_string()))?;
-                    let _ = tokio::time::timeout(Duration::from_secs(1), host.next_message(&site))
-                        .await;
-                    let status = exchange_agent_action_raw(
-                        host,
-                        AGENT_TAB_ID,
-                        &site,
-                        0,
-                        AgentAction::PageStatus,
-                    )
-                    .await?
-                    .message;
-                    return Ok(AgentNavReport {
-                        requested_url: url.to_string(),
-                        final_url,
+    let mut current_url = url.to_string();
+    let mut redirects = 0usize;
+    let mut chain_initiator = initiator.clone();
+    loop {
+        enum WaitStep {
+            Report(AgentNavReport),
+            Redirect {
+                next_url: String,
+                redirecting_url: String,
+                hops: u8,
+            },
+        }
+        let site_ref = site.clone();
+        let url_ref = current_url.clone();
+        let wait = async {
+            loop {
+                let msg = host
+                    .next_message(&site_ref)
+                    .await
+                    .map_err(|err| McpSessionError::Network(err.to_string()))?;
+                match msg {
+                    IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                        url: final_url,
                         title,
-                        status,
-                        initiator,
-                    });
+                        width,
+                        height,
+                        rgba,
+                        ..
+                    }) => {
+                        validate_frame_rgba(width, height, &rgba)
+                            .map_err(|err| McpSessionError::Network(err.to_string()))?;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            host.next_message(&site_ref),
+                        )
+                        .await;
+                        let status = exchange_agent_action_raw(
+                            host,
+                            AGENT_TAB_ID,
+                            &site_ref,
+                            0,
+                            AgentAction::PageStatus,
+                        )
+                        .await?
+                        .message;
+                        return Ok(WaitStep::Report(AgentNavReport {
+                            requested_url: url.to_string(),
+                            final_url,
+                            title,
+                            status,
+                            initiator: initiator.clone(),
+                        }));
+                    }
+                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
+                        url: next_url,
+                        redirecting_url,
+                        hops,
+                        ..
+                    }) => {
+                        return Ok(WaitStep::Redirect {
+                            next_url,
+                            redirecting_url,
+                            hops,
+                        });
+                    }
+                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+                        ..
+                    }) => {
+                        return Err(
+                            last_navigation_error(host, AGENT_TAB_ID, &site_ref, &url_ref).await,
+                        );
+                    }
+                    _ => continue,
                 }
-                IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(last_navigation_error(host, AGENT_TAB_ID, &site, url).await);
+            }
+        };
+        let step = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
+            .await
+            .map_err(|_| McpSessionError::Network("renderer navigation timed out".into()))??;
+        match step {
+            WaitStep::Report(report) => return Ok((site, report)),
+            WaitStep::Redirect {
+                next_url,
+                redirecting_url,
+                hops,
+            } => {
+                redirects += usize::from(hops.max(1));
+                if redirects > 5 {
+                    return Err(McpSessionError::Network(format!(
+                        "too many redirects (max 5) for {next_url}"
+                    )));
                 }
-                _ => continue,
+                let scheme_ok = spiral_core::Url::parse(&next_url)
+                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+                if !scheme_ok
+                    || classify_url(&next_url, &shared_trusted_hosts())
+                        == IsolationClass::SharedTrusted
+                {
+                    return Err(McpSessionError::Network(format!(
+                        "agent sessions cannot follow redirect to {next_url:?}"
+                    )));
+                }
+                let next_initiator =
+                    next_chain_initiator(&site, &redirecting_url, chain_initiator.as_deref());
+                chain_initiator = Some(next_initiator.clone());
+                let remaining_redirects = 5usize.saturating_sub(redirects) as u8;
+                let outcome = host
+                    .ensure_renderer_with_redirects(
+                        AGENT_TAB_ID,
+                        &next_url,
+                        AGENT_VIEWPORT,
+                        Some(next_initiator.as_str()),
+                        remaining_redirects,
+                    )
+                    .await
+                    .map_err(|err| {
+                        McpSessionError::Network(format!("renderer spawn failed: {err}"))
+                    })?;
+                site = match outcome {
+                    EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => {
+                        site
+                    }
+                    EnsureOutcome::SharedTrusted { .. } => {
+                        return Err(McpSessionError::Network(format!(
+                            "agent sessions cannot load shared-trusted URL {next_url:?} in a renderer"
+                        )));
+                    }
+                };
+                current_url = next_url;
             }
         }
-    };
-    let report = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
-        .await
-        .map_err(|_| McpSessionError::Network("renderer navigation timed out".into()))??;
-    Ok((site, report))
+    }
 }
 
 /// Why `site`'s renderer just failed to load `url`: its bare

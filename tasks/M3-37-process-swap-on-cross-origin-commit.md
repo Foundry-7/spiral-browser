@@ -1,9 +1,9 @@
 ---
 id: M3-37
 title: Swap renderer process on a cross-origin redirect
-status: todo
-branch:
-agent:
+status: done
+branch: task/M3-37
+agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
   - M3-34
   - M3-56
@@ -113,4 +113,58 @@ renderer.
 
 ## Result
 
-_Not started._
+### Implemented
+- `crates/spiral-core/src/lib.rs`: bumped `HelloMessage::PROTOCOL_VERSION`
+  to `12`, added `RendererToBrowser::NavigationRedirect { tab_id, url,
+  redirecting_url, hops }`, and added
+  `BrowserToRenderer::NavigateWithRedirects` to carry the remaining
+  cumulative redirect budget across renderer swaps.
+- `crates/spiral-network/src/lib.rs`: added `Client::hsts_upgrade_target`
+  so the renderer can detect HSTS `http` → `https` upgrades before
+  dialling, plus a colocated unit test.
+- `crates/spiral-browser/src/bin/spiral-renderer.rs`: `navigate_inner`
+  and `window_submit_post_core` set `max_redirects(0)` only around their
+  manual navigation/POST fetch loops and restore the client's redirect
+  budget before `run_page_scripts` so redirected external `<script>`
+  fetches execute under the document policy; `fetch_navigation_response`
+  enforces the renderer's remaining `max_redirects` budget and reports
+  consumed `hops` on `NavigationRedirect`.
+- `crates/spiral-browser/src/broker.rs` & `renderer_host.rs`:
+  `NavigationGrants::revoke` preserves `dialled` endpoints until
+  `clear_dials` on `close_tab` so `A -> B -> A` redirect chains reusing
+  pooled keep-alive connections still bind `cookie_store`; `next_message`
+  completes grants on `NavigationRedirect`; added `redirect_initiator`,
+  `next_chain_initiator` (preserves original initiator while same-site
+  and fails closed to `CROSS_SITE_INITIATOR` once a chain crosses a site
+  boundary), and `ensure_renderer_with_redirects`, plus colocated unit
+  tests.
+- `crates/spiral-browser/src/window.rs`, `mcp.rs`, `event_loop.rs`:
+  `await_navigation_frame` and `drive_to_report` carry the chain
+  initiator via `next_chain_initiator`, accumulate `hops` across
+  renderer swaps up to the 5-hop limit, and pass the remaining budget to
+  the next renderer; `event_loop.rs` handles `NavigationRedirect` as
+  `ProcessOutcome::Idle`.
+- `crates/spiral-browser/tests/cookie_store.rs`: updated
+  `cross_host_redirect_chain_keeps_identity_hop_cookie` and
+  `cross_site_redirect_hop_withholds_strict_and_sends_lax`, and added
+  `forged_redirect_report_cannot_read_third_site_cookies` and
+  `attacker_link_redirect_chain_withholds_strict_cookies`.
+- `crates/spiral-browser/tests/renderer_process_swap.rs`: added 7
+  integration tests covering cross-origin process swap & isolation,
+  agent session swap, `http` → `https` upgrade swap, destination LNA
+  permissions, same-origin in-client redirects, redirected external
+  script execution, and cumulative 5-hop limit on mixed chains.
+- `crates/spiral-browser/tests/window_links.rs`: updated
+  `redirect_document_link_fails_closed_on_strict_cookies` to
+  `redirect_swapped_document_link_sends_strict_cookies`, reflecting
+  M3-37 post-swap behaviour (`127.0.0.1/redir-to-loc` swaps to
+  `localhost`'s renderer on `localhost/redir-landed`, so the subsequent
+  same-site click sends `SameSite=Strict` cookies).
+- `docs/product-feature-map.md` & `CHANGELOG.md`: updated for M3-37.
+
+### Commands run
+- `just check`: passed (fmt, clippy, workspace tests, build, and audits all green).
+- `cargo test -p spiral-browser --test renderer_process_swap`: 7 passed, 0 failed.
+- `cargo test -p spiral-browser --test cookie_store`: 10 passed, 0 failed.
+- `cargo test -p spiral-browser --test renderer_broker`: 10 passed, 0 failed.
+- `cargo test -p spiral-browser --test window_links`: 15 passed, 0 failed, 1 ignored.

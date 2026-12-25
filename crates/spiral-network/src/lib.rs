@@ -892,6 +892,16 @@ impl<R: Resolver> Client<R> {
         policy::hsts_rewrite(url, &state.hsts, state.now())
     }
 
+    /// Return the HSTS-upgraded URL when a stored HSTS policy
+    /// upgrades `url` (e.g. `http://` → `https://`), or `None`
+    /// when `url` is unchanged or unparseable (M3-37).
+    #[must_use]
+    pub fn hsts_upgrade_target(&self, url: &str) -> Option<String> {
+        let parsed = Url::parse(url).ok()?;
+        let rewritten = self.hsts_rewrite_url(&parsed);
+        (rewritten != parsed).then(|| rewritten.to_string())
+    }
+
     /// Record a response's `Strict-Transport-Security` header
     /// in the HSTS store (M2-11). Only `https` responses record
     /// (RFC 6797 §6.1: the header over plain http is ignored).
@@ -2393,5 +2403,33 @@ mod tests {
     fn http_response_with_status() {
         let r = HttpResponse::with_status(404);
         assert_eq!(r.status, 404);
+    }
+
+    #[test]
+    fn hsts_upgrade_target_rewrites_http_when_policy_stored() {
+        struct DummyResolver;
+        impl spiral_net::Resolver for DummyResolver {
+            async fn resolve(&self, _domain: &str) -> spiral_core::Result<Vec<std::net::IpAddr>> {
+                Ok(Vec::new())
+            }
+        }
+        let client: Client<DummyResolver> = Client::new(DummyResolver);
+        assert_eq!(client.hsts_upgrade_target("http://example.com/a"), None);
+        let mut store = HstsStore::default();
+        store.store(
+            "example.com",
+            policy::HstsPolicy {
+                max_age: std::time::Duration::from_secs(3600),
+                include_subdomains: false,
+                preload: false,
+            },
+            std::time::Duration::from_secs(0),
+        );
+        client.install_hsts_store(store);
+        assert_eq!(
+            client.hsts_upgrade_target("http://example.com/a"),
+            Some("https://example.com/a".to_string())
+        );
+        assert_eq!(client.hsts_upgrade_target("https://example.com/a"), None);
     }
 }
