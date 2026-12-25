@@ -89,32 +89,36 @@ fn collect_inline_stylesheet(dom: &Dom) -> Stylesheet {
     sheet
 }
 
-fn collect_inline_stylesheet_into(dom: &Dom, id: NodeId, sheet: &mut Stylesheet) {
-    for child in dom.child_node_list(id).resolve(dom) {
-        let tag = dom.get_tag(child).unwrap_or_default();
+fn collect_inline_stylesheet_into(dom: &Dom, root: NodeId, sheet: &mut Stylesheet) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let tag = dom.get_tag(id).unwrap_or_default();
         if tag.eq_ignore_ascii_case("style")
-            && css_type_applies(dom, child)
-            && style_media_applies(dom.get_attribute(child, "media"))
+            && css_type_applies(dom, id)
+            && style_media_applies(dom.get_attribute(id, "media"))
         {
             let mut css = String::new();
-            collect_element_text(dom, child, &mut css);
+            collect_element_text(dom, id, &mut css);
             for chunk in split_css_rules(&css) {
                 if let Ok(parsed) = spiral_fmt::parse_css(&chunk) {
                     sheet.rules.extend(parsed.rules);
                 }
             }
         }
-        collect_inline_stylesheet_into(dom, child, sheet);
+        let children = dom.child_node_list(id).resolve(dom);
+        stack.extend(children.into_iter().rev());
     }
 }
 
-fn collect_element_text(dom: &Dom, id: NodeId, out: &mut String) {
-    if let Some(text) = dom.get_text(id) {
-        out.push_str(&text.content);
-        return;
-    }
-    for child in dom.child_node_list(id).resolve(dom) {
-        collect_element_text(dom, child, out);
+fn collect_element_text(dom: &Dom, root: NodeId, out: &mut String) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(text) = dom.get_text(id) {
+            out.push_str(&text.content);
+            continue;
+        }
+        let children = dom.child_node_list(id).resolve(dom);
+        stack.extend(children.into_iter().rev());
     }
 }
 
@@ -207,17 +211,19 @@ fn split_css_rules(css: &str) -> Vec<String> {
     chunks
 }
 
-fn collect_text_nodes(dom: &Dom, id: NodeId, stylesheet: &Stylesheet, out: &mut Vec<NodeId>) {
-    if dom.node_kind(id) == Some(NodeKind::Element)
-        && ResolvedStyle::resolve(dom, id, stylesheet).display == "none"
-    {
-        return;
-    }
-    if dom.node_kind(id) == Some(NodeKind::Text) {
-        out.push(id);
-    }
-    for child in dom.child_node_list(id).resolve(dom) {
-        collect_text_nodes(dom, child, stylesheet, out);
+fn collect_text_nodes(dom: &Dom, root: NodeId, stylesheet: &Stylesheet, out: &mut Vec<NodeId>) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if dom.node_kind(id) == Some(NodeKind::Element)
+            && ResolvedStyle::resolve(dom, id, stylesheet).display == "none"
+        {
+            continue;
+        }
+        if dom.node_kind(id) == Some(NodeKind::Text) {
+            out.push(id);
+        }
+        let children = dom.child_node_list(id).resolve(dom);
+        stack.extend(children.into_iter().rev());
     }
 }
 

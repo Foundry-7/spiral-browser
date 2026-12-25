@@ -2334,7 +2334,13 @@ impl RendererSession {
     fn find_text(&mut self, query: &str) -> (usize, usize) {
         match &self.dom {
             Some(dom) => {
-                self.find.set_query(dom, query.to_string());
+                let empty = spiral_fmt::Stylesheet::default();
+                let stylesheet = self
+                    .retained
+                    .as_ref()
+                    .map_or(&empty, |retained| &retained.stylesheet);
+                self.find
+                    .set_query_with_stylesheet(dom, stylesheet, query.to_string());
                 self.find.status()
             }
             None => (0, 0),
