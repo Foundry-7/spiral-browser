@@ -1,9 +1,9 @@
 ---
 id: M3-44
 title: The merge-conflict label workflow fails on every push to main
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-44
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-17
 owns:
