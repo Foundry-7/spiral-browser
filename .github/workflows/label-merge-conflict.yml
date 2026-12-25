@@ -3,6 +3,10 @@
 # authenticated, third-party action pinned to a commit SHA (bump
 # deliberately, version in the comment). No-ops cleanly until the
 # pr-review environment secrets exist.
+# Triggers: every event declared here must also be in the repository
+# Actions event policy (policy 36679, ADR 0029 rule 7); the policy is
+# an allowlist, so omitting push or workflow_dispatch ends those runs
+# in startup_failure with zero jobs (M3-44).
 name: label-merge-conflict
 
 on:
