@@ -182,3 +182,14 @@ Leftovers, each owned:
   iterative (non-recursive) style resolution:
   `tasks/M3-78-css-depth-followups.md`. That file also owns
   correcting the `fixed`-descendant overflow clip noted above.
+
+Bot-review follow-ups (2026-12-25, orchestrator fix round):
+`@supports` condition keywords (`and`/`or`/`not`) now match
+ASCII case-insensitively; the `@supports` paren/colon
+scanners skip quoted string contents (escapes honoured);
+and descendants of an empty overflow padding box paint
+nothing at all (no zero-area `Clip` for a fractional origin
+to rasterise as a sliver). Regression tests:
+`supports_conditions_evaluate` case/quoted-string cases and
+`overflow_empty_padding_box_clips_descendants` (origin and
+fractional origins). `layout-wpt` still 32/32.

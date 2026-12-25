@@ -801,7 +801,11 @@ impl PaintEngine {
                             bm.content.width + bm.padding.left + bm.padding.right,
                             bm.content.height + bm.padding.top + bm.padding.bottom,
                         );
-                        if !inner.is_empty() {
+                        // An empty padding box can show nothing:
+                        // skip the descendants entirely rather than
+                        // emitting a zero-area Clip (a fractional
+                        // origin would rasterise to a 1px sliver).
+                        if !inner.is_empty() && !rect.is_empty() {
                             ops.push(RenderOp::Clip {
                                 x: rect.x,
                                 y: rect.y,
@@ -1682,35 +1686,25 @@ mod tests {
     #[test]
     fn overflow_empty_padding_box_clips_descendants() {
         // `width:0;height:0;overflow:hidden` with no
-        // padding: the padding box is empty, so the
-        // child's painting must stay inside an (empty)
-        // Clip rather than being extended unclipped.
-        let (dom, layout, sheet) = styled_tree(
-            "overflow: hidden",
-            "Hi",
-            BoxModel {
-                content: dims(0.0, 0.0, 0.0, 0.0),
-                ..BoxModel::default()
-            },
-            BoxModel {
-                content: dims(0.0, 0.0, 20.0, 20.0),
-                ..BoxModel::default()
-            },
-        );
-        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
-        assert_eq!(list.ops.len(), 1, "got {:?}", list.ops);
-        match &list.ops[0] {
-            RenderOp::Clip {
-                x,
-                y,
-                width,
-                height,
-                ops,
-            } => {
-                assert_eq!((*x, *y, *width, *height), (0.0, 0.0, 0.0, 0.0));
-                assert!(!ops.is_empty());
-            }
-            other => panic!("expected empty Clip, got {other:?}"),
+        // padding: the padding box is empty, so nothing
+        // of the child paints — no unclipped extension
+        // and no zero-area Clip (which a fractional
+        // origin could rasterise as a 1px sliver).
+        for origin in [(0.0, 0.0), (10.5, 3.25)] {
+            let (dom, layout, sheet) = styled_tree(
+                "overflow: hidden",
+                "Hi",
+                BoxModel {
+                    content: dims(origin.0, origin.1, 0.0, 0.0),
+                    ..BoxModel::default()
+                },
+                BoxModel {
+                    content: dims(0.0, 0.0, 20.0, 20.0),
+                    ..BoxModel::default()
+                },
+            );
+            let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+            assert!(list.ops.is_empty(), "at {origin:?} got {:?}", list.ops);
         }
     }
 

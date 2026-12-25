@@ -1744,8 +1744,21 @@ fn parse_media_ratio(text: &str) -> Option<(f32, f32)> {
 /// of `text`.
 fn split_first_top_level_colon(text: &str) -> Option<(&str, &str)> {
     let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' => quote = Some(ch),
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
             ':' if depth == 0 => return Some((&text[..idx], &text[idx + 1..])),
@@ -1758,8 +1771,21 @@ fn split_first_top_level_colon(text: &str) -> Option<(&str, &str)> {
 /// Byte index of the `)` matching the `(` at `open`.
 fn matching_paren_close(text: &str, open: usize) -> Option<usize> {
     let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, ch) in text.char_indices().skip_while(|(i, _)| *i < open) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' => quote = Some(ch),
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -1923,7 +1949,7 @@ fn split_top_level_keyword(text: &str, keyword: &str) -> Vec<String> {
             _ => {}
         }
         if depth == 0
-            && &bytes[k..k + kw.len()] == kw
+            && bytes[k..k + kw.len()].eq_ignore_ascii_case(kw)
             && text[..k].chars().next_back().is_none_or(|c| !is_word(c))
             && text[k + kw.len()..]
                 .chars()
@@ -1949,7 +1975,10 @@ fn split_top_level_keyword(text: &str, keyword: &str) -> Vec<String> {
 /// returning the trimmed remainder.
 fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     let text = text.trim();
-    let rest = text.strip_prefix(keyword)?;
+    let rest = text
+        .get(..keyword.len())
+        .filter(|head| head.eq_ignore_ascii_case(keyword))
+        .map(|_| &text[keyword.len()..])?;
     let boundary = |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if rest.is_empty() || rest.chars().next().is_none_or(boundary) {
         Some(rest.trim())
@@ -4629,6 +4658,25 @@ mod tests {
         assert_eq!(
             width("@supports font-tech(color-COLRv1) { div { width: 5px; } }"),
             None
+        );
+        // Condition keywords are ASCII case-insensitive.
+        assert_eq!(
+            width("@supports (display: flex) AND (color: red) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports NOT (unknown-prop: 1) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Quoted strings are skipped when balancing parens and
+        // splitting on the declaration colon.
+        assert_eq!(
+            width("@supports (font-family: \")\") { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (font-family: \"a:b\") { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
         );
         // A declaration value containing a top-level
         // `and`/`or` word is still one declaration
