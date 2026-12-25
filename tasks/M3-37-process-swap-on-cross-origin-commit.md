@@ -1,9 +1,9 @@
 ---
 id: M3-37
 title: Swap renderer process on a cross-origin redirect
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-37
+agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
   - M3-34
   - M3-56
