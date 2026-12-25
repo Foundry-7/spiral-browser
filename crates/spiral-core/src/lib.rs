@@ -241,7 +241,10 @@ impl HelloMessage {
     /// prepared POST body in the renderer and adopts the
     /// response there. A version-10 peer has no field path,
     /// so the handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 11;
+    /// Version 12 (M3-37): [`RendererToBrowser::NavigationRedirect`]
+    /// reports a cross-origin navigation redirect so the browser
+    /// swaps to the destination site's renderer.
+    pub const PROTOCOL_VERSION: u32 = 12;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -750,6 +753,21 @@ pub enum RendererToBrowser {
         post_replay: bool,
         /// Body to replay (empty for GET).
         body: String,
+    },
+    /// A navigation stopped at a cross-origin redirect
+    /// (M3-37): the renderer did not follow it (per-site
+    /// isolation); the browser validates `url`, counts the
+    /// hop against the cumulative redirect budget, and
+    /// drives the next hop in the destination site's
+    /// renderer with `redirecting_url` as the initiator.
+    NavigationRedirect {
+        /// Tab the navigation belongs to.
+        tab_id: TabId,
+        /// Redirect target URL (renderer-resolved).
+        url: String,
+        /// Redirecting hop URL (used to judge SameSite when
+        /// it matches the reporting renderer's site).
+        redirecting_url: String,
     },
     /// Find-in-page status answering a `FindText`/`FindAdvance`
     /// request: `current` is 1-based (0 when there are no

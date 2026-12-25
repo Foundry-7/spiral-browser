@@ -220,7 +220,10 @@ impl NavigationGrants {
     }
 
     /// The tab closed or left for another renderer: it may no longer
-    /// connect through this one.
+    /// connect through this one. Keeps any recorded `dialled` endpoints
+    /// so a tab that returns later in a redirect chain and reuses a
+    /// pooled connection still binds `cookie_store` (M3-37); call
+    /// [`Self::clear_dials`] when the tab is permanently closed.
     pub fn revoke(&self, tab_id: TabId) {
         {
             let mut state = self.state();
@@ -231,6 +234,19 @@ impl NavigationGrants {
             state.documents.remove(&tab_id);
             state.document_left_target.remove(&tab_id);
         }
+        if let Some(record) = self
+            .dials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&tab_id)
+        {
+            record.chain_anchored = false;
+            record.current_site = None;
+        }
+    }
+
+    /// Drop all dial records for `tab_id` when the tab closes.
+    pub fn clear_dials(&self, tab_id: TabId) {
         self.dials
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1572,5 +1588,40 @@ mod tests {
         assert!(token_matches(&a, &a.clone()));
         assert!(!token_matches(&a, &b));
         assert!(!token_matches(&a, &a[1..]));
+    }
+
+    #[tokio::test]
+    async fn revoke_keeps_dialled_endpoints_until_clear_dials() {
+        let cookies: Arc<dyn CookieStore> = Arc::new(spiral_network::LocalCookieStore::new(
+            spiral_network::CookieJar::new(),
+        ));
+        let app = cookie_policy("https://a.example", Arc::clone(&cookies));
+        let target = Url::parse("https://a.example/").unwrap();
+        app.grants.open(TabId(1), None, Some(&target));
+        app.record_dial(
+            TabId(1),
+            "https",
+            "a.example",
+            443,
+            BrokerPurpose::Navigation,
+        );
+        app.grants.revoke(TabId(1));
+        assert!(!app.grants.serves(TabId(1)));
+        // Returning to the same renderer re-opens the tab and
+        // still binds pooled-connection cookie stores.
+        app.grants.open(TabId(1), None, Some(&target));
+        app.cookie_store(
+            TabId(1),
+            "https://a.example/",
+            &["back=1; Path=/".to_string()],
+            false,
+        )
+        .await;
+        assert!(app
+            .cookie_query(TabId(1), "https://a.example/", true, true, true, false)
+            .await
+            .contains("back=1"));
+        app.grants.clear_dials(TabId(1));
+        assert!(app.dials_for(TabId(1)).dialled.is_empty());
     }
 }

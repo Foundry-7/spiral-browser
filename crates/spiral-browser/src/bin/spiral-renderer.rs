@@ -1275,6 +1275,17 @@ fn agent_error_from_session(err: McpSessionError) -> AgentError {
     }
 }
 
+/// Outcome of a renderer navigation (M3-37): committed in
+/// this renderer, or stopped at a cross-origin redirect for
+/// the browser to swap to the destination site's renderer.
+enum NavigateOutcome {
+    Committed(usize),
+    CrossSiteRedirect {
+        target: String,
+        redirecting_url: String,
+    },
+}
+
 /// Outcome of a window POST (M3-55 round 2): adopted in
 /// this renderer, or stopped at a cross-site redirect for
 /// the browser to drive onward.
@@ -1304,19 +1315,25 @@ impl RendererSession {
         &mut self,
         url: &str,
         initiator: Option<&str>,
-    ) -> Result<usize, McpSessionError> {
+    ) -> Result<NavigateOutcome, McpSessionError> {
         // Snapshot the previous document context: the inner
         // navigation installs a navigation context before
-        // fetching, and every failure path must restore the
-        // context that belongs to the DOM it leaves current
-        // (review round 2) — otherwise later subresource
-        // fetches inherit the failed URL's empty navigation
-        // context instead of the retained page's policies.
+        // fetching, and every failure (or cross-origin swap)
+        // must restore the context that belongs to the DOM it
+        // leaves current (review round 2) — otherwise later
+        // subresource fetches inherit the failed URL's empty
+        // navigation context instead of the retained page's
+        // policies.
         let previous_context = self.client.security_context();
         match self.navigate_inner(url, initiator).await {
-            Ok(bytes) => {
+            Ok(NavigateOutcome::Committed(bytes)) => {
                 self.last_navigation_error = None;
-                Ok(bytes)
+                Ok(NavigateOutcome::Committed(bytes))
+            }
+            Ok(redirect @ NavigateOutcome::CrossSiteRedirect { .. }) => {
+                self.client.set_security_context(previous_context);
+                self.last_navigation_error = None;
+                Ok(redirect)
             }
             Err(err) => {
                 self.client.set_security_context(previous_context);
@@ -1330,7 +1347,7 @@ impl RendererSession {
         &mut self,
         url: &str,
         initiator: Option<&str>,
-    ) -> Result<usize, McpSessionError> {
+    ) -> Result<NavigateOutcome, McpSessionError> {
         let parsed = Url::parse(url).map_err(|err| McpSessionError::Network(err.to_string()))?;
         let mut context = navigation_security_context(&parsed);
         // An initiator that does not parse fails the navigation:
@@ -1340,7 +1357,68 @@ impl RendererSession {
             .transpose()
             .map_err(|err| McpSessionError::Network(err.to_string()))?;
         self.client.set_security_context(Some(context));
-        let mut response = self.client.get_streaming(url).await?;
+        let previous_redirects = self.client.max_redirects();
+        self.client.set_max_redirects(0);
+        let outcome = self.navigate_inner_loop(url, parsed).await;
+        self.client.set_max_redirects(previous_redirects);
+        outcome
+    }
+
+    async fn navigate_inner_loop(
+        &mut self,
+        url: &str,
+        parsed: Url,
+    ) -> Result<NavigateOutcome, McpSessionError> {
+        let mut current = parsed.clone();
+        let mut redirects = 0usize;
+        let mut response = loop {
+            let current_str = current.to_string();
+            if let Some(upgraded) = self.client.hsts_upgrade_target(&current_str) {
+                if spiral_browser::site_key(&upgraded) != spiral_browser::site_key(&current_str) {
+                    return Ok(NavigateOutcome::CrossSiteRedirect {
+                        target: upgraded,
+                        redirecting_url: current_str,
+                    });
+                }
+            }
+            let mut resp = self.client.get_streaming(&current_str).await?;
+            if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = resp.headers().get("location").cloned() {
+                    let next = Url::parse_with_base(&location, &current).map_err(|e| {
+                        McpSessionError::Network(format!(
+                            "invalid redirect Location {location:?}: {e}"
+                        ))
+                    })?;
+                    if !matches!(next.scheme(), "http" | "https") {
+                        return Err(McpSessionError::Network(format!(
+                            "redirect to unsupported scheme {:?}",
+                            next.scheme()
+                        )));
+                    }
+                    // Drain the 3xx body so the connection
+                    // returns to the pool without touching the
+                    // redirect destination.
+                    while resp.next_chunk().await?.is_some() {}
+                    let next_str = next.to_string();
+                    if spiral_browser::site_key(&next_str) != spiral_browser::site_key(&current_str)
+                    {
+                        return Ok(NavigateOutcome::CrossSiteRedirect {
+                            target: next_str,
+                            redirecting_url: current_str,
+                        });
+                    }
+                    redirects += 1;
+                    if redirects > 5 {
+                        return Err(McpSessionError::Network(format!(
+                            "too many redirects (max 5) for {current_str}"
+                        )));
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            break resp;
+        };
         let final_url = response.final_url().to_string();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -1374,11 +1452,15 @@ impl RendererSession {
         self.dom = Some(dom);
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
-        self.initiator = initiator.map(str::to_string);
+        self.initiator = self
+            .client
+            .security_context()
+            .and_then(|ctx| ctx.navigation_initiator)
+            .map(|u| u.to_string());
         self.status = response.status();
         self.find.clear();
         self.forms = spiral_paint::FormState::default();
-        Ok(document.bytes)
+        Ok(NavigateOutcome::Committed(document.bytes))
     }
 
     /// Fetch one external script's text through this
@@ -3059,13 +3141,32 @@ async fn serve_navigation(
     let previous_scroll_y = session.scroll_y;
     let previous_status = session.status;
     let previous_context = session.client.security_context();
-    if let Err(err) = session.navigate(url, initiator).await {
-        eprintln!("spiral-renderer: navigate {url} failed: {err}");
-        // An https error response can still carry a valid HSTS
-        // header (recorded in-memory during the fetch); persist
-        // it merged just like a success.
-        session.persist_hsts(profile_dir);
-        return send_bare_complete(transport, tab_id, url.to_string()).await;
+    match session.navigate(url, initiator).await {
+        Ok(NavigateOutcome::Committed(_)) => {}
+        Ok(NavigateOutcome::CrossSiteRedirect {
+            target,
+            redirecting_url,
+        }) => {
+            session.persist_hsts(profile_dir);
+            transport
+                .send(&IPCMessage::RendererToBrowser(
+                    RendererToBrowser::NavigationRedirect {
+                        tab_id,
+                        url: target,
+                        redirecting_url,
+                    },
+                ))
+                .await?;
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("spiral-renderer: navigate {url} failed: {err}");
+            // An https error response can still carry a valid HSTS
+            // header (recorded in-memory during the fetch); persist
+            // it merged just like a success.
+            session.persist_hsts(profile_dir);
+            return send_bare_complete(transport, tab_id, url.to_string()).await;
+        }
     }
     session.persist_hsts(profile_dir);
     let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());

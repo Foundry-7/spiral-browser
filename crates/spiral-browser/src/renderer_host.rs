@@ -214,6 +214,25 @@ pub fn site_key(url: &str) -> Option<String> {
     ))
 }
 
+/// Fail-closed cross-site initiator sentinel: when a renderer's
+/// claimed `redirecting_url` does not match its own spawn site,
+/// the browser substitutes this so SameSite=Strict cookies are
+/// never released on a forged claim.
+pub(crate) const CROSS_SITE_INITIATOR: &str = "http://initiator.invalid/";
+
+/// Validate a renderer-reported `redirecting_url` against the
+/// reporting renderer's `current_site`. Returns `redirecting_url`
+/// only when its site key matches `current_site`; otherwise fails
+/// closed to [`CROSS_SITE_INITIATOR`] (M3-37).
+#[must_use]
+pub(crate) fn redirect_initiator(current_site: &str, redirecting_url: &str) -> String {
+    if site_key(redirecting_url).as_deref() == Some(current_site) {
+        redirecting_url.to_string()
+    } else {
+        CROSS_SITE_INITIATOR.to_string()
+    }
+}
+
 /// What an [`RendererHost::ensure_renderer`] call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnsureOutcome {
@@ -1342,10 +1361,10 @@ impl RendererHost {
         };
         match recv_res {
             Ok(msg) => {
-                if let IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
-                    tab_id,
-                    ..
-                }) = &msg
+                if let IPCMessage::RendererToBrowser(
+                    RendererToBrowser::NavigateComplete { tab_id, .. }
+                    | RendererToBrowser::NavigationRedirect { tab_id, .. },
+                ) = &msg
                 {
                     if let Some(handle) = self.state.renderers.get(site) {
                         handle.grants.complete(*tab_id);
@@ -1494,6 +1513,7 @@ impl RendererHost {
         self.local_network.withdraw(tab_id);
         if let Some(handle) = self.state.renderers.get(&site) {
             handle.grants.revoke(tab_id);
+            handle.grants.clear_dials(tab_id);
         }
         if self.state.tab_sites.values().any(|s| s == &site) {
             return Ok(true);
@@ -1842,6 +1862,22 @@ mod tests {
         assert_ne!(
             site_key("https://example.com/"),
             site_key("http://example.com/")
+        );
+    }
+
+    #[test]
+    fn redirect_initiator_fails_closed_on_mismatched_site() {
+        assert_eq!(
+            redirect_initiator("http://a.example:80", "http://a.example/hop"),
+            "http://a.example/hop"
+        );
+        assert_eq!(
+            redirect_initiator("http://a.example:80", "https://b.example/forged"),
+            CROSS_SITE_INITIATOR
+        );
+        assert_eq!(
+            redirect_initiator("http://a.example:80", "not-a-url"),
+            CROSS_SITE_INITIATOR
         );
     }
 }
