@@ -218,6 +218,7 @@ fn execute_inner(
 ) -> Result<JsValue, FlowError> {
     let chunk = &compiled.chunk;
     loop {
+        interp.check_exec_budget()?;
         if frame.ip >= chunk.ops.len() {
             return Ok(match mode {
                 FrameMode::Script => frame.last_result.clone(),

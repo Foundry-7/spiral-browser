@@ -384,6 +384,9 @@ pub struct Interpreter {
     /// beyond the host's budget. `None` means unbounded
     /// (the pre-host behaviour for embedders/tests).
     pump_deadline: Option<Instant>,
+    /// Execution deadline for runaway script loops (M3-45).
+    exec_deadline: Option<Instant>,
+    exec_step_count: u64,
     /// CSP `'unsafe-eval'` verdict for this realm (M3-24):
     /// when false, the `Function` constructor refuses to
     /// build code. Hosts running untrusted pages set it from
@@ -394,6 +397,8 @@ pub struct Interpreter {
     call_depth: usize,
     /// Bytecode VM vs tree-walker selection (M2-06).
     exec_mode: ExecMode,
+    /// Evaluated ES module namespace objects keyed by canonical URL (M3-45).
+    modules: HashMap<String, JsObject>,
 }
 
 const MAX_CALL_DEPTH: usize = 512;
@@ -428,11 +433,14 @@ impl Interpreter {
             next_timer_id: 1,
             cancelled_timer_ids: HashSet::new(),
             pump_deadline: None,
+            exec_deadline: None,
+            exec_step_count: 0,
             eval_allowed: true,
             frames: Vec::new(),
             await_ctx: None,
             call_depth: 0,
             exec_mode: ExecMode::Auto,
+            modules: HashMap::new(),
         };
         interp.install_globals();
         interp
@@ -688,6 +696,26 @@ impl Interpreter {
         self.pump_deadline = deadline;
     }
 
+    /// Set (or clear) the execution deadline for runaway script loops.
+    pub(crate) fn set_exec_deadline(&mut self, deadline: Option<Instant>) {
+        self.exec_deadline = deadline;
+        self.exec_step_count = 0;
+    }
+
+    /// Check the execution deadline periodically (every 1024 steps).
+    #[inline]
+    pub(crate) fn check_exec_budget(&mut self) -> FlowResult<()> {
+        if let Some(deadline) = self.exec_deadline {
+            self.exec_step_count = self.exec_step_count.wrapping_add(1);
+            if (self.exec_step_count & 1023) == 0 && Instant::now() >= deadline {
+                return Err(FlowError::Engine(VortexError::Internal(
+                    "script execution budget exceeded".to_string(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn install_function_prototype_props(&mut self) {
         let Some(proto_obj) = self.function_prototype.as_object().cloned() else {
             return;
@@ -902,6 +930,11 @@ impl Interpreter {
                 Some(obj) => obj.get_own(name),
                 None => None,
             })
+    }
+
+    /// The `globalThis` / `window` object of this realm.
+    pub(crate) fn global_object(&self) -> JsValue {
+        self.global_object.clone()
     }
 
     pub(crate) fn object_prototype_value(&self) -> JsValue {
@@ -3460,6 +3493,7 @@ impl Interpreter {
 
     /// Execute one statement.
     pub(crate) fn exec_stmt(&mut self, stmt: &Stmt) -> FlowResult<Flow> {
+        self.check_exec_budget()?;
         match &stmt.kind {
             StmtKind::Expr(expr) => Ok(Flow::Normal(self.eval_expr(expr)?)),
             StmtKind::Var { declarations } => {
@@ -3623,10 +3657,12 @@ impl Interpreter {
     ) -> FlowResult<Flow> {
         let block_env = self.env.child(false);
         let mut result = self.exec_in_env(block, block_env);
-        if matches!(result, Err(FlowError::Suspend { .. })) {
-            // Suspension unwinds past the finally clause; the
-            // async driver re-executes this statement on resume,
-            // which runs the finally clause at true completion.
+        if matches!(
+            result,
+            Err(FlowError::Suspend { .. } | FlowError::Engine(VortexError::Internal(_)))
+        ) {
+            // Suspension or fatal budget exhaustion unwinds past
+            // catch/finally clauses without allowing scripts to trap it.
             return result;
         }
         if let Err(error) = &result {
@@ -5290,6 +5326,139 @@ impl Interpreter {
             }
             current = self.get_prototype_of(&current)?;
         }
+    }
+
+    /// Evaluate a parsed ES module in its own isolated scope,
+    /// resolving imports against previously evaluated modules in
+    /// `self.modules`. Returns the module namespace object.
+    pub(crate) fn run_module(
+        &mut self,
+        module_url: &str,
+        program: &Program,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> VortexResult<JsObject> {
+        if let Some(existing) = self.modules.get(module_url) {
+            return Ok(existing.clone());
+        }
+        let exports = JsObject::null_prototype("Module");
+        let module_env = Environment::new(Some(self.global_env.clone()));
+        let saved_env = self.env.clone();
+        let saved_this = self.this.clone();
+        self.env = module_env.clone();
+        self.this = JsValue::Undefined;
+
+        let res = (|| -> FlowResult<()> {
+            self.hoist_vars(&program.body, &module_env);
+            for stmt in &program.body {
+                match &stmt.kind {
+                    StmtKind::Import { specifiers, source } => {
+                        let target_url = resolve(source).ok_or_else(|| {
+                            FlowError::Engine(VortexError::ReferenceError(format!(
+                                "unresolved module specifier {source:?}"
+                            )))
+                        })?;
+                        let target_ns =
+                            self.modules.get(&target_url).cloned().ok_or_else(|| {
+                                FlowError::Engine(VortexError::ReferenceError(format!(
+                                    "module {target_url:?} has not been evaluated"
+                                )))
+                            })?;
+                        for spec in specifiers {
+                            match spec {
+                                crate::ast::stmt::ImportSpecifier::Default { local } => {
+                                    let val =
+                                        target_ns.get_own("default").unwrap_or(JsValue::Undefined);
+                                    module_env.define(local, val);
+                                }
+                                crate::ast::stmt::ImportSpecifier::Named { imported, local } => {
+                                    let val =
+                                        target_ns.get_own(imported).unwrap_or(JsValue::Undefined);
+                                    module_env.define(local, val);
+                                }
+                                crate::ast::stmt::ImportSpecifier::Namespace { local } => {
+                                    module_env.define(local, JsValue::Object(target_ns.clone()));
+                                }
+                            }
+                        }
+                    }
+                    StmtKind::Export { declaration } => {
+                        use crate::ast::stmt::ExportDeclaration;
+                        match declaration {
+                            ExportDeclaration::Default(expr) => {
+                                let val = self.eval_expr(expr)?;
+                                exports.set("default", val);
+                            }
+                            ExportDeclaration::Named(specs) => {
+                                for spec in specs {
+                                    let val =
+                                        module_env.get(&spec.local).unwrap_or(JsValue::Undefined);
+                                    exports.set(&spec.exported, val);
+                                }
+                            }
+                            ExportDeclaration::AllFrom(source) => {
+                                let target_url = resolve(source).ok_or_else(|| {
+                                    FlowError::Engine(VortexError::ReferenceError(format!(
+                                        "unresolved module specifier {source:?}"
+                                    )))
+                                })?;
+                                let target_ns =
+                                    self.modules.get(&target_url).cloned().ok_or_else(|| {
+                                        FlowError::Engine(VortexError::ReferenceError(format!(
+                                            "module {target_url:?} has not been evaluated"
+                                        )))
+                                    })?;
+                                for key in target_ns.own_keys() {
+                                    if key != "default" {
+                                        if let Some(val) = target_ns.get_own(&key) {
+                                            exports.set(&key, val);
+                                        }
+                                    }
+                                }
+                            }
+                            ExportDeclaration::Decl(decl_kind) => {
+                                let inner = Stmt {
+                                    kind: (**decl_kind).clone(),
+                                    span: stmt.span,
+                                };
+                                self.hoist_vars(std::slice::from_ref(&inner), &module_env);
+                                let _ = self.exec_stmt(&inner)?;
+                                let mut names = Vec::new();
+                                match &**decl_kind {
+                                    StmtKind::Var { declarations }
+                                    | StmtKind::Let { declarations }
+                                    | StmtKind::Const { declarations } => {
+                                        for d in declarations {
+                                            collect_pattern_names(&d.pattern, &mut names);
+                                        }
+                                    }
+                                    StmtKind::FunctionDecl { name, .. }
+                                    | StmtKind::ClassDecl { name, .. } => {
+                                        names.push(name.clone());
+                                    }
+                                    _ => {}
+                                }
+                                for name in names {
+                                    if let Some(val) = module_env.get(&name) {
+                                        exports.set(&name, val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = self.exec_stmt(stmt)?;
+                    }
+                }
+            }
+            self.drain_microtasks()?;
+            Ok(())
+        })();
+
+        self.env = saved_env;
+        self.this = saved_this;
+        res.map_err(|err| self.flow_to_engine_error(err))?;
+        self.modules.insert(module_url.to_string(), exports.clone());
+        Ok(exports)
     }
 
     /// Execute a full program, then drain microtasks and

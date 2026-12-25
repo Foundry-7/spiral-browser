@@ -342,7 +342,7 @@ fn collect_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut Vec<Str
 /// against the document URL at collection time; the
 /// same-origin and CSP verdicts are taken at run time.
 #[cfg(any(unix, windows))]
-enum PageScript {
+enum PageScriptKind {
     Inline {
         source: String,
         nonce: Option<String>,
@@ -353,6 +353,21 @@ enum PageScript {
     },
 }
 
+/// One `<script>` element queued from the parsed DOM (M3-24, M3-45).
+#[cfg(any(unix, windows))]
+struct PageScript {
+    node_id: spiral_dom::NodeId,
+    is_module: bool,
+    is_async: bool,
+    is_defer: bool,
+    kind: PageScriptKind,
+}
+
+/// Wall-clock budget charged per script execution (M3-45) so
+/// a tight loop cannot hang the renderer process.
+#[cfg(any(unix, windows))]
+const PAGE_EXEC_BUDGET: std::time::Duration = std::time::Duration::from_millis(2_000);
+
 /// Wall-clock budget charged per timer-pump stage and per
 /// script `execute` (M3-24, review round 2): only time in
 /// timer callbacks and waits counts — script fetch and
@@ -361,7 +376,7 @@ enum PageScript {
 /// delays its first frame by at most a few budgets; the
 /// timers stay scheduled in the (discarded) runtime
 /// either way — a retained event loop across frames is
-/// later work (M3-45).
+/// deferred to follow-up work.
 #[cfg(any(unix, windows))]
 const PAGE_TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_000);
 
@@ -385,33 +400,43 @@ fn collect_element_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut
     }
 }
 
-/// Queue the document's parser-inserted classic scripts in
-/// document order (M3-24): inline bodies and `src`
-/// resolutions. Module scripts and non-JavaScript `type`s
-/// are skipped (documented subset); a script with `src`
-/// ignores its inline body, per spec.
+/// Collect `<script>` elements in document order not yet in `seen`
+/// (M3-24, M3-45): classic scripts and `type="module"` scripts.
+/// A script with `src` ignores its inline body, per spec.
 #[cfg(any(unix, windows))]
-fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
+fn collect_page_scripts(
+    dom: &spiral_dom::Dom,
+    base: &Url,
+    seen: &mut std::collections::HashSet<spiral_dom::NodeId>,
+) -> Vec<PageScript> {
     let mut scripts = Vec::new();
     for id in dom.descendants_by_tag(dom.root, "script") {
+        if !seen.insert(id) || dom.is_script_inert(id) {
+            continue;
+        }
         let ty = dom
             .get_attribute(id, "type")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        match ty.as_str() {
+        let is_module = match ty.as_str() {
             ""
             | "text/javascript"
             | "application/javascript"
             | "text/ecmascript"
-            | "application/ecmascript" => {}
-            "module" => {
-                eprintln!("spiral-renderer: module scripts are not supported yet; skipping one");
-                continue;
-            }
+            | "application/ecmascript" => false,
+            "module" => true,
             _ => continue,
-        }
+        };
+        let is_async = dom.has_attribute(id, "async");
+        // Module scripts are deferred by default unless `async` is set;
+        // classic `defer` only applies when `src` is present.
         let src = dom.get_attribute(id, "src").map(str::trim);
+        let is_defer = if is_module {
+            !is_async
+        } else {
+            src.is_some() && !is_async && dom.has_attribute(id, "defer")
+        };
         match src {
             // Present-but-empty src fetches nothing and
             // suppresses the inline body (review round 2).
@@ -419,9 +444,15 @@ fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
                 eprintln!("spiral-renderer: empty script src; skipping");
             }
             Some(src) => match Url::parse_with_base(src, base) {
-                Ok(resolved) => scripts.push(PageScript::External {
-                    resolved: resolved.as_str(),
-                    integrity: dom.get_attribute(id, "integrity").map(str::to_string),
+                Ok(resolved) => scripts.push(PageScript {
+                    node_id: id,
+                    is_module,
+                    is_async,
+                    is_defer,
+                    kind: PageScriptKind::External {
+                        resolved: resolved.as_str(),
+                        integrity: dom.get_attribute(id, "integrity").map(str::to_string),
+                    },
                 }),
                 Err(err) => {
                     eprintln!("spiral-renderer: unresolvable script src {src:?}: {err}");
@@ -430,9 +461,15 @@ fn collect_page_scripts(dom: &spiral_dom::Dom, base: &Url) -> Vec<PageScript> {
             None => {
                 let mut source = String::new();
                 collect_element_text(dom, id, &mut source);
-                scripts.push(PageScript::Inline {
-                    source,
-                    nonce: dom.get_attribute(id, "nonce").map(str::to_string),
+                scripts.push(PageScript {
+                    node_id: id,
+                    is_module,
+                    is_async,
+                    is_defer,
+                    kind: PageScriptKind::Inline {
+                        source,
+                        nonce: dom.get_attribute(id, "nonce").map(str::to_string),
+                    },
                 });
             }
         }
@@ -1093,18 +1130,6 @@ async fn load_page_images(
     images
 }
 
-/// Same-origin test for the external-script subset
-/// (M3-24): scheme plus serialised origin must match (an
-/// opaque origin serialises empty/`null` and never matches
-/// a same-origin partner by accident here because the
-/// scheme of a real document is http/https).
-#[cfg(any(unix, windows))]
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && !a.serialised_origin().is_empty()
-        && a.serialised_origin() == b.serialised_origin()
-}
-
 /// Whether a MIME essence is a JavaScript MIME type
 /// (HTML spec list, classic-script subset). A present but
 /// non-JavaScript `Content-Type` refuses the script body
@@ -1149,9 +1174,11 @@ async fn pump_page_timers(vortex: &mut Vortex, budget: std::time::Duration) {
     let deadline = std::time::Instant::now() + budget;
     vortex.set_timer_deadline(Some(deadline));
     loop {
+        vortex.set_execution_deadline(Some(deadline));
         if let Err(err) = vortex.pump() {
             eprintln!("spiral-renderer: page timer callback failed: {err:?}");
         }
+        vortex.set_execution_deadline(None);
         let Some(wait) = vortex.next_timer_in() else {
             return;
         };
@@ -1356,15 +1383,10 @@ impl RendererSession {
 
     /// Fetch one external script's text through this
     /// session's client (brokered, filtered, and under the
-    /// document security context — M3-24). `None` (logged)
-    /// on any failure or oversize body: a failed script
-    /// fetch never fails the navigation.
-    async fn fetch_script_text(
-        &self,
-        url: &str,
-        document: &Url,
-        integrity: Option<&str>,
-    ) -> Option<String> {
+    /// document security context — M3-24/M3-45). `None`
+    /// (logged) on any failure or oversize body: a failed
+    /// script fetch never fails the navigation.
+    async fn fetch_script_text(&self, url: &str, integrity: Option<&str>) -> Option<String> {
         let mut response = match self.client.get_streaming(url).await {
             Ok(response) => response,
             Err(err) => {
@@ -1375,21 +1397,6 @@ impl RendererSession {
         let status = response.status();
         if !(200..300).contains(&status) {
             eprintln!("spiral-renderer: script fetch {url} answered status {status}");
-            return None;
-        }
-        // Review round 1: the same-origin subset applies
-        // to the redirect-final URL too — a same-origin
-        // src that redirects cross-origin must not smuggle
-        // a cross-origin body into execution.
-        let final_url = response.final_url().to_string();
-        let blocked = match Url::parse(&final_url) {
-            Ok(final_parsed) => !same_origin(&final_parsed, document),
-            Err(_) => true,
-        };
-        if blocked {
-            eprintln!(
-                "spiral-renderer: script {url} redirected cross-origin to {final_url}; skipping"
-            );
             return None;
         }
         // A present Content-Type must be a JavaScript MIME
@@ -1439,31 +1446,188 @@ impl RendererSession {
         Some(String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// Run the document's classic page scripts against its
-    /// DOM (M3-24), in document order, under the document
-    /// CSP installed by `navigate`: inline blocks need the
-    /// inline verdict, external scripts must be same-origin
-    /// (this slice's subset) and pass the fetch verdict,
-    /// and `Function` construction needs `'unsafe-eval'`.
-    /// A throwing or unparseable script is logged and
-    /// skipped — later scripts still run, exactly as a
-    /// browser isolates script elements. Then
-    /// `DOMContentLoaded` (document, then window) and
-    /// `load` (window) dispatch, with the bounded timer
-    /// pump between stages. Scriptless pages return at
-    /// once (no runtime is built).
-    async fn run_page_scripts(&mut self, dom: &PageDom, final_url: &Url) {
-        let scripts = {
-            let arena = dom.borrow();
-            collect_page_scripts(&arena, final_url)
+    /// Fetch and evaluate an ES module graph rooted at `(entry_url, entry_source)`
+    /// in post-order (dependencies before importers), checking CSP on every
+    /// dependency URL.
+    async fn run_module_graph(
+        &self,
+        vortex: &mut Vortex,
+        entry_url: &str,
+        entry_source: String,
+        document_url: &Url,
+        headers: &ResponseSecurityHeaders,
+    ) {
+        let mut sources: HashMap<String, String> = HashMap::new();
+        let mut deps_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut queue: std::collections::VecDeque<(String, Option<String>)> =
+            std::collections::VecDeque::new();
+        sources.insert(entry_url.to_string(), entry_source);
+        queue.push_back((entry_url.to_string(), None));
+
+        while let Some((mod_url, _)) = queue.pop_front() {
+            let Some(src) = sources.get(&mod_url) else {
+                continue;
+            };
+            let imports = match Vortex::parse_module_imports(src) {
+                Ok(list) => list,
+                Err(err) => {
+                    eprintln!("spiral-renderer: module parse {mod_url} failed: {err:?}");
+                    return;
+                }
+            };
+            let Ok(base) = Url::parse(&mod_url) else {
+                continue;
+            };
+            let mut resolved_deps = Vec::new();
+            for spec in imports {
+                let Ok(dep_url) = Url::parse_with_base(&spec, &base) else {
+                    eprintln!("spiral-renderer: unresolvable module specifier {spec:?}");
+                    return;
+                };
+                let dep_str = dep_url.as_str();
+                resolved_deps.push(dep_str.clone());
+                if sources.contains_key(&dep_str) {
+                    continue;
+                }
+                let verdict = headers.csp_allows(CspFetchKind::ScriptElem, document_url, &dep_url);
+                if !verdict.is_allowed() {
+                    eprintln!("spiral-renderer: module {dep_str} blocked by CSP ({verdict:?})");
+                    return;
+                }
+                let Some(dep_src) = self.fetch_script_text(&dep_str, None).await else {
+                    return;
+                };
+                sources.insert(dep_str.clone(), dep_src);
+                queue.push_back((dep_str, None));
+            }
+            deps_map.insert(mod_url, resolved_deps);
+        }
+
+        // Post-order traversal with cycle guard.
+        let mut post_order = Vec::new();
+        let mut state: HashMap<String, u8> = HashMap::new(); // 1 = visiting, 2 = done
+        let mut stack: Vec<(String, bool)> = vec![(entry_url.to_string(), false)];
+        while let Some((url, post)) = stack.pop() {
+            if post {
+                if state.get(&url).copied() != Some(2) {
+                    state.insert(url.clone(), 2);
+                    post_order.push(url);
+                }
+                continue;
+            }
+            if state.contains_key(&url) {
+                continue;
+            }
+            state.insert(url.clone(), 1);
+            stack.push((url.clone(), true));
+            if let Some(deps) = deps_map.get(&url) {
+                for dep in deps.iter().rev() {
+                    if !state.contains_key(dep) {
+                        stack.push((dep.clone(), false));
+                    }
+                }
+            }
+        }
+
+        for mod_url in post_order {
+            let Some(src) = sources.get(&mod_url) else {
+                continue;
+            };
+            let Ok(base) = Url::parse(&mod_url) else {
+                continue;
+            };
+            vortex.set_timer_deadline(Some(std::time::Instant::now() + PAGE_TIMER_BUDGET));
+            vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+            let res = vortex.execute_module(&mod_url, src, &|spec| {
+                Url::parse_with_base(spec, &base).ok().map(|u| u.as_str())
+            });
+            vortex.set_execution_deadline(None);
+            if let Err(err) = res {
+                eprintln!("spiral-renderer: module {mod_url} failed: {err:?}");
+                break;
+            }
+        }
+    }
+
+    async fn run_single_script(
+        &self,
+        vortex: &mut Vortex,
+        script: &PageScript,
+        final_url: &Url,
+        headers: &ResponseSecurityHeaders,
+    ) {
+        let (script_url, source) = match &script.kind {
+            PageScriptKind::Inline { source, nonce } => {
+                let verdict = headers.csp_allows_inline(
+                    CspFetchKind::ScriptElem,
+                    source.as_bytes(),
+                    nonce.as_deref(),
+                );
+                if !verdict.is_allowed() {
+                    eprintln!("spiral-renderer: inline script blocked by CSP ({verdict:?})");
+                    return;
+                }
+                (
+                    format!("{}#inline-{}", final_url.as_str(), script.node_id),
+                    source.clone(),
+                )
+            }
+            PageScriptKind::External {
+                resolved,
+                integrity,
+            } => {
+                let Ok(target) = Url::parse(resolved) else {
+                    return;
+                };
+                let verdict = headers.csp_allows(CspFetchKind::ScriptElem, final_url, &target);
+                if !verdict.is_allowed() {
+                    eprintln!("spiral-renderer: script {resolved} blocked by CSP ({verdict:?})");
+                    return;
+                }
+                let Some(text) = self.fetch_script_text(resolved, integrity.as_deref()).await
+                else {
+                    return;
+                };
+                (resolved.clone(), text)
+            }
         };
-        if scripts.is_empty() {
+        if script.is_module {
+            self.run_module_graph(vortex, &script_url, source, final_url, headers)
+                .await;
+        } else {
+            vortex.set_timer_deadline(Some(std::time::Instant::now() + PAGE_TIMER_BUDGET));
+            vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+            if let Err(err) = vortex.execute(&source) {
+                eprintln!("spiral-renderer: page script failed: {err:?}");
+            }
+            vortex.set_execution_deadline(None);
+        }
+    }
+
+    /// Run the document's page scripts against its DOM (M3-24, M3-45):
+    /// immediate/async classic scripts in document order (draining
+    /// dynamically inserted scripts), then deferred classic and
+    /// `type="module"` scripts in document order, then `DOMContentLoaded`,
+    /// timers, `load`, `window.onload`, and `<body onload>`.
+    async fn run_page_scripts(&mut self, dom: &PageDom, final_url: &Url) {
+        let mut seen = std::collections::HashSet::new();
+        let initial = {
+            let arena = dom.borrow();
+            collect_page_scripts(&arena, final_url, &mut seen)
+        };
+        if initial.is_empty()
+            && !dom
+                .borrow()
+                .descendants_by_tag(dom.borrow().root, "body")
+                .iter()
+                .any(|&id| dom.borrow().has_attribute(id, "onload"))
+        {
             return;
         }
         let Some(context) = self.client.security_context() else {
             return;
         };
-        let headers = &context.document_headers;
+        let headers = context.document_headers.clone();
         let mut vortex = Vortex::new();
         if let Err(err) = vortex.init() {
             eprintln!("spiral-renderer: script runtime init failed: {err:?}");
@@ -1473,79 +1637,72 @@ impl RendererSession {
         let (document, window) = vortex.attach_page_dom(Rc::clone(dom), Rc::clone(&listeners));
         let eval_allowed = headers.csp_policies().iter().all(csp_allows_eval);
         vortex.set_eval_allowed(eval_allowed);
-        // Timer budgets are charged per execute/pump stage
-        // (review round 2): the deadline is refreshed right
-        // before each script's `execute` below and at each
-        // pump stage, so fetch time and script-body time
-        // never silently drop due timers.
-        for script in &scripts {
-            let source = match script {
-                PageScript::Inline { source, nonce } => {
-                    let verdict = headers.csp_allows_inline(
-                        CspFetchKind::ScriptElem,
-                        source.as_bytes(),
-                        nonce.as_deref(),
-                    );
-                    if !verdict.is_allowed() {
-                        eprintln!("spiral-renderer: inline script blocked by CSP ({verdict:?})");
-                        continue;
-                    }
-                    source.clone()
+
+        let mut deferred = Vec::new();
+        let mut immediate: std::collections::VecDeque<PageScript> = initial
+            .into_iter()
+            .filter_map(|s| {
+                if s.is_defer && !s.is_async {
+                    deferred.push(s);
+                    None
+                } else {
+                    Some(s)
                 }
-                PageScript::External {
-                    resolved,
-                    integrity,
-                } => {
-                    let Ok(target) = Url::parse(resolved) else {
-                        continue;
-                    };
-                    if !same_origin(&target, final_url) {
-                        eprintln!(
-                            "spiral-renderer: cross-origin script {resolved} skipped (same-origin subset)"
-                        );
-                        continue;
-                    }
-                    // Nonce/hash verdicts apply to inline
-                    // scripts only (the URL verdict has no
-                    // nonce input): a nonce-only policy
-                    // fails closed here. M3-45 owns lifting
-                    // this with cross-origin scripts.
-                    let verdict = headers.csp_allows(CspFetchKind::ScriptElem, final_url, &target);
-                    if !verdict.is_allowed() {
-                        eprintln!(
-                            "spiral-renderer: script {resolved} blocked by CSP ({verdict:?})"
-                        );
-                        continue;
-                    }
-                    match self
-                        .fetch_script_text(resolved, final_url, integrity.as_deref())
-                        .await
-                    {
-                        Some(text) => text,
-                        None => continue,
-                    }
-                }
+            })
+            .collect();
+
+        while let Some(script) = immediate.pop_front() {
+            self.run_single_script(&mut vortex, &script, final_url, &headers)
+                .await;
+            let added = {
+                let arena = dom.borrow();
+                collect_page_scripts(&arena, final_url, &mut seen)
             };
-            vortex.set_timer_deadline(Some(std::time::Instant::now() + PAGE_TIMER_BUDGET));
-            if let Err(err) = vortex.execute(&source) {
-                eprintln!("spiral-renderer: page script failed: {err:?}");
+            for s in added {
+                if s.is_defer && !s.is_async {
+                    deferred.push(s);
+                } else {
+                    immediate.push_back(s);
+                }
             }
         }
+
+        for script in &deferred {
+            self.run_single_script(&mut vortex, script, final_url, &headers)
+                .await;
+        }
+
+        // Drain any scripts dynamically inserted by deferred/module scripts.
+        loop {
+            let added = {
+                let arena = dom.borrow();
+                collect_page_scripts(&arena, final_url, &mut seen)
+            };
+            if added.is_empty() {
+                break;
+            }
+            for s in &added {
+                self.run_single_script(&mut vortex, s, final_url, &headers)
+                    .await;
+            }
+        }
+
         for (target, ty, value) in [
             ("document", "DOMContentLoaded", &document),
             ("window", "DOMContentLoaded", &window),
         ] {
+            vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
             if let Err(err) = dispatch_page_event(&mut vortex, &listeners, target, ty, value) {
                 eprintln!("spiral-renderer: {ty} listener failed: {err:?}");
             }
+            vortex.set_execution_deadline(None);
         }
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
+        vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
         if let Err(err) = dispatch_page_event(&mut vortex, &listeners, "window", "load", &window) {
             eprintln!("spiral-renderer: load listener failed: {err:?}");
         }
-        // `window.onload` property handler (subset: runs
-        // after registered load listeners; `<body onload>`
-        // content attributes are M3-45).
+        vortex.set_execution_deadline(None);
         let onload = match &window {
             JsValue::Object(obj) => obj.get("onload"),
             _ => None,
@@ -1556,10 +1713,33 @@ impl RendererSession {
             event.set("target", window.clone());
             event.set("currentTarget", window.clone());
             event.set("bubbles", JsValue::Bool(false));
+            vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
             if let Err(err) =
                 vortex.call_value(handler, window.clone(), vec![JsValue::Object(event)])
             {
                 eprintln!("spiral-renderer: window.onload handler failed: {err:?}");
+            }
+            vortex.set_execution_deadline(None);
+        }
+        // `<body onload="...">` content attribute (gated by CSP `script-src-attr`).
+        let body_onload = {
+            let arena = dom.borrow();
+            arena
+                .descendants_by_tag(arena.root, "body")
+                .first()
+                .and_then(|&id| arena.get_attribute(id, "onload").map(str::to_string))
+        };
+        if let Some(code) = body_onload {
+            let verdict =
+                headers.csp_allows_inline(CspFetchKind::ScriptAttr, code.as_bytes(), None);
+            if verdict.is_allowed() {
+                vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+                if let Err(err) = vortex.execute(&code) {
+                    eprintln!("spiral-renderer: body onload failed: {err:?}");
+                }
+                vortex.set_execution_deadline(None);
+            } else {
+                eprintln!("spiral-renderer: body onload blocked by CSP ({verdict:?})");
             }
         }
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;

@@ -28,15 +28,38 @@ pub fn parse(tokens: &[Token]) -> VortexResult<Program> {
     })
 }
 
+/// Parse a token stream as an ES module (`import`/`export` allowed).
+pub fn parse_module(tokens: &[Token]) -> VortexResult<Program> {
+    let mut parser = Parser::new_module(tokens);
+    let body = parser.parse_statement_list()?;
+    Ok(Program {
+        body,
+        is_module: true,
+    })
+}
+
 /// Stateful recursive descent parser.
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    pub(crate) is_module: bool,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            is_module: false,
+        }
+    }
+
+    pub fn new_module(tokens: &'a [Token]) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            is_module: true,
+        }
     }
 
     /// Current token.

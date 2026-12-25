@@ -294,6 +294,7 @@ struct JsObjectInner {
     proxy: Option<ProxySlot>,
     promise: Option<PromiseState>,
     primitive: Option<JsValue>,
+    node_id: Option<spiral_dom::NodeId>,
     extensible: bool,
 }
 
@@ -319,6 +320,7 @@ impl JsObject {
                 proxy: None,
                 promise: None,
                 primitive: None,
+                node_id: None,
                 extensible: true,
             })),
         }
@@ -360,6 +362,16 @@ impl JsObject {
     /// Link (or clear) the prototype.
     pub(crate) fn set_prototype_value(&self, prototype: Option<JsValue>) {
         self.inner.borrow_mut().prototype = prototype;
+    }
+
+    /// Internal `[[NodeId]]` slot for live DOM wrappers (invisible to JS).
+    pub(crate) fn node_id(&self) -> Option<spiral_dom::NodeId> {
+        self.inner.borrow().node_id
+    }
+
+    /// Set the internal `[[NodeId]]` slot on a live DOM wrapper.
+    pub(crate) fn set_node_id(&self, id: Option<spiral_dom::NodeId>) {
+        self.inner.borrow_mut().node_id = id;
     }
 
     /// Get a data property by key, walking the prototype chain.

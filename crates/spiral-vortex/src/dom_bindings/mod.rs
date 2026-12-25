@@ -32,6 +32,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+mod html_fragment;
+mod selector;
+
 use crate::builtins::dom;
 use crate::error::VortexResult;
 use crate::runtime::Vortex;
@@ -109,10 +112,6 @@ pub fn new_listener_registry() -> PageListeners {
     Rc::new(RefCell::new(Vec::new()))
 }
 
-/// Non-enumerable own property carrying a live object's
-/// arena id (see the module docs).
-const NODE_ID_PROP: &str = "__spiralNodeId";
-
 fn dom_type_error(message: impl Into<String>) -> FlowError {
     type_error_pub(message.into())
 }
@@ -121,16 +120,13 @@ fn map_dom_error(err: impl std::fmt::Debug) -> FlowError {
     dom_type_error(format!("{err:?}"))
 }
 
-/// The arena id a live node object carries, if any.
+/// The arena id a live node object carries in its internal slot, if any.
 fn node_id_of(value: &JsValue) -> Option<NodeId> {
     let obj = match value {
         JsValue::Object(obj) | JsValue::Function(obj) => obj,
         _ => return None,
     };
-    match obj.get_own(NODE_ID_PROP) {
-        Some(JsValue::Number(n)) if n >= 0.0 => Some(n as NodeId),
-        _ => None,
-    }
+    obj.node_id()
 }
 
 /// Argument `index` as a WebIDL DOMString (missing → empty).
@@ -151,24 +147,27 @@ fn text_value_string(interp: &mut Interpreter, value: &JsValue) -> FlowResult<St
 }
 
 /// Concatenated text of `id`'s subtree (its own text for
-/// text/comment nodes), in document order.
+/// text/comment nodes), in document order, iteratively.
 fn collect_text_into(dom: &Dom, id: NodeId, out: &mut String) {
-    match dom.node_kind(id) {
-        Some(NodeKind::Text) => {
-            if let Some(text) = dom.get_text(id) {
-                out.push_str(&text.content);
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        match dom.node_kind(cur) {
+            Some(NodeKind::Text) => {
+                if let Some(text) = dom.get_text(cur) {
+                    out.push_str(&text.content);
+                }
             }
-        }
-        Some(NodeKind::Comment) => {
-            if let Some(spiral_dom::Node::Comment(comment)) = dom.get_node(id) {
-                out.push_str(&comment.content);
+            Some(NodeKind::Comment) => {
+                if let Some(spiral_dom::Node::Comment(comment)) = dom.get_node(cur) {
+                    out.push_str(&comment.content);
+                }
             }
+            _ => {}
         }
-        _ => {}
-    }
-    if let Some(children) = dom.get_children(id) {
-        for child in children {
-            collect_text_into(dom, child, out);
+        if let Some(children) = dom.get_children(cur) {
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
         }
     }
 }
@@ -239,38 +238,25 @@ fn is_ancestor_or_self(dom: &Dom, ancestor: NodeId, id: NodeId) -> bool {
 
 /// First element in document order whose reflected `id`
 /// equals `sought` (dynamic `getElementById` semantics over
-/// the live tree).
+/// the live tree, iterative).
 fn find_element_by_id(dom: &Dom, sought: &str) -> Option<NodeId> {
-    fn walk(dom: &Dom, id: NodeId, sought: &str) -> Option<NodeId> {
-        if dom.get_tag(id).is_some() && dom.reflected_id(id) == sought {
-            return Some(id);
-        }
-        for child in dom.get_children(id).unwrap_or_default() {
-            if let Some(found) = walk(dom, child, sought) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    walk(dom, dom.root, sought)
+    dom.descendants(dom.root)
+        .map(|(id, _)| id)
+        .find(|&id| dom.get_tag(id).is_some() && dom.reflected_id(id) == sought)
 }
 
 /// All element descendants of `id` in document order
-/// (the `*` query behind `getElementsByTagName`).
+/// (the `*` query behind `getElementsByTagName`, iterative).
 fn all_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
-    for child in dom.get_children(id).unwrap_or_default() {
-        if dom.get_tag(child).is_some() {
-            out.push(child);
+    for (nid, _) in dom.descendants(id) {
+        if nid != id && dom.get_tag(nid).is_some() {
+            out.push(nid);
         }
-        all_elements(dom, child, out);
     }
 }
 
 fn define_node_id(obj: &JsObject, id: NodeId) {
-    obj.define_descriptor(
-        NODE_ID_PROP,
-        PropDesc::data_attrs(JsValue::Number(id as f64), false, false, false),
-    );
+    obj.set_node_id(Some(id));
 }
 
 #[derive(Clone, Copy)]
@@ -467,6 +453,135 @@ fn make_remove_child(interp: &mut Interpreter, dom: &PageDom, parent: NodeId) ->
     })
 }
 
+/// `insertBefore(newNode, referenceNode)` for element/fragment `parent`.
+fn make_insert_before(interp: &mut Interpreter, dom: &PageDom, parent: NodeId) -> JsValue {
+    let arena = Rc::clone(dom);
+    interp.make_native("insertBefore", 2, move |_interp, _this, args, _new| {
+        let new_arg = args.first().cloned().unwrap_or(JsValue::Undefined);
+        let new_id = node_id_of(&new_arg)
+            .ok_or_else(|| dom_type_error("insertBefore first argument is not a DOM node"))?;
+        let ref_id = match args.get(1) {
+            None | Some(JsValue::Null | JsValue::Undefined) => None,
+            Some(other) => Some(node_id_of(other).ok_or_else(|| {
+                dom_type_error("insertBefore reference argument is not a DOM node")
+            })?),
+        };
+        arena
+            .borrow_mut()
+            .insert_before(parent, new_id, ref_id)
+            .map_err(map_dom_error)?;
+        Ok(new_arg)
+    })
+}
+
+/// `replaceChild(newChild, oldChild)` for element/fragment `parent`.
+fn make_replace_child(interp: &mut Interpreter, dom: &PageDom, parent: NodeId) -> JsValue {
+    let arena = Rc::clone(dom);
+    interp.make_native("replaceChild", 2, move |_interp, _this, args, _new| {
+        let new_arg = args.first().cloned().unwrap_or(JsValue::Undefined);
+        let old_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+        let new_id = node_id_of(&new_arg)
+            .ok_or_else(|| dom_type_error("replaceChild first argument is not a DOM node"))?;
+        let old_id = node_id_of(&old_arg)
+            .ok_or_else(|| dom_type_error("replaceChild second argument is not a DOM node"))?;
+        arena
+            .borrow_mut()
+            .replace_child(parent, new_id, old_id)
+            .map_err(map_dom_error)?;
+        Ok(old_arg)
+    })
+}
+
+/// `cloneNode(deep)` for any DOM node.
+fn make_clone_node(
+    interp: &mut Interpreter,
+    dom: &PageDom,
+    listeners: &PageListeners,
+    cache: &PageNodeCache,
+    id: NodeId,
+) -> JsValue {
+    let arena = Rc::clone(dom);
+    let listeners = Rc::clone(listeners);
+    let cache = Rc::clone(cache);
+    interp.make_native("cloneNode", 1, move |interp, _this, args, _new| {
+        let deep = matches!(args.first(), Some(JsValue::Bool(true)));
+        let cloned_id = arena
+            .borrow_mut()
+            .clone_node(id, deep)
+            .map_err(map_dom_error)?;
+        Ok(live_node_value(interp, &arena, &listeners, &cache, cloned_id).unwrap_or(JsValue::Null))
+    })
+}
+
+/// `querySelector(selectors)` scoped to `root`.
+fn make_query_selector(
+    interp: &mut Interpreter,
+    dom: &PageDom,
+    listeners: &PageListeners,
+    cache: &PageNodeCache,
+    root: NodeId,
+) -> JsValue {
+    let arena = Rc::clone(dom);
+    let listeners = Rc::clone(listeners);
+    let cache = Rc::clone(cache);
+    interp.make_native("querySelector", 1, move |interp, _this, args, _new| {
+        let sel = arg_string(interp, &args, 0)?;
+        let found = {
+            let dom_ref = arena.borrow();
+            selector::query_selector(&dom_ref, root, &sel).map_err(syntax_error_pub)?
+        };
+        Ok(found
+            .and_then(|nid| live_node_value(interp, &arena, &listeners, &cache, nid))
+            .unwrap_or(JsValue::Null))
+    })
+}
+
+/// `querySelectorAll(selectors)` scoped to `root` (static NodeList snapshot).
+fn make_query_selector_all(
+    interp: &mut Interpreter,
+    dom: &PageDom,
+    listeners: &PageListeners,
+    cache: &PageNodeCache,
+    root: NodeId,
+) -> JsValue {
+    let arena = Rc::clone(dom);
+    let listeners = Rc::clone(listeners);
+    let cache = Rc::clone(cache);
+    interp.make_native("querySelectorAll", 1, move |interp, _this, args, _new| {
+        let sel = arg_string(interp, &args, 0)?;
+        let ids = {
+            let dom_ref = arena.borrow();
+            selector::query_selector_all(&dom_ref, root, &sel).map_err(syntax_error_pub)?
+        };
+        Ok(JsValue::Object(make_live_collection(
+            interp, &arena, &listeners, &cache, "NodeList", ids,
+        )))
+    })
+}
+
+/// Live `innerHTML` accessor pair for element `id`.
+fn make_inner_html_accessor(
+    interp: &mut Interpreter,
+    dom: &PageDom,
+    id: NodeId,
+) -> (JsValue, JsValue) {
+    let dom_get = Rc::clone(dom);
+    let getter = interp.make_native("get innerHTML", 0, move |_interp, _this, _args, _new| {
+        let arena = dom_get.borrow();
+        Ok(JsValue::String(html_fragment::serialize_inner_html(
+            &arena, id,
+        )))
+    });
+    let dom_set = Rc::clone(dom);
+    let setter = interp.make_native("set innerHTML", 1, move |interp, _this, args, _new| {
+        let html = arg_string(interp, &args, 0)?;
+        let mut arena = dom_set.borrow_mut();
+        html_fragment::set_inner_html(&mut arena, id, &html).map_err(dom_type_error)?;
+        Ok(JsValue::Undefined)
+    });
+    (getter, setter)
+}
+
 /// `setAttribute(name, value)` for element `id`. The name
 /// goes through the HTML normalisation the arena leaves to
 /// this layer (`Dom::html_attribute_name`).
@@ -512,8 +627,77 @@ fn make_remove_attribute(interp: &mut Interpreter, dom: &PageDom, id: NodeId) ->
     })
 }
 
+type CollectionResolver = Rc<dyn Fn(&Dom) -> Vec<NodeId>>;
+
+/// A live Proxy-backed `NodeList`/`HTMLCollection` whose
+/// `length`, `item(i)`, and indexed `[i]` properties re-resolve
+/// against the live DOM on every access.
+fn make_dynamic_collection(
+    interp: &mut Interpreter,
+    dom: &PageDom,
+    listeners: &PageListeners,
+    cache: &PageNodeCache,
+    class: &'static str,
+    resolver: CollectionResolver,
+) -> JsObject {
+    let target = JsObject::new(class);
+    let dom_item = Rc::clone(dom);
+    let listeners_item = Rc::clone(listeners);
+    let cache_item = Rc::clone(cache);
+    let res_item = Rc::clone(&resolver);
+    let item_fn = interp.make_native("item", 1, move |interp, _this, args, _new| {
+        let idx = match args.first() {
+            Some(JsValue::Number(n)) if *n >= 0.0 => *n as usize,
+            _ => 0,
+        };
+        let found = {
+            let arena = dom_item.borrow();
+            res_item(&arena).get(idx).copied()
+        };
+        Ok(found
+            .and_then(|id| live_node_value(interp, &dom_item, &listeners_item, &cache_item, id))
+            .unwrap_or(JsValue::Null))
+    });
+    target.set("item", item_fn.clone());
+
+    let handler = JsObject::new("Object");
+    let dom_get = Rc::clone(dom);
+    let listeners_get = Rc::clone(listeners);
+    let cache_get = Rc::clone(cache);
+    let res_get = resolver;
+    let get_trap = interp.make_native("get", 3, move |interp, _this, args, _new| {
+        let prop = arg_string(interp, &args, 1)?;
+        if prop == "length" {
+            let len = res_get(&dom_get.borrow()).len();
+            return Ok(JsValue::Number(len as f64));
+        }
+        if prop == "item" {
+            return Ok(item_fn.clone());
+        }
+        if let Ok(idx) = prop.parse::<usize>() {
+            let found = {
+                let arena = dom_get.borrow();
+                res_get(&arena).get(idx).copied()
+            };
+            return Ok(found
+                .and_then(|id| live_node_value(interp, &dom_get, &listeners_get, &cache_get, id))
+                .unwrap_or(JsValue::Undefined));
+        }
+        Ok(JsValue::Undefined)
+    });
+    handler.set("get", get_trap);
+
+    let proxy = JsObject::new(class);
+    proxy.set_proxy(crate::value::object::ProxySlot {
+        target: JsValue::Object(target),
+        handler: JsValue::Object(handler),
+    });
+    proxy
+}
+
 /// An indexed collection object (`length` + `0..n`) whose
-/// items are live node objects, collected at call time.
+/// items are live node objects, collected at call time
+/// (for static `querySelectorAll` NodeLists).
 fn make_live_collection(
     interp: &mut Interpreter,
     dom: &PageDom,
@@ -648,10 +832,8 @@ fn live_node_value(
     Some(built)
 }
 
-/// Lazy `childNodes`/`children` getter: resolves the
-/// collection and builds its (cached) items at access
-/// time, so building or holding a node never walks its
-/// subtree, and collections observe later mutations.
+/// Live `childNodes`/`children` getter: returns a Proxy-backed
+/// collection that re-resolves against the DOM on every read.
 fn make_child_collection_accessor(
     interp: &mut Interpreter,
     dom: &PageDom,
@@ -669,21 +851,18 @@ fn make_child_collection_accessor(
         "get childNodes"
     };
     interp.make_native(name, 0, move |interp, _this, _args, _new| {
-        let ids = {
-            let arena = arena.borrow();
-            if children_only {
-                arena.element_children(id).resolve(&arena)
-            } else {
-                arena.child_node_list(id).resolve(&arena)
-            }
-        };
         let class = if children_only {
             "HTMLCollection"
         } else {
             "NodeList"
         };
-        Ok(JsValue::Object(make_live_collection(
-            interp, &arena, &listeners, &cache, class, ids,
+        let resolver: CollectionResolver = if children_only {
+            Rc::new(move |a: &Dom| a.element_children(id).resolve(a))
+        } else {
+            Rc::new(move |a: &Dom| a.child_node_list(id).resolve(a))
+        };
+        Ok(JsValue::Object(make_dynamic_collection(
+            interp, &arena, &listeners, &cache, class, resolver,
         )))
     })
 }
@@ -733,6 +912,10 @@ fn enrich_node(
     let kind = dom.borrow().node_kind(id);
     match kind {
         Some(NodeKind::Text) => {
+            obj.set(
+                "cloneNode",
+                make_clone_node(interp, dom, listeners, cache, id),
+            );
             let (get, set) = make_text_content_accessor(interp, dom, id);
             obj.define_descriptor(
                 "textContent",
@@ -763,6 +946,10 @@ fn enrich_node(
             );
         }
         Some(NodeKind::Comment) => {
+            obj.set(
+                "cloneNode",
+                make_clone_node(interp, dom, listeners, cache, id),
+            );
             let (get, set) = make_text_content_accessor(interp, dom, id);
             obj.define_descriptor(
                 "textContent",
@@ -777,6 +964,20 @@ fn enrich_node(
             );
             obj.set("appendChild", make_append_child(interp, dom, id));
             obj.set("removeChild", make_remove_child(interp, dom, id));
+            obj.set("insertBefore", make_insert_before(interp, dom, id));
+            obj.set("replaceChild", make_replace_child(interp, dom, id));
+            obj.set(
+                "cloneNode",
+                make_clone_node(interp, dom, listeners, cache, id),
+            );
+            obj.set(
+                "querySelector",
+                make_query_selector(interp, dom, listeners, cache, id),
+            );
+            obj.set(
+                "querySelectorAll",
+                make_query_selector_all(interp, dom, listeners, cache, id),
+            );
             obj.set(
                 "addEventListener",
                 make_add_event_listener(interp, format!("node:{id}"), listeners),
@@ -851,6 +1052,11 @@ fn enrich_node(
                 obj.set("getAttribute", make_get_attribute(interp, dom, id));
                 obj.set("hasAttribute", make_has_attribute(interp, dom, id));
                 obj.set("removeAttribute", make_remove_attribute(interp, dom, id));
+                let (ih_get, ih_set) = make_inner_html_accessor(interp, dom, id);
+                obj.define_descriptor(
+                    "innerHTML",
+                    PropDesc::accessor(Some(ih_get), Some(ih_set), true, true),
+                );
             }
         }
         _ => {}
@@ -990,27 +1196,36 @@ fn enrich_document(
         1,
         move |interp, _this, args, _new| {
             let tag = arg_string(interp, &args, 0)?;
-            let ids = {
-                let arena = dom_tags.borrow();
-                if tag == "*" {
+            let resolver: CollectionResolver = if tag == "*" {
+                Rc::new(move |arena: &Dom| {
                     let mut all = Vec::new();
-                    all_elements(&arena, arena.root, &mut all);
+                    all_elements(arena, arena.root, &mut all);
                     all
-                } else {
-                    arena.descendants_by_tag(arena.root, &tag)
-                }
+                })
+            } else {
+                Rc::new(move |arena: &Dom| arena.descendants_by_tag(arena.root, &tag))
             };
-            Ok(JsValue::Object(make_live_collection(
+            Ok(JsValue::Object(make_dynamic_collection(
                 interp,
                 &dom_tags,
                 &listeners_tags,
                 &cache_tags,
                 "HTMLCollection",
-                ids,
+                resolver,
             )))
         },
     );
     doc.set("getElementsByTagName", get_by_tag);
+
+    let root_id = dom.borrow().root;
+    doc.set(
+        "querySelector",
+        make_query_selector(interp, dom, listeners, cache, root_id),
+    );
+    doc.set(
+        "querySelectorAll",
+        make_query_selector_all(interp, dom, listeners, cache, root_id),
+    );
 
     let dom_create = Rc::clone(dom);
     let listeners_create = Rc::clone(listeners);
@@ -1105,40 +1320,26 @@ pub(crate) fn install_page_dom(
     enrich_document(interp, &doc_obj, &dom, &listeners, &cache);
     let document = JsValue::Object(doc_obj);
 
-    let window_obj = create_window_object();
-    window_obj.set("document", document.clone());
-    window_obj.set("window", JsValue::Object(window_obj.clone()));
-    window_obj.set("self", JsValue::Object(window_obj.clone()));
-    for name in [
-        "setTimeout",
-        "setInterval",
-        "clearTimeout",
-        "clearInterval",
-        "queueMicrotask",
-        "console",
-    ] {
-        if let Some(timer_fn) = interp.global_value(name) {
-            window_obj.set(name, timer_fn);
-        }
+    let window = interp.global_object();
+    if let Some(window_obj) = window.as_object() {
+        window_obj.set("length", JsValue::Number(0.0));
+        window_obj.set("document", document.clone());
+        window_obj.set("window", window.clone());
+        window_obj.set("self", window.clone());
+        // Bare `addEventListener` in page scope registers on
+        // the window (review round 2); `window.addEventListener`
+        // is the same native value.
+        let add_listener = make_add_event_listener(interp, "window".to_string(), &listeners);
+        window_obj.set("addEventListener", add_listener.clone());
+        interp.define_global("addEventListener", add_listener);
+        window_obj.set(
+            "removeEventListener",
+            make_remove_event_listener(interp, "window".to_string(), &listeners),
+        );
     }
-    // Bare `addEventListener` in page scope registers on
-    // the window (review round 2); `window.addEventListener`
-    // is the same native value.
-    let add_listener = make_add_event_listener(interp, "window".to_string(), &listeners);
-    window_obj.set("addEventListener", add_listener.clone());
-    interp.define_global("addEventListener", add_listener);
-    window_obj.set(
-        "removeEventListener",
-        make_remove_event_listener(interp, "window".to_string(), &listeners),
-    );
-    let window = JsValue::Object(window_obj);
 
     interp.define_global("document", document.clone());
     interp.define_global("window", window.clone());
-    // `self` is the window in page scope. Note `window` is
-    // still not the global object itself (`window.x = 1`
-    // does not create a bare global `x`): recorded in
-    // ADR 0041 / M3-45.
     interp.define_global("self", window.clone());
     (document, window)
 }
@@ -1452,5 +1653,54 @@ mod tests {
         );
         // The tree is still walkable afterwards.
         assert_eq!(text_content_of(&handle.borrow(), app), "Original");
+    }
+
+    #[test]
+    fn dom_depth_internal_slot_window_identity_and_live_lists() {
+        let (handle, _app, _body) = sample_page();
+        let listeners = new_listener_registry();
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.attach_page_dom(Rc::clone(&handle), listeners);
+        vortex
+            .execute(
+                "var varOnWindow = 42; \
+                 window.propOnWindow = 'ok'; \
+                 const app = document.getElementById('app'); \
+                 globalThis.__sameWin = (window === globalThis) && (varOnWindow === 42) && (propOnWindow === 'ok'); \
+                 globalThis.__noSlot = !('__spiralNodeId' in app) && Object.keys(app).indexOf('__spiralNodeId') === -1; \
+                 const list = document.body.childNodes; \
+                 const beforeLen = list.length; \
+                 const span = document.createElement('span'); \
+                 span.className = 'badge'; \
+                 span.innerHTML = '<b>Hi</b>'; \
+                 document.body.insertBefore(span, app); \
+                 globalThis.__liveLen = (beforeLen === 1) && (list.length === 2) && (list[0] === span); \
+                 const cloned = span.cloneNode(true); \
+                 document.body.replaceChild(cloned, app); \
+                 globalThis.__qs = document.querySelector('span.badge > b').textContent; \
+                 globalThis.__qsa = document.querySelectorAll('span.badge').length;",
+            )
+            .expect("dom depth script runs");
+        assert_eq!(
+            vortex.execute("globalThis.__sameWin").unwrap(),
+            JsValue::Bool(true)
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__noSlot").unwrap(),
+            JsValue::Bool(true)
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__liveLen").unwrap(),
+            JsValue::Bool(true)
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__qs").unwrap(),
+            JsValue::String("Hi".to_string())
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__qsa").unwrap(),
+            JsValue::Number(2.0)
+        );
     }
 }
