@@ -1,7 +1,9 @@
 //! Find-in-page over the stored DOM (M3-02).
 //!
-//! Matching is a case-insensitive substring search over text
-//! nodes in document order. Folding is ASCII-only (documented
+//! Matching is a case-insensitive substring search over visible
+//! text nodes in document order (skipping `display: none`
+//! subtrees such as `title`, `style`, `script` and hidden
+//! elements, M3-42). Folding is ASCII-only (documented
 //! limitation): non-ASCII case folding can change byte
 //! lengths, which would corrupt match offsets; full Unicode
 //! folding arrives with the M2-12 text module's segmentation
@@ -12,6 +14,8 @@
 //! browsers enumerate find results).
 
 use spiral_dom::{Dom, NodeId, NodeKind};
+use spiral_fmt::Stylesheet;
+use spiral_gyre::ResolvedStyle;
 
 /// One find result: the text node it landed in and the byte
 /// range within that node's content.
@@ -34,8 +38,9 @@ pub fn find_in_dom(dom: &Dom, query: &str) -> Vec<FindMatch> {
         return Vec::new();
     }
     let needle = query.to_ascii_lowercase();
+    let stylesheet = collect_inline_stylesheet(dom);
     let mut nodes = Vec::new();
-    collect_text_nodes(dom, dom.root, &mut nodes);
+    collect_text_nodes(dom, dom.root, &stylesheet, &mut nodes);
     let mut matches = Vec::new();
     for node in nodes {
         let Some(text) = dom.get_text(node).map(|text| text.content.as_str()) else {
@@ -61,12 +66,33 @@ pub fn find_in_dom(dom: &Dom, query: &str) -> Vec<FindMatch> {
     matches
 }
 
-fn collect_text_nodes(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+fn collect_inline_stylesheet(dom: &Dom) -> Stylesheet {
+    let mut sheet = Stylesheet::default();
+    for style_id in dom.descendants_by_tag(dom.root, "style") {
+        let mut css = String::new();
+        for child in dom.child_node_list(style_id).resolve(dom) {
+            if let Some(text) = dom.get_text(child) {
+                css.push_str(&text.content);
+            }
+        }
+        if let Ok(parsed) = spiral_fmt::parse_css(&css) {
+            sheet.rules.extend(parsed.rules);
+        }
+    }
+    sheet
+}
+
+fn collect_text_nodes(dom: &Dom, id: NodeId, stylesheet: &Stylesheet, out: &mut Vec<NodeId>) {
+    if dom.node_kind(id) == Some(NodeKind::Element)
+        && ResolvedStyle::resolve(dom, id, stylesheet).display == "none"
+    {
+        return;
+    }
     if dom.node_kind(id) == Some(NodeKind::Text) {
         out.push(id);
     }
     for child in dom.child_node_list(id).resolve(dom) {
-        collect_text_nodes(dom, child, out);
+        collect_text_nodes(dom, child, stylesheet, out);
     }
 }
 
@@ -231,5 +257,31 @@ mod tests {
         session.set_query(&dom, "beta");
         assert_eq!(session.status(), (1, 1));
         assert_eq!(session.query(), "beta");
+    }
+
+    #[test]
+    fn find_skips_hidden_text() {
+        let dom = spiral_fmt::parse_html(
+            "<html><head>\
+             <title>Needle in title</title>\
+             <style>.hidden { display: none; } /* needle in style */</style>\
+             <script>const x = 'needle in script';</script>\
+             </head><body>\
+             <div style=\"display: none\"><span>needle in inline hidden</span></div>\
+             <p class=\"hidden\">needle in class hidden</p>\
+             <template>needle in template</template>\
+             <p>Visible needle in body</p>\
+             </body></html>",
+        )
+        .expect("parse");
+
+        let matches = find_in_dom(&dom, "needle");
+        assert_eq!(matches.len(), 1);
+        let text = dom.get_text(matches[0].node).expect("text node");
+        assert_eq!(text.content, "Visible needle in body");
+
+        let mut session = FindSession::new();
+        assert_eq!(session.set_query(&dom, "needle"), 1);
+        assert_eq!(session.status(), (1, 1));
     }
 }
