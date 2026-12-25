@@ -1,7 +1,6 @@
-//! HTML5 tokeniser (M4.4.1 minimum-viable subset).
+//! HTML5 tokeniser.
 //!
-//! Implements the WHATWG HTML5 tokeniser state machine, restricted
-//! to the surface the M4.4.1 tests require:
+//! Implements the WHATWG HTML5 tokeniser state machine:
 //! - start tags, end tags, text, comments, DOCTYPE, EOF
 //! - double-, single-, and unquoted attribute values
 //! - ASCII whitespace handling per the HTML5 definition
@@ -11,17 +10,17 @@
 //!   hex (`&#x41;`) forms, with the spec-mandated replacement
 //!   table for null, surrogates, out-of-range, and the
 //!   0x80..=0x9F Windows-1252 fixup range
-//! - `Rawtext` and `ScriptData` modes for `<script>`, `<style>`,
-//!   `<textarea>`, `<title>` and the other raw-text / script-data
-//!   elements — `<` inside their content is treated as text, not
-//!   a tag-open
+//! - `Rawtext`, `Rcdata` and `ScriptData` modes for `<script>`,
+//!   `<style>`, `<textarea>`, `<title>` and the other raw-text /
+//!   script-data elements — `<` inside their content is treated
+//!   as text, not a tag-open. The tree builder switches the
+//!   tokeniser into these modes when it inserts such an element.
+//! - CDATA sections in foreign content (bogus comments elsewhere)
 //!
-//! Not in M4.4.1 (deferred to M5+):
-//! - CDATA sections, `<![CDATA[...]]>`
-//! - foreign content (SVG, MathML)
-//! - the full "appropriate end tag token" algorithm in
-//!   rawtext / script-data — we use a simple match-on-`</tagname>`
-//!   scheme that is correct for the well-formed case
+//! Known simplification: in rawtext / script-data we use a
+//! simple match-on-`</tagname>` scheme rather than the full
+//! "appropriate end tag token" algorithm; it is correct for
+//! the well-formed case.
 //!
 //! ## Algorithm
 //! Each call to [`Tokeniser::next_token`] runs the state machine
@@ -743,7 +742,8 @@ impl<'a> Tokeniser<'a> {
         // else falls through to a bogus comment, whose stray `>`
         // must not leak into the data state as text.
         let rest = self.cursor.rest();
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("DOCTYPE") {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 7 && rest_bytes[..7].eq_ignore_ascii_case(b"DOCTYPE") {
             self.cursor.advance_n(7);
             self.state = State::Doctype;
             return Ok(None);
@@ -1685,17 +1685,14 @@ pub(crate) fn tokenise_into(source: &str, builder: &mut TreeBuilder) -> Result<(
     loop {
         let token = tokeniser.next_token()?;
         let is_eof = matches!(token, Token::Eof);
-        // The tree builder needs to know that a rawtext / script-
-        // data element was just opened so it can keep the matching
-        // end tag off the auto-close logic. We wire that by
-        // switching the tokeniser's mode *after* the start tag has
-        // been delivered, but *before* the next call to
-        // `next_token` reads raw text.
-        if let Token::StartTag { name, .. } = &token {
-            if let Some((mode, end_tag)) = raw_mode_for_start_tag(name) {
-                tokeniser.enter_raw_mode(mode, end_tag);
-            }
-        }
+        // Rawtext / RCDATA / script-data entry is driven by the
+        // tree builder when it actually inserts an HTML element
+        // for the start tag (see `TreeBuilder::enter_rawtext`):
+        // the tokeniser must not switch mode for a start tag the
+        // builder will treat as foreign content or ignore in the
+        // current insertion mode. The builder receives the
+        // tokeniser in `feed`, so the switch still lands before
+        // the next `next_token` call reads the element body.
         if let Token::EndTag { name, .. } = &token {
             if tokeniser.mode != Mode::Normal && name.eq_ignore_ascii_case(tokeniser.raw_end_tag) {
                 tokeniser.exit_raw_mode();
@@ -1712,12 +1709,13 @@ pub(crate) fn tokenise_into(source: &str, builder: &mut TreeBuilder) -> Result<(
 /// triggers rawtext or script-data tokenisation, or `None` if the
 /// element does not.
 ///
-/// The list is the WHATWG raw-text / script-data set, restricted
-/// to the elements that are not also foreign content. `<plaintext>`
-/// is omitted from the M4.4.1 minimum: it never gets a matching
-/// end tag, and the M4.4.1 tree builder does not support its
-/// behaviour.
-fn raw_mode_for_start_tag(name: &str) -> Option<(Mode, &'static str)> {
+/// The list is the WHATWG raw-text / script-data set. This is
+/// consulted by the tree builder at the point it inserts an HTML
+/// element (never for foreign-content elements or tags ignored
+/// by the current insertion mode), not by the tokeniser driver
+/// for every start tag it emits. `<plaintext>` has no end tag:
+/// the empty end-tag name makes the raw-body scan run to EOF.
+pub(crate) fn raw_mode_for_start_tag(name: &str) -> Option<(Mode, &'static str)> {
     match name.to_ascii_lowercase().as_str() {
         "script" => Some((Mode::ScriptData, "script")),
         "style" => Some((Mode::Rawtext, "style")),
@@ -1749,24 +1747,19 @@ fn raw_mode_for_start_tag(name: &str) -> Option<(Mode, &'static str)> {
 
 /// Parse `source` as HTML5 and return a `spiral_dom::Dom`.
 ///
-/// This is the v0.1 minimum-viable parser. It handles the common
-/// cases (text, tags, attributes, comments, DOCTYPE) and
-/// auto-inserts the implicit `<html><head><body>` wrappers. It
-/// is lenient: malformed input is recovered from rather than
-/// rejected.
+/// Handles text, tags, attributes, comments and DOCTYPE, the
+/// full insertion-mode set, foreign content in its own
+/// namespaces, and auto-inserts the implicit
+/// `<html><head><body>` wrappers. It is lenient: malformed
+/// input is recovered from rather than rejected.
 ///
-/// ## Limitations (M4.4.1)
+/// ## Limitations
 ///
-/// - Character references are limited to the five named forms
-///   (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`).
-/// - CDATA sections are treated as text.
-/// - Foreign content (SVG, MathML) is treated as ordinary HTML.
-/// - Adoption agency, foster parenting, and the template
-///   element's content document are deferred to M5+.
-///
-/// These limitations match the M4.4.1 minimum-viable scope. The
-/// 80 additional WPT cases the stretch target requires land in
-/// Chunk 4.
+/// - Named character references are limited to the five named
+///   forms (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`);
+///   numeric references are handled.
+/// - CDATA sections are text in foreign content and bogus
+///   comments elsewhere.
 pub fn parse(source: &str) -> Result<spiral_dom::Dom, FormatError> {
     let mut builder = TreeBuilder::new();
     tokenise_into(source, &mut builder)?;

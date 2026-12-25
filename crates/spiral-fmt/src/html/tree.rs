@@ -1,4 +1,4 @@
-//! HTML5 tree builder (M4.4.1 minimum-viable subset).
+//! HTML5 tree builder.
 //!
 //! Consumes [`Token`]s from the tokeniser and produces a
 //! [`spiral_dom::Dom`]. The builder is a small insertion-mode
@@ -353,9 +353,11 @@ impl TreeBuilder {
                 position,
             } => {
                 self.skip_next_newline = false;
-                if is_rawtext_element(name) {
-                    self.rawtext_depth += 1;
-                }
+                // `rawtext_depth` is incremented by
+                // `enter_rawtext` only when the handler below
+                // actually inserts an HTML rawtext/RCDATA/script
+                // element, never for foreign-content elements or
+                // tags ignored by the current insertion mode.
                 self.handle_start_tag(name, attributes, *position, tokeniser, *self_closing)
             }
             Token::EndTag { name, position } => {
@@ -811,8 +813,8 @@ impl TreeBuilder {
                 if lower == "button" {
                     if self.node_in_scope_by_tag("button", &["button"]) {
                         // Close the open button (implied end tags,
-                        // pop through it, clear the AFE marker). The
-                        // end-tag arm does exactly this.
+                        // then pop through it). The end-tag arm
+                        // does exactly this.
                         self.handle_end_tag("button", position, tokeniser)?;
                     }
                     self.reconstruct_active_formatting_elements()?;
@@ -886,7 +888,12 @@ impl TreeBuilder {
                     self.close_paragraph();
                     let id = self.create_element("form")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    self.form_pointer = Some(id);
+                    // A form inside a `<template>` must not replace
+                    // an outer form pointer (mirrors the in-table
+                    // form rule below).
+                    if !self.stack_contains("template") {
+                        self.form_pointer = Some(id);
+                    }
                     return Ok(());
                 }
 
@@ -910,6 +917,7 @@ impl TreeBuilder {
                     self.close_paragraph();
                     self.create_element("plaintext")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
                     self.frameset_ok = false;
                     return Ok(());
                 }
@@ -918,6 +926,7 @@ impl TreeBuilder {
                     self.close_paragraph();
                     self.create_element("textarea")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
                     self.frameset_ok = false;
                     return Ok(());
                 }
@@ -927,6 +936,7 @@ impl TreeBuilder {
                     self.reconstruct_active_formatting_elements()?;
                     self.create_element(&lower)?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
                     self.frameset_ok = false;
                     return Ok(());
                 }
@@ -1180,7 +1190,9 @@ impl TreeBuilder {
                 }
                 "script" | "style" => {
                     self.create_element(&lower)?;
-                    self.apply_attributes_to_current(attributes, position, tokeniser)
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
+                    Ok(())
                 }
                 "form" => {
                     // Inserted into the table, pointed to by the
@@ -1388,11 +1400,16 @@ impl TreeBuilder {
             InsertionMode::InSelectInTable => match lower.as_str() {
                 "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
                     // Close the select, then reprocess in the table.
+                    // Without a select on the stack there is no
+                    // progress to make: reprocessing in this mode
+                    // would recurse forever, so drop the token.
                     if self.stack_contains("select") {
                         self.pop_through(&["select"]);
                         self.reset_insertion_mode();
+                        self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
+                    } else {
+                        Ok(())
                     }
-                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 _ => {
                     let saved = std::mem::replace(&mut self.mode, InsertionMode::InSelect);
@@ -1712,12 +1729,14 @@ impl TreeBuilder {
                 }
                 if lower == "button" {
                     if self.in_scope("button", &["button"]) {
-                        // Button scope: implied end tags, pop
-                        // through the button, clear up to the
-                        // marker its start tag inserted.
+                        // Button scope: implied end tags, then pop
+                        // through the button. No marker is cleared:
+                        // `<button>` start tags insert no marker
+                        // (it is not in the standard's marker list),
+                        // so clearing here would steal the marker
+                        // of an enclosing cell, template or similar.
                         self.generate_implied_end_tags(None);
                         self.pop_through(&["button"]);
-                        self.clear_up_to_last_marker();
                     }
                     return Ok(());
                 }
@@ -1958,11 +1977,16 @@ impl TreeBuilder {
             InsertionMode::InSelectInTable => match lower.as_str() {
                 "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
                     if self.in_table_scope(&[&lower]) {
+                        // As in the start-tag arm: only reprocess
+                        // after actually closing a select, or the
+                        // recursion makes no progress.
                         if self.stack_contains("select") {
                             self.pop_through(&["select"]);
                             self.reset_insertion_mode();
+                            self.handle_end_tag(name, _position, tokeniser)
+                        } else {
+                            Ok(())
                         }
-                        self.handle_end_tag(name, _position, tokeniser)
                     } else {
                         Ok(())
                     }
@@ -1978,6 +2002,10 @@ impl TreeBuilder {
                 }
             },
             InsertionMode::InFrameset => {
+                if lower == "noframes" {
+                    self.pop_noframes_element();
+                    return Ok(());
+                }
                 if lower == "frameset" {
                     // Pop the current frameset element (unless the
                     // current node is `<html>`).
@@ -1994,6 +2022,10 @@ impl TreeBuilder {
                 Ok(())
             }
             InsertionMode::AfterFrameset => {
+                if lower == "noframes" {
+                    self.pop_noframes_element();
+                    return Ok(());
+                }
                 if lower == "frameset" {
                     return Ok(());
                 }
@@ -2002,7 +2034,12 @@ impl TreeBuilder {
                 }
                 Ok(())
             }
-            InsertionMode::AfterAfterFrameset => Ok(()),
+            InsertionMode::AfterAfterFrameset => {
+                if lower == "noframes" {
+                    self.pop_noframes_element();
+                }
+                Ok(())
+            }
             InsertionMode::InTemplate => {
                 // `</template>` is handled before this match. Any
                 // other end tag seen while still in the initial
@@ -2310,6 +2347,39 @@ impl TreeBuilder {
         Ok(())
     }
 
+    /// Switch the tokeniser to rawtext/RCDATA/script-data for an
+    /// HTML element this builder has just inserted, and record
+    /// the open rawtext element in `rawtext_depth`. Called only
+    /// at insertion sites for HTML elements: foreign-content
+    /// elements (whose start tags the tokeniser delivered while
+    /// the current node is in SVG/MathML) and tags ignored by
+    /// the current insertion mode never reach an insertion site,
+    /// so they never switch the tokeniser. `lower` must already
+    /// be lower-cased.
+    fn enter_rawtext(&mut self, lower: &str, tokeniser: &mut super::tokeniser::Tokeniser<'_>) {
+        if let Some((mode, end_tag)) = super::tokeniser::raw_mode_for_start_tag(lower) {
+            tokeniser.enter_raw_mode(mode, end_tag);
+            self.rawtext_depth += 1;
+        }
+    }
+
+    /// Pop an open `<noframes>` element (and anything above it,
+    /// which for rawtext content is nothing) off the stack. Used
+    /// by the frameset insertion modes, whose `<noframes>` start
+    /// tags insert the element via `insert_head_element` and
+    /// leave it on the stack for its text content.
+    fn pop_noframes_element(&mut self) {
+        self.pop_until(|tag| tag == "noframes");
+        if self
+            .stack
+            .last()
+            .map(|&id| self.dom.get_tag(id) == Some("noframes"))
+            .unwrap_or(false)
+        {
+            self.stack.pop();
+        }
+    }
+
     /// Insert a head-content element ("in head" rules, also used
     /// for these tags seen in body): void elements (`base`,
     /// `link`, `meta`, …) are popped immediately so following
@@ -2327,6 +2397,8 @@ impl TreeBuilder {
         self.apply_attributes_to_current(attributes, position, tokeniser)?;
         if is_void(lower) {
             self.stack.pop();
+        } else {
+            self.enter_rawtext(lower, tokeniser);
         }
         Ok(())
     }
@@ -2695,6 +2767,41 @@ impl TreeBuilder {
         result
     }
 
+    /// Whether the open element `id` starts a new scope (WHATWG
+    /// HTML §13.2.4.2 "specific scope"): the HTML list, plus the
+    /// SVG foreign-content integration points (`foreignObject`,
+    /// `desc`, `title`) and the MathML text integration points
+    /// (`mi`, `mo`, `mn`, `ms`, `mtext`, `annotation-xml`).
+    /// Foreign boundaries are recognised by namespace, so an
+    /// HTML element that happens to share a tag name (such as an
+    /// HTML `<title>`) does not start a scope.
+    fn is_scope_boundary(&self, id: spiral_dom::NodeId) -> bool {
+        let Some(tag) = self.dom.get_tag(id) else {
+            return false;
+        };
+        match self.dom.get_namespace(id) {
+            Some(spiral_dom::Namespace::Svg) => {
+                matches!(tag, "foreignObject" | "desc" | "title")
+            }
+            Some(spiral_dom::Namespace::Mathml) => {
+                matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
+            }
+            _ => matches!(
+                tag,
+                "applet"
+                    | "caption"
+                    | "html"
+                    | "marquee"
+                    | "object"
+                    | "select"
+                    | "table"
+                    | "td"
+                    | "template"
+                    | "th"
+            ),
+        }
+    }
+
     /// Whether an open element with this tag is in scope: nothing
     /// that starts a new scope is nested inside it (WHATWG HTML
     /// §13.2.4.2). `extra` adds tags that also start a scope.
@@ -2706,20 +2813,7 @@ impl TreeBuilder {
             if open == tag {
                 return true;
             }
-            if matches!(
-                open,
-                "applet"
-                    | "caption"
-                    | "html"
-                    | "marquee"
-                    | "object"
-                    | "select"
-                    | "table"
-                    | "td"
-                    | "template"
-                    | "th"
-            ) || extra.contains(&open)
-            {
+            if self.is_scope_boundary(id) || extra.contains(&open) {
                 return false;
             }
         }
@@ -2990,20 +3084,7 @@ impl TreeBuilder {
                 continue;
             }
             if let Some(tag) = self.dom.get_tag(stack_id) {
-                if matches!(
-                    tag,
-                    "applet"
-                        | "caption"
-                        | "html"
-                        | "marquee"
-                        | "object"
-                        | "select"
-                        | "table"
-                        | "td"
-                        | "template"
-                        | "th"
-                ) || extra.contains(&tag)
-                {
+                if self.is_scope_boundary(stack_id) || extra.contains(&tag) {
                     return false;
                 }
             }
@@ -3324,14 +3405,13 @@ const TABLE_SECTIONS: [&str; 3] = ["tbody", "tfoot", "thead"];
 /// text rather than routing it through the normal insertion-
 /// mode machine.
 ///
-/// Per the WHATWG spec this is the union of the "raw text" and
-/// "script data" sets, restricted to the elements that are not
-/// also foreign content. `<plaintext>` is omitted from the
-/// M4.4.1 minimum because it has no end tag. `<noscript>` is
-/// also omitted because its tokeniser mode is insertion-mode
+/// Per the WHATWG spec this is the union of the "raw text",
+/// RCDATA and "script data" sets. `<plaintext>` is included: it
+/// has no end tag, so its raw-body scan runs to EOF. `<noscript>`
+/// is not listed because its tokeniser mode is insertion-mode
 /// dependent: in `<head>` it is a metadata element; in `<body>`
 /// the tree builder drives the rawtext switch via
-/// `Tokeniser::enter_raw_mode` / `exit_raw_mode` (packet 2.1.3).
+/// `Tokeniser::enter_raw_mode` / `exit_raw_mode`.
 fn is_rawtext_element(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
     matches!(
@@ -3371,10 +3451,9 @@ fn context_to_mode(tag: &str) -> InsertionMode {
 /// union of the RCDATA and RAWTEXT sets from §12.4 step 8
 /// (RCDATA: `title`, `textarea`) and step 9 (RAWTEXT:
 /// `style`, `script`, `xmp`, `iframe`, `noembed`, `noframes`).
-/// `noscript` and `plaintext` are deliberately omitted from
-/// the M4.4.1+ subset — they have spec-defined quirks (scripting
-/// toggle for `<noscript>`, no-end-tag for `<plaintext>`) that
-/// we do not implement.
+/// `<plaintext>` is included (its scan runs to EOF, having no
+/// end tag); `<noscript>` is not listed because its tokeniser
+/// mode depends on the scripting flag and insertion mode.
 ///
 /// `tag` must already be lowercased.
 fn is_rawtext_context(tag: &str) -> bool {

@@ -29,7 +29,7 @@
 //!
 //! | Context element | Mode |
 //! |-----------------|------|
-//! | `title`, `textarea` | RCDATA (tokenizer switches to RCDATA state; the M4.4.1+ subset keeps rawtext_depth on) |
+//! | `title`, `textarea` | RCDATA (tokenizer switches to RCDATA state before tokenising) |
 //! | `style`, `script`, `xmp`, `iframe`, `noembed`, `noframes` | RAWTEXT |
 //! | `select` | `InSelect` |
 //! | `table`, `tbody`, `tfoot`, `thead` | `InTable` |
@@ -37,10 +37,9 @@
 //! | `template` | `InTemplate`; the result nodes are the children of the synthetic template's contents `DocumentFragment` (WHATWG HTML §4.12.3), not of the template element |
 //! | everything else | `InBody` |
 //!
-//! The M4.4.1+ subset unifies RCDATA and RAWTEXT into one
-//! "rawtext" mode that keeps appending text to the current top
-//! of stack. The `rawtext_depth` counter already in
-//! [`super::tree::TreeBuilder`] handles this.
+//! While a rawtext-style context element is open, the
+//! `rawtext_depth` counter in [`super::tree::TreeBuilder`]
+//! keeps appending text to the current top of stack.
 
 use crate::error::FormatError;
 use crate::html::tokeniser::{Mode, Tokeniser};
@@ -98,11 +97,9 @@ pub(crate) fn parse(
 /// Map a fragment-context tag name to the tokeniser mode and
 /// end-tag scan target, per WHATWG HTML §12.4 step 8-9.
 ///
-/// The M4.4.1+ subset collapses RCDATA and RAWTEXT into the
-/// same Mode::Rawtext behaviour — we don't implement character
-/// references or scripting-aware `<noscript>`, so the
-/// practical difference (RCDATA allows `&amp;` to resolve to
-/// `&`) is not observable.
+/// The tokenizer keeps RCDATA (character references decoded),
+/// RAWTEXT and script-data as distinct modes, as the document
+/// parser does.
 ///
 /// `tag` must already be lowercased. Returns `None` for
 /// non-rawtext contexts (the tokeniser stays in `Normal` mode).

@@ -229,3 +229,133 @@ fn select_in_table_closes_on_table_start_tag() {
     let select = one(&dom, "select");
     assert_eq!(dom.get_parent(select), Some(one(&dom, "body")));
 }
+
+#[test]
+fn markup_declaration_with_multibyte_text_does_not_panic() {
+    // Byte 7 of the rest after `<!` falls inside a multi-byte
+    // character in both inputs; slicing the `&str` there panicked.
+    for source in ["<!éééé><p>x", "<!🎉🎉><p>x"] {
+        let dom = parse(source);
+        let body = one(&dom, "body");
+        assert_eq!(text_content(&dom, body), "x", "source: {source}");
+    }
+}
+
+#[test]
+fn self_closing_foreign_rawtext_tags_do_not_swallow_following_content() {
+    let dom = parse("<svg><title/><rect/></svg><p>after</p>");
+    let svg = one(&dom, "svg");
+    let rect = one(&dom, "rect");
+    assert_eq!(dom.get_parent(rect), Some(svg));
+    let p = one(&dom, "p");
+    assert_eq!(dom.get_parent(p), Some(one(&dom, "body")));
+    assert_eq!(text_content(&dom, p), "after");
+
+    let dom = parse("<svg><style/><circle/></svg><p>after</p>");
+    assert_eq!(dom.get_parent(one(&dom, "circle")), Some(one(&dom, "svg")));
+    assert_eq!(text_content(&dom, one(&dom, "p")), "after");
+
+    let dom = parse("<svg><script/><circle/></svg><p>after</p>");
+    assert_eq!(dom.get_parent(one(&dom, "circle")), Some(one(&dom, "svg")));
+    assert_eq!(text_content(&dom, one(&dom, "p")), "after");
+}
+
+#[test]
+fn svg_title_is_an_html_integration_point() {
+    let dom = parse("<svg><title><b>bold</b></title></svg>");
+    let title = one(&dom, "title");
+    assert_eq!(dom.get_namespace(title), Some(Namespace::Svg));
+    let b = one(&dom, "b");
+    assert_eq!(dom.get_parent(b), Some(title));
+    assert_eq!(text_content(&dom, b), "bold");
+}
+
+#[test]
+fn ignored_rawtext_tags_in_select_do_not_hijack_the_tokeniser() {
+    let dom = parse("<select><title>a</select><p>after</p>");
+    assert!(elements(&dom, "title").is_empty());
+    let p = one(&dom, "p");
+    assert_eq!(dom.get_parent(p), Some(one(&dom, "body")));
+    assert_eq!(text_content(&dom, p), "after");
+
+    let dom = parse("<select><plaintext></select><p>after</p>");
+    assert!(elements(&dom, "plaintext").is_empty());
+    assert_eq!(text_content(&dom, one(&dom, "p")), "after");
+}
+
+#[test]
+fn ignored_title_in_frameset_do_not_hijack_the_tokeniser() {
+    let dom = parse("<frameset><title>x<frame></frameset>");
+    assert!(elements(&dom, "title").is_empty());
+    let frame = one(&dom, "frame");
+    assert_eq!(dom.get_parent(frame), Some(one(&dom, "frameset")));
+}
+
+#[test]
+fn button_end_tag_does_not_steal_enclosing_formatting_marker() {
+    // `<td>` pushes the marker; `</button>` must not pop it, or
+    // the outer `<b>` would be reconstructed inside the cell.
+    let dom = parse("<p><b></p><table><tr><td><button></button>x</td></tr></table>");
+    let td = one(&dom, "td");
+    assert_eq!(text_content(&dom, td), "x");
+    assert!(
+        dom.descendants(td)
+            .filter(|(id, _)| dom.get_tag(*id) == Some("b"))
+            .count()
+            == 0,
+        "no <b> may be reconstructed inside the cell"
+    );
+
+    // `<template>` pushes the marker; `</button>` must not pop
+    // it, or `</template>` would clear the outer `<b>` as well
+    // and `x` would lose its formatting element. Reconstruction
+    // clones the `<b>`, so assert some `<b>` carries the text.
+    let dom = parse("<p><b></p><template><button></button></template>x");
+    assert!(
+        elements(&dom, "b")
+            .iter()
+            .any(|&b| text_content(&dom, b) == "x"),
+        "x must remain inside a <b>"
+    );
+}
+
+#[test]
+fn noframes_end_tag_pops_the_element_in_frameset() {
+    let dom = parse("<frameset><noframes>fallback</noframes><frame></frameset>");
+    let frameset = one(&dom, "frameset");
+    assert_eq!(child_tags(&dom, frameset), ["noframes", "frame"]);
+    assert_eq!(text_content(&dom, one(&dom, "noframes")), "fallback");
+    assert_eq!(dom.get_parent(one(&dom, "frame")), Some(frameset));
+}
+
+#[test]
+fn foreign_integration_points_are_scope_boundaries() {
+    // `</div>` must not walk past `<foreignObject>` to close the
+    // outer `<div>`: the text stays in the `<p>` inside it.
+    let dom = parse("<div><svg><path><foreignObject><p></div>a");
+    let p = one(&dom, "p");
+    assert_eq!(
+        dom.get_tag(dom.get_parent(p).expect("p parent")),
+        Some("foreignObject")
+    );
+    assert_eq!(text_content(&dom, p), "a");
+
+    // The inner `<p>` must not close the outer `<p>` across the
+    // SVG `<desc>` scope boundary.
+    let dom = parse("<!DOCTYPE html><p><svg><desc><p>");
+    let ps = elements(&dom, "p");
+    assert_eq!(ps.len(), 2);
+    assert_eq!(
+        dom.get_tag(dom.get_parent(ps[1]).expect("inner p parent")),
+        Some("desc")
+    );
+
+    // Likewise across a MathML text integration point.
+    let dom = parse("<p><math><mi><p>");
+    let ps = elements(&dom, "p");
+    assert_eq!(ps.len(), 2);
+    assert_eq!(
+        dom.get_tag(dom.get_parent(ps[1]).expect("inner p parent")),
+        Some("mi")
+    );
+}
