@@ -1,7 +1,7 @@
 ---
 id: M3-09
 title: JS engine depth 2 — language gaps, GC path, DOM wiring
-status: claimed
+status: done
 branch: task/M3-09
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -25,8 +25,166 @@ Backlog from M2-04/M2-05/M2-06/M2-12: strict mode, Symbol/BigInt, generators, pr
 
 ## Reachability
 
-Language work reaches pages through M3-24 (renderer → Vortex). The Test262 smoke harness must move up from 148/326 with the baseline file updated in the same PR; a PR that moves no number says why in its Result.
+Language work reaches pages through M3-24 (renderer → Vortex):
+`Interpreter::install_globals` registers `Symbol` (first, so
+later builtins can key properties by well-known symbols),
+`TextEncoder`/`TextDecoder` and `navigator`; symbol-keyed
+property access flows through the tree-walker member paths,
+the bytecode VM `GetComputed`/`SetComputed` ops, `Object`/
+`Reflect` statics and Proxy traps, all in
+`crates/spiral-vortex`. The Test262 smoke harness moved
+148/326 → **164/326 (50.3%)**; the harness gate is
+floor-based (an area may pass at or above its baseline row),
+so the accept command exits 0 without a baseline refresh.
+`tests/test262-smoke/baseline.tsv` is outside this task's
+`owns:` (`tests/` belongs to M3-46), so the refresh to the
+164/326 rows is ticketed to M3-46 below rather than shipped
+here — recorded deviation from the original Reachability
+text, which assumed the baseline file was in scope.
 
 ## Result
 
-_Not started._
+Sequenced by measured Test262 failure-cluster yield (verbose
+smoke run at claim time): the Symbol cluster, the
+strict-receiver wrapper cluster and the number-formatting
+cluster were the highest-yield engine-owned items; harness-
+owned clusters (`propertyHelper`/`isConstructor` includes,
+`async`/`onlyStrict` flags, `$262`) fail closed before engine
+code runs and stay with M3-46.
+
+What changed (all in `crates/spiral-vortex/`, plus
+`Cargo.lock` for the `encoding_rs` edge):
+
+- **Symbol core.** `JsValue::Symbol(SymbolData)` with a
+  realm-unique id behind an `Rc` payload (keeps `JsValue`
+  small under clippy's large-variant gate); `Symbol()`
+  constructor (`new Symbol()` throws), `Symbol.prototype`
+  (`toString`/`valueOf`/`description`/`@@toPrimitive`),
+  `Symbol.for`/`keyFor` registry, all 13 well-known symbols
+  as string-named constructor properties, `typeof`, strict/
+  loose equality, `ToNumber(Symbol)` throws, `String(sym)`
+  renders.
+- **Symbol-keyed properties.** Object storage is now
+  `Vec<(PropKey, PropDesc)>` with `PropKey::Str/Sym` (never
+  string-encoded, so no collision with user strings);
+  string APIs (`get`/`set`/`own_keys`/`descriptors`, …) keep
+  their signatures and string-only views. Key-aware
+  get/set/has/delete/own-descriptor/define paths in the
+  interpreter (string wrappers delegate), member access,
+  destructuring (including object rest), class methods/
+  fields (symbol-keyed methods get the empty inferred name),
+  object literals and spread, the bytecode VM computed ops,
+  Proxy trap key arguments, `Object.getOwnPropertySymbols`,
+  `Object.assign`/freeze/seal/`Reflect.ownKeys` over all
+  keys, and `ResolvedField.key: PropKey`.
+- **Well-known protocol wiring.** `@@toPrimitive` is consulted
+  first in `ToPrimitive` (hint names `string`/`number`/
+  `default`, non-object enforcement); `Object.prototype.toString`
+  honours a string `@@toStringTag` and reports error
+  *prototypes* as `[object Object]` via a new internal
+  `[[ErrorData]]` flag set only on constructor-created error
+  instances; `Array.prototype.concat` does spec-order
+  `ArraySpeciesCreate` + `IsConcatSpreadable` (holes follow
+  HasProperty) and builds its result with the species
+  prototype; `Array[Symbol.species]` getter added;
+  `Array.prototype[Symbol.iterator]` shares the `values`
+  function object; `String.prototype[Symbol.iterator]`
+  added; symbol primitives read through `Symbol.prototype`
+  (`getPrototypeOf`, `in`, member access).
+- **Wrapper receiver coercion.** Most `String.prototype`
+  methods now do RequireObjectCoercible + ToString (objects
+  convert through `@@toPrimitive`/`toString`) instead of
+  rejecting non-string receivers; `toString`/`valueOf` stay
+  strict. `trimStart`/`trimEnd` added; trim uses the exact
+  JS whitespace set (incl. U+FEFF). `%Number.prototype%` and
+  `%Boolean.prototype%` carry their spec primitives (+0 /
+  false), fixing prototype-receiver calls.
+- **JS number formatting.** `value::number::format_number`
+  implements Number::toString radix-10 layout (shortest
+  digits, plain notation for decimal-point positions in
+  (-6, 21], exponent outside: `1e+21`, `1e-7`, …); used by
+  ToString conversions, `Number.prototype.toString(10)`,
+  property-key formatting and `JsValue` Display.
+- **Encoding globals.** `install_globals` now registers
+  `TextEncoder`/`TextDecoder` and `navigator` (previously
+  builders with colocated tests only, unreachable from
+  scripts). `TextDecoder` resolves labels through
+  `encoding_rs` (full WHATWG table; unknown and `replacement`
+  labels are `RangeError`), decodes UTF-16LE/BE (incl. the
+  `utf-16` label alias, BOM handling and `ignoreBOM` at
+  decode time, `fatal` via `had_errors`); canonical
+  `encoding` names from `encoding_rs`. Subset kept and
+  documented: byte Arrays instead of typed arrays, no
+  constructor `fatal`/`ignoreBOM` options or getters.
+
+Verified already-landed backlog items (no work needed, not
+re-implemented): timers (`install_timers`, M3-24) and the
+`??` lexer/parser/compiler path (M2-05/M2-06).
+
+Commands run, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy (both runs).
+- `cargo run --release --manifest-path tests/test262-smoke/Cargo.toml -- --verbose`
+  (survey, before changes) — TOTAL 148/326 (45.4%), matching
+  `baseline.tsv`; failure clusters recorded in analysis.
+- `cargo test -p spiral-vortex` — first run 203 passed /
+  3 failed (new Symbol tests: well-known constructor
+  properties must be string-named, `ToNumber(Symbol)` must
+  throw — both fixed spec-side); subsequent runs green.
+- `cargo fmt --all` — applied after the first `just check`
+  fmt failure.
+- `just check` — run 1: fmt diffs only. Run 2: clippy
+  `large_enum_variant` on `PromiseReaction` (fixed by the
+  `Rc` symbol payload). Run 3: **ALL GREEN** (fmt, clippy
+  `-D warnings`, workspace tests, build, orphan-exports and
+  doc-drift audits: 0 findings). After the doc-drift-driven
+  edits below (feature-map row, STATE lag row, M3-84 accept
+  shape), run 4: **ALL GREEN** again, and
+  `bash scripts/audit-doc-drift.sh` standalone: 0 findings.
+- `cargo run --release --manifest-path tests/test262-smoke/Cargo.toml`
+  (accept, exact command, final tree) — exit 0:
+  Array 23/35, Boolean 7/15, Error 2/15, JSON 7/10, Math 9/25,
+  Number 16/25, Object 14/25, String 14/25, expressions 16/50,
+  global-code 4/10, identifiers 5/10, keywords 10/10,
+  literals 9/15, source-text 1/1, statements 10/35, types
+  17/20 — **TOTAL 164/326 (50.3%)**, up from 148/326 with no
+  area regressing (Array +1 concat, Boolean +2 prototype
+  receivers, Error +1 no-error-data, JSON +1 replacer,
+  Number +7 prototype/radix formatting, String +4
+  coercion/trim).
+
+Deviations: the smoke `baseline.tsv` refresh is not in this
+PR (outside `owns:`; see Reachability). New task files
+M3-80..M3-85 were created in this PR by necessity (the ADR
+0033 leftover rule), outside `owns:` the same way M3-06
+filed M3-46. Two audit-named doc lines ride along under the
+AGENTS §4.3 exception: `docs/product-feature-map.md` moves
+M3-09 from Open to Shipped, and `STATE.md` gains the M3-09
+row only (flipping `done` otherwise breached the drift
+script's STATE lag limit of 4, already used by
+M3-13/M3-42/M3-44/M3-58; the orchestrator confirms the row
+at the wave checkpoint).
+
+Left over, each owned by a named task:
+
+- Baseline refresh 148→164 rows and harness fail-closed
+  clusters (`propertyHelper`/`isConstructor`/`testTypedArray`
+  includes, `async`/`module` flag support, `onlyStrict`
+  grading, `$262`): **M3-46** (owns `tests/`).
+- BigInt (literals, constructor, operations) and strict mode:
+  **M3-80**.
+- Generators (`function*`/`yield`) and private fields (`#x`):
+  **M3-81**.
+- Derived-`this` TDZ, statement-granular async suspension,
+  per-statement microtask draining, `Function.prototype.toString`
+  source, `Reflect.construct` `newTarget` threading,
+  unbounded array-like length bounds, `eval`/`Date` globals:
+  **M3-82**.
+- RegExp literals/surface, typed arrays + `TextEncoder`
+  buffer surface + `TextDecoder` constructor options,
+  custom iterator protocol driving, change-array-by-copy
+  (`toSpliced` etc.): **M3-83**.
+- `spiral-dom` `lang`/`dir` reflection methods, enumerated
+  `hidden=until-found`, live reflection accessors: **M3-84**.
+- Wire-format encoding of function templates, arena GC on
+  the execution path: **M3-85**.

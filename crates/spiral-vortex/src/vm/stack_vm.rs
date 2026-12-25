@@ -466,8 +466,8 @@ fn execute_inner(
                 let key_value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 materialise_before_user_code(interp, frame, &chunk.locals);
-                let key = interp.to_js_string(&key_value)?;
-                let value = interp.get_property(&obj, &key)?;
+                let key = interp.to_property_key(&key_value)?;
+                let value = interp.get_property_key(&obj, &key)?;
                 frame.stack.push(value);
             }
             Op::SetProp(index) => {
@@ -483,8 +483,8 @@ fn execute_inner(
                 let key_value = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 let obj = frame.stack.pop().unwrap_or(JsValue::Undefined);
                 materialise_before_user_code(interp, frame, &chunk.locals);
-                let key = interp.to_js_string(&key_value)?;
-                interp.set_property(&obj, &key, value.clone())?;
+                let key = interp.to_property_key(&key_value)?;
+                interp.set_property_key(&obj, &key, value.clone())?;
                 frame.stack.push(value);
             }
             Op::ArrayLit(n) => {

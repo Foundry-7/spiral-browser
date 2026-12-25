@@ -49,6 +49,63 @@ pub fn is_safe_integer(n: f64) -> bool {
     is_integer(n) && n.abs() <= 9_007_199_254_740_991.0 // 2^53 - 1
 }
 
+/// Number::toString for radix 10 (§20.1.3 / §7.1.12.1): the
+/// shortest round-trip decimal digits (taken from Rust's
+/// shortest scientific rendering) laid out with the spec's
+/// plain-vs-exponent thresholds (plain notation for decimal
+/// point positions in (-6, 21], exponent outside).
+pub fn format_number(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n < 0.0 {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    let negative = n < 0.0;
+    let scientific = format!("{:e}", n.abs());
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("lower-exp rendering always carries an exponent");
+    let exponent: i32 = exponent.parse().expect("exponent is an integer");
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    // `digits × 10^(n-k) == value`, so `n == exponent + 1`.
+    let n = exponent + 1;
+    let sign = if negative { "-" } else { "" };
+    if k <= n && n <= 21 {
+        format!("{sign}{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        format!("{sign}{}.{}", &digits[..split], &digits[split..])
+    } else if -6 < n && n <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-n) as usize))
+    } else if k == 1 {
+        let e = n - 1;
+        if e >= 0 {
+            format!("{sign}{digits}e+{e}")
+        } else {
+            format!("{sign}{digits}e{e}")
+        }
+    } else {
+        let e = n - 1;
+        if e >= 0 {
+            format!("{sign}{}.{}e+{e}", &digits[..1], &digits[1..])
+        } else {
+            format!("{sign}{}.{}e{e}", &digits[..1], &digits[1..])
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +144,23 @@ mod tests {
     fn test_is_safe_integer() {
         assert!(is_safe_integer(9_007_199_254_740_991.0));
         assert!(!is_safe_integer(9_007_199_254_740_992.0));
+    }
+
+    #[test]
+    fn test_format_number_js_rules() {
+        assert_eq!(format_number(0.0), "0");
+        assert_eq!(format_number(-0.0), "0");
+        assert_eq!(format_number(42.0), "42");
+        assert_eq!(format_number(0.5), "0.5");
+        assert_eq!(format_number(12.34), "12.34");
+        assert_eq!(format_number(1e20), "100000000000000000000");
+        assert_eq!(format_number(1e21), "1e+21");
+        assert_eq!(format_number(1.5e21), "1.5e+21");
+        assert_eq!(format_number(0.000001), "0.000001");
+        assert_eq!(format_number(1e-7), "1e-7");
+        assert_eq!(format_number(-1.5e-7), "-1.5e-7");
+        assert_eq!(format_number(f64::NAN), "NaN");
+        assert_eq!(format_number(f64::INFINITY), "Infinity");
+        assert_eq!(format_number(f64::NEG_INFINITY), "-Infinity");
     }
 }

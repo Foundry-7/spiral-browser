@@ -8,8 +8,9 @@
 //! user-locale source yet, so the default preference list is
 //! `["en-AU"]` ([`DEFAULT_LANGUAGES`]) — Australian English per
 //! this project's convention — overridable by any future locale
-//! wiring without shape changes. Registration as the `navigator`
-//! global lands with the `install_globals` task.
+//! wiring without shape changes. Registered as the
+//! `navigator` global by `Interpreter::install_globals`
+//! (M3-09).
 //!
 //! Element `lang` / `dir` reflection lives with the element
 //! builder in [`crate::builtins::dom`] (reading the attributes

@@ -193,7 +193,7 @@ impl StringifyState {
             )?;
         }
         match &current {
-            JsValue::Undefined | JsValue::Function(_) | JsValue::Symbol => Ok(None),
+            JsValue::Undefined | JsValue::Function(_) | JsValue::Symbol(_) => Ok(None),
             JsValue::Null => Ok(Some("null".to_string())),
             JsValue::Bool(b) => Ok(Some(b.to_string())),
             JsValue::Number(n) => {

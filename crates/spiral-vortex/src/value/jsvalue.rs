@@ -5,6 +5,60 @@
 
 use super::object::JsObject;
 use std::fmt;
+use std::rc::Rc;
+
+/// Identity payload of a Symbol value: a realm-unique `id`
+/// (minted by the interpreter) plus shared description/registry
+/// strings. Two symbol values are the same symbol exactly when
+/// their payloads are equal, which is how the interpreter
+/// mints, stores and hands out one payload per symbol. The
+/// strings sit behind an `Rc` so `JsValue` stays small enough
+/// for the enums that embed it (clippy's large-variant gate).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SymbolData {
+    /// Realm-unique identity assigned at minting time.
+    pub id: u64,
+    inner: Rc<SymbolInner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SymbolInner {
+    description: Option<String>,
+    registry_key: Option<String>,
+}
+
+impl SymbolData {
+    /// Mint payload with the given identity, description and
+    /// registry key (interpreter use).
+    pub fn new(id: u64, description: Option<String>, registry_key: Option<String>) -> Self {
+        Self {
+            id,
+            inner: Rc::new(SymbolInner {
+                description,
+                registry_key,
+            }),
+        }
+    }
+
+    /// The `Symbol("x")` description argument, if any.
+    pub fn description(&self) -> Option<&str> {
+        self.inner.description.as_deref()
+    }
+
+    /// The `Symbol.for` registry key, for registry symbols.
+    pub fn registry_key(&self) -> Option<&str> {
+        self.inner.registry_key.as_deref()
+    }
+
+    /// The `Symbol(desc)` rendering used by `String(sym)` and
+    /// `Symbol.prototype.toString`.
+    pub fn to_display_string(&self) -> String {
+        match &self.inner.description {
+            Some(desc) => format!("Symbol({desc})"),
+            None => "Symbol()".to_string(),
+        }
+    }
+}
 
 /// A JavaScript value.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -20,10 +74,8 @@ pub enum JsValue {
     Number(f64),
     /// String (interned per-realm in a future optimisation pass).
     String(String),
-    /// Symbol value. Reserved for the Symbol type; no `Symbol`
-    /// constructor is registered yet, so scripts cannot produce
-    /// one today.
-    Symbol,
+    /// Symbol value (see [`SymbolData`]).
+    Symbol(SymbolData),
     /// BigInt value, likewise reserved (no BigInt literals or
     /// constructor yet).
     BigInt,
@@ -42,7 +94,7 @@ impl JsValue {
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
-            Self::Symbol => "symbol",
+            Self::Symbol(_) => "symbol",
             Self::BigInt => "bigint",
             Self::Object(_) => "object",
             Self::Function(_) => "function",
@@ -56,7 +108,7 @@ impl JsValue {
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::String(s) => !s.is_empty(),
-            Self::Symbol | Self::BigInt => true,
+            Self::Symbol(_) | Self::BigInt => true,
             Self::Object(_) | Self::Function(_) => true,
         }
     }
@@ -94,7 +146,7 @@ impl JsValue {
                 }
                 trimmed.parse::<f64>().unwrap_or(f64::NAN)
             }
-            Self::Symbol | Self::BigInt => f64::NAN,
+            Self::Symbol(_) | Self::BigInt => f64::NAN,
             Self::Object(_) | Self::Function(_) => f64::NAN,
         }
     }
@@ -109,6 +161,7 @@ impl JsValue {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Symbol(a), Self::Symbol(b)) => a == b,
             // null == undefined
             (Self::Null, Self::Undefined) | (Self::Undefined, Self::Null) => true,
             // number == string: coerce string to number
@@ -153,6 +206,7 @@ impl JsValue {
                 a == b
             }
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Symbol(a), Self::Symbol(b)) => a == b,
             (Self::Object(a), Self::Object(b))
             | (Self::Function(a), Self::Function(b))
             | (Self::Object(a), Self::Function(b))
@@ -188,22 +242,16 @@ impl fmt::Display for JsValue {
             Self::Null => write!(f, "null"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Number(n) => {
-                if n.is_nan() {
-                    write!(f, "NaN")
-                } else if n.is_infinite() {
-                    if n.is_sign_negative() {
-                        write!(f, "-Infinity")
-                    } else {
-                        write!(f, "Infinity")
-                    }
-                } else if *n == 0.0 && n.is_sign_negative() {
+                if *n == 0.0 && n.is_sign_negative() {
+                    // JS `String(-0)` is "0"; the Display form
+                    // keeps the sign for diagnostics only.
                     write!(f, "-0")
                 } else {
-                    write!(f, "{n}")
+                    write!(f, "{}", super::number::format_number(*n))
                 }
             }
             Self::String(s) => write!(f, "{s}"),
-            Self::Symbol => write!(f, "Symbol()"),
+            Self::Symbol(data) => write!(f, "{}", data.to_display_string()),
             Self::BigInt => write!(f, "BigInt"),
             Self::Object(_) => write!(f, "[object Object]"),
             Self::Function(_) => write!(f, "function() {{ [native code] }}"),

@@ -85,6 +85,51 @@ fn element(interp: &mut Interpreter, this: &JsValue, index: usize) -> Result<JsV
     interp.get_property(this, &index.to_string())
 }
 
+/// ArraySpeciesCreate (originalArray, 0): resolve the species
+/// constructor from `originalArray.constructor[Symbol.species]`,
+/// falling back to the intrinsic `Array`.
+fn array_species_create(
+    interp: &mut Interpreter,
+    original: &JsValue,
+) -> Result<JsValue, FlowError> {
+    let array_ctor = interp
+        .global_value("Array")
+        .unwrap_or_else(|| interp.ctor_prototype("Array"));
+    let ctor = interp.get_property(original, "constructor")?;
+    if !interp.is_constructor(&ctor) {
+        return Ok(array_ctor);
+    }
+    let Some(species_key) = interp.well_known_key("species") else {
+        return Ok(array_ctor);
+    };
+    let species = interp.get_property_key(&ctor, &species_key)?;
+    if matches!(species, JsValue::Undefined | JsValue::Null) {
+        return Ok(ctor);
+    }
+    if interp.is_constructor(&species) {
+        Ok(species)
+    } else {
+        Err(type_error("Array species is not a constructor"))
+    }
+}
+
+/// IsConcatSpreadable (O): `@@isConcatSpreadable` when present,
+/// otherwise `Array.isArray(O)`; non-objects are never spread.
+fn is_concat_spreadable(interp: &mut Interpreter, value: &JsValue) -> Result<bool, FlowError> {
+    if !value.is_object() {
+        return Ok(false);
+    }
+    let Some(key) = interp.well_known_key("isConcatSpreadable") else {
+        return Ok(interp.is_array_value(value));
+    };
+    let spreadable = interp.get_property_key(value, &key)?;
+    if matches!(spreadable, JsValue::Undefined) {
+        Ok(interp.is_array_value(value))
+    } else {
+        Ok(spreadable.to_boolean())
+    }
+}
+
 fn require_callback(
     interp: &Interpreter,
     value: &JsValue,
@@ -182,6 +227,17 @@ pub(crate) fn install(interp: &mut Interpreter) {
     let Some(ctor_obj) = array_ctor.as_object().cloned() else {
         return;
     };
+
+    // `Array[Symbol.species]`: the getter returns `this`.
+    if let Some(species_key) = interp.well_known_key("species") {
+        let getter = interp.make_native("get [Symbol.species]", 0, |_i, this, _a, _n| {
+            Ok(this.clone())
+        });
+        ctor_obj.define_descriptor_key(
+            &species_key,
+            PropDesc::accessor(Some(getter), None, false, false),
+        );
+    }
 
     let is_array_fn = interp.make_native("isArray", 1, |interp, _this, args, _is_new| {
         Ok(JsValue::Bool(interp.is_array_value(&first_arg(&args))))
@@ -372,29 +428,51 @@ pub(crate) fn install(interp: &mut Interpreter) {
     define_method(proto, "slice", slice_fn);
 
     let concat_fn = interp.make_native("concat", 1, |interp, this, args, _is_new| {
+        if matches!(this, JsValue::Undefined | JsValue::Null) {
+            return Err(type_error(
+                "Array.prototype.concat called on null or undefined",
+            ));
+        }
+        // ArraySpeciesCreate(O, 0), then per-element
+        // IsConcatSpreadable, in spec order (§23.1.3.3).
+        let species_ctor = array_species_create(interp, &this)?;
         let mut out: Vec<JsValue> = Vec::new();
-        let push_from = |interp: &mut Interpreter,
-                         out: &mut Vec<JsValue>,
-                         value: &JsValue|
+        let append_spreadable = |interp: &mut Interpreter,
+                                 out: &mut Vec<JsValue>,
+                                 value: &JsValue|
          -> Result<(), FlowError> {
-            if interp.is_array_value(value) {
+            if is_concat_spreadable(interp, value)? {
                 let len = array_len(interp, value)?;
                 for index in 0..len {
-                    out.push(element(interp, value, index)?);
+                    if interp.has_property(value, &index.to_string())? {
+                        out.push(element(interp, value, index)?);
+                    }
                 }
             } else {
                 out.push(value.clone());
             }
             Ok(())
         };
-        push_from(interp, &mut out, &this)?;
+        append_spreadable(interp, &mut out, &this)?;
         for value in args {
-            // Symbol.isConcatSpreadable is out of scope (no
-            // Symbol values); arrays spread, everything else
-            // appends as a single element.
-            push_from(interp, &mut out, &value)?;
+            append_spreadable(interp, &mut out, &value)?;
         }
-        Ok(interp.create_array(out))
+        // ArrayCreate with the species constructor: the result
+        // prototype comes from the species' `prototype` (the
+        // constructor itself is not invoked).
+        let proto = match interp.get_property(&species_ctor, "prototype") {
+            Ok(proto) if proto.is_object() => proto,
+            _ => interp.ctor_prototype("Array"),
+        };
+        let result_obj = JsObject::with_prototype("Array", Some(proto));
+        for (index, value) in out.iter().enumerate() {
+            result_obj.set(index.to_string(), value.clone());
+        }
+        result_obj.define_descriptor(
+            "length",
+            PropDesc::data_attrs(JsValue::Number(out.len() as f64), true, false, true),
+        );
+        Ok(JsValue::Object(result_obj))
     });
     define_method(proto, "concat", concat_fn);
 
@@ -923,6 +1001,14 @@ fn install_iterators(interp: &mut Interpreter, proto: &JsObject) {
         }
         Ok(iterator_object(interp, values))
     });
+    // `Array.prototype[Symbol.iterator]` is the same function
+    // object as `values` (spec intrinsic sharing).
+    if let Some(key) = interp.well_known_key("iterator") {
+        proto.define_descriptor_key(
+            &key,
+            PropDesc::data_attrs(values_fn.clone(), true, false, true),
+        );
+    }
     define_method(proto, "values", values_fn);
 
     let keys_fn = interp.make_native("keys", 0, |interp, this, _args, _is_new| {

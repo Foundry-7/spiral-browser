@@ -34,6 +34,7 @@ fn make_error_ctor(
             Some(value) => interp.to_js_string(value)?,
         };
         let obj = JsObject::with_prototype(class_for_closure, Some(prototype_in_ctor.clone()));
+        obj.set_error_data();
         obj.define_descriptor(
             "message",
             PropDesc::data_attrs(JsValue::String(message), true, false, true),
@@ -107,6 +108,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             "AggregateError",
             Some(interp.ctor_prototype("AggregateError")),
         );
+        obj.set_error_data();
         obj.define_descriptor(
             "message",
             PropDesc::data_attrs(JsValue::String(message), true, false, true),

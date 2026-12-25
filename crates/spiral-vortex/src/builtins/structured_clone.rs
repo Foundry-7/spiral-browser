@@ -37,7 +37,7 @@ fn clone_inner(
         | JsValue::Bool(_)
         | JsValue::Number(_)
         | JsValue::String(_) => Ok(value.clone()),
-        JsValue::Symbol => Err(data_clone_error("Symbol could not be cloned")),
+        JsValue::Symbol(_) => Err(data_clone_error("Symbol could not be cloned")),
         JsValue::BigInt => Err(data_clone_error("BigInt could not be cloned")),
         JsValue::Object(obj) | JsValue::Function(obj) => clone_object(interp, obj, value, memo),
     }
