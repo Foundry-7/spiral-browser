@@ -11,10 +11,14 @@ Each case under `cases/<name>/` is a reftest pair: `test.html`
 exercises one layout feature; `ref.html` reaches the same
 visual result by plainer means. A case passes when both
 documents rasterise to identical pixels through
-`spiral_browser::render_html_frame` (parse → layout → paint →
-software raster — the `slice.rs` pipeline). This measures
-Gyre/paint/raster directly, **not** the windowed binary path;
-`tests/real-site-corpus` covers that path.
+`spiral_browser::slice::render_dom_frame_with_stylesheet`
+(parse → layout → paint → software raster — the `slice.rs`
+pipeline), with the document's `<style>` blocks collected
+into the author stylesheet the way the renderer collects
+them (M3-50). This measures Gyre/paint/raster directly,
+**not** the windowed binary path; `tests/real-site-corpus`
+covers that path. The harness viewport is the shell default
+(1024×768), which `@media` cases evaluate against.
 
 Results are baseline-gated in `baseline.tsv`
 (`case<TAB>passed<TAB>total`): the harness exits non-zero

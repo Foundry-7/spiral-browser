@@ -17,7 +17,12 @@
 //! and borders first, then its children's painting in
 //! document order. That is the simplification this engine
 //! has always made (no stacking contexts); in-flow boxes
-//! do not overlap, so the order is exact for them.
+//! do not overlap, so the order is exact for them. An
+//! element whose `overflow` is not `visible` on either
+//! axis clips its descendants' painting to its padding
+//! box (M3-13; CSS Overflow 3 computes a `visible` axis
+//! paired with a non-visible one to `auto`, so either
+//! axis suppressing `visible` clips both).
 //!
 //! The retained list supports the tiled renderer above the
 //! software rasteriser: [`RenderOp::bounds`] gives each
@@ -759,17 +764,54 @@ impl PaintEngine {
                         .any(|t| tag.eq_ignore_ascii_case(t))
                 });
                 if !skip_children {
-                    for child in &node.children {
-                        self.paint_node(
-                            dom,
-                            child,
-                            stylesheet,
-                            child_style,
-                            base_url,
-                            images,
-                            forms,
-                            ops,
+                    // Overflow clipping (M3-13): when
+                    // either axis is not `visible`, the
+                    // computed value of the other axis
+                    // also clips (CSS Overflow 3: a
+                    // `visible` axis paired with a
+                    // non-visible one computes to
+                    // `auto`), so descendants paint
+                    // into a `Clip` at the padding box.
+                    // `fixed` descendants are clipped
+                    // too — a recorded subset, since the
+                    // spec clips them only when this box
+                    // establishes their containing block.
+                    let clips = style.overflow_x != "visible" || style.overflow_y != "visible";
+                    let mut inner: Vec<RenderOp> = Vec::new();
+                    {
+                        let target: &mut Vec<RenderOp> = if clips { &mut inner } else { ops };
+                        for child in &node.children {
+                            self.paint_node(
+                                dom,
+                                child,
+                                stylesheet,
+                                child_style,
+                                base_url,
+                                images,
+                                forms,
+                                target,
+                            );
+                        }
+                    }
+                    if clips {
+                        let bm = &node.box_model;
+                        let rect = PaintRect::new(
+                            bm.content.x - bm.padding.left,
+                            bm.content.y - bm.padding.top,
+                            bm.content.width + bm.padding.left + bm.padding.right,
+                            bm.content.height + bm.padding.top + bm.padding.bottom,
                         );
+                        if !rect.is_empty() && !inner.is_empty() {
+                            ops.push(RenderOp::Clip {
+                                x: rect.x,
+                                y: rect.y,
+                                width: rect.width,
+                                height: rect.height,
+                                ops: inner,
+                            });
+                        } else {
+                            ops.extend(inner);
+                        }
                     }
                 }
                 if layer {
@@ -1556,6 +1598,86 @@ mod tests {
         assert!(matches!(
             &list.ops[1],
             RenderOp::DrawText { text, .. } if text == "Faded"
+        ));
+    }
+
+    #[test]
+    fn overflow_clips_descendants_to_padding_box() {
+        // Padding box of the div: content (10,10,50x20)
+        // grown by 5px padding on every side, borders
+        // excluded — (5, 5, 60x30).
+        let (dom, layout, sheet) = styled_tree(
+            "overflow: hidden",
+            "Hi",
+            BoxModel {
+                content: dims(10.0, 10.0, 50.0, 20.0),
+                padding: edges(5.0),
+                border: edges(1.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(15.0, 15.0, 30.0, 20.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        // Four border strips paint first (the 1px border
+        // sits outside the clip rect); the text is inside.
+        assert_eq!(list.ops.len(), 5);
+        match &list.ops[4] {
+            RenderOp::Clip {
+                x,
+                y,
+                width,
+                height,
+                ops,
+            } => {
+                assert_eq!((*x, *y, *width, *height), (5.0, 5.0, 60.0, 30.0));
+                assert_eq!(ops.len(), 1);
+                assert!(matches!(
+                    &ops[0],
+                    RenderOp::DrawText { text, .. } if text == "Hi"
+                ));
+            }
+            other => panic!("expected Clip, got {other:?}"),
+        }
+        // One axis suppressing `visible` clips both axes.
+        let (dom, layout, sheet) = styled_tree(
+            "overflow-x: hidden",
+            "Hi",
+            BoxModel {
+                content: dims(10.0, 10.0, 50.0, 20.0),
+                ..BoxModel::default()
+            },
+            BoxModel::default(),
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert!(
+            matches!(&list.ops[0], RenderOp::Clip { .. }),
+            "overflow-x alone must clip: {:?}",
+            list.ops
+        );
+        // Visible overflow paints descendants unclipped.
+        let (dom, layout, sheet) = styled_tree(
+            "",
+            "Hi",
+            BoxModel {
+                content: dims(10.0, 10.0, 50.0, 20.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(15.0, 15.0, 30.0, 20.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert!(list
+            .ops
+            .iter()
+            .all(|op| !matches!(op, RenderOp::Clip { .. })));
+        assert!(matches!(
+            &list.ops[0],
+            RenderOp::DrawText { text, .. } if text == "Hi"
         ));
     }
 

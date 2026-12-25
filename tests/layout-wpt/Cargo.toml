@@ -17,3 +17,5 @@ path = "src/main.rs"
 
 [dependencies]
 spiral-browser = { path = "../../crates/spiral-browser" }
+spiral-dom = { path = "../../crates/spiral-dom" }
+spiral-fmt = { path = "../../crates/spiral-fmt" }

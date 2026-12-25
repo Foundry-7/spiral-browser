@@ -58,8 +58,8 @@ pub use parser::{
 };
 #[allow(unused_imports)]
 pub use selector::{
-    AttributeCase, AttributeMatcher, AttributeSelector, Combinator, ComplexSelector,
-    ComplexSelectorStep, CompoundSelector, SelectorList, TypeSelector,
+    parse_selector_list_str, AttributeCase, AttributeMatcher, AttributeSelector, Combinator,
+    ComplexSelector, ComplexSelectorStep, CompoundSelector, SelectorList, TypeSelector,
 };
 #[allow(unused_imports)]
 pub use specificity::Specificity;

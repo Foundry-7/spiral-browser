@@ -32,11 +32,19 @@
 //! - Selector matching (the matcher consumes the parsed
 //!   tree and a DOM node to decide whether the selector
 //!   applies)
-//! - `:not(...)`, `:is(...)`, `:where(...)` — listed in
-//!   the audit as M5+ work
+//!
+//! Functional pseudo-classes `:not(...)`, `:is(...)` and
+//! `:where(...)` keep their argument as a selector-list
+//! string (the balanced-paren read above);
+//! [`parse_selector_list_str`] turns that string back
+//! into a [`SelectorList`] for the Gyre matcher
+//! (M3-13), and specificity follows Selectors Level 4
+//! §16 for them: `:where()` contributes nothing,
+//! `:is()`/`:not()`/`:has()` take the specificity of
+//! the most specific complex selector in the argument.
 
 use super::specificity::Specificity;
-use super::tokenizer::Token;
+use super::tokenizer::{tokenize, Token};
 
 /// A single attribute selector, including its matcher
 /// and optional case-insensitivity flag.
@@ -123,9 +131,35 @@ impl CompoundSelector {
         // Universal selector contributes 0 per spec; we
         // silently ignore it here.
         s.ids = self.ids.len() as u32;
-        s.classes = self.classes.len() as u32
-            + self.attributes.len() as u32
-            + self.pseudo_classes.len() as u32;
+        s.classes = self.classes.len() as u32 + self.attributes.len() as u32;
+        for (name, arg) in &self.pseudo_classes {
+            match name.to_ascii_lowercase().as_str() {
+                // Selectors 4 §16: `:where()` and its
+                // arguments contribute nothing.
+                "where" => {}
+                // `:is()` / `:not()` / `:has()` take the
+                // specificity of the most specific complex
+                // selector in their argument list. An
+                // argument that does not re-parse falls
+                // back to one class slot rather than
+                // silently dropping the pseudo-class.
+                "is" | "not" | "has" => {
+                    let contributed = arg
+                        .as_deref()
+                        .and_then(|a| parse_selector_list_str(a).ok())
+                        .map(|list| list.specificity());
+                    match contributed {
+                        Some(c) => {
+                            s.ids += c.ids;
+                            s.classes += c.classes;
+                            s.types += c.types;
+                        }
+                        None => s.classes += 1,
+                    }
+                }
+                _ => s.classes += 1,
+            }
+        }
         // Pseudo-elements contribute to the type slot.
         s.types += self.pseudo_elements.len() as u32;
         s
@@ -231,11 +265,21 @@ impl SelectorList {
 pub(crate) fn parse_selector_list(tokens: &[Token]) -> Result<SelectorList, String> {
     let mut alternatives = Vec::new();
     let mut current: Vec<Token> = Vec::new();
+    // Commas inside a functional pseudo-class argument
+    // (`:not(.a, #b)`, M3-13) separate that argument's
+    // selector list, not this one, so only a comma at
+    // nesting depth zero splits an alternative here.
+    let mut depth: i32 = 0;
     for tok in tokens {
         if matches!(tok, Token::Eof) {
             break;
         }
-        if matches!(tok, Token::Comma) {
+        match tok {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::ParenthesisClose | Token::RBracket | Token::RBrace => depth -= 1,
+            _ => {}
+        }
+        if matches!(tok, Token::Comma) && depth == 0 {
             if current.is_empty() {
                 return Err("empty selector alternative before ','".to_string());
             }
@@ -253,6 +297,22 @@ pub(crate) fn parse_selector_list(tokens: &[Token]) -> Result<SelectorList, Stri
         alternatives.push(parse_complex_selector(&current)?);
     }
     Ok(SelectorList { alternatives })
+}
+
+/// Parse a CSS selector list from source text.
+///
+/// This is the text entry point over
+/// [`parse_selector_list`]: it tokenises `source` and
+/// parses the tokens. The cascade matcher in
+/// `spiral-gyre` uses it to evaluate the argument string
+/// of `:not(...)` / `:is(...)` / `:where(...)` against
+/// an element (M3-13), and `@supports selector(…)`
+/// evaluation reuses it the same way. An empty or
+/// malformed list is an error, matching the token entry
+/// point.
+pub fn parse_selector_list_str(source: &str) -> Result<SelectorList, String> {
+    let tokens = tokenize(source)?;
+    parse_selector_list(&tokens)
 }
 
 /// Parse one complex selector from a token slice. The
@@ -775,5 +835,53 @@ mod tests {
         // pseudo-element, 1 type) = (1, 4, 2)
         let s = parse(".a > #b.c[d=e]:hover::before g");
         assert_eq!(s.specificity(), Specificity::new(1, 4, 2));
+    }
+
+    #[test]
+    fn parse_selector_list_str_matches_token_entry() {
+        let list = parse_selector_list_str("div.a, #b > .c").expect("selector list");
+        assert_eq!(list.alternatives.len(), 2);
+        assert_eq!(list.alternatives[1].steps.len(), 2);
+        // The argument-string round trip the Gyre matcher
+        // relies on: `:not(.a, #b)` renders its argument
+        // back to ".a, #b", which must re-parse.
+        let outer = parse("div:not(.a, #b)");
+        let c = &outer.alternatives[0].steps[0].compound;
+        let arg = c.pseudo_classes[0].1.as_deref().expect("not argument");
+        let inner = parse_selector_list_str(arg).expect("re-parse not argument");
+        assert_eq!(inner.alternatives.len(), 2);
+        assert!(parse_selector_list_str("").is_err());
+        assert!(parse_selector_list_str("div,,p").is_err());
+    }
+
+    #[test]
+    fn functional_pseudo_specificity_follows_selectors_4() {
+        // :is() takes the most specific argument:
+        // max((0,1,0), (1,0,0)) = (1,0,0), plus the type.
+        assert_eq!(
+            parse("div:is(.a, #b)").specificity(),
+            Specificity::new(1, 0, 1)
+        );
+        // :not() likewise (here a class argument).
+        assert_eq!(
+            parse("div:not(.a)").specificity(),
+            Specificity::new(0, 1, 1)
+        );
+        // :where() contributes nothing, arguments included.
+        assert_eq!(
+            parse("div:where(.a, #b)").specificity(),
+            Specificity::new(0, 0, 1)
+        );
+        // Nesting composes: :not(:is(.a)) is one class.
+        assert_eq!(
+            parse("p:not(:is(.a))").specificity(),
+            Specificity::new(0, 1, 1)
+        );
+        // Complex arguments sum their steps: `#a .b` is
+        // (1,1,0) inside :is().
+        assert_eq!(
+            parse("span:is(#a .b)").specificity(),
+            Specificity::new(1, 1, 1)
+        );
     }
 }
