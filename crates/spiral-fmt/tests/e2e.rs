@@ -229,14 +229,12 @@ fn parse_style_inner_lt_is_text() {
 
 #[test]
 fn parse_textarea_inner_lt_is_text() {
-    // Per HTML5, `<textarea>` is rawtext: no character
-    // reference decoding happens inside it. The literal
-    // `&amp;` is therefore preserved verbatim, and `<` is
-    // preserved verbatim. This is the behaviour the audit
-    // flagged as missing.
+    // `<textarea>` content is RCDATA: tags are not recognised
+    // (the literal `<` is preserved), but character references
+    // ARE decoded (`&amp;` becomes `&`).
     let dom = parse_html("<textarea>5 < 10 &amp; 10 > 3</textarea>").expect("parse");
     let body = find_text_under(&dom, "textarea");
-    assert_eq!(body, "5 < 10 &amp; 10 > 3");
+    assert_eq!(body, "5 < 10 & 10 > 3");
 }
 
 #[test]
@@ -818,14 +816,12 @@ fn parse_foster_parent_text_before_table() {
     }
 }
 
-/// WHATWG §12.2.6.1, the <select> case:
-/// `<select><option>x<b>y</b></option></select>`
-/// → `<b>` stays inside `<option>` (no foster parenting in select).
-/// The reverse: `<select><b>foo</b><option>bar</option></select>`
-/// → `<b>` is also foster-parented OUT of select in the spec (since
-/// `<select>` is a "special" parent). We assert the conservative
-/// reading: `<b>` is a child of the body / ancestor of `<select>`,
-/// not inside `<select>`.
+/// WHATWG HTML "in select" insertion mode:
+/// `<select><b>foo</b><option>bar</option></select>`
+/// → the `<b>` start and end tags are ignored (anything-else
+/// tokens in select are parse errors to ignore), the text
+/// "foo" lands in the select, and the `<option>` is inserted
+/// in the select as usual.
 #[test]
 fn parse_foster_parent_select_kicks_inline() {
     let dom = parse_html("<select><b>foo</b><option>bar</option></select>").expect("parse");
@@ -834,24 +830,33 @@ fn parse_foster_parent_select_kicks_inline() {
         .find(|&(id, _)| dom.get_tag(id) == Some("body"))
         .map(|(id, _)| id)
         .expect("body");
-
-    // <b> must not be a descendant of <select>.
     let select_id = dom
         .descendants(body_id)
         .find(|&(id, _)| dom.get_tag(id) == Some("select"))
         .map(|(id, _)| id)
         .expect("select");
-    let b_inside_select = dom
-        .descendants(select_id)
-        .any(|(id, _)| dom.get_tag(id) == Some("b"));
-    assert!(
-        !b_inside_select,
-        "<b> should be foster-parented out of <select>"
-    );
 
-    // <b> must still exist somewhere in the document.
+    // No <b> element is created from the ignored tokens.
     let b_anywhere = dom
         .descendants(dom.root)
         .any(|(id, _)| dom.get_tag(id) == Some("b"));
-    assert!(b_anywhere, "<b> should still exist in the document");
+    assert!(!b_anywhere, "<b> tokens in select must be ignored");
+
+    // The option is a child of the select, and "foo" text is in
+    // the select before it.
+    let option_id = dom
+        .descendants(select_id)
+        .find(|&(id, _)| dom.get_tag(id) == Some("option"))
+        .map(|(id, _)| id)
+        .expect("option in select");
+    let select_children = dom.get_children(select_id).expect("select children");
+    assert!(select_children.contains(&option_id));
+    let texts: Vec<String> = dom
+        .descendants(select_id)
+        .filter_map(|(id, _)| dom.get_text(id).map(|t| t.content.clone()))
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("foo")),
+        "foo text should be in the select: {texts:?}"
+    );
 }

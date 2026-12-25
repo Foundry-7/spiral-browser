@@ -38,7 +38,7 @@ without executing scripts.
 
 | Crate | Status |
 |---|---|
-| `spiral-fmt` | **Works, subset.** HTML tokeniser and tree builder over a subset of the WHATWG insertion modes, including `<template>`; CSS Syntax 3 parser with selectors, custom properties, `var()` and `calc()` values; encoding detection. WPT parser harness: 693/1513 (45.8%). Malformed-markup crashes fixed (M3-43). |
+| `spiral-fmt` | **Works, subset.** HTML tokeniser and tree builder covering the WHATWG insertion modes (initial through after-after-frameset, in-table foster parenting, in-select-in-table, in-template) with SVG/MathML foreign content in its own namespaces (M3-58); CSS Syntax 3 parser with selectors, custom properties, `var()` and `calc()` values; encoding detection with a windows-1252 fallback for undeclared non-UTF-8 pages. WPT parser harness: 851/1513 (56.2%). Malformed-markup crashes fixed (M3-43). |
 | `spiral-vortex` | **Partial.** JavaScript lexer, parser, tree-walking interpreter and bytecode VM (whole-unit fallback), Promise/async, classes, Proxy/Reflect. Garbage-collector types are not on the execution path. Test262 smoke: 148/326 (45.4%). Renderer pages run classic scripts through it (M3-24; subset limits in M3-45). |
 | `spiral-gyre` | **Partial.** Block, inline, flex, grid (with subgrid), float and positioned layout; cascade with origins, layers, inheritance, `var()` and `calc()`; Unicode line breaking. Layout reftest harness: authored subset 25/25 (M3-06); upstream WPT import M3-46. |
 | `spiral-dom` | **Works, basic.** Arena tree, fragments, document types, `NodeList`, `HTMLCollection`, attributes, `classList`, `dataset`. |

@@ -45,9 +45,9 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Windowed shell, per-site renderers | M3-01, M3-19, M3-37, M3-60 | — |
 | Page stylesheets, other page files, images | M3-50, M3-51, M3-52 | — |
 | Scrolling, links, back/forward, forms in the window | M3-53, M3-54, M3-55 | M3-70 |
-| Content types, encodings and error pages | M3-59 | M3-41, M3-58, M3-63 |
+| Content types, encodings and error pages | M3-59, M3-58 | M3-41, M3-63 |
 | Cookies shared across a site and kept after a restart | M3-56 | — |
-| HTML parser conformance | M3-43 | M3-58 |
+| HTML parser conformance | M3-43, M3-58 | — |
 | Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
 | Local Network Access permission | M3-34 | M3-36 |
 | Security-policy suite on navigation | M3-22 | — |

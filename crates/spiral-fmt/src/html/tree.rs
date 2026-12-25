@@ -1,4 +1,4 @@
-//! HTML5 tree builder (M4.4.1 minimum-viable subset).
+//! HTML5 tree builder.
 //!
 //! Consumes [`Token`]s from the tokeniser and produces a
 //! [`spiral_dom::Dom`]. The builder is a small insertion-mode
@@ -6,20 +6,22 @@
 //! the implicit `<html><head><body>` wrappers, and recovers
 //! from the most common parse errors.
 //!
-//! The insertion mode set is a strict subset of the WHATWG spec:
-//! - `Initial`
-//! - `BeforeHtml`
-//! - `BeforeHead`
-//! - `InHead`
-//! - `AfterHead`
-//! - `InBody`
-//! - `InTable` (Packet 2.8.3 — for foster parenting)
-//! - `InTableBody` (Packet 2.8.3 — for foster parenting)
-//! - `InRow` (Packet 2.8.3 — for foster parenting)
-//! - `InCell` (Packet 2.8.3 — for foster parenting)
-//! - `InSelect` (Packet 2.8.3 — for foster parenting)
-//! - `AfterBody`
-//! - `AfterAfterBody`
+//! The insertion mode set follows WHATWG HTML §13.2.6.4:
+//! - `Initial`, `BeforeHtml`, `BeforeHead`, `InHead`,
+//!   `InHeadNoscript`, `AfterHead`, `InBody`, `InTable`,
+//!   `InCaption`, `InColumnGroup`, `InTableBody`, `InRow`,
+//!   `InCell`, `InSelect`, `InSelectInTable`, `InTemplate`,
+//!   `AfterBody`, `AfterAfterBody`, `InFrameset`,
+//!   `AfterFrameset`, `AfterAfterFrameset`, plus foreign content
+//!   (SVG/MathML) handling layered over the current mode.
+//!
+//! Named gaps (documented, not silently approximated): the
+//! `Text` insertion mode is represented by the `rawtext_depth`
+//! counter rather than a mode stack entry — for the tokens this
+//! builder accepts (characters, the matching end tag, EOF) the
+//! observable DOM result is the same. `InTableText` pending
+//! character buffering is approximated by the in-table character
+//! arms (whitespace stays in the table, other text fosters).
 #![allow(clippy::needless_return)]
 #![allow(clippy::collapsible_if)]
 
@@ -91,6 +93,17 @@ pub(crate) enum InsertionMode {
     /// never to the template element itself (WHATWG HTML
     /// §4.12.3).
     InTemplate,
+    /// Inside a `<select>` that is inside a table (WHATWG HTML
+    /// "in select in table"): table-structure tokens close the
+    /// select and are reprocessed in the table.
+    InSelectInTable,
+    /// Inside a `<frameset>` document: only `frameset`/`frame`/
+    /// `noframes` structure (and whitespace text) is accepted.
+    InFrameset,
+    /// After a top-level `</frameset>`.
+    AfterFrameset,
+    /// After `</html>` in a frameset document.
+    AfterAfterFrameset,
 }
 
 /// Represents an entry in the list of active formatting elements.
@@ -143,6 +156,16 @@ pub(crate) struct TreeBuilder {
     /// Foster parenting (WHATWG HTML §13.2.6.1): while set, a node
     /// aimed at a table, section or row goes before the table.
     foster: bool,
+    /// The frameset-ok flag: set to false by body content that
+    /// makes a later `<frameset>` start tag a parse error to be
+    /// ignored (WHATWG HTML "in body" frameset rule).
+    frameset_ok: bool,
+    /// The one open `<form>` element, if any (the form pointer):
+    /// a second `<form>` start tag is ignored while one is open.
+    form_pointer: Option<spiral_dom::NodeId>,
+    /// Set by `<pre>`/`<listing>`: the next character token loses
+    /// one leading LF, per the standard's newline-skip rule.
+    skip_next_newline: bool,
 }
 
 impl TreeBuilder {
@@ -161,6 +184,9 @@ impl TreeBuilder {
             doctype_mode: DoctypeMode::Quirks,
             fragment_context_id: None,
             foster: false,
+            frameset_ok: true,
+            form_pointer: None,
+            skip_next_newline: false,
         }
     }
 
@@ -194,6 +220,9 @@ impl TreeBuilder {
             doctype_mode: DoctypeMode::Quirks,
             fragment_context_id: None,
             foster: false,
+            frameset_ok: true,
+            form_pointer: None,
+            skip_next_newline: false,
         };
 
         // Step 4-6 of §12.4: create <html>, push <head>, push <body>.
@@ -320,25 +349,43 @@ impl TreeBuilder {
             Token::StartTag {
                 name,
                 attributes,
+                self_closing,
                 position,
-                ..
             } => {
-                if is_rawtext_element(name) {
-                    self.rawtext_depth += 1;
-                }
-                self.handle_start_tag(name, attributes, *position, tokeniser)
+                self.skip_next_newline = false;
+                // `rawtext_depth` is incremented by
+                // `enter_rawtext` only when the handler below
+                // actually inserts an HTML rawtext/RCDATA/script
+                // element, never for foreign-content elements or
+                // tags ignored by the current insertion mode.
+                self.handle_start_tag(name, attributes, *position, tokeniser, *self_closing)
             }
             Token::EndTag { name, position } => {
+                self.skip_next_newline = false;
                 if is_rawtext_element(name) && self.rawtext_depth > 0 {
                     self.rawtext_depth -= 1;
                 }
                 self.handle_end_tag(name, *position, tokeniser)
             }
-            Token::Character(text) => self.handle_character(text, tokeniser),
+            Token::Character(text) => {
+                if self.skip_next_newline {
+                    self.skip_next_newline = false;
+                    if let Some(rest) = text.strip_prefix('\n') {
+                        if rest.is_empty() {
+                            return Ok(());
+                        }
+                        return self.handle_character(rest, tokeniser);
+                    }
+                }
+                self.handle_character(text, tokeniser)
+            }
             Token::Comment { text, position } => {
-                self.flush_implicit()?;
-                let comment_id = self.dom.create_comment(text);
-                self.append_to_current(comment_id, *position, tokeniser)
+                self.skip_next_newline = false;
+                self.handle_comment(text, *position, tokeniser)
+            }
+            Token::Cdata(text) => {
+                self.skip_next_newline = false;
+                self.handle_cdata(text, tokeniser)
             }
         }
     }
@@ -355,6 +402,43 @@ impl TreeBuilder {
     // ------------------------------------------------------------
     // Token handlers
     // ------------------------------------------------------------
+
+    /// Append a comment node at the location the current
+    /// insertion mode prescribes (WHATWG HTML §13.2.6.4 comment
+    /// rules): before `<html>` the comment belongs to the
+    /// document, in `AfterBody` to the `<html>` element, in
+    /// `AfterAfterBody` back to the document, and everywhere else
+    /// to the current node.
+    fn handle_comment(
+        &mut self,
+        text: &str,
+        _position: Position,
+        _tokeniser: &super::tokeniser::Tokeniser<'_>,
+    ) -> Result<(), FormatError> {
+        let comment_id = self.dom.create_comment(text);
+        let parent = match self.mode {
+            InsertionMode::Initial | InsertionMode::BeforeHtml => self.dom.root,
+            InsertionMode::AfterBody => self.stack.first().copied().unwrap_or(self.dom.root),
+            InsertionMode::AfterAfterBody | InsertionMode::AfterAfterFrameset => self.dom.root,
+            _ => self.current(),
+        };
+        self.insert_node(parent, comment_id)
+    }
+
+    /// A CDATA section: text inside foreign content, a bogus
+    /// comment (`[CDATA[...]]`) everywhere else.
+    fn handle_cdata(
+        &mut self,
+        text: &str,
+        tokeniser: &super::tokeniser::Tokeniser<'_>,
+    ) -> Result<(), FormatError> {
+        if self.foreign_namespace().is_some() {
+            self.append_text_to_current(text, tokeniser)
+        } else {
+            let comment = format!("[CDATA[{text}]]");
+            self.handle_comment(&comment, Position::start(), tokeniser)
+        }
+    }
 
     fn handle_doctype(
         &mut self,
@@ -412,15 +496,42 @@ impl TreeBuilder {
         attributes: &Vec<crate::token::Attribute>,
         position: Position,
         tokeniser: &mut super::tokeniser::Tokeniser<'_>,
+        self_closing: bool,
     ) -> Result<(), FormatError> {
         let lower = name.to_ascii_lowercase();
+        // Foreign content (WHATWG HTML §13.2.6.5): while the
+        // adjusted current node is in SVG/MathML (and not at an
+        // HTML/MathML text integration point for this token),
+        // start tags are foreign elements, except the breakout
+        // list, which pops out of foreign content and is then
+        // reprocessed by the insertion-mode rules below.
+        if let Some(ns) = self.foreign_namespace() {
+            if self.at_html_integration_point(&lower) {
+                // Fall through to the mode rules; insertion still
+                // lands inside the integration-point element.
+            } else if is_foreign_breakout(&lower, attributes) {
+                while self.foreign_namespace().is_some() && !self.at_html_integration_point(&lower)
+                {
+                    self.stack.pop();
+                }
+            } else {
+                return self.handle_foreign_start_tag(
+                    &lower,
+                    attributes,
+                    position,
+                    tokeniser,
+                    self_closing,
+                    ns,
+                );
+            }
+        }
         match self.mode {
             InsertionMode::Initial => {
                 // Anything other than whitespace / comment / doctype
                 // is a parse error; we recover by jumping to
                 // BeforeHtml and re-processing.
                 self.mode = InsertionMode::BeforeHtml;
-                return self.handle_start_tag(name, attributes, position, tokeniser);
+                return self.handle_start_tag(name, attributes, position, tokeniser, self_closing);
             }
             InsertionMode::BeforeHtml => {
                 if lower == "html" {
@@ -432,7 +543,7 @@ impl TreeBuilder {
                 // Anything else: auto-create `<html>` and retry.
                 self.create_html()?;
                 self.mode = InsertionMode::BeforeHead;
-                return self.handle_start_tag(name, attributes, position, tokeniser);
+                return self.handle_start_tag(name, attributes, position, tokeniser, self_closing);
             }
             InsertionMode::BeforeHead => {
                 if lower == "head" {
@@ -442,34 +553,41 @@ impl TreeBuilder {
                     return Ok(());
                 }
                 if lower == "html" {
-                    // Ignore redundant `<html>` in BeforeHead.
+                    // Processed by the "in body" rules: merge any
+                    // attributes not already present on `<html>`.
+                    self.merge_attributes_onto("html", attributes)?;
                     return Ok(());
                 }
                 // Auto-create head and retry.
                 self.create_head()?;
                 self.mode = InsertionMode::InHead;
-                return self.handle_start_tag(name, attributes, position, tokeniser);
+                return self.handle_start_tag(name, attributes, position, tokeniser, self_closing);
             }
             InsertionMode::InHead => {
                 match lower.as_str() {
                     "head" => return Ok(()),
-                    "html" => return Ok(()),
+                    "html" => {
+                        self.merge_attributes_onto("html", attributes)?;
+                        return Ok(());
+                    }
                     "template" => {
                         return self.create_template_element(attributes, position, tokeniser);
                     }
-                    "title" | "base" | "meta" | "link" | "style" | "script" | "noscript" => {
-                        self.create_element(&lower)?;
-                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                        // Title and similar are void of further tags
-                        // in M4.4.1 — we keep them on the stack and
-                        // will pop on EndTag. text is still appended.
-                        return Ok(());
+                    "base" | "basefont" | "bgsound" | "link" | "meta" | "title" | "style"
+                    | "script" | "noframes" | "noscript" => {
+                        return self.insert_head_element(&lower, attributes, position, tokeniser);
                     }
                     "body" => {
                         // Close head implicitly; transition to InBody.
-                        self.pop_until(|tag| tag == "head");
+                        self.close_head_element();
                         self.mode = InsertionMode::InBody;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                        return self.handle_start_tag(
+                            name,
+                            attributes,
+                            position,
+                            tokeniser,
+                            self_closing,
+                        );
                     }
                     _ => {
                         // Packet 2.1.3: if the stack top is a
@@ -488,13 +606,25 @@ impl TreeBuilder {
                             .unwrap_or(false)
                         {
                             self.mode = InsertionMode::InHeadNoscript;
-                            return self.handle_start_tag(name, attributes, position, tokeniser);
+                            return self.handle_start_tag(
+                                name,
+                                attributes,
+                                position,
+                                tokeniser,
+                                self_closing,
+                            );
                         }
                         // Anything else: close head, transition to body.
-                        self.pop_until(|tag| tag == "head");
+                        self.close_head_element();
                         self.create_body()?;
                         self.mode = InsertionMode::InBody;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                        return self.handle_start_tag(
+                            name,
+                            attributes,
+                            position,
+                            tokeniser,
+                            self_closing,
+                        );
                     }
                 }
             }
@@ -506,38 +636,150 @@ impl TreeBuilder {
                     return Ok(());
                 }
                 if lower == "html" {
+                    self.merge_attributes_onto("html", attributes)?;
                     return Ok(());
                 }
                 if lower == "head" {
                     return Ok(());
                 }
+                if lower == "frameset" {
+                    // A frameset document has no `<body>`; the
+                    // frameset element replaces it.
+                    self.create_element("frameset")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.mode = InsertionMode::InFrameset;
+                    return Ok(());
+                }
+                if matches!(
+                    lower.as_str(),
+                    "base"
+                        | "basefont"
+                        | "bgsound"
+                        | "link"
+                        | "meta"
+                        | "noframes"
+                        | "script"
+                        | "style"
+                        | "title"
+                        | "template"
+                ) {
+                    // Process by the "in head" rules: push the head
+                    // element back onto the stack for this token,
+                    // then remove it again.
+                    let head_id = self
+                        .stack
+                        .first()
+                        .copied()
+                        .and_then(|html_id| self.dom.get_children(html_id))
+                        .and_then(|children| {
+                            children
+                                .into_iter()
+                                .find(|&id| self.dom.get_tag(id) == Some("head"))
+                        });
+                    if let Some(head_id) = head_id {
+                        self.stack.push(head_id);
+                        let result = if lower == "template" {
+                            self.create_template_element(attributes, position, tokeniser)
+                        } else {
+                            self.insert_head_element(&lower, attributes, position, tokeniser)
+                        };
+                        if let Some(pos) = self.stack.iter().position(|&id| id == head_id) {
+                            self.stack.remove(pos);
+                        }
+                        return result;
+                    }
+                }
                 // Auto-create body and retry.
                 self.create_body()?;
                 self.mode = InsertionMode::InBody;
-                return self.handle_start_tag(name, attributes, position, tokeniser);
+                return self.handle_start_tag(name, attributes, position, tokeniser, self_closing);
             }
             InsertionMode::InBody | InsertionMode::InHeadNoscript => {
-                if lower == "button" {
-                    if self.node_in_scope_by_tag("button") {
-                        self.handle_end_tag("button", position, tokeniser)?;
-                    }
-                    self.reconstruct_active_formatting_elements()?;
-                    let _id = self.create_element("button")?;
-                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    self.active_formatting_elements.push(ActiveElement::Marker);
+                // `<image>` is treated as `<img>` in body content
+                // (in foreign content it is a genuine SVG element,
+                // handled by the foreign intercept above).
+                let lower = if lower == "image" {
+                    "img".to_string()
+                } else {
+                    lower
+                };
+
+                if lower == "html" {
+                    self.merge_attributes_onto("html", attributes)?;
                     return Ok(());
                 }
 
-                // Packet 2.1.3: `<noscript>` in body. Per WHATWG
-                // §4.6.7 with the scripting flag on (Spiral v0.1),
-                // a `<noscript>` start tag in body switches the
-                // tokeniser to rawtext mode (RAWTEXT, end-tag
-                // "noscript") so its children are taken as opaque
-                // text rather than parsed as HTML. The tokeniser
-                // itself does not know about the insertion mode
-                // (see `is_rawtext_element`), so the tree builder
-                // drives the switch here.
-                if lower == "noscript" {
+                if lower == "body" {
+                    if self.mode == InsertionMode::InHeadNoscript {
+                        // Close the noscript and head elements, then
+                        // process the token as ordinary body content.
+                        self.pop_until(|tag| tag == "head");
+                        self.close_head_element();
+                        self.mode = InsertionMode::InBody;
+                    }
+                    if self.body_created || self.stack_contains("body") {
+                        // A second `<body>`: merge only the
+                        // attributes not already present, and do
+                        // not create a nested body element.
+                        self.merge_attributes_onto("body", attributes)?;
+                    } else {
+                        self.create_body()?;
+                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    }
+                    return Ok(());
+                }
+
+                if lower == "frameset" {
+                    if !self.frameset_ok {
+                        return Ok(());
+                    }
+                    // Replace the body element (if any) with the
+                    // frameset, per the "in body" frameset rule.
+                    if let Some(body_id) = self
+                        .stack
+                        .iter()
+                        .rev()
+                        .find(|&&id| self.dom.get_tag(id) == Some("body"))
+                        .copied()
+                    {
+                        if let Some(parent) = self.dom.get_parent(body_id) {
+                            let _ = self.dom.remove_child(parent, body_id);
+                        }
+                    }
+                    while let Some(&top) = self.stack.last() {
+                        if self.dom.get_tag(top) == Some("html") {
+                            break;
+                        }
+                        self.stack.pop();
+                    }
+                    self.create_element("frameset")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.mode = InsertionMode::InFrameset;
+                    return Ok(());
+                }
+
+                // Head-content elements seen in body are processed
+                // by the "in head" rules.
+                if matches!(
+                    lower.as_str(),
+                    "base"
+                        | "basefont"
+                        | "bgsound"
+                        | "link"
+                        | "meta"
+                        | "noframes"
+                        | "script"
+                        | "style"
+                        | "title"
+                ) {
+                    return self.insert_head_element(&lower, attributes, position, tokeniser);
+                }
+
+                // `<noscript>` in body: with scripting on, the
+                // tokeniser switches to rawtext and the children
+                // are opaque text; the tree builder drives the
+                // switch (the tokeniser cannot see the mode).
+                if lower == "noscript" && self.mode == InsertionMode::InBody {
                     self.reconstruct_active_formatting_elements()?;
                     let _id = self.create_element("noscript")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
@@ -546,10 +788,49 @@ impl TreeBuilder {
                     return Ok(());
                 }
 
-                // Packet 2.8.3: `<table>` opens a table context.
-                // Switch to `InTable` so that subsequent inline /
-                // character tokens inside the table get
-                // foster-parented per WHATWG §12.2.6.1.
+                if lower == "template" {
+                    return self.create_template_element(attributes, position, tokeniser);
+                }
+
+                // Foreign-content roots: `<svg>`/`<math>` insert a
+                // foreign element (honouring the self-closing flag).
+                if lower == "svg" || lower == "math" {
+                    let ns = if lower == "svg" {
+                        spiral_dom::Namespace::Svg
+                    } else {
+                        spiral_dom::Namespace::Mathml
+                    };
+                    self.reconstruct_active_formatting_elements()?;
+                    self.create_element_ns(&lower, ns)?;
+                    self.apply_attributes_adjusted(ns, attributes, position, tokeniser)?;
+                    self.frameset_ok = false;
+                    if self_closing {
+                        self.stack.pop();
+                    }
+                    return Ok(());
+                }
+
+                if lower == "button" {
+                    if self.node_in_scope_by_tag("button", &["button"]) {
+                        // Close the open button (implied end tags,
+                        // then pop through it). The end-tag arm
+                        // does exactly this.
+                        self.handle_end_tag("button", position, tokeniser)?;
+                    }
+                    self.reconstruct_active_formatting_elements()?;
+                    let _id = self.create_element("button")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    // No active-formatting marker is inserted for
+                    // `<button>`: the standard's marker list
+                    // (applet, object, marquee, template, td, th,
+                    // caption) does not include it, and a marker
+                    // here would wrongly hide outer formatting
+                    // elements from the adoption agency algorithm
+                    // (`<b><button>foo</b>bar` must move the button
+                    // out of the `<b>`).
+                    return Ok(());
+                }
+
                 if lower == "table" {
                     if self.doctype_mode != DoctypeMode::Quirks {
                         self.close_paragraph();
@@ -557,42 +838,213 @@ impl TreeBuilder {
                     self.reconstruct_active_formatting_elements()?;
                     let _id = self.create_element("table")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.frameset_ok = false;
                     self.mode = InsertionMode::InTable;
                     return Ok(());
                 }
 
-                // Packet 2.8.3: `<select>` opens a select context.
-                // Switch to `InSelect` so that non-option content
-                // gets kicked out per WHATWG §12.2.6.1.
                 if lower == "select" {
+                    if self.in_scope("select", &[]) {
+                        // A nested `<select>`: pop the open one and
+                        // ignore the token.
+                        self.pop_through(&["select"]);
+                        return Ok(());
+                    }
                     self.reconstruct_active_formatting_elements()?;
                     let _id = self.create_element("select")?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    self.mode = InsertionMode::InSelect;
+                    self.frameset_ok = false;
+                    self.mode = if self.stack_contains("table") {
+                        InsertionMode::InSelectInTable
+                    } else {
+                        InsertionMode::InSelect
+                    };
                     return Ok(());
                 }
 
-                // `<template>` (WHATWG HTML §4.12.3 and the
-                // "in body" template rule): the element is
-                // inserted, a contents DocumentFragment becomes
-                // its content owner, and parsing continues in
-                // the "in template" insertion mode.
-                if lower == "template" {
-                    return self.create_template_element(attributes, position, tokeniser);
-                }
-
-                // Block-level elements: close any open `<p>` first.
-                if is_block_level(&lower) {
+                if matches!(lower.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
                     self.close_paragraph();
+                    if self.current_is(&["h1", "h2", "h3", "h4", "h5", "h6"]) {
+                        self.stack.pop();
+                    }
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
                 }
 
-                // Self-closing void elements: don't push onto stack.
-                if is_void(&lower) {
+                if lower == "pre" || lower == "listing" {
+                    self.close_paragraph();
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.skip_next_newline = true;
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                if lower == "form" {
+                    if self.form_pointer.is_some() && !self.stack_contains("template") {
+                        return Ok(());
+                    }
+                    self.close_paragraph();
+                    let id = self.create_element("form")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    // A form inside a `<template>` must not replace
+                    // an outer form pointer (mirrors the in-table
+                    // form rule below).
+                    if !self.stack_contains("template") {
+                        self.form_pointer = Some(id);
+                    }
+                    return Ok(());
+                }
+
+                if lower == "li" {
+                    self.close_list_item();
+                    self.close_paragraph();
+                    self.create_element("li")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
+                }
+
+                if lower == "dd" || lower == "dt" {
+                    self.close_definition_item();
+                    self.close_paragraph();
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
+                }
+
+                if lower == "plaintext" {
+                    self.close_paragraph();
+                    self.create_element("plaintext")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                if lower == "textarea" {
+                    self.close_paragraph();
+                    self.create_element("textarea")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                if matches!(lower.as_str(), "xmp" | "iframe" | "noembed") {
+                    self.close_paragraph();
                     self.reconstruct_active_formatting_elements()?;
                     self.create_element(&lower)?;
                     self.apply_attributes_to_current(attributes, position, tokeniser)?;
-                    // Pop the void element immediately.
+                    self.enter_rawtext(&lower, tokeniser);
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                if lower == "hr" {
+                    self.close_paragraph();
+                    self.create_element("hr")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
                     self.stack.pop();
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                if lower == "option" {
+                    if self.in_scope("select", &[]) {
+                        self.generate_implied_end_tags(Some("optgroup"));
+                    } else if self.current_is(&["option"]) {
+                        self.stack.pop();
+                    }
+                    self.reconstruct_active_formatting_elements()?;
+                    self.create_element("option")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
+                }
+
+                if lower == "optgroup" {
+                    if self.in_scope("select", &[]) {
+                        self.generate_implied_end_tags(None);
+                    } else {
+                        if self.current_is(&["option"]) {
+                            self.stack.pop();
+                        }
+                        if self.current_is(&["optgroup"]) {
+                            self.stack.pop();
+                        }
+                    }
+                    self.reconstruct_active_formatting_elements()?;
+                    self.create_element("optgroup")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
+                }
+
+                if matches!(lower.as_str(), "rb" | "rtc" | "rt" | "rp") {
+                    if self.in_scope("ruby", &[]) {
+                        // rt/rp keep an open rtc; rb/rtc close any
+                        // open annotation elements.
+                        let except = if lower == "rt" || lower == "rp" {
+                            Some("rtc")
+                        } else {
+                            None
+                        };
+                        self.generate_implied_end_tags(except);
+                    }
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
+                }
+
+                if lower == "a" {
+                    // Close an `<a>` already in the active
+                    // formatting elements (adoption agency), then
+                    // remove the original element if it survived.
+                    // The last `<a>` in the active formatting
+                    // elements after the nearest marker, if any.
+                    let old_a = {
+                        let mut found = None;
+                        for entry in self.active_formatting_elements.iter().rev() {
+                            match entry {
+                                ActiveElement::Marker => break,
+                                ActiveElement::Element(id) => {
+                                    if self.dom.get_tag(*id) == Some("a") {
+                                        found = Some(*id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if let Some(old_id) = old_a {
+                        self.run_adoption_agency_algorithm("a")?;
+                        if let Some(pos) = self
+                            .active_formatting_elements
+                            .iter()
+                            .position(|entry| *entry == ActiveElement::Element(old_id))
+                        {
+                            self.active_formatting_elements.remove(pos);
+                        }
+                        if let Some(pos) = self.stack.iter().position(|&id| id == old_id) {
+                            self.stack.remove(pos);
+                        }
+                    }
+                    self.reconstruct_active_formatting_elements()?;
+                    let id = self.create_element("a")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.push_active_formatting_element(id);
+                    return Ok(());
+                }
+
+                if lower == "nobr" {
+                    self.reconstruct_active_formatting_elements()?;
+                    if self.in_scope("nobr", &["button"]) {
+                        self.run_adoption_agency_algorithm("nobr")?;
+                        self.reconstruct_active_formatting_elements()?;
+                    }
+                    let id = self.create_element("nobr")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.push_active_formatting_element(id);
                     return Ok(());
                 }
 
@@ -604,6 +1056,79 @@ impl TreeBuilder {
                     return Ok(());
                 }
 
+                if matches!(lower.as_str(), "applet" | "marquee" | "object") {
+                    self.reconstruct_active_formatting_elements()?;
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.active_formatting_elements.push(ActiveElement::Marker);
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                // Block-level elements (including `<p>` itself):
+                // close an open paragraph, then insert. The active
+                // formatting elements are NOT reconstructed here —
+                // reconstruction happens at the next text or inline
+                // element, inside the new block.
+                if is_block_level(&lower) {
+                    self.close_paragraph();
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    return Ok(());
+                }
+
+                if lower == "br" {
+                    self.reconstruct_active_formatting_elements()?;
+                    self.create_element("br")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.stack.pop();
+                    self.frameset_ok = false;
+                    return Ok(());
+                }
+
+                // Table-structure tags outside a table context are
+                // ignored in body content.
+                if matches!(
+                    lower.as_str(),
+                    "caption"
+                        | "col"
+                        | "colgroup"
+                        | "frame"
+                        | "head"
+                        | "tbody"
+                        | "td"
+                        | "tfoot"
+                        | "th"
+                        | "thead"
+                        | "tr"
+                ) {
+                    return Ok(());
+                }
+
+                if is_void(&lower) {
+                    let hidden_input = lower == "input"
+                        && attributes.iter().any(|attr| {
+                            attr.name.eq_ignore_ascii_case("type")
+                                && attr.value.eq_ignore_ascii_case("hidden")
+                        });
+                    if !matches!(lower.as_str(), "source" | "track") && !hidden_input {
+                        self.reconstruct_active_formatting_elements()?;
+                    }
+                    self.create_element(&lower)?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.stack.pop();
+                    if matches!(
+                        lower.as_str(),
+                        "area" | "br" | "embed" | "img" | "input" | "keygen" | "wbr"
+                    ) && !hidden_input
+                    {
+                        self.frameset_ok = false;
+                    }
+                    return Ok(());
+                }
+
+                // Any other start tag: reconstruct the active
+                // formatting elements, then insert the element.
                 self.reconstruct_active_formatting_elements()?;
                 self.create_element(&lower)?;
                 self.apply_attributes_to_current(attributes, position, tokeniser)?;
@@ -616,14 +1141,16 @@ impl TreeBuilder {
                 // Parse error: a body-level tag after </body>.
                 // Recover by jumping back to InBody and re-processing.
                 self.mode = InsertionMode::InBody;
-                self.handle_start_tag(name, attributes, position, tokeniser)
+                self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
             }
             InsertionMode::AfterAfterBody => {
                 if lower == "html" {
                     return Ok(());
                 }
-                // Parse error. Ignore.
-                Ok(())
+                // Anything else: switch back to "in body" and
+                // reprocess the token.
+                self.mode = InsertionMode::InBody;
+                self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
             }
             // ---- Packet 2.8.3: foster parenting start-tags ----
             InsertionMode::InTable => match lower.as_str() {
@@ -646,7 +1173,7 @@ impl TreeBuilder {
                     self.clear_stack_to(&["table"]);
                     self.create_element("colgroup")?;
                     self.mode = InsertionMode::InColumnGroup;
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 "thead" | "tbody" | "tfoot" => {
                     self.clear_stack_to(&["table"]);
@@ -659,11 +1186,52 @@ impl TreeBuilder {
                     self.clear_stack_to(&["table"]);
                     self.create_element("tbody")?;
                     self.mode = InsertionMode::InTableBody;
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 "script" | "style" => {
                     self.create_element(&lower)?;
-                    self.apply_attributes_to_current(attributes, position, tokeniser)
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.enter_rawtext(&lower, tokeniser);
+                    Ok(())
+                }
+                "form" => {
+                    // Inserted into the table, pointed to by the
+                    // form pointer, then popped immediately.
+                    if self.form_pointer.is_some() && !self.stack_contains("template") {
+                        return Ok(());
+                    }
+                    let id = self.create_element("form")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    if !self.stack_contains("template") {
+                        self.form_pointer = Some(id);
+                    }
+                    self.stack.pop();
+                    Ok(())
+                }
+                "input" => {
+                    // A hidden input is inserted into the table
+                    // itself; any other input is foster-parented
+                    // like other misplaced content.
+                    let hidden = attributes.iter().any(|attr| {
+                        attr.name.eq_ignore_ascii_case("type")
+                            && attr.value.eq_ignore_ascii_case("hidden")
+                    });
+                    if hidden {
+                        self.create_element("input")?;
+                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                        self.stack.pop();
+                        Ok(())
+                    } else {
+                        self.with_body_rules(true, |builder| {
+                            builder.handle_start_tag(
+                                name,
+                                attributes,
+                                position,
+                                tokeniser,
+                                self_closing,
+                            )
+                        })
+                    }
                 }
                 "template" => self.create_template_element(attributes, position, tokeniser),
                 "table" => {
@@ -673,10 +1241,10 @@ impl TreeBuilder {
                     }
                     self.pop_through(&["table"]);
                     self.reset_insertion_mode();
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 _ => self.with_body_rules(true, |builder| {
-                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                    builder.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }),
             },
             InsertionMode::InCaption => match lower.as_str() {
@@ -685,10 +1253,10 @@ impl TreeBuilder {
                     if !self.close_caption() {
                         return Ok(());
                     }
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 _ => self.with_body_rules(false, |builder| {
-                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                    builder.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }),
             },
             InsertionMode::InColumnGroup => match lower.as_str() {
@@ -703,7 +1271,7 @@ impl TreeBuilder {
                     if !self.close_column_group() {
                         return Ok(());
                     }
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
             },
             InsertionMode::InTableBody => match lower.as_str() {
@@ -718,16 +1286,16 @@ impl TreeBuilder {
                     self.clear_stack_to(&TABLE_SECTIONS);
                     self.create_element("tr")?;
                     self.mode = InsertionMode::InRow;
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "table" => {
                     if !self.close_table_section() {
                         return Ok(());
                     }
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 _ => self.with_table_rules(|builder| {
-                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                    builder.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }),
             },
             InsertionMode::InRow => match lower.as_str() {
@@ -743,10 +1311,10 @@ impl TreeBuilder {
                     if !self.close_row() {
                         return Ok(());
                     }
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 _ => self.with_table_rules(|builder| {
-                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                    builder.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }),
             },
             InsertionMode::InCell => match lower.as_str() {
@@ -755,35 +1323,141 @@ impl TreeBuilder {
                     if !self.close_cell() {
                         return Ok(());
                     }
-                    self.handle_start_tag(name, attributes, position, tokeniser)
+                    self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }
                 _ => self.with_body_rules(false, |builder| {
-                    builder.handle_start_tag(name, attributes, position, tokeniser)
+                    builder.handle_start_tag(name, attributes, position, tokeniser, self_closing)
                 }),
             },
             InsertionMode::InSelect => {
                 match lower.as_str() {
+                    "html" => {
+                        self.merge_attributes_onto("html", attributes)?;
+                    }
                     "template" => {
                         self.create_template_element(attributes, position, tokeniser)?;
                     }
-                    "option" | "optgroup" => {
-                        let _id = self.create_element(&lower)?;
+                    "option" => {
+                        if self.current_is(&["option"]) {
+                            self.stack.pop();
+                        }
+                        let _id = self.create_element("option")?;
                         self.apply_attributes_to_current(attributes, position, tokeniser)?;
                     }
-                    _ => {
-                        // Anything else: pop the select and re-process
-                        // in the parent context.
-                        if self.stack_contains("select") {
+                    "optgroup" => {
+                        if self.current_is(&["option"]) {
+                            self.stack.pop();
+                        }
+                        if self.current_is(&["optgroup"]) {
+                            self.stack.pop();
+                        }
+                        let _id = self.create_element("optgroup")?;
+                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    }
+                    "select" => {
+                        // Act as a `</select>` end tag.
+                        if self.in_scope("select", &[]) {
                             self.pop_through(&["select"]);
                             self.reset_insertion_mode();
-                            return self.handle_start_tag(name, attributes, position, tokeniser);
                         }
-                        self.mode = InsertionMode::InBody;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                    }
+                    "input" | "keygen" | "textarea" => {
+                        // Close the select and reprocess the token
+                        // in the parent context.
+                        if self.in_scope("select", &[]) {
+                            self.pop_through(&["select"]);
+                            self.reset_insertion_mode();
+                            return self.handle_start_tag(
+                                name,
+                                attributes,
+                                position,
+                                tokeniser,
+                                self_closing,
+                            );
+                        }
+                    }
+                    "hr" => {
+                        if self.current_is(&["option"]) {
+                            self.stack.pop();
+                        }
+                        if self.current_is(&["optgroup"]) {
+                            self.stack.pop();
+                        }
+                        self.create_element("hr")?;
+                        self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                        self.stack.pop();
+                    }
+                    _ => {
+                        // Anything else: parse error, ignore the
+                        // token (WHATWG HTML "in select"). The
+                        // vendored html5lib fixtures diverge here
+                        // (they keep e.g. `<b>` inside the select);
+                        // the living standard is followed.
                     }
                 }
                 Ok(())
             }
+            InsertionMode::InSelectInTable => match lower.as_str() {
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                    // Close the select, then reprocess in the table.
+                    // Without a select on the stack there is no
+                    // progress to make: reprocessing in this mode
+                    // would recurse forever, so drop the token.
+                    if self.stack_contains("select") {
+                        self.pop_through(&["select"]);
+                        self.reset_insertion_mode();
+                        self.handle_start_tag(name, attributes, position, tokeniser, self_closing)
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => {
+                    let saved = std::mem::replace(&mut self.mode, InsertionMode::InSelect);
+                    let result =
+                        self.handle_start_tag(name, attributes, position, tokeniser, self_closing);
+                    if self.mode == InsertionMode::InSelect {
+                        self.mode = InsertionMode::InSelectInTable;
+                    }
+                    let _ = saved;
+                    result
+                }
+            },
+            InsertionMode::InFrameset => match lower.as_str() {
+                "frameset" => {
+                    self.create_element("frameset")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    Ok(())
+                }
+                "frame" => {
+                    self.create_element("frame")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    self.stack.pop();
+                    Ok(())
+                }
+                "noframes" => self.insert_head_element("noframes", attributes, position, tokeniser),
+                _ => Ok(()),
+            },
+            InsertionMode::AfterFrameset => match lower.as_str() {
+                "html" => {
+                    self.merge_attributes_onto("html", attributes)?;
+                    Ok(())
+                }
+                "frameset" => {
+                    self.create_element("frameset")?;
+                    self.apply_attributes_to_current(attributes, position, tokeniser)?;
+                    Ok(())
+                }
+                "noframes" => self.insert_head_element("noframes", attributes, position, tokeniser),
+                _ => Ok(()),
+            },
+            InsertionMode::AfterAfterFrameset => match lower.as_str() {
+                "html" => {
+                    self.merge_attributes_onto("html", attributes)?;
+                    Ok(())
+                }
+                "noframes" => self.insert_head_element("noframes", attributes, position, tokeniser),
+                _ => Ok(()),
+            },
             InsertionMode::InTemplate => {
                 // "In template" insertion mode (WHATWG HTML
                 // §13.2.6.4): table-context start tags switch to
@@ -802,19 +1476,43 @@ impl TreeBuilder {
                     }
                     "caption" | "colgroup" | "thead" | "tbody" | "tfoot" | "col" => {
                         self.mode = InsertionMode::InTable;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                        return self.handle_start_tag(
+                            name,
+                            attributes,
+                            position,
+                            tokeniser,
+                            self_closing,
+                        );
                     }
                     "tr" => {
                         self.mode = InsertionMode::InTableBody;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                        return self.handle_start_tag(
+                            name,
+                            attributes,
+                            position,
+                            tokeniser,
+                            self_closing,
+                        );
                     }
                     "td" | "th" => {
                         self.mode = InsertionMode::InRow;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                        return self.handle_start_tag(
+                            name,
+                            attributes,
+                            position,
+                            tokeniser,
+                            self_closing,
+                        );
                     }
                     _ => {
                         self.mode = InsertionMode::InBody;
-                        return self.handle_start_tag(name, attributes, position, tokeniser);
+                        return self.handle_start_tag(
+                            name,
+                            attributes,
+                            position,
+                            tokeniser,
+                            self_closing,
+                        );
                     }
                 }
                 Ok(())
@@ -852,14 +1550,47 @@ impl TreeBuilder {
             }
             return Ok(());
         }
-        match self.mode {
-            InsertionMode::Initial => Ok(()),
-            InsertionMode::BeforeHtml => {
-                if lower == "html" {
-                    self.create_html()?;
-                    self.mode = InsertionMode::BeforeHead;
+        // Foreign-content end tags: pop through the matching
+        // foreign element when one is open above the nearest HTML
+        // element; otherwise fall through to the mode rules.
+        if self.foreign_namespace().is_some() {
+            let mut found: Option<spiral_dom::NodeId> = None;
+            for &id in self.stack.iter().rev() {
+                match self.dom.get_namespace(id) {
+                    Some(spiral_dom::Namespace::Html) | None => break,
+                    Some(_) => {
+                        if self
+                            .dom
+                            .get_tag(id)
+                            .is_some_and(|tag| tag.eq_ignore_ascii_case(&lower))
+                        {
+                            found = Some(id);
+                            break;
+                        }
+                    }
                 }
-                Ok(())
+            }
+            if let Some(target) = found {
+                while let Some(popped) = self.stack.pop() {
+                    if popped == target {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        match self.mode {
+            InsertionMode::Initial => {
+                // Anything else acts as before-html and reprocesses.
+                self.mode = InsertionMode::BeforeHtml;
+                self.handle_end_tag(name, _position, tokeniser)
+            }
+            InsertionMode::BeforeHtml => {
+                // Anything else: create `<html>` and reprocess in
+                // before-head.
+                self.create_html()?;
+                self.mode = InsertionMode::BeforeHead;
+                self.handle_end_tag(name, _position, tokeniser)
             }
             InsertionMode::BeforeHead => {
                 if lower == "head" || lower == "body" || lower == "html" || lower == "br" {
@@ -871,30 +1602,26 @@ impl TreeBuilder {
             }
             InsertionMode::InHead => {
                 if lower == "head" {
-                    self.pop_until(|tag| tag == "head");
-                    if self
-                        .stack
-                        .last()
-                        .map(|&id| self.dom.get_tag(id) == Some("head"))
-                        .unwrap_or(false)
-                    {
-                        self.stack.pop();
-                    }
+                    self.close_head_element();
                     self.mode = InsertionMode::AfterHead;
                     return Ok(());
                 }
                 if lower == "body" || lower == "html" || lower == "br" {
-                    self.pop_until(|tag| tag == "head");
+                    self.close_head_element();
+                    self.mode = InsertionMode::AfterHead;
+                    return self.handle_end_tag(name, _position, tokeniser);
+                }
+                if lower == "noscript" && self.stack_contains("noscript") {
+                    self.pop_until(|tag| tag == "noscript");
                     if self
                         .stack
                         .last()
-                        .map(|&id| self.dom.get_tag(id) == Some("head"))
+                        .map(|&id| self.dom.get_tag(id) == Some("noscript"))
                         .unwrap_or(false)
                     {
                         self.stack.pop();
                     }
-                    self.mode = InsertionMode::AfterHead;
-                    return self.handle_end_tag(name, _position, tokeniser);
+                    return Ok(());
                 }
                 if is_rawtext_element(&lower) {
                     self.pop_until(|tag| tag == lower);
@@ -908,6 +1635,12 @@ impl TreeBuilder {
                     }
                     return Ok(());
                 }
+                // Any other end tag: pop through a matching element
+                // opened inside the head (e.g. a template mode
+                // delegate), unless a special element blocks it.
+                if self.stack_contains(&lower) {
+                    self.close_in_body(&lower);
+                }
                 Ok(())
             }
             InsertionMode::AfterHead => {
@@ -919,16 +1652,38 @@ impl TreeBuilder {
                 if lower == "head" {
                     return Ok(());
                 }
+                if (is_rawtext_element(&lower) || lower == "noscript")
+                    && self.stack_contains(&lower)
+                {
+                    // End tag for a head element processed via the
+                    // after-head push-back above: pop it in place so
+                    // the mode stays after-head for what follows.
+                    self.pop_until(|tag| tag == lower);
+                    if self
+                        .stack
+                        .last()
+                        .map(|&id| self.dom.get_tag(id) == Some(&lower))
+                        .unwrap_or(false)
+                    {
+                        self.stack.pop();
+                    }
+                    return Ok(());
+                }
                 self.mode = InsertionMode::InBody;
                 self.handle_end_tag(name, _position, tokeniser)
             }
             InsertionMode::InBody | InsertionMode::InHeadNoscript => {
                 if lower == "body" {
-                    self.mode = InsertionMode::AfterBody;
+                    if self.in_scope("body", &[]) {
+                        self.mode = InsertionMode::AfterBody;
+                    }
                     return Ok(());
                 }
                 if lower == "html" {
-                    self.mode = InsertionMode::AfterBody;
+                    if self.in_scope("body", &[]) {
+                        self.mode = InsertionMode::AfterBody;
+                        return self.handle_end_tag(name, _position, tokeniser);
+                    }
                     return Ok(());
                 }
                 // Packet 2.1.3: `</noscript>` arm — handles
@@ -973,15 +1728,98 @@ impl TreeBuilder {
                     return Ok(());
                 }
                 if lower == "button" {
-                    if self.in_scope("button", &[]) {
+                    if self.in_scope("button", &["button"]) {
+                        // Button scope: implied end tags, then pop
+                        // through the button. No marker is cleared:
+                        // `<button>` start tags insert no marker
+                        // (it is not in the standard's marker list),
+                        // so clearing here would steal the marker
+                        // of an enclosing cell, template or similar.
+                        self.generate_implied_end_tags(None);
                         self.pop_through(&["button"]);
+                    }
+                    return Ok(());
+                }
+                if lower == "p" {
+                    if !self.in_scope("p", &["button"]) {
+                        // No p in button scope: insert an empty p
+                        // element and immediately close it.
+                        self.create_element("p")?;
+                        self.stack.pop();
+                        return Ok(());
+                    }
+                    self.close_paragraph();
+                    return Ok(());
+                }
+                if lower == "li" {
+                    if self.in_scope("li", &["ol", "ul"]) {
+                        self.generate_implied_end_tags(Some("li"));
+                        self.pop_through(&["li"]);
+                    }
+                    return Ok(());
+                }
+                if lower == "dd" || lower == "dt" {
+                    if self.in_scope(&lower, &[]) {
+                        self.generate_implied_end_tags(Some(&lower));
+                        self.pop_through(&[&lower]);
+                    }
+                    return Ok(());
+                }
+                if matches!(lower.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                    if self.in_scope("h1", &[])
+                        || self.in_scope("h2", &[])
+                        || self.in_scope("h3", &[])
+                        || self.in_scope("h4", &[])
+                        || self.in_scope("h5", &[])
+                        || self.in_scope("h6", &[])
+                    {
+                        self.generate_implied_end_tags(None);
+                        self.pop_through(&["h1", "h2", "h3", "h4", "h5", "h6"]);
+                    }
+                    return Ok(());
+                }
+                if lower == "form" {
+                    if self.stack_contains("template") {
+                        if self.in_scope("form", &[]) {
+                            self.generate_implied_end_tags(None);
+                            self.pop_through(&["form"]);
+                        }
+                    } else {
+                        // Remove only the form element itself from
+                        // the stack: elements opened inside it stay
+                        // open (and stay its DOM children).
+                        let node = self.form_pointer.take();
+                        if let Some(node_id) = node {
+                            if self.node_in_scope(node_id) {
+                                self.generate_implied_end_tags(None);
+                                if let Some(pos) = self.stack.iter().position(|&id| id == node_id) {
+                                    self.stack.remove(pos);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if matches!(lower.as_str(), "applet" | "marquee" | "object") {
+                    if self.in_scope(&lower, &[]) {
+                        self.generate_implied_end_tags(None);
+                        self.pop_through(&[&lower]);
                         self.clear_up_to_last_marker();
+                    }
+                    return Ok(());
+                }
+                // Block end tags: if the element is in scope,
+                // generate implied end tags and pop through it.
+                if is_block_end_tag(&lower) {
+                    if self.in_scope(&lower, &[]) {
+                        self.generate_implied_end_tags(None);
+                        self.pop_through(&[&lower]);
                     }
                     return Ok(());
                 }
                 if lower == "br" {
                     // The spec treats `</br>` as `<br>`.
-                    return self.handle_start_tag("br", &Vec::new(), _position, tokeniser);
+                    return self.handle_start_tag("br", &Vec::new(), _position, tokeniser, false);
                 }
                 if is_formatting_element(&lower) {
                     self.run_adoption_agency_algorithm(&lower)?;
@@ -993,14 +1831,25 @@ impl TreeBuilder {
             InsertionMode::AfterBody => {
                 if lower == "html" {
                     self.mode = InsertionMode::AfterAfterBody;
+                    return Ok(());
                 }
-                Ok(())
+                // Any other end tag: process by the "in body"
+                // rules without permanently leaving this mode.
+                let saved = std::mem::replace(&mut self.mode, InsertionMode::InBody);
+                let result = self.handle_end_tag(name, _position, tokeniser);
+                if self.mode == InsertionMode::InBody {
+                    self.mode = saved;
+                }
+                result
             }
             InsertionMode::AfterAfterBody => {
                 if lower == "html" {
                     return Ok(());
                 }
-                Ok(())
+                // Anything else: switch back to "in body" and
+                // reprocess.
+                self.mode = InsertionMode::InBody;
+                self.handle_end_tag(name, _position, tokeniser)
             }
             // ---- Packet 2.8.3: foster parenting end-tags ----
             InsertionMode::InTable => match lower.as_str() {
@@ -1099,22 +1948,95 @@ impl TreeBuilder {
             },
             InsertionMode::InSelect => {
                 if lower == "select" {
-                    if self.stack_contains("select") {
+                    if self.in_scope("select", &[]) {
                         self.pop_through(&["select"]);
                         self.reset_insertion_mode();
                     }
-                } else if lower == "option" || lower == "optgroup" {
-                    if self.stack_contains(&lower) {
-                        self.pop_until(|tag| tag == lower);
-                        if self
-                            .stack
-                            .last()
-                            .map(|&id| self.dom.get_tag(id) == Some(lower.as_str()))
-                            .unwrap_or(false)
-                        {
-                            self.stack.pop();
-                        }
+                } else if lower == "option" {
+                    if self.current_is(&["option"]) {
+                        self.stack.pop();
                     }
+                } else if lower == "optgroup" {
+                    if self.current_is(&["option"])
+                        && self
+                            .stack
+                            .iter()
+                            .rev()
+                            .nth(1)
+                            .map(|&id| self.dom.get_tag(id) == Some("optgroup"))
+                            .unwrap_or(false)
+                    {
+                        self.stack.pop();
+                    }
+                    if self.current_is(&["optgroup"]) {
+                        self.stack.pop();
+                    }
+                }
+                Ok(())
+            }
+            InsertionMode::InSelectInTable => match lower.as_str() {
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                    if self.in_table_scope(&[&lower]) {
+                        // As in the start-tag arm: only reprocess
+                        // after actually closing a select, or the
+                        // recursion makes no progress.
+                        if self.stack_contains("select") {
+                            self.pop_through(&["select"]);
+                            self.reset_insertion_mode();
+                            self.handle_end_tag(name, _position, tokeniser)
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => {
+                    let saved = std::mem::replace(&mut self.mode, InsertionMode::InSelect);
+                    let result = self.handle_end_tag(name, _position, tokeniser);
+                    if self.mode == InsertionMode::InSelect {
+                        self.mode = InsertionMode::InSelectInTable;
+                    }
+                    let _ = saved;
+                    result
+                }
+            },
+            InsertionMode::InFrameset => {
+                if lower == "noframes" {
+                    self.pop_noframes_element();
+                    return Ok(());
+                }
+                if lower == "frameset" {
+                    // Pop the current frameset element (unless the
+                    // current node is `<html>`).
+                    if self.current_is(&["html"]) {
+                        return Ok(());
+                    }
+                    if self.current_is(&["frameset"]) {
+                        self.stack.pop();
+                    }
+                    if self.current_is(&["html"]) {
+                        self.mode = InsertionMode::AfterFrameset;
+                    }
+                }
+                Ok(())
+            }
+            InsertionMode::AfterFrameset => {
+                if lower == "noframes" {
+                    self.pop_noframes_element();
+                    return Ok(());
+                }
+                if lower == "frameset" {
+                    return Ok(());
+                }
+                if lower == "html" {
+                    self.mode = InsertionMode::AfterAfterFrameset;
+                }
+                Ok(())
+            }
+            InsertionMode::AfterAfterFrameset => {
+                if lower == "noframes" {
+                    self.pop_noframes_element();
                 }
                 Ok(())
             }
@@ -1152,9 +2074,12 @@ impl TreeBuilder {
                 if text.chars().all(|c| c.is_ascii_whitespace()) {
                     return Ok(());
                 }
+                // Leading whitespace is ignored in this mode; the
+                // first non-whitespace character starts the document.
+                let rest = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
                 self.flush_implicit()?;
                 self.mode = InsertionMode::InBody;
-                return self.handle_character(text, tokeniser);
+                return self.handle_character(rest, tokeniser);
             }
             InsertionMode::BeforeHtml => {
                 if text.chars().all(|c| c.is_ascii_whitespace()) {
@@ -1168,13 +2093,28 @@ impl TreeBuilder {
                 if text.chars().all(|c| c.is_ascii_whitespace()) {
                     return Ok(());
                 }
+                // Whitespace before the first real character is
+                // ignored here, not carried into the head.
+                let rest = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
                 self.create_head()?;
                 self.mode = InsertionMode::InHead;
-                return self.handle_character(text, tokeniser);
+                return self.handle_character(rest, tokeniser);
             }
             InsertionMode::InHead => {
                 if text.chars().all(|c| c.is_ascii_whitespace()) {
                     return self.append_text_to_current(text, tokeniser);
+                }
+                // Leading whitespace stays in the head; the first
+                // non-whitespace character closes it (characters
+                // are processed one by one in the standard).
+                let ws_len = text
+                    .char_indices()
+                    .find(|(_, c)| !c.is_ascii_whitespace())
+                    .map(|(index, _)| index)
+                    .unwrap_or(text.len());
+                if ws_len > 0 {
+                    self.append_text_to_current(&text[..ws_len], tokeniser)?;
+                    return self.handle_character(&text[ws_len..], tokeniser);
                 }
                 // Packet 2.1.3: if the stack top is `<noscript>`,
                 // keep head+noscript on the stack and switch to
@@ -1190,15 +2130,7 @@ impl TreeBuilder {
                     self.mode = InsertionMode::InHeadNoscript;
                     return self.handle_character(text, tokeniser);
                 }
-                self.pop_until(|tag| tag == "head");
-                if self
-                    .stack
-                    .last()
-                    .map(|&id| self.dom.get_tag(id) == Some("head"))
-                    .unwrap_or(false)
-                {
-                    self.stack.pop();
-                }
+                self.close_head_element();
                 self.create_body()?;
                 self.mode = InsertionMode::InBody;
                 return self.handle_character(text, tokeniser);
@@ -1226,6 +2158,9 @@ impl TreeBuilder {
             }
             InsertionMode::InBody | InsertionMode::AfterBody | InsertionMode::AfterAfterBody => {
                 if self.mode == InsertionMode::InBody {
+                    if text.chars().any(|c| !c.is_ascii_whitespace()) {
+                        self.frameset_ok = false;
+                    }
                     self.reconstruct_active_formatting_elements()?;
                 }
                 self.append_text_to_current(text, tokeniser)
@@ -1252,12 +2187,26 @@ impl TreeBuilder {
                 }
                 self.handle_character(text, tokeniser)
             }
-            InsertionMode::InSelect => self.append_text_to_current(text, tokeniser),
+            InsertionMode::InSelect | InsertionMode::InSelectInTable => {
+                self.append_text_to_current(text, tokeniser)
+            }
             InsertionMode::InTemplate => {
                 // Text with no preceding start tag in a template
                 // is template content: it lands in the contents
                 // fragment via the adjusted insertion location.
                 self.append_text_to_current(text, tokeniser)
+            }
+            InsertionMode::InFrameset
+            | InsertionMode::AfterFrameset
+            | InsertionMode::AfterAfterFrameset => {
+                // Only whitespace character tokens are inserted;
+                // other characters are ignored.
+                let whitespace: String = text.chars().filter(|c| c.is_ascii_whitespace()).collect();
+                if whitespace.is_empty() {
+                    Ok(())
+                } else {
+                    self.append_text_to_current(&whitespace, tokeniser)
+                }
             }
         }
     }
@@ -1292,6 +2241,7 @@ impl TreeBuilder {
                     | InsertionMode::InRow
                     | InsertionMode::InCell
                     | InsertionMode::InSelect
+                    | InsertionMode::InSelectInTable
             )
         {
             self.create_body()?;
@@ -1397,6 +2347,102 @@ impl TreeBuilder {
         Ok(())
     }
 
+    /// Switch the tokeniser to rawtext/RCDATA/script-data for an
+    /// HTML element this builder has just inserted, and record
+    /// the open rawtext element in `rawtext_depth`. Called only
+    /// at insertion sites for HTML elements: foreign-content
+    /// elements (whose start tags the tokeniser delivered while
+    /// the current node is in SVG/MathML) and tags ignored by
+    /// the current insertion mode never reach an insertion site,
+    /// so they never switch the tokeniser. `lower` must already
+    /// be lower-cased.
+    fn enter_rawtext(&mut self, lower: &str, tokeniser: &mut super::tokeniser::Tokeniser<'_>) {
+        if let Some((mode, end_tag)) = super::tokeniser::raw_mode_for_start_tag(lower) {
+            tokeniser.enter_raw_mode(mode, end_tag);
+            self.rawtext_depth += 1;
+        }
+    }
+
+    /// Pop an open `<noframes>` element (and anything above it,
+    /// which for rawtext content is nothing) off the stack. Used
+    /// by the frameset insertion modes, whose `<noframes>` start
+    /// tags insert the element via `insert_head_element` and
+    /// leave it on the stack for its text content.
+    fn pop_noframes_element(&mut self) {
+        self.pop_until(|tag| tag == "noframes");
+        if self
+            .stack
+            .last()
+            .map(|&id| self.dom.get_tag(id) == Some("noframes"))
+            .unwrap_or(false)
+        {
+            self.stack.pop();
+        }
+    }
+
+    /// Insert a head-content element ("in head" rules, also used
+    /// for these tags seen in body): void elements (`base`,
+    /// `link`, `meta`, …) are popped immediately so following
+    /// siblings never nest inside them; raw-text elements
+    /// (`title`, `style`, `script`, `noframes`, `noscript` in
+    /// head) stay on the stack for their text and end tag.
+    fn insert_head_element(
+        &mut self,
+        lower: &str,
+        attributes: &[crate::token::Attribute],
+        position: Position,
+        tokeniser: &mut super::tokeniser::Tokeniser<'_>,
+    ) -> Result<(), FormatError> {
+        self.create_element(lower)?;
+        self.apply_attributes_to_current(attributes, position, tokeniser)?;
+        if is_void(lower) {
+            self.stack.pop();
+        } else {
+            self.enter_rawtext(lower, tokeniser);
+        }
+        Ok(())
+    }
+
+    /// Merge a redundant `<html>`/`<body>` start tag's attributes
+    /// onto the existing element: only attributes not already
+    /// present are added (WHATWG HTML "in body" html/body rules).
+    fn merge_attributes_onto(
+        &mut self,
+        tag: &str,
+        attributes: &[crate::token::Attribute],
+    ) -> Result<(), FormatError> {
+        let Some(&target) = self
+            .stack
+            .iter()
+            .find(|&&id| self.dom.get_tag(id) == Some(tag))
+        else {
+            return Ok(());
+        };
+        for attr in attributes {
+            if attr.name.is_empty() || self.dom.get_attribute(target, &attr.name).is_some() {
+                continue;
+            }
+            if let Err(e) = self.dom.set_attribute(target, &attr.name, &attr.value) {
+                return Err(FormatError::html_tree(0, 0, e.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pop the `<head>` element off the open-elements stack (the
+    /// transition out of "in head").
+    fn close_head_element(&mut self) {
+        self.pop_until(|tag| tag == "head");
+        if self
+            .stack
+            .last()
+            .map(|&id| self.dom.get_tag(id) == Some("head"))
+            .unwrap_or(false)
+        {
+            self.stack.pop();
+        }
+    }
+
     /// Reset the insertion mode from the stack of open elements
     /// (the spec's "reset the insertion mode appropriately"),
     /// used after a `</template>` end tag pops its element. The
@@ -1419,7 +2465,17 @@ impl TreeBuilder {
                     return;
                 }
                 Some("select") => {
-                    self.mode = InsertionMode::InSelect;
+                    // "in select in table" when a table element is
+                    // below the select on the stack.
+                    let select_index = self.stack.iter().position(|&x| x == id).unwrap_or(0);
+                    let in_table = self.stack[..select_index]
+                        .iter()
+                        .any(|&below| self.dom.get_tag(below) == Some("table"));
+                    self.mode = if in_table {
+                        InsertionMode::InSelectInTable
+                    } else {
+                        InsertionMode::InSelect
+                    };
                     return;
                 }
                 Some("td") | Some("th") => {
@@ -1450,6 +2506,10 @@ impl TreeBuilder {
                     self.mode = InsertionMode::InBody;
                     return;
                 }
+                Some("frameset") => {
+                    self.mode = InsertionMode::InFrameset;
+                    return;
+                }
                 _ => continue,
             }
         }
@@ -1462,6 +2522,111 @@ impl TreeBuilder {
         self.insert_node(self.current(), id)?;
         self.stack.push(id);
         Ok(id)
+    }
+
+    /// Like [`Self::create_element`], for SVG/MathML foreign
+    /// content: the element is created in `namespace` and pushed
+    /// onto the open-elements stack.
+    fn create_element_ns(
+        &mut self,
+        tag: &str,
+        namespace: spiral_dom::Namespace,
+    ) -> Result<spiral_dom::NodeId, FormatError> {
+        self.flush_implicit()?;
+        let id = self.dom.create_element_ns(tag, namespace);
+        self.insert_node(self.current(), id)?;
+        self.stack.push(id);
+        Ok(id)
+    }
+
+    /// The namespace of the adjusted current node when it is
+    /// foreign (SVG or MathML), else `None`.
+    fn foreign_namespace(&self) -> Option<spiral_dom::Namespace> {
+        let top = self.stack.last().copied()?;
+        let ns = self.dom.get_namespace(top)?;
+        if ns.is_html() {
+            None
+        } else {
+            Some(ns)
+        }
+    }
+
+    /// Whether the current node is an HTML integration point (or
+    /// a MathML text integration point for this start tag), so
+    /// the token is processed by the ordinary HTML rules even
+    /// though it is nested in foreign content.
+    fn at_html_integration_point(&self, start_tag: &str) -> bool {
+        let Some(&top) = self.stack.last() else {
+            return false;
+        };
+        let Some(ns) = self.dom.get_namespace(top) else {
+            return false;
+        };
+        let tag = self.dom.get_tag(top).unwrap_or("");
+        match ns {
+            spiral_dom::Namespace::Svg => {
+                matches!(tag, "foreignObject" | "desc" | "title")
+            }
+            spiral_dom::Namespace::Mathml => {
+                if matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext") {
+                    !matches!(start_tag, "mglyph" | "malignmark")
+                } else if tag == "annotation-xml" {
+                    self.dom.get_attribute(top, "encoding").is_some_and(|enc| {
+                        enc.eq_ignore_ascii_case("text/html")
+                            || enc.eq_ignore_ascii_case("application/xhtml+xml")
+                    })
+                } else {
+                    false
+                }
+            }
+            spiral_dom::Namespace::Html => false,
+        }
+    }
+
+    /// Insert a foreign element for a start tag seen in foreign
+    /// content, with adjusted tag/attribute names. A self-closing
+    /// flag is honoured (the element is popped immediately).
+    fn handle_foreign_start_tag(
+        &mut self,
+        lower: &str,
+        attributes: &[crate::token::Attribute],
+        position: Position,
+        tokeniser: &mut super::tokeniser::Tokeniser<'_>,
+        self_closing: bool,
+        ns: spiral_dom::Namespace,
+    ) -> Result<(), FormatError> {
+        let adjusted = adjust_foreign_tag(ns, lower);
+        self.create_element_ns(adjusted, ns)?;
+        self.apply_attributes_adjusted(ns, attributes, position, tokeniser)?;
+        if self_closing {
+            self.stack.pop();
+        }
+        Ok(())
+    }
+
+    /// Apply attributes to the current element, mapping foreign
+    /// attribute names to their adjusted (canonical-case) forms.
+    fn apply_attributes_adjusted(
+        &mut self,
+        ns: spiral_dom::Namespace,
+        attributes: &[crate::token::Attribute],
+        _position: Position,
+        _tokeniser: &super::tokeniser::Tokeniser<'_>,
+    ) -> Result<(), FormatError> {
+        let current = match self.stack.last() {
+            Some(&id) => id,
+            None => return Ok(()),
+        };
+        for attr in attributes {
+            if attr.name.is_empty() {
+                continue;
+            }
+            let adjusted = adjust_foreign_attribute(ns, &attr.name);
+            self.dom
+                .set_attribute(current, adjusted, &attr.value)
+                .map_err(|e| FormatError::html_tree(0, 0, e.to_string()))?;
+        }
+        Ok(())
     }
 
     fn apply_attributes_to_current(
@@ -1483,16 +2648,6 @@ impl TreeBuilder {
             }
         }
         Ok(())
-    }
-
-    fn append_to_current(
-        &mut self,
-        child: spiral_dom::NodeId,
-        _position: Position,
-        _tokeniser: &super::tokeniser::Tokeniser<'_>,
-    ) -> Result<(), FormatError> {
-        self.flush_implicit()?;
-        self.insert_node(self.current(), child)
     }
 
     fn append_text_to_current(
@@ -1612,6 +2767,41 @@ impl TreeBuilder {
         result
     }
 
+    /// Whether the open element `id` starts a new scope (WHATWG
+    /// HTML §13.2.4.2 "specific scope"): the HTML list, plus the
+    /// SVG foreign-content integration points (`foreignObject`,
+    /// `desc`, `title`) and the MathML text integration points
+    /// (`mi`, `mo`, `mn`, `ms`, `mtext`, `annotation-xml`).
+    /// Foreign boundaries are recognised by namespace, so an
+    /// HTML element that happens to share a tag name (such as an
+    /// HTML `<title>`) does not start a scope.
+    fn is_scope_boundary(&self, id: spiral_dom::NodeId) -> bool {
+        let Some(tag) = self.dom.get_tag(id) else {
+            return false;
+        };
+        match self.dom.get_namespace(id) {
+            Some(spiral_dom::Namespace::Svg) => {
+                matches!(tag, "foreignObject" | "desc" | "title")
+            }
+            Some(spiral_dom::Namespace::Mathml) => {
+                matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
+            }
+            _ => matches!(
+                tag,
+                "applet"
+                    | "caption"
+                    | "html"
+                    | "marquee"
+                    | "object"
+                    | "select"
+                    | "table"
+                    | "td"
+                    | "template"
+                    | "th"
+            ),
+        }
+    }
+
     /// Whether an open element with this tag is in scope: nothing
     /// that starts a new scope is nested inside it (WHATWG HTML
     /// §13.2.4.2). `extra` adds tags that also start a scope.
@@ -1623,19 +2813,7 @@ impl TreeBuilder {
             if open == tag {
                 return true;
             }
-            if matches!(
-                open,
-                "applet"
-                    | "caption"
-                    | "html"
-                    | "marquee"
-                    | "object"
-                    | "table"
-                    | "td"
-                    | "template"
-                    | "th"
-            ) || extra.contains(&open)
-            {
+            if self.is_scope_boundary(id) || extra.contains(&open) {
                 return false;
             }
         }
@@ -1742,6 +2920,61 @@ impl TreeBuilder {
         }
     }
 
+    /// Generate implied end tags (WHATWG HTML: pop `dd`, `dt`,
+    /// `li`, `option`, `optgroup`, `p`, `rb`, `rp`, `rt`, `rtc`
+    /// while they are the current node), optionally sparing one
+    /// tag.
+    fn generate_implied_end_tags(&mut self, except: Option<&str>) {
+        while let Some(&top) = self.stack.last() {
+            let Some(tag) = self.dom.get_tag(top) else {
+                break;
+            };
+            if matches!(
+                tag,
+                "dd" | "dt" | "li" | "option" | "optgroup" | "p" | "rb" | "rp" | "rt" | "rtc"
+            ) && Some(tag) != except
+            {
+                self.stack.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The `<li>` start-tag prelude: close a previous `li` in
+    /// list-item scope (the loop stops at special elements other
+    /// than `address`, `div` and `p`).
+    fn close_list_item(&mut self) {
+        for &id in self.stack.iter().rev() {
+            let tag = self.dom.get_tag(id).unwrap_or("");
+            if tag == "li" {
+                self.generate_implied_end_tags(Some("li"));
+                self.pop_through(&["li"]);
+                break;
+            }
+            if is_special(tag) && !matches!(tag, "address" | "div" | "p") {
+                break;
+            }
+        }
+    }
+
+    /// The `<dd>`/`<dt>` start-tag prelude: close a previous
+    /// `dd` or `dt` the same way [`Self::close_list_item`] closes
+    /// a previous `li`.
+    fn close_definition_item(&mut self) {
+        for &id in self.stack.iter().rev() {
+            let tag = self.dom.get_tag(id).unwrap_or("").to_string();
+            if tag == "dd" || tag == "dt" {
+                self.generate_implied_end_tags(Some(&tag));
+                self.pop_through(&[&tag]);
+                break;
+            }
+            if is_special(&tag) && !matches!(tag.as_str(), "address" | "div" | "p") {
+                break;
+            }
+        }
+    }
+
     /// The "in body" rules for an ordinary end tag. One with nothing
     /// to close is ignored.
     fn close_in_body(&mut self, tag: &str) {
@@ -1834,15 +3067,24 @@ impl TreeBuilder {
     }
 
     fn node_in_scope(&self, node_id: spiral_dom::NodeId) -> bool {
+        self.node_in_scope_extra(node_id, &[])
+    }
+
+    /// Whether `node_id` is in scope with the default scope
+    /// boundaries plus `extra` (e.g. `button` for button scope).
+    /// The adoption agency algorithm uses the default list, which
+    /// does not include `button`.
+    fn node_in_scope_extra(&self, node_id: spiral_dom::NodeId, extra: &[&str]) -> bool {
         let idx = match self.stack.iter().position(|&x| x == node_id) {
             Some(i) => i,
             None => return false,
         };
         for &stack_id in &self.stack[idx..] {
+            if stack_id == node_id {
+                continue;
+            }
             if let Some(tag) = self.dom.get_tag(stack_id) {
-                if matches!(tag, "html" | "table" | "td" | "th" | "button" | "caption")
-                    && stack_id != node_id
-                {
+                if self.is_scope_boundary(stack_id) || extra.contains(&tag) {
                     return false;
                 }
             }
@@ -1850,7 +3092,7 @@ impl TreeBuilder {
         true
     }
 
-    fn node_in_scope_by_tag(&self, tag: &str) -> bool {
+    fn node_in_scope_by_tag(&self, tag: &str, extra: &[&str]) -> bool {
         let node_id = match self
             .stack
             .iter()
@@ -1860,7 +3102,7 @@ impl TreeBuilder {
             Some(&id) => id,
             None => return false,
         };
-        self.node_in_scope(node_id)
+        self.node_in_scope_extra(node_id, extra)
     }
 
     fn clear_up_to_last_marker(&mut self) {
@@ -2163,19 +3405,26 @@ const TABLE_SECTIONS: [&str; 3] = ["tbody", "tfoot", "thead"];
 /// text rather than routing it through the normal insertion-
 /// mode machine.
 ///
-/// Per the WHATWG spec this is the union of the "raw text" and
-/// "script data" sets, restricted to the elements that are not
-/// also foreign content. `<plaintext>` is omitted from the
-/// M4.4.1 minimum because it has no end tag. `<noscript>` is
-/// also omitted because its tokeniser mode is insertion-mode
+/// Per the WHATWG spec this is the union of the "raw text",
+/// RCDATA and "script data" sets. `<plaintext>` is included: it
+/// has no end tag, so its raw-body scan runs to EOF. `<noscript>`
+/// is not listed because its tokeniser mode is insertion-mode
 /// dependent: in `<head>` it is a metadata element; in `<body>`
 /// the tree builder drives the rawtext switch via
-/// `Tokeniser::enter_raw_mode` / `exit_raw_mode` (packet 2.1.3).
+/// `Tokeniser::enter_raw_mode` / `exit_raw_mode`.
 fn is_rawtext_element(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "script" | "style" | "title" | "textarea" | "xmp" | "iframe" | "noembed" | "noframes"
+        "script"
+            | "style"
+            | "title"
+            | "textarea"
+            | "xmp"
+            | "iframe"
+            | "noembed"
+            | "noframes"
+            | "plaintext"
     )
 }
 
@@ -2202,17 +3451,217 @@ fn context_to_mode(tag: &str) -> InsertionMode {
 /// union of the RCDATA and RAWTEXT sets from §12.4 step 8
 /// (RCDATA: `title`, `textarea`) and step 9 (RAWTEXT:
 /// `style`, `script`, `xmp`, `iframe`, `noembed`, `noframes`).
-/// `noscript` and `plaintext` are deliberately omitted from
-/// the M4.4.1+ subset — they have spec-defined quirks (scripting
-/// toggle for `<noscript>`, no-end-tag for `<plaintext>`) that
-/// we do not implement.
+/// `<plaintext>` is included (its scan runs to EOF, having no
+/// end tag); `<noscript>` is not listed because its tokeniser
+/// mode depends on the scripting flag and insertion mode.
 ///
 /// `tag` must already be lowercased.
 fn is_rawtext_context(tag: &str) -> bool {
     matches!(
         tag,
-        "title" | "textarea" | "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes"
+        "title"
+            | "textarea"
+            | "style"
+            | "script"
+            | "xmp"
+            | "iframe"
+            | "noembed"
+            | "noframes"
+            | "plaintext"
     )
+}
+
+/// Whether a start tag breaks out of foreign content (WHATWG
+/// HTML §13.2.6.5 "in body" foreign rules): the listed HTML
+/// element names, plus `font` when it carries a colour, face or
+/// size attribute.
+fn is_foreign_breakout(tag: &str, attributes: &[crate::token::Attribute]) -> bool {
+    if tag == "font" {
+        return attributes.iter().any(|attr| {
+            matches!(
+                attr.name.to_ascii_lowercase().as_str(),
+                "color" | "face" | "size"
+            )
+        });
+    }
+    matches!(
+        tag,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
+}
+
+/// The adjusted tag name for a foreign element: the tokeniser
+/// lower-cases every tag name, so SVG's camelCase element names
+/// are restored from this table (WHATWG HTML §13.2.6.5, SVG tag
+/// name adjustment). MathML names are already lower-case except
+/// `definitionURL`, which is an attribute, not an element.
+fn adjust_foreign_tag(ns: spiral_dom::Namespace, lower: &str) -> &str {
+    if ns != spiral_dom::Namespace::Svg {
+        return lower;
+    }
+    match lower {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => lower,
+    }
+}
+
+/// The adjusted attribute name for a foreign element (WHATWG
+/// HTML §13.2.6.5 attribute adjustment): SVG's camelCase
+/// attributes and MathML's `definitionURL` are restored from
+/// their tokeniser-lowercased spellings. Names already in
+/// canonical form are returned unchanged (as a fresh `String`
+/// only when an adjustment applies; callers pass lower-cased
+/// tokeniser names).
+fn adjust_foreign_attribute(ns: spiral_dom::Namespace, lower: &str) -> &str {
+    match ns {
+        spiral_dom::Namespace::Svg => match lower {
+            "attributename" => "attributeName",
+            "attributetype" => "attributeType",
+            "basefrequency" => "baseFrequency",
+            "baseprofile" => "baseProfile",
+            "calcmode" => "calcMode",
+            "clippathunits" => "clipPathUnits",
+            "contentscripttype" => "contentScriptType",
+            "contentstyletype" => "contentStyleType",
+            "diffuseconstant" => "diffuseConstant",
+            "edgemode" => "edgeMode",
+            "externalresourcesrequired" => "externalResourcesRequired",
+            "filterunits" => "filterUnits",
+            "glyphref" => "glyphRef",
+            "gradienttransform" => "gradientTransform",
+            "gradientunits" => "gradientUnits",
+            "kernelmatrix" => "kernelMatrix",
+            "kernelunitlength" => "kernelUnitLength",
+            "keypoints" => "keyPoints",
+            "keysplines" => "keySplines",
+            "keytimes" => "keyTimes",
+            "lengthadjust" => "lengthAdjust",
+            "limitingconeangle" => "limitingConeAngle",
+            "markerheight" => "markerHeight",
+            "markerunits" => "markerUnits",
+            "markerwidth" => "markerWidth",
+            "maskcontentunits" => "maskContentUnits",
+            "maskunits" => "maskUnits",
+            "numoctaves" => "numOctaves",
+            "pathlength" => "pathLength",
+            "patterncontentunits" => "patternContentUnits",
+            "patterntransform" => "patternTransform",
+            "patternunits" => "patternUnits",
+            "pointsatx" => "pointsAtX",
+            "pointsaty" => "pointsAtY",
+            "pointsatz" => "pointsAtZ",
+            "preservealpha" => "preserveAlpha",
+            "preserveaspectratio" => "preserveAspectRatio",
+            "primitiveunits" => "primitiveUnits",
+            "refx" => "refX",
+            "refy" => "refY",
+            "repeatcount" => "repeatCount",
+            "repeatdur" => "repeatDur",
+            "requiredextensions" => "requiredExtensions",
+            "requiredfeatures" => "requiredFeatures",
+            "specularconstant" => "specularConstant",
+            "specularexponent" => "specularExponent",
+            "spreadmethod" => "spreadMethod",
+            "startoffset" => "startOffset",
+            "stddeviation" => "stdDeviation",
+            "stitchtiles" => "stitchTiles",
+            "surfacescale" => "surfaceScale",
+            "systemlanguage" => "systemLanguage",
+            "tablevalues" => "tableValues",
+            "targetx" => "targetX",
+            "targety" => "targetY",
+            "textlength" => "textLength",
+            "viewbox" => "viewBox",
+            "viewtarget" => "viewTarget",
+            "xchannelselector" => "xChannelSelector",
+            "ychannelselector" => "yChannelSelector",
+            "zoomandpan" => "zoomAndPan",
+            _ => lower,
+        },
+        spiral_dom::Namespace::Mathml => match lower {
+            "definitionurl" => "definitionURL",
+            _ => lower,
+        },
+        spiral_dom::Namespace::Html => lower,
+    }
 }
 
 /// Whether a tag name is one of the HTML5 void elements (which
@@ -2274,8 +3723,46 @@ fn is_block_level(tag: &str) -> bool {
             | "ol"
             | "p"
             | "pre"
+            | "search"
             | "section"
             | "table"
+            | "ul"
+    )
+}
+
+/// Whether a tag name is one of the block-level end tags with
+/// the "in body" scope + implied-end-tags rule (`</div>` and
+/// friends). `p`, headings, `li`, `dd`/`dt`, `form`, `button`
+/// and `applet`/`marquee`/`object` have their own end-tag rules
+/// and are handled before this set.
+fn is_block_end_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "header"
+            | "hgroup"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "pre"
+            | "search"
+            | "section"
+            | "summary"
             | "ul"
     )
 }
@@ -2367,6 +3854,7 @@ fn is_special(tag: &str) -> bool {
             | "plaintext"
             | "pre"
             | "script"
+            | "search"
             | "section"
             | "select"
             | "source"

@@ -56,11 +56,51 @@ pub enum NodeKind {
     DocumentType,
 }
 
+/// The namespace of an element node (WHATWG DOM namespace
+/// administration for parsed foreign content). HTML elements
+/// parsed from HTML content are [`Namespace::Html`]; `<svg>`
+/// subtrees are [`Namespace::Svg`] and `<math>` subtrees are
+/// [`Namespace::Mathml`], as the HTML parser's foreign-content
+/// rules require (WHATWG HTML §13.2.6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Namespace {
+    /// The HTML namespace (`http://www.w3.org/1999/xhtml`).
+    #[default]
+    Html,
+    /// The SVG namespace (`http://www.w3.org/2000/svg`).
+    Svg,
+    /// The MathML namespace (`http://www.w3.org/1998/Math/MathML`).
+    Mathml,
+}
+
+impl Namespace {
+    /// The namespace URI for this namespace.
+    #[must_use]
+    pub fn uri(self) -> &'static str {
+        match self {
+            Namespace::Html => "http://www.w3.org/1999/xhtml",
+            Namespace::Svg => "http://www.w3.org/2000/svg",
+            Namespace::Mathml => "http://www.w3.org/1998/Math/MathML",
+        }
+    }
+
+    /// Whether this is the HTML namespace.
+    #[must_use]
+    pub fn is_html(self) -> bool {
+        matches!(self, Namespace::Html)
+    }
+}
+
 /// Element node.
 #[derive(Debug, Clone)]
 pub struct Element {
-    /// Tag name (e.g., "div", "span").
+    /// Tag name (e.g., "div", "span"). For foreign content this
+    /// is the adjusted tag name (e.g. SVG `foreignObject`, not
+    /// the tokeniser's lower-cased spelling).
     pub tag: String,
+    /// The element's namespace ([`Namespace::Html`] unless the
+    /// parser placed it in SVG or MathML foreign content).
+    pub namespace: Namespace,
     /// Attributes as key-value pairs.
     pub attributes: Vec<(String, String)>,
     /// Child node IDs.
@@ -424,15 +464,34 @@ impl Dom {
         self.inert_scripts.contains(&id)
     }
 
-    /// Create a new element node.
+    /// Create a new element node in the HTML namespace.
     pub fn create_element(&mut self, tag: &str) -> NodeId {
+        self.create_element_ns(tag, Namespace::Html)
+    }
+
+    /// Create a new element node in `namespace` (WHATWG DOM
+    /// `createElementNS`). The HTML parser uses this for SVG and
+    /// MathML foreign content; ordinary markup keeps using
+    /// [`Dom::create_element`].
+    pub fn create_element_ns(&mut self, tag: &str, namespace: Namespace) -> NodeId {
         let element = Element {
             tag: tag.to_string(),
+            namespace,
             attributes: Vec::new(),
             children: Vec::new(),
             parent: None,
         };
         self.insert_node(Node::Element(element))
+    }
+
+    /// The namespace of element `id`, or `None` when `id` is not
+    /// an element.
+    #[must_use]
+    pub fn get_namespace(&self, id: NodeId) -> Option<Namespace> {
+        match self.get_node(id)? {
+            Node::Element(el) => Some(el.namespace),
+            _ => None,
+        }
     }
 
     /// Create a new text node.
@@ -1431,9 +1490,10 @@ impl Dom {
         match self.nodes.get(id).and_then(|n| n.as_ref()) {
             Some(NodeRecord::Node(Node::Element(el))) => {
                 let tag = el.tag.clone();
+                let namespace = el.namespace;
                 let attrs = el.attributes.clone();
                 let is_inert = self.inert_scripts.contains(&id);
-                let cloned = self.create_element(&tag);
+                let cloned = self.create_element_ns(&tag, namespace);
                 if let Some(NodeRecord::Node(Node::Element(target))) = &mut self.nodes[cloned] {
                     target.attributes = attrs;
                 }
@@ -2365,5 +2425,32 @@ mod tests {
         let cloned_scripts = dom.descendants_by_tag(deep, "script");
         assert_eq!(cloned_scripts.len(), 1);
         assert!(dom.is_script_inert(cloned_scripts[0]));
+    }
+
+    #[test]
+    fn test_element_namespaces_and_clone() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        assert_eq!(dom.get_namespace(div), Some(Namespace::Html));
+        assert!(Namespace::Html.is_html());
+        assert_eq!(Namespace::Svg.uri(), "http://www.w3.org/2000/svg");
+        assert_eq!(
+            Namespace::Mathml.uri(),
+            "http://www.w3.org/1998/Math/MathML"
+        );
+        assert!(!Namespace::Svg.is_html());
+
+        let circle = dom.create_element_ns("circle", Namespace::Svg);
+        assert_eq!(dom.get_namespace(circle), Some(Namespace::Svg));
+        let mi = dom.create_element_ns("mi", Namespace::Mathml);
+        assert_eq!(dom.get_namespace(mi), Some(Namespace::Mathml));
+        let text = dom.create_text("x");
+        assert_eq!(dom.get_namespace(text), None);
+        assert_eq!(dom.get_namespace(usize::MAX), None);
+
+        // Cloning preserves the namespace.
+        let cloned = dom.clone_node(circle, false).unwrap();
+        assert_eq!(dom.get_namespace(cloned), Some(Namespace::Svg));
+        assert_eq!(dom.get_tag(cloned), Some("circle"));
     }
 }
