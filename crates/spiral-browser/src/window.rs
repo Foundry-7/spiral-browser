@@ -2375,6 +2375,26 @@ impl ShellApp {
             .unwrap_or_default()
     }
 
+    /// Handle `KeyCode::Escape` in the current shell mode; returns
+    /// `true` when the caller should exit the event loop.
+    pub fn handle_escape_key(&mut self) -> bool {
+        if self.mode == ChromeMode::Normal && self.navigation_in_flight {
+            self.stop_loading();
+            false
+        } else if self.mode == ChromeMode::Normal && self.field_focused {
+            // Escape leaves the field (M3-55) before
+            // it may close the window.
+            self.press_field_key(spiral_core::FieldKey::Blur);
+            self.request_redraw();
+            false
+        } else if self.mode == ChromeMode::Normal {
+            true
+        } else {
+            self.cancel_chrome();
+            false
+        }
+    }
+
     /// Stop an in-flight navigation or unresponsive page (M3-60).
     /// Returns whether a navigation was in flight and stopped.
     pub fn stop_loading(&mut self) -> bool {
@@ -2460,6 +2480,7 @@ impl ShellApp {
         // remote navigation: its frame must not overwrite this.
         self.nav_generation += 1;
         self.pending_generation = None;
+        self.navigation_in_flight = false;
         self.pending_scroll = None;
         self.pending_resize = None;
         self.failure_shown = false;
@@ -2528,6 +2549,7 @@ impl ShellApp {
             self.session_page_loads += 1;
             self.nav_generation += 1;
             self.pending_generation = None;
+            self.navigation_in_flight = false;
             self.pending_scroll = None;
             self.pending_resize = None;
             self.failure_shown = false;
@@ -3385,7 +3407,6 @@ impl ShellApp {
                     }
                 }
                 Ok((generation, result)) => {
-                    self.navigation_in_flight = false;
                     if self.pending_generation != Some(generation) {
                         // A newer navigation (fixture/`about:`/remote)
                         // superseded this one while it was in flight:
@@ -3393,6 +3414,7 @@ impl ShellApp {
                         log::info!("dropping stale navigation result (generation {generation})");
                         continue;
                     }
+                    self.navigation_in_flight = false;
                     self.pending_generation = None;
                     match result {
                         Ok(frame) => {
@@ -4044,17 +4066,8 @@ impl ShellApp {
                 Err(err) => log::error!("download failed: {err}"),
             },
             KeyCode::Escape => {
-                if self.mode == ChromeMode::Normal && self.field_focused {
-                    // Escape leaves the field (M3-55) before
-                    // it may close the window.
-                    self.press_field_key(spiral_core::FieldKey::Blur);
-                    self.request_redraw();
-                } else if self.mode == ChromeMode::Normal && self.navigation_in_flight {
-                    self.stop_loading();
-                } else if self.mode == ChromeMode::Normal {
+                if self.handle_escape_key() {
                     event_loop.exit();
-                } else {
-                    self.cancel_chrome();
                 }
             }
             KeyCode::Enter | KeyCode::NumpadEnter => match self.mode {

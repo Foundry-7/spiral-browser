@@ -1192,6 +1192,7 @@ impl RendererHost {
             }
         };
         let (child, broker) = cleanup.disarm();
+        self.state.recently_died.retain(|s| s != &site);
         self.attach_tab(tab_id, &site);
         self.state.renderers.insert(
             site.clone(),

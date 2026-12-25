@@ -1077,6 +1077,7 @@ fn agent_worker_loop(
             let cmd = tokio::select! {
                 _ = tick.tick() => {
                     let _ = host.reap_idle_renderers().await;
+                    let _ = host.take_dead_renderers();
                     continue;
                 }
                 maybe = cmd_rx.recv() => match maybe {
@@ -1133,6 +1134,7 @@ fn agent_worker_loop(
                 }
                 AgentCommand::RendererCount { reply } => {
                     let _ = host.reap_idle_renderers().await;
+                    let _ = host.take_dead_renderers();
                     let _ = reply.send(host.renderer_count());
                 }
             }

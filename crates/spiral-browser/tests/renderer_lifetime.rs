@@ -924,3 +924,64 @@ fn window_stops_unresponsive_form_submission() {
     drive_until_presented(&mut app);
     assert_eq!(app.current_url(), good_url);
 }
+
+#[test]
+fn escape_stops_in_flight_form_submission_while_field_focused() {
+    let hanging = HangingServer::start();
+    let hang_action = hanging.url("/submit-hang");
+
+    let form_server = TcpListener::bind("127.0.0.1:0").expect("bind form server");
+    let form_port = form_server.local_addr().expect("form addr").port();
+    let form_url = format!("http://127.0.0.1:{form_port}/form");
+    std::thread::spawn(move || {
+        for stream in form_server.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = format!(
+                "<html><head><title>Form</title></head><body style=\"margin:0\">\
+                 <form action=\"{hang_action}\" method=\"get\">\
+                 <input type=\"text\" name=\"q\" style=\"display:block;width:300px;height:40px\">\
+                 </form></body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let mut app = test_shell();
+    app.navigate_to(&form_url).expect("navigate form");
+    drive_until_presented(&mut app);
+
+    app.click_at(50.0, 20.0);
+    assert!(app.field_focused(), "form input should be focused");
+    app.type_into_field("hello");
+    app.press_field_key(spiral_core::FieldKey::Enter);
+    assert!(
+        app.navigation_in_flight(),
+        "form submission should be in flight"
+    );
+    assert!(
+        app.field_focused(),
+        "field_focused remains true until load settles or stops"
+    );
+
+    assert!(
+        !app.handle_escape_key(),
+        "Escape during in-flight form submission must not exit the window"
+    );
+    assert!(!app.navigation_in_flight());
+    assert!(!app.field_focused());
+    assert_eq!(app.document_title().as_deref(), Some("Stopped"));
+}

@@ -67,12 +67,15 @@ Implemented renderer process lifetime management, crash recovery, crash-loop pro
   - `Interruptible::LeftPage` now calls `stop_tab` and clears `last_site`/`presented_url` so an interrupted exchange never leaves stale frames or a desynchronised IPC stream on a reused renderer.
   - `ShellApp::stop_loading()` now always presents the "Loading stopped" built-in page (including when stopping over an already-loaded remote page), keeping the shell interactive and the URL bar accurate.
   - Split `drive_field` into `exchange_field` and `drive_form_submit` so validated form submissions run asynchronously under `run_interruptible` and can be stopped via `stop_loading()` without blocking the event loop.
+  - Cleared `navigation_in_flight` on trusted `about:`/`open_fixture` navigations and guarded `poll_frames` so stale superseded replies do not clear `navigation_in_flight` for a newer navigation, fixing the Windows `superseded_load_on_same_site_does_not_present_stale_frame` race.
+  - Extracted `ShellApp::handle_escape_key` and checked `navigation_in_flight` before `field_focused` so Escape stops an in-flight form submission instead of blurring the field.
+  - Dropped a site from `recently_died` when `spawn_renderer` succeeds so a same-tick crash notice cannot overwrite the newly spawned page, and drained `take_dead_renderers()` in `agent_worker_loop` after `reap_idle_renderers()`.
 - **Integration tests (`crates/spiral-browser/tests/renderer_lifetime.rs`):**
-  - 13 tests covering idle grace period + process cap, crash-loop limit, window crash detection + reload recovery, stopping an unresponsive page, cancelled-spawn OS process cleanup, superseded same-site load isolation, stop over an already-loaded page, crash reporting during hover, crash reload preserving history + cross-site initiator, typed failure classification, reload after stopping a click preserving history + initiator, crash reporting during click, and stopping an unresponsive form submission.
+  - 14 tests covering idle grace period + process cap, crash-loop limit, window crash detection + reload recovery, stopping an unresponsive page, cancelled-spawn OS process cleanup, superseded same-site load isolation, stop over an already-loaded page, crash reporting during hover, crash reload preserving history + cross-site initiator, typed failure classification, reload after stopping a click preserving history + initiator, crash reporting during click, stopping an unresponsive form submission, and Escape stopping an in-flight form submission while focused.
 
 ### Checks run
 
-- `cargo test -p spiral-browser --test renderer_lifetime` — passed (13 passed, 0 failed).
+- `cargo test -p spiral-browser --test renderer_lifetime` — passed (14 passed, 0 failed).
 - `just check` — passed (`cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo build --locked --workspace`, `audit-orphan-exports.sh`, `audit-orphan-exports.sh --tool-coverage`, `audit-doc-drift.sh` all green).
 
 ### Leftovers
