@@ -47,15 +47,15 @@ Until `1.0.0` ships, security fixes land on `main` only; pre-1.0 tags are refere
 - **No direct network access from a renderer.** The browser resolves names, checks its policy, connects, and hands over the connected socket (M3-34, ADR 0039).
 - **Cookies live in the browser.** The cookie jar is owned by the browser process, persisted per profile (in memory only under `--ephemeral`), and renderers ask the browser for each request's cookies over the broker channel; the browser recomputes the storage partition and SameSite context from its own records — the site the renderer was spawned for, the recorded navigation initiator and target, and the host it actually dialled — and a renderer's own SameSite/partitioned claim can only narrow (never widen) what its records allow, so a renderer cannot fetch another site's cookies by claiming a URL or plant first-party cookies for a site the browser never navigated the tab to, and sessions survive restarts and cross a site's hosts and ports. One residual stays until M3-66: a document that arrived by cross-site redirect still runs in the origin site's renderer, so a fully compromised origin renderer could lie about its document context; an honest renderer is judged correctly today. `HttpOnly` values pass transiently through the renderer that writes the HTTP request (ADR 0046) but are never stored there and are not readable by page script; agent sessions use a separate store, and downloads send the page's own cookies (M3-56).
 - **Local Network Access.** The browser requires the user's permission before a page connects to a more private network than its own. Page script fetches and their redirect hops (M3-24) ride the broker as subresource connects, never as navigations, so the same check applies to them; page scripts have no other connect surface yet (M3-45).
-- **HSTS on navigation,** remembered per profile. The mixed-content and CSP rules are installed for each document (M3-22) and now act on page scripts (M3-24): inline, same-origin external and eval verdicts. Stylesheets (M3-51) and images (M3-52) load as subresources under the same document policies.
+- **HSTS on navigation,** remembered per profile. The mixed-content and CSP rules are installed for each document (M3-22) and now act on page scripts (M3-24, M3-45): inline, external (same- and cross-origin, judged per hop) and eval verdicts. Stylesheets (M3-51) and images (M3-52) load as subresources under the same document policies.
 - **Agent tools** are judged by the page they act on, failing closed on unknown origins, and the loopback MCP transport needs a per-launch token (M3-20). The binary does not start the MCP server yet.
+- **Redirects change renderer process.** After a redirect to another site, the page commits in the destination site's renderer; the first renderer never receives the destination's response body (M3-37).
 
 **Not enforced yet.**
 
 - **The default command-line mode has none of this isolation.** Without `--window`, the binary fetches, parses and draws the page in its own unsandboxed process and writes a PNG. Use it only on pages you trust.
-- Agent trust classification consumes the renderer-reported final URL; broker-attested origin hardening is M3-45.
+- Agent trust classification consumes the renderer-reported final URL; broker-attested origin hardening is M3-73.
 - On Windows the sandbox does not hide world-readable files from a renderer (ADR 0028).
-- After a redirect to another site, the page stays in the first site's renderer (M3-37).
 - Some malformed HTML crashes the parser, which ends that site's renderer process (M3-43).
 - Capability types in `spiral-context` are compile-time discipline with no runtime enforcement.
 
