@@ -10,6 +10,8 @@ owns:
   - crates/spiral-browser/src/find.rs
   - crates/spiral-browser/src/mcp.rs
   - crates/spiral-browser/src/window.rs
+  - crates/spiral-browser/src/bin/spiral-renderer.rs
+  - crates/spiral-browser/tests/find_hidden_text.rs
   - tasks/M3-42-find-skips-hidden-text.md
   - CHANGELOG.md
 accept:
