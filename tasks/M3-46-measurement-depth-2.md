@@ -9,6 +9,7 @@ depends_on:
   - M3-06
   - M3-09
   - M3-45
+  - M3-71
   - M3-52
   - M3-57
 owns:
@@ -32,8 +33,8 @@ authored layout reftests, and deferred the rest
 explicitly (`docs/research/2026-12-measurement-closure.md`).
 This task owns the remainder, in roughly this order:
 
-- **Speedometer, actually measured.** Needs M3-45's
-  retained event loop/modules/selectors and a driving
+- **Speedometer, actually measured.** Needs the retained
+  event loop (M3-71) plus M3-45's modules/selectors and a driving
   harness; publish the number with machine and method in
   `gates/M3.md` (ADR 0011's NOT MEASURED closes here, or
   is re-deferred with fresh evidence).
