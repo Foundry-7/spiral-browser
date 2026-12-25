@@ -1,15 +1,14 @@
 ---
 id: M3-76
-title: Renderer lifetime follow-ups from the M3-60 bot review
+title: Renderer lifetime nits remaining from the M3-60 reviews
 status: todo
 branch:
 agent:
 depends_on:
   - M3-60
+  - M3-37
 owns:
-  - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/src/renderer_host.rs
-  - crates/spiral-browser/src/mcp.rs
   - crates/spiral-browser/tests/renderer_lifetime.rs
   - docs/product-feature-map.md
   - tasks/M3-76-renderer-lifetime-followups.md
@@ -19,48 +18,44 @@ accept:
   - "just check"
 ---
 
-# M3-76 — Renderer lifetime follow-ups from the M3-60 bot review
+# M3-76 — Renderer lifetime nits remaining from the M3-60 reviews
 
 Ticketed at the I-9 wave closeout from spiral-bot's
-non-blocking findings on PR #174's final head (the PR body
-recorded the Escape item as a known problem; AGENTS.md
-§4.5: a leftover is a task). Each item is small and inside
-M3-60's old `owns:` surface.
+non-blocking findings on PR #174. The three substantive
+items (Escape vs focused field, pruned-site crash cover,
+`recently_died` drain in `mcp.rs`) were already fixed by
+#174's owner-granted extra pass and verified on main
+(`window.rs` Escape arm checks `navigation_in_flight`
+first; `renderer_host.rs` retains `recently_died` clear on
+successful spawn; `mcp.rs` drains `take_dead_renderers()`),
+and M3-60's Result ends `Leftovers: None`. Only the two
+nits below remain. `depends_on: M3-37` because M3-37 owns
+`renderer_host.rs` in flight; this task touches the same
+file and must not claim before it lands.
 
 ## Goal
 
-1. **Escape stops a focused-field form submission.** In the
-   window Escape arm, `navigation_in_flight` is checked
-   before `field_focused`: Enter on a hung form keeps the
-   field focused, so Escape currently blurs (a no-op while
-   submitting) instead of stopping. Test: Escape after
-   Enter on a hung form stops the load.
-2. **A successful spawn clears its crash record.** When
-   `ensure_inner` prunes a dead renderer and the new spawn
-   for that site then succeeds, drop the site from
-   `recently_died` before the `Ok` frame is posted, so
-   `notify_if_presented_crashed` cannot cover the good page
-   with the crash page in the same tick window.
-3. **The agent worker drains dead-renderer notices.** The
-   `mcp.rs` tick reaps/prunes but never calls
-   `take_dead_renderers()`; drain it (discarding is fine —
-   no window consumes agent-path notices) so the list
-   cannot grow unbounded over a long session.
-4. Clean up the two nits if touched anyway: the no-op
-   `let _ = RendererFailureKind::ProcessStopped;` in
-   `typed_failure_classification_distinguishes_cap_from_crash`,
-   and narrow the spawn-cancel window the reviewer noted
-   (a child returned after the drop guard set `cancelled`
-   is dropped without kill/wait) if a bounded fix exists.
+1. **Close the narrow spawn-cancel window.** In
+   `spawn_renderer`, a child returned by `spawn_blocking`
+   after the `SpawnCleanup` drop guard has set `cancelled`
+   is currently dropped without kill/wait. Restructure so
+   the guard (or the post-spawn path) always kills and
+   reaps a child spawned into a cancelled spawn — e.g.
+   hand the child to the guard before the cancellation
+   check, or check `cancelled` after `spawn_blocking`
+   returns and kill/reap there.
+2. **Remove the no-op test line.** Delete
+   `let _ = RendererFailureKind::ProcessStopped;` at the
+   end of `typed_failure_classification_distinguishes_cap_from_crash`
+   (or turn it into the assertion it gestures at).
 
 ## Reachability
 
-`main.rs --window` → Escape/Stop handling in `window.rs`,
-`RendererHost` spawn/prune in `renderer_host.rs`, agent
-tick in `mcp.rs`. `renderer_lifetime.rs` grows per item:
-Escape-after-Enter stops the submission, prune-then-succeed
-presents the new page (no crash cover), and a long agent
-session leaves `recently_died` empty after ticks.
+`main.rs --window` → renderer spawn cancellation in
+`renderer_host.rs`. `renderer_lifetime.rs` covers: a spawn
+cancelled in the narrow window leaves no live child
+process (asserted via the existing cancelled-spawn test
+harness, extended to the late-return path if reachable).
 
 ## Result
 
