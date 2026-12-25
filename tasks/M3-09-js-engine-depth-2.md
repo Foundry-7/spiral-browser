@@ -1,9 +1,9 @@
 ---
 id: M3-09
 title: JS engine depth 2 — language gaps, GC path, DOM wiring
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-09
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-06
   - M3-24
