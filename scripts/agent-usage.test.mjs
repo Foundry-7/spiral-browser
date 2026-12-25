@@ -9,6 +9,7 @@ import {
   parseClaudeRateEvent,
   parseCodexRateLimits,
   parseGoUsage,
+  readUsage,
   summary,
 } from './agent/usage.mjs';
 
@@ -103,6 +104,33 @@ describe('budget', () => {
       'codex-cli',
     );
     assert.equal(choose([c('claude-code', 4), c('opencode', undefined)], 5, prefer), undefined);
+  });
+
+  it('an all-OpenRouter opencode harness reads as unlimited: defined usage, full-cap headroom, honest summary', async () => {
+    const h = {
+      name: 'opencode',
+      budget_five_hour: 80,
+      budget_weekly: 90,
+      budget_monthly: 85,
+      model_light: 'openrouter/~deepseek/deepseek-flash-latest',
+      model_standard: 'openrouter/meta/muse-ember-1.1',
+      model_review: 'openrouter/meta/muse-ember-1.1',
+    };
+    const u = await readUsage(h);
+    assert.ok(u, 'synthetic usage is defined, so auto-routing can pick opencode');
+    assert.equal(headroom(u, h), 80);
+    assert.match(summary(u, h), /OpenRouter unlimited/);
+    // And auto-pick prefers it over a subscription harness with less headroom.
+    const picked = choose(
+      [
+        { name: 'antigravity-cli', headroom: 53 },
+        { name: 'opencode', headroom: headroom(u, h) },
+      ],
+      10,
+      ['opencode', 'antigravity-cli'],
+      15,
+    );
+    assert.equal(picked.name, 'opencode');
   });
 
   it('summary shows each window against its cap and the reset time when over', () => {

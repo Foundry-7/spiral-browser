@@ -264,16 +264,24 @@ async function readGo(h) {
   }
 }
 
+/** True when every configured opencode model is an OpenRouter slug: pay-as-you-go, no subscription
+ * windows to read. The owner directed (2026-12-25) that OpenRouter count as unlimited for auto-routing,
+ * so these harnesses report synthetic zero usage and full-cap headroom instead of unknown. */
+function openRouterOnly(h) {
+  const models = [h.model_light, h.model_standard, h.model, h.model_review, h.model_heavy].filter(Boolean);
+  return models.length > 0 && models.every((m) => String(m).startsWith('openrouter/'));
+}
+
 /** Usage for one harness (h from agent.mjs harness()), or undefined if it can't be read. `fresh` skips the cache
  * (the spend logger needs both readings from the same round, not a 10-minute-old probe). */
 export async function readUsage(h, { env, isWin } = {}, { fresh = false } = {}) {
   if (h.name === 'codex-cli') return readCodex();
   if (h.name === 'claude-code') return readClaude({ ...env, ...(h.env ?? {}) }, isWin, fresh);
   if (h.name === 'opencode') {
-    // OpenRouter tiers are pay-as-you-go: no subscription windows exist to read, so Go headroom
-    // must not gate them. Unknown headroom fails closed for --agent auto; named runs warn.
-    const models = [h.model_light, h.model_standard, h.model, h.model_review, h.model_heavy].filter(Boolean);
-    if (models.length && models.every((m) => String(m).startsWith('openrouter/'))) return undefined;
+    if (openRouterOnly(h)) {
+      const zero = win(0, undefined, Date.now());
+      return { five_hour: zero, weekly: zero, monthly: zero };
+    }
     return readGo(h);
   }
   if (h.name === 'antigravity-cli') return readAgy(h, env, isWin);
@@ -288,6 +296,7 @@ const fmtDay = (ms) => {
 /** One-line summary: `5h 78% (cap 60, resets 16:30) · week 46% (cap 80)`; reset times shown for windows at or over
  * cap. A paced monthly window shows `month 24% (paced 8.2 of cap 85; under pace 11 Dec; light run from 13 Dec)`. */
 export function summary(usage, h, { now = Date.now(), need = 5 } = {}) {
+  if (h?.name === 'opencode' && openRouterOnly(h)) return 'OpenRouter unlimited (pay-as-you-go)';
   if (!usage) return 'usage unknown';
   const parts = [
     ['5h', 'five_hour', h.budget_five_hour],
