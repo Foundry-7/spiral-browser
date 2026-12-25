@@ -1,9 +1,9 @@
 ---
 id: M3-58
 title: Raise the HTML parser score: tree construction
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-58
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-43
 owns:
