@@ -112,6 +112,31 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// slow (ADR 0028); an idle broker endpoint costs nothing.
 pub const BROKER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default grace period before an idle renderer (no attached tabs)
+/// is shut down. Short enough to keep back/forward reuse snappy while
+/// reclaiming unused processes promptly.
+pub const DEFAULT_IDLE_GRACE_PERIOD: Duration = Duration::from_secs(5);
+
+/// Default cap on concurrent live renderer processes per host.
+pub const DEFAULT_MAX_RENDERERS: usize = 4;
+
+/// Maximum crashes for one site within [`CRASH_LOOP_WINDOW`] before
+/// the host refuses to keep restarting it.
+pub const CRASH_LOOP_LIMIT: usize = 3;
+
+/// Sliding window for [`CRASH_LOOP_WINDOW`].
+pub const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(30);
+
+/// Typed classification of a renderer host failure so callers
+/// never have to guess from error message substrings (M3-60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererFailureKind {
+    /// An active renderer process exited or closed its IPC channel.
+    ProcessStopped,
+    /// Repeated crashes for the site exceeded [`CRASH_LOOP_LIMIT`].
+    CrashLoop,
+}
+
 /// Where a URL's content is allowed to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationClass {
@@ -221,6 +246,9 @@ struct HostState {
     renderers: HashMap<String, RendererHandle>,
     tab_sites: HashMap<TabId, String>,
     spawn_counter: u64,
+    crash_history: HashMap<String, Vec<std::time::Instant>>,
+    recently_died: Vec<String>,
+    last_failure_kind: Option<RendererFailureKind>,
 }
 
 /// One spawned renderer process and its IPC endpoint.
@@ -256,6 +284,9 @@ struct RendererHandle {
     /// The broker socket path (Unix; removed on teardown).
     #[cfg(unix)]
     broker_path: PathBuf,
+    /// When the last attached tab left this renderer (for idle
+    /// grace-period reaping); `None` while at least one tab uses it.
+    idle_since: Option<std::time::Instant>,
 }
 
 /// The broker endpoint a spawned renderer connects to, before it
@@ -360,6 +391,16 @@ pub struct RendererHost {
     /// `Resize` (M3-53): the shell sets it from its
     /// window; agent hosts keep the default 1.0.
     viewport_scale: f32,
+    /// How long an idle renderer (no attached tabs) stays alive
+    /// for quick back/forward reuse before being shut down.
+    idle_grace_period: Duration,
+    /// Maximum concurrent live renderer processes for this host.
+    max_renderers: usize,
+    /// Maximum crashes for one site within `crash_window` before
+    /// restarting is refused.
+    crash_limit: usize,
+    /// Sliding window for crash-loop detection.
+    crash_window: Duration,
     #[cfg(any(unix, windows))]
     state: HostState,
 }
@@ -386,6 +427,9 @@ impl RendererHost {
             renderers: HashMap::new(),
             tab_sites: HashMap::new(),
             spawn_counter: 0,
+            crash_history: HashMap::new(),
+            recently_died: Vec::new(),
+            last_failure_kind: None,
         };
         Ok(Self {
             #[cfg(any(unix, windows))]
@@ -399,6 +443,10 @@ impl RendererHost {
             local_network: LocalNetworkAccess::default(),
             cookie_store: Arc::new(LocalCookieStore::new(CookieJar::new())),
             viewport_scale: 1.0,
+            idle_grace_period: DEFAULT_IDLE_GRACE_PERIOD,
+            max_renderers: DEFAULT_MAX_RENDERERS,
+            crash_limit: CRASH_LOOP_LIMIT,
+            crash_window: CRASH_LOOP_WINDOW,
             #[cfg(any(unix, windows))]
             state,
         })
@@ -433,6 +481,40 @@ impl RendererHost {
         };
     }
 
+    /// Set the grace period before an idle renderer (no attached
+    /// tabs) is shut down (M3-60).
+    pub fn set_idle_grace_period(&mut self, grace: Duration) {
+        self.idle_grace_period = grace;
+    }
+
+    /// Set the maximum number of concurrent live renderer
+    /// processes (M3-60). Clamped to at least 1.
+    pub fn set_max_renderers(&mut self, max: usize) {
+        self.max_renderers = max.max(1);
+    }
+
+    /// Whether `site` is currently blocked from restarting due to
+    /// repeated crashes within the crash-loop window (M3-60).
+    #[must_use]
+    pub fn is_crash_looped(&self, site: &str) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            let now = std::time::Instant::now();
+            self.state.crash_history.get(site).is_some_and(|times| {
+                times
+                    .iter()
+                    .filter(|t| now.saturating_duration_since(**t) < self.crash_window)
+                    .count()
+                    >= self.crash_limit
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = site;
+            false
+        }
+    }
+
     /// The isolation class this host assigns to `url`.
     #[must_use]
     pub fn classification(&self, url: &str) -> IsolationClass {
@@ -449,6 +531,23 @@ impl RendererHost {
         #[cfg(not(any(unix, windows)))]
         {
             0
+        }
+    }
+
+    /// OS process IDs of all live renderer processes (M3-60).
+    #[must_use]
+    pub fn renderer_pids(&self) -> Vec<u32> {
+        #[cfg(any(unix, windows))]
+        {
+            self.state
+                .renderers
+                .values()
+                .map(|handle| handle.child.id())
+                .collect()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Vec::new()
         }
     }
 
@@ -590,6 +689,7 @@ impl RendererHost {
         initiator: Option<&str>,
         send_navigate: bool,
     ) -> Result<EnsureOutcome> {
+        self.state.last_failure_kind = None;
         if self.classification(url) == IsolationClass::SharedTrusted {
             if initiator.is_some() {
                 return Err(Error::Ipc(format!(
@@ -599,59 +699,236 @@ impl RendererHost {
             return Ok(EnsureOutcome::SharedTrusted { tab_id });
         }
         let site = site_key(url).unwrap_or_else(|| format!("tab:{tab_id}"));
+        // Reap any renderer processes that have already exited
+        // before deciding whether to reuse or spawn (M3-60).
+        let _ = self.prune_dead_renderers().await;
         // The document that asked is on its way out.
         self.local_network.withdraw(tab_id);
-        if let Some(handle) = self.state.renderers.get_mut(&site) {
+        if self.state.renderers.contains_key(&site) {
             let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
             let target_url = Url::parse(url).ok();
-            handle
-                .grants
-                .open(tab_id, initiator_url.as_ref(), target_url.as_ref());
-            // A reused renderer keeps its last viewport:
-            // announce the current one first so the new
-            // page paints at today's size/scale (M3-53
-            // round 1), exactly like the spawn path does.
-            handle
-                .transport
-                .send(&IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
-                    tab_id,
-                    width: viewport.0,
-                    height: viewport.1,
-                    scale: self.viewport_scale,
-                    respond: false,
-                }))
-                .await?;
-            if send_navigate {
+            let send_res = {
+                let handle = self
+                    .state
+                    .renderers
+                    .get_mut(&site)
+                    .expect("checked contains_key");
                 handle
+                    .grants
+                    .open(tab_id, initiator_url.as_ref(), target_url.as_ref());
+                // A reused renderer keeps its last viewport:
+                // announce the current one first so the new
+                // page paints at today's size/scale (M3-53
+                // round 1), exactly like the spawn path does.
+                let mut res = handle
                     .transport
-                    .send(&IPCMessage::BrowserToRenderer(
-                        BrowserToRenderer::Navigate {
-                            tab_id,
-                            url: url.to_string(),
-                            initiator: initiator.map(str::to_string),
-                        },
-                    ))
-                    .await?;
+                    .send(&IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
+                        tab_id,
+                        width: viewport.0,
+                        height: viewport.1,
+                        scale: self.viewport_scale,
+                        respond: false,
+                    }))
+                    .await;
+                if res.is_ok() && send_navigate {
+                    res = handle
+                        .transport
+                        .send(&IPCMessage::BrowserToRenderer(
+                            BrowserToRenderer::Navigate {
+                                tab_id,
+                                url: url.to_string(),
+                                initiator: initiator.map(str::to_string),
+                            },
+                        ))
+                        .await;
+                }
+                res
+            };
+            if let Err(err) = send_res {
+                self.remove_dead_renderer(&site, true).await;
+                self.state.last_failure_kind = Some(RendererFailureKind::ProcessStopped);
+                return Err(err);
             }
             self.attach_tab(tab_id, &site);
             return Ok(EnsureOutcome::Reused { site, tab_id });
         }
+        if self.is_crash_looped(&site) {
+            self.state.last_failure_kind = Some(RendererFailureKind::CrashLoop);
+            return Err(Error::Ipc(format!(
+                "renderer crash loop for {site}: refused restart after {} crashes",
+                self.crash_limit
+            )));
+        }
+        self.enforce_renderer_cap(tab_id).await?;
         self.spawn_renderer(site, tab_id, url, viewport, initiator, send_navigate)
             .await
     }
 
     /// `tab_id` is now served by `site`'s renderer; the one it left
-    /// may no longer connect for it.
+    /// may no longer connect for it, and enters its idle grace
+    /// period if no other tab remains attached.
     fn attach_tab(&mut self, tab_id: TabId, site: &str) {
+        let now = std::time::Instant::now();
+        if let Some(handle) = self.state.renderers.get_mut(site) {
+            handle.idle_since = None;
+        }
         let left = self.state.tab_sites.insert(tab_id, site.to_string());
-        if let Some(handle) = left
-            .filter(|left| left != site)
-            .and_then(|left| self.state.renderers.get(&left))
-        {
-            handle.grants.revoke(tab_id);
+        if let Some(old_site) = left.filter(|left| left != site) {
+            if let Some(handle) = self.state.renderers.get(&old_site) {
+                handle.grants.revoke(tab_id);
+            }
             // It could still ask while the new renderer spawned.
             self.local_network.withdraw(tab_id);
+            if !self.state.tab_sites.values().any(|s| s == &old_site) {
+                if let Some(handle) = self.state.renderers.get_mut(&old_site) {
+                    handle.idle_since.get_or_insert(now);
+                }
+            }
         }
+    }
+
+    /// Record a crash timestamp for `site`, pruning entries outside
+    /// the sliding window.
+    fn record_crash(&mut self, site: &str) {
+        let now = std::time::Instant::now();
+        let entries = self
+            .state
+            .crash_history
+            .entry(site.to_string())
+            .or_default();
+        entries.retain(|t| now.saturating_duration_since(*t) < self.crash_window);
+        entries.push(now);
+    }
+
+    /// Remove a dead renderer for `site`, clean up its handle,
+    /// detach any tabs that were on it, and optionally record a crash.
+    async fn remove_dead_renderer(&mut self, site: &str, crashed: bool) {
+        let detached: Vec<TabId> = self
+            .state
+            .tab_sites
+            .iter()
+            .filter_map(|(&tab_id, s)| (s == site).then_some(tab_id))
+            .collect();
+        for &tab_id in &detached {
+            self.state.tab_sites.remove(&tab_id);
+            self.local_network.withdraw(tab_id);
+        }
+        if let Some(mut handle) = self.state.renderers.remove(site) {
+            for tab_id in detached {
+                handle.grants.revoke(tab_id);
+            }
+            shutdown_handle(&mut handle).await;
+            if crashed {
+                self.record_crash(site);
+                self.state.recently_died.push(site.to_string());
+            }
+        }
+    }
+
+    /// Drain the list of sites whose renderer died since the last
+    /// call (regardless of which host operation detected the exit).
+    pub fn take_dead_renderers(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.recently_died)
+    }
+
+    /// Take the typed failure classification from the most recent
+    /// host operation, if it was a renderer process stop or crash loop.
+    pub fn take_last_failure_kind(&mut self) -> Option<RendererFailureKind> {
+        self.state.last_failure_kind.take()
+    }
+
+    /// Reap any renderer whose child process has already exited.
+    /// Returns the list of site keys whose renderer died.
+    pub async fn prune_dead_renderers(&mut self) -> Vec<String> {
+        let sites: Vec<String> = self.state.renderers.keys().cloned().collect();
+        let mut died = Vec::new();
+        for site in sites {
+            let exited = self
+                .state
+                .renderers
+                .get_mut(&site)
+                .is_some_and(|handle| matches!(handle.child.try_wait(), Ok(Some(_))));
+            if exited {
+                self.remove_dead_renderer(&site, true).await;
+                died.push(site);
+            }
+        }
+        died
+    }
+
+    /// Shut down idle renderers (no attached tabs) whose grace
+    /// period has elapsed. Returns how many were reaped.
+    pub async fn reap_idle_renderers(&mut self) -> usize {
+        let _ = self.prune_dead_renderers().await;
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = self
+            .state
+            .renderers
+            .iter()
+            .filter_map(|(site, handle)| {
+                let since = handle.idle_since?;
+                let has_tab = self.state.tab_sites.values().any(|s| s == site);
+                (!has_tab && now.saturating_duration_since(since) >= self.idle_grace_period)
+                    .then(|| site.clone())
+            })
+            .collect();
+        let count = expired.len();
+        for site in expired {
+            if let Some(mut handle) = self.state.renderers.remove(&site) {
+                shutdown_handle(&mut handle).await;
+            }
+        }
+        count
+    }
+
+    /// Ensure spawning a new renderer for `tab_id` will not exceed
+    /// `self.max_renderers`: first reap expired idle renderers, then
+    /// evict the oldest idle renderer, or `tab_id`'s own previous
+    /// sole-owner renderer if it is leaving it.
+    async fn enforce_renderer_cap(&mut self, tab_id: TabId) -> Result<()> {
+        self.reap_idle_renderers().await;
+        while self.state.renderers.len() >= self.max_renderers {
+            let oldest_idle = self
+                .state
+                .renderers
+                .iter()
+                .filter_map(|(site, handle)| {
+                    let since = handle.idle_since?;
+                    let has_tab = self.state.tab_sites.values().any(|s| s == site);
+                    (!has_tab).then_some((site.clone(), since))
+                })
+                .min_by_key(|(_, since)| *since)
+                .map(|(site, _)| site);
+            if let Some(site) = oldest_idle {
+                if let Some(mut handle) = self.state.renderers.remove(&site) {
+                    shutdown_handle(&mut handle).await;
+                }
+                continue;
+            }
+            // If `tab_id` is the sole tab on its current site, it is
+            // leaving that site anyway, so evict it to make room.
+            if let Some(old_site) = self.state.tab_sites.get(&tab_id).cloned() {
+                let other_tabs = self
+                    .state
+                    .tab_sites
+                    .iter()
+                    .any(|(&t, s)| t != tab_id && s == &old_site);
+                if !other_tabs {
+                    self.state.tab_sites.remove(&tab_id);
+                    self.local_network.withdraw(tab_id);
+                    if let Some(mut handle) = self.state.renderers.remove(&old_site) {
+                        handle.grants.revoke(tab_id);
+                        shutdown_handle(&mut handle).await;
+                    }
+                    continue;
+                }
+            }
+            return Err(Error::Ipc(format!(
+                "renderer process cap ({}) reached with all renderers active",
+                self.max_renderers
+            )));
+        }
+        Ok(())
     }
 
     /// Spawn the renderer program, accept its connection, and
@@ -758,6 +1035,17 @@ impl RendererHost {
                 scratch_dir.display()
             ))
         })?;
+        let mut cleanup = SpawnCleanup {
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child: None,
+            broker: None,
+            scratch_dir: scratch_dir.clone(),
+            #[cfg(unix)]
+            socket_path: socket_path.clone(),
+            #[cfg(unix)]
+            broker_path: broker_path.clone(),
+            armed: true,
+        };
         #[cfg(unix)]
         let ipc_sockets = vec![socket_path.clone(), broker_path.clone()];
         #[cfg(windows)]
@@ -813,9 +1101,29 @@ impl RendererHost {
             args.push("--profile-dir".to_string());
             args.push(dir.to_string_lossy().into_owned());
         }
+        let cancel_clone = Arc::clone(&cleanup.cancelled);
+        let scratch_clone = scratch_dir.clone();
+        #[cfg(unix)]
+        let socket_clone = socket_path.clone();
+        #[cfg(unix)]
+        let broker_clone = broker_path.clone();
         let confined = tokio::task::spawn_blocking(move || {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            spawn_confined_child(&profile, &program_string, &arg_refs)
+            let res = spawn_confined_child(&profile, &program_string, &arg_refs);
+            if cancel_clone.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok(mut confined) = res {
+                    kill_child(&mut confined.child);
+                    let _ = confined.child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&scratch_clone);
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&socket_clone);
+                    let _ = std::fs::remove_file(&broker_clone);
+                }
+                return Err(Error::Ipc("renderer spawn cancelled".to_string()));
+            }
+            res
         })
         .await
         .map_err(|e| Error::Ipc(format!("renderer spawn task failed: {e}")))?
@@ -825,16 +1133,9 @@ impl RendererHost {
                 self.program.display()
             )),
             other => other,
-        });
-        let confined = match confined {
-            Ok(confined) => confined,
-            Err(err) => {
-                #[cfg(unix)]
-                let _ = std::fs::remove_file(&broker_path);
-                return Err(err);
-            }
-        };
-        let mut child = confined.child;
+        })?;
+        let pid = confined.pid;
+        cleanup.child = Some(confined.child);
         let grants = NavigationGrants::default();
         let broker = {
             let policy = BrokerPolicy {
@@ -844,7 +1145,6 @@ impl RendererHost {
                 cookies: self.cookie_store.clone(),
                 site: spiral_network::Origin::parse(&site),
             };
-            let pid = confined.pid;
             tokio::spawn(async move {
                 let channel =
                     match tokio::time::timeout(BROKER_ACCEPT_TIMEOUT, broker_listener.accept(pid))
@@ -867,23 +1167,32 @@ impl RendererHost {
                 }
             })
         };
+        cleanup.broker = Some(broker);
         // The initial navigation is in flight from here.
         let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
         let target_url = Url::parse(url).ok();
         grants.open(tab_id, initiator_url.as_ref(), target_url.as_ref());
 
         let transport = match self
-            .finish_spawn(&listener, &mut child, tab_id, url, initiator, send_navigate)
+            .finish_spawn(
+                &listener,
+                cleanup.child.as_mut().expect("child set"),
+                tab_id,
+                url,
+                initiator,
+                send_navigate,
+            )
             .await
         {
             Ok(transport) => transport,
             Err(err) => {
-                broker.abort();
-                #[cfg(unix)]
-                let _ = std::fs::remove_file(&broker_path);
+                cleanup.finish_with_error();
+                self.record_crash(&site);
                 return Err(err);
             }
         };
+        let (child, broker) = cleanup.disarm();
+        self.state.recently_died.retain(|s| s != &site);
         self.attach_tab(tab_id, &site);
         self.state.renderers.insert(
             site.clone(),
@@ -899,6 +1208,7 @@ impl RendererHost {
                 broker,
                 #[cfg(unix)]
                 broker_path,
+                idle_since: None,
             },
         );
         Ok(EnsureOutcome::Spawned { site, tab_id })
@@ -1021,19 +1331,34 @@ impl RendererHost {
     /// Returns [`Error::Ipc`] for an unknown site or a closed
     /// channel.
     pub async fn next_message(&mut self, site: &str) -> Result<IPCMessage> {
-        let handle = self
-            .state
-            .renderers
-            .get_mut(site)
-            .ok_or_else(|| Error::Ipc(format!("no renderer for site {site:?}")))?;
-        let msg = handle.transport.recv().await?;
-        if let IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
-            tab_id, ..
-        }) = &msg
-        {
-            handle.grants.complete(*tab_id);
+        self.state.last_failure_kind = None;
+        let recv_res = {
+            let handle = self
+                .state
+                .renderers
+                .get_mut(site)
+                .ok_or_else(|| Error::Ipc(format!("no renderer for site {site:?}")))?;
+            handle.transport.recv().await
+        };
+        match recv_res {
+            Ok(msg) => {
+                if let IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+                    tab_id,
+                    ..
+                }) = &msg
+                {
+                    if let Some(handle) = self.state.renderers.get(site) {
+                        handle.grants.complete(*tab_id);
+                    }
+                }
+                Ok(msg)
+            }
+            Err(err) => {
+                self.remove_dead_renderer(site, true).await;
+                self.state.last_failure_kind = Some(RendererFailureKind::ProcessStopped);
+                Err(err)
+            }
         }
-        Ok(msg)
     }
 
     /// Queue `msg` for the renderer serving `tab_id` without
@@ -1069,6 +1394,7 @@ impl RendererHost {
     /// transport, returning how many were sent. A failed send
     /// returns the unsent message to the front of the queue.
     pub async fn flush(&mut self, tab_id: TabId) -> Result<usize> {
+        self.state.last_failure_kind = None;
         let site = self
             .state
             .tab_sites
@@ -1120,6 +1446,8 @@ impl RendererHost {
                 Ok(()) => sent += 1,
                 Err(err) => {
                     handle.queued.push_front(msg);
+                    self.remove_dead_renderer(&site, true).await;
+                    self.state.last_failure_kind = Some(RendererFailureKind::ProcessStopped);
                     return Err(err);
                 }
             }
@@ -1128,14 +1456,32 @@ impl RendererHost {
     }
 
     /// `tab_id` now shows a page the shell draws itself. Its last
-    /// document's renderer stays for reuse, but may not connect or
-    /// ask for permission until the tab navigates there again.
+    /// document's renderer stays for the idle grace period, but may
+    /// not connect or ask for permission until the tab navigates
+    /// there again.
     pub fn leave_page(&mut self, tab_id: TabId) {
-        let site = self.state.tab_sites.get(&tab_id);
-        if let Some(handle) = site.and_then(|site| self.state.renderers.get(site)) {
-            handle.grants.revoke(tab_id);
+        if let Some(site) = self.state.tab_sites.remove(&tab_id) {
+            if let Some(handle) = self.state.renderers.get(&site) {
+                handle.grants.revoke(tab_id);
+            }
+            self.local_network.withdraw(tab_id);
+            if !self.state.tab_sites.values().any(|s| s == &site) {
+                if let Some(handle) = self.state.renderers.get_mut(&site) {
+                    handle
+                        .idle_since
+                        .get_or_insert_with(std::time::Instant::now);
+                }
+            }
+        } else {
+            self.local_network.withdraw(tab_id);
         }
-        self.local_network.withdraw(tab_id);
+    }
+
+    /// Stop an unresponsive navigation/page on `tab_id` immediately:
+    /// detach the tab and kill its renderer if no other tab uses it,
+    /// without recording a crash (explicit user stop).
+    pub async fn stop_tab(&mut self, tab_id: TabId) -> Result<bool> {
+        self.close_tab(tab_id).await
     }
 
     /// Detach `tab_id` from its renderer. The process is killed
@@ -1167,6 +1513,75 @@ impl RendererHost {
             }
         }
         self.state.tab_sites.clear();
+    }
+}
+
+/// Drop guard for an in-flight renderer spawn so cancelling
+/// the future never orphans the child process, broker task, or
+/// runtime files (M3-60).
+#[cfg(any(unix, windows))]
+struct SpawnCleanup {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    child: Option<std::process::Child>,
+    broker: Option<tokio::task::JoinHandle<()>>,
+    scratch_dir: PathBuf,
+    #[cfg(unix)]
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    broker_path: PathBuf,
+    armed: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl SpawnCleanup {
+    fn disarm(mut self) -> (std::process::Child, tokio::task::JoinHandle<()>) {
+        self.armed = false;
+        let child = self.child.take().expect("child set before disarm");
+        let broker = self.broker.take().expect("broker set before disarm");
+        (child, broker)
+    }
+
+    /// Clean up child, broker, and sockets on a normal handshake
+    /// error while preserving `scratch_dir` for diagnostic/test
+    /// inspection (e.g. `renderer_host_confined`).
+    fn finish_with_error(mut self) {
+        self.armed = false;
+        if let Some(broker) = self.broker.take() {
+            broker.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            kill_child(&mut child);
+            let _ = child.wait();
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(&self.broker_path);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for SpawnCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(broker) = self.broker.take() {
+            broker.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            kill_child(&mut child);
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.scratch_dir);
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(&self.broker_path);
+        }
     }
 }
 
@@ -1327,6 +1742,31 @@ impl RendererHost {
 
     /// Off Unix/Windows there is no renderer to cut off.
     pub fn leave_page(&mut self, _tab_id: TabId) {}
+
+    /// Off Unix/Windows no tab is ever attached.
+    pub async fn stop_tab(&mut self, _tab_id: TabId) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Off Unix/Windows there are no renderers to prune.
+    pub async fn prune_dead_renderers(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Off Unix/Windows no renderers die.
+    pub fn take_dead_renderers(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Off Unix/Windows there are no renderer failure kinds.
+    pub fn take_last_failure_kind(&mut self) -> Option<RendererFailureKind> {
+        None
+    }
+
+    /// Off Unix/Windows there are no idle renderers to reap.
+    pub async fn reap_idle_renderers(&mut self) -> usize {
+        0
+    }
 
     /// Off Unix/Windows no tab is ever attached.
     pub async fn close_tab(&mut self, _tab_id: TabId) -> Result<bool> {
