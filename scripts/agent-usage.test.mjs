@@ -131,6 +131,13 @@ describe('budget', () => {
       15,
     );
     assert.equal(picked.name, 'opencode');
+    // A mixed config (a Go model hiding in model_review_docs or model_review_critical) is NOT
+    // unlimited: the predicate must scan every model_* field, not just the common five.
+    for (const field of ['model_review_docs', 'model_review_critical']) {
+      const mixed = { ...h, [field]: 'opencode-go/deepseek-v4.1-flash' };
+      assert.equal(summary(undefined, mixed), 'usage unknown');
+    }
+    assert.match(summary(u, { ...h, model_review_docs: 'openrouter/~deepseek/deepseek-flash-latest' }), /unlimited/);
   });
 
   it('summary shows each window against its cap and the reset time when over', () => {

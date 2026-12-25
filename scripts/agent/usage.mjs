@@ -268,7 +268,10 @@ async function readGo(h) {
  * windows to read. The owner directed (2026-12-25) that OpenRouter count as unlimited for auto-routing,
  * so these harnesses report synthetic zero usage and full-cap headroom instead of unknown. */
 function openRouterOnly(h) {
-  const models = [h.model_light, h.model_standard, h.model, h.model_review, h.model_heavy].filter(Boolean);
+  const models = Object.entries(h)
+    .filter(([k]) => k === 'model' || k.startsWith('model_'))
+    .map(([, v]) => v)
+    .filter(Boolean);
   return models.length > 0 && models.every((m) => String(m).startsWith('openrouter/'));
 }
 
