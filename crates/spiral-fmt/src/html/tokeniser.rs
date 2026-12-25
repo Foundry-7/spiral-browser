@@ -71,12 +71,19 @@ pub(crate) enum State {
     MarkupDeclarationOpen,
     /// Inside `<!DOCTYPE …>`.
     Doctype,
-    /// `<!--` consumed; the next char determines comment state.
+    /// Just consumed `<!--`; the next char decides between an
+    /// abrupt empty comment, a dash-led comment, or comment text.
     CommentStart,
+    /// One `-` seen at comment start.
+    CommentStartDash,
     /// Inside `<!-- … -->`.
     Comment,
+    /// One `-` seen inside a comment.
+    CommentEndDash,
     /// `--` seen inside a comment; deciding `-->` vs `--!>`.
     CommentEnd,
+    /// `--!` seen inside a comment; deciding `--!>` vs more text.
+    CommentEndBang,
     /// End of input. The state machine halts.
     Eof,
 }
@@ -102,6 +109,11 @@ pub(crate) enum Mode {
     /// characters are emitted as a single `Character` token and
     /// the end tag is emitted as the next token.
     Rawtext,
+    /// RCDATA mode (`<title>`, `<textarea>`).
+    ///
+    /// Like rawtext, except character references are decoded
+    /// (`&lt;` in a title is a `<` character, not text).
+    Rcdata,
     /// Script-data mode (`<script>`).
     ///
     /// Behaves like rawtext but uses `</script>` as the matching
@@ -140,6 +152,10 @@ pub(crate) struct Tokeniser<'a> {
     /// builder switches it to `Rawtext` or `ScriptData` when it
     /// opens a raw-text / script-data element.
     mode: Mode,
+    /// Accumulated comment data for the comment token currently
+    /// being built. Cleared when a comment opens and taken when
+    /// the comment token is emitted.
+    pending_comment: String,
     /// The end-tag name we are scanning for in rawtext or
     /// script-data mode (e.g. `"script"` when inside `<script>`).
     /// Lower-case. Empty in `Normal` mode.
@@ -158,6 +174,7 @@ impl<'a> Tokeniser<'a> {
             pending_is_end_tag: false,
             pending_open_position: Position::start(),
             mode: Mode::Normal,
+            pending_comment: String::new(),
             raw_end_tag: "",
         }
     }
@@ -202,6 +219,7 @@ impl<'a> Tokeniser<'a> {
         loop {
             let next = match self.mode {
                 Mode::Rawtext => self.state_rawtext()?,
+                Mode::Rcdata => self.state_rcdata()?,
                 Mode::ScriptData => self.state_script_data()?,
                 Mode::Normal => match self.state {
                     State::Data => self.state_data(),
@@ -219,8 +237,11 @@ impl<'a> Tokeniser<'a> {
                     State::MarkupDeclarationOpen => self.state_markup_declaration_open(),
                     State::Doctype => self.state_doctype(),
                     State::CommentStart => self.state_comment_start(),
+                    State::CommentStartDash => self.state_comment_start_dash(),
                     State::Comment => self.state_comment(),
+                    State::CommentEndDash => self.state_comment_end_dash(),
                     State::CommentEnd => self.state_comment_end(),
+                    State::CommentEndBang => self.state_comment_end_bang(),
                     State::Eof => return Ok(Token::Eof),
                 }?,
             };
@@ -298,12 +319,23 @@ impl<'a> Tokeniser<'a> {
                 Ok(None)
             }
             Some(b'?') => {
-                // Bogus comment. Per HTML5: parse until `>`. We
-                // implement the lenient variant: skip the `?` and
-                // return to data.
+                // Bogus comment (WHATWG HTML "tag open state"): the
+                // comment data starts with `?` and runs to `>` or
+                // EOF. A bare `<?` at EOF emits no token in the
+                // vendored html5lib fixtures, so EOF straight after
+                // the `?` ends the parse instead.
                 self.cursor.advance();
+                if self.cursor.eof() {
+                    self.state = State::Eof;
+                    return Ok(Some(Token::Eof));
+                }
+                let mut text = String::from("?");
+                text.push_str(&self.read_bogus_comment_text());
                 self.state = State::Data;
-                Ok(None)
+                Ok(Some(Token::Comment {
+                    text,
+                    position: self.pending_open_position,
+                }))
             }
             Some(_) => {
                 self.state = State::Data;
@@ -315,8 +347,10 @@ impl<'a> Tokeniser<'a> {
     fn state_end_tag_open(&mut self) -> Result<Option<Token>, FormatError> {
         match self.cursor.peek_byte() {
             None => {
+                // `</` at EOF is literal text ("end tag open state"
+                // EOF step).
                 self.state = State::Eof;
-                Ok(Some(Token::Eof))
+                Ok(Some(Token::Character("</".to_string())))
             }
             Some(b'a'..=b'z') | Some(b'A'..=b'Z') => {
                 self.pending_name.clear();
@@ -327,17 +361,21 @@ impl<'a> Tokeniser<'a> {
                 Ok(None)
             }
             Some(b'>') => {
-                // `</>` is a parse error. Recover by emitting
-                // the literal `</` as text.
-                self.state = State::Data;
-                Ok(Some(Token::Character("</".to_string())))
-            }
-            Some(_) => {
-                // `</x` with `x` not a letter. Treat as a bogus
-                // comment: skip to `>`.
-                self.skip_to_gt();
+                // `</>` is a parse error and the token is ignored
+                // entirely (WHATWG HTML "end tag open state").
+                self.cursor.advance();
                 self.state = State::Data;
                 Ok(None)
+            }
+            Some(_) => {
+                // Bogus comment: everything up to `>` (or EOF),
+                // starting with the current character.
+                let text = self.read_bogus_comment_text();
+                self.state = State::Data;
+                Ok(Some(Token::Comment {
+                    text,
+                    position: self.pending_open_position,
+                }))
             }
         }
     }
@@ -392,7 +430,11 @@ impl<'a> Tokeniser<'a> {
                 }
                 Some(_) => {
                     let ch = self.cursor.current_char().expect("peek_byte returned Some");
-                    self.pending_name.push(ch);
+                    // Tag names are ASCII-lowercased by the
+                    // tokeniser ("tag name state"); the tree
+                    // builder re-adjusts foreign (SVG/MathML) tag
+                    // and attribute names to their canonical case.
+                    self.pending_name.push(ch.to_ascii_lowercase());
                     self.cursor.advance();
                 }
             }
@@ -479,7 +521,11 @@ impl<'a> Tokeniser<'a> {
                 }
                 Some(_) => {
                     let ch = self.cursor.current_char().expect("peek_byte returned Some");
-                    self.pending_attributes[idx].name.push(ch);
+                    // Attribute names are ASCII-lowercased by the
+                    // tokeniser, like tag names.
+                    self.pending_attributes[idx]
+                        .name
+                        .push(ch.to_ascii_lowercase());
                     self.cursor.advance();
                 }
             }
@@ -689,24 +735,66 @@ impl<'a> Tokeniser<'a> {
     fn state_markup_declaration_open(&mut self) -> Result<Option<Token>, FormatError> {
         if self.cursor.starts_with("--") {
             self.cursor.advance_n(2);
+            self.pending_comment.clear();
             self.state = State::CommentStart;
             return Ok(None);
         }
-        if self.cursor.starts_with("DOCTYPE") {
+        // `<!DOCTYPE` matching is ASCII case-insensitive; anything
+        // else falls through to a bogus comment, whose stray `>`
+        // must not leak into the data state as text.
+        let rest = self.cursor.rest();
+        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("DOCTYPE") {
             self.cursor.advance_n(7);
             self.state = State::Doctype;
             return Ok(None);
         }
         if self.cursor.starts_with("[CDATA[") {
-            // CDATA not supported in M4.4.1. Treat as text.
-            self.skip_to_eof();
-            self.state = State::Eof;
-            return Ok(Some(Token::Eof));
+            self.cursor.advance_n(7);
+            let start = self.cursor.pos();
+            while !self.cursor.eof() && !self.cursor.starts_with("]]>") {
+                self.cursor.advance();
+            }
+            let inner = self.cursor.slice(start, self.cursor.pos()).to_string();
+            if self.cursor.starts_with("]]>") {
+                self.cursor.advance_n(3);
+            }
+            self.state = State::Data;
+            return Ok(Some(Token::Cdata(inner)));
         }
-        // Bogus comment: skip to `>`.
-        self.skip_to_gt();
+        // Bogus comment: data runs to `>` or EOF (which also covers
+        // a bare `<!` at EOF, an empty bogus comment).
+        let text = self.read_bogus_comment_text();
         self.state = State::Data;
-        Ok(None)
+        Ok(Some(Token::Comment {
+            text,
+            position: self.cursor_position(),
+        }))
+    }
+
+    /// Consume a bogus comment's data: characters up to and
+    /// including the closing `>` (when present), with NUL replaced
+    /// by U+FFFD. The opening sequence (`<?`, `</`, `<!`) has
+    /// already been consumed by the caller.
+    fn read_bogus_comment_text(&mut self) -> String {
+        let mut text = String::new();
+        loop {
+            match self.cursor.peek_byte() {
+                None => return text,
+                Some(b'>') => {
+                    self.cursor.advance();
+                    return text;
+                }
+                Some(b'\0') => {
+                    text.push('\u{FFFD}');
+                    self.cursor.advance();
+                }
+                Some(_) => {
+                    let ch = self.cursor.current_char().expect("peek_byte returned Some");
+                    text.push(ch);
+                    self.cursor.advance();
+                }
+            }
+        }
     }
 
     /// Read a single ASCII-quoted string from the cursor.
@@ -832,21 +920,29 @@ impl<'a> Tokeniser<'a> {
         }
     }
 
+    fn take_comment(&mut self) -> Token {
+        Token::Comment {
+            text: std::mem::take(&mut self.pending_comment),
+            position: self.cursor_position(),
+        }
+    }
+
     fn state_comment_start(&mut self) -> Result<Option<Token>, FormatError> {
         match self.cursor.peek_byte() {
             Some(b'-') => {
                 self.cursor.advance();
-                self.state = State::CommentEnd;
+                self.state = State::CommentStartDash;
                 Ok(None)
             }
             Some(b'>') => {
+                // Abrupt empty comment (`<!-->`).
                 self.cursor.advance();
                 self.state = State::Data;
-                Ok(None)
+                Ok(Some(self.take_comment()))
             }
             None => {
                 self.state = State::Eof;
-                Ok(Some(Token::Eof))
+                Ok(Some(self.take_comment()))
             }
             Some(_) => {
                 self.state = State::Comment;
@@ -855,43 +951,71 @@ impl<'a> Tokeniser<'a> {
         }
     }
 
+    fn state_comment_start_dash(&mut self) -> Result<Option<Token>, FormatError> {
+        match self.cursor.peek_byte() {
+            Some(b'-') => {
+                self.cursor.advance();
+                self.state = State::CommentEnd;
+                Ok(None)
+            }
+            Some(b'>') => {
+                // Abrupt empty comment (`<!--->`).
+                self.cursor.advance();
+                self.state = State::Data;
+                Ok(Some(self.take_comment()))
+            }
+            None => {
+                self.state = State::Eof;
+                Ok(Some(self.take_comment()))
+            }
+            Some(_) => {
+                self.pending_comment.push('-');
+                self.state = State::Comment;
+                Ok(None)
+            }
+        }
+    }
+
     fn state_comment(&mut self) -> Result<Option<Token>, FormatError> {
-        let pos = self.cursor_position();
-        let mut text = String::new();
         loop {
             match self.cursor.peek_byte() {
                 None => {
                     self.state = State::Eof;
-                    return Ok(Some(Token::Comment {
-                        text,
-                        position: pos,
-                    }));
+                    return Ok(Some(self.take_comment()));
                 }
                 Some(b'-') => {
                     self.cursor.advance();
-                    if self.cursor.peek_byte() == Some(b'-') {
-                        self.cursor.advance();
-                        self.state = State::CommentEnd;
-                        return Ok(Some(Token::Comment {
-                            text,
-                            position: pos,
-                        }));
-                    }
-                    text.push('-');
-                }
-                Some(b'<') => {
-                    text.push('<');
-                    self.cursor.advance();
+                    self.state = State::CommentEndDash;
+                    return Ok(None);
                 }
                 Some(b'\0') => {
-                    text.push('\u{FFFD}');
+                    self.pending_comment.push('\u{FFFD}');
                     self.cursor.advance();
                 }
                 Some(_) => {
                     let ch = self.cursor.current_char().expect("peek_byte returned Some");
-                    text.push(ch);
+                    self.pending_comment.push(ch);
                     self.cursor.advance();
                 }
+            }
+        }
+    }
+
+    fn state_comment_end_dash(&mut self) -> Result<Option<Token>, FormatError> {
+        match self.cursor.peek_byte() {
+            Some(b'-') => {
+                self.cursor.advance();
+                self.state = State::CommentEnd;
+                Ok(None)
+            }
+            None => {
+                self.state = State::Eof;
+                Ok(Some(self.take_comment()))
+            }
+            Some(_) => {
+                self.pending_comment.push('-');
+                self.state = State::Comment;
+                Ok(None)
             }
         }
     }
@@ -901,30 +1025,49 @@ impl<'a> Tokeniser<'a> {
             Some(b'>') => {
                 self.cursor.advance();
                 self.state = State::Data;
-                Ok(None)
+                Ok(Some(self.take_comment()))
             }
             Some(b'!') => {
                 self.cursor.advance();
-                if self.cursor.peek_byte() == Some(b'-') {
-                    self.cursor.advance();
-                    if self.cursor.peek_byte() == Some(b'>') {
-                        self.cursor.advance();
-                        self.state = State::Data;
-                        return Ok(None);
-                    }
-                }
-                self.state = State::Comment;
+                self.state = State::CommentEndBang;
                 Ok(None)
             }
             Some(b'-') => {
+                self.pending_comment.push('-');
                 self.cursor.advance();
                 Ok(None)
             }
             None => {
                 self.state = State::Eof;
-                Ok(Some(Token::Eof))
+                Ok(Some(self.take_comment()))
             }
             Some(_) => {
+                self.pending_comment.push_str("--");
+                self.state = State::Comment;
+                Ok(None)
+            }
+        }
+    }
+
+    fn state_comment_end_bang(&mut self) -> Result<Option<Token>, FormatError> {
+        match self.cursor.peek_byte() {
+            Some(b'-') => {
+                self.pending_comment.push_str("--!");
+                self.cursor.advance();
+                self.state = State::CommentEndDash;
+                Ok(None)
+            }
+            Some(b'>') => {
+                self.cursor.advance();
+                self.state = State::Data;
+                Ok(Some(self.take_comment()))
+            }
+            None => {
+                self.state = State::Eof;
+                Ok(Some(self.take_comment()))
+            }
+            Some(_) => {
+                self.pending_comment.push_str("--!");
                 self.state = State::Comment;
                 Ok(None)
             }
@@ -944,7 +1087,18 @@ impl<'a> Tokeniser<'a> {
 
     fn take_start_tag(&mut self) -> Token {
         let name = std::mem::take(&mut self.pending_name);
-        let attributes = std::mem::take(&mut self.pending_attributes);
+        let mut attributes = std::mem::take(&mut self.pending_attributes);
+        // Duplicate attributes are dropped, first occurrence wins
+        // ("attribute name state" duplicate-attribute parse error).
+        let mut seen: Vec<String> = Vec::with_capacity(attributes.len());
+        attributes.retain(|attr| {
+            if seen.contains(&attr.name) {
+                false
+            } else {
+                seen.push(attr.name.clone());
+                true
+            }
+        });
         let self_closing = self.pending_self_closing;
         let is_end = self.pending_is_end_tag;
         self.pending_self_closing = false;
@@ -961,21 +1115,6 @@ impl<'a> Tokeniser<'a> {
                 self_closing,
                 position: self.pending_open_position,
             }
-        }
-    }
-
-    fn skip_to_gt(&mut self) {
-        while let Some(b) = self.cursor.peek_byte() {
-            if b == b'>' {
-                return;
-            }
-            self.cursor.advance();
-        }
-    }
-
-    fn skip_to_eof(&mut self) {
-        while !self.cursor.eof() {
-            self.cursor.advance();
         }
     }
 
@@ -1005,6 +1144,13 @@ impl<'a> Tokeniser<'a> {
         self.read_raw_body(Mode::Rawtext)
     }
 
+    /// Read RCDATA (the body of `<title>`, `<textarea>`) until the
+    /// matching end tag. Character references are decoded, unlike
+    /// in rawtext.
+    fn state_rcdata(&mut self) -> Result<Option<Token>, FormatError> {
+        self.read_raw_body(Mode::Rcdata)
+    }
+
     /// Read script-data (the body of `<script>`) until the
     /// matching `</script>` is seen. Same shape as
     /// [`Self::state_rawtext`].
@@ -1025,8 +1171,17 @@ impl<'a> Tokeniser<'a> {
     /// [`Self::next_token`] re-enters normal mode and parses the
     /// end tag. If no, we append the `<` to the buffer and
     /// continue.
-    fn read_raw_body(&mut self, _mode: Mode) -> Result<Option<Token>, FormatError> {
+    fn read_raw_body(&mut self, mode: Mode) -> Result<Option<Token>, FormatError> {
         let mut buf = String::new();
+        // Script-data escape tracking (only meaningful for
+        // `Mode::ScriptData`): `escaped` once `<!--` is seen,
+        // `double_escaped` once a `<script` start tag follows
+        // inside the escape. A `</script>` seen while
+        // double-escaped is text, not the element's end tag.
+        let mut escaped = false;
+        let mut double_escaped = false;
+        // `<textarea>` drops one leading LF of its RCDATA content.
+        let mut at_body_start = mode == Mode::Rcdata && self.raw_end_tag == "textarea";
         loop {
             match self.cursor.peek_byte() {
                 None => {
@@ -1036,15 +1191,55 @@ impl<'a> Tokeniser<'a> {
                     return Ok(Some(Token::Character(buf)));
                 }
                 Some(b'<') => {
+                    let rest = self.cursor.rest();
+                    if mode == Mode::ScriptData {
+                        if rest.starts_with("<!--") {
+                            escaped = true;
+                            buf.push_str("<!--");
+                            self.cursor.advance_n(4);
+                            at_body_start = false;
+                            continue;
+                        }
+                        if double_escaped && self.at_matching_end_tag() {
+                            // Double-escape end: text, and back to
+                            // single-escaped script data.
+                            double_escaped = false;
+                            buf.push_str("</script");
+                            self.cursor.advance_n(8);
+                            at_body_start = false;
+                            continue;
+                        }
+                        if escaped
+                            && !double_escaped
+                            && rest.len() > 7
+                            && rest.as_bytes()[1..7].eq_ignore_ascii_case(b"script")
+                            && matches!(
+                                rest.as_bytes()[7],
+                                b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>'
+                            )
+                        {
+                            double_escaped = true;
+                            buf.push_str(&rest[..7]);
+                            self.cursor.advance_n(7);
+                            at_body_start = false;
+                            continue;
+                        }
+                    }
                     if self.at_matching_end_tag() {
                         // Switch back to normal mode *before*
                         // returning so the next call parses
                         // the end tag through the normal
                         // `state_tag_open` / `state_end_tag_open`
-                        // path.
+                        // path. An empty body emits no character
+                        // token at all (`<script></script>` has no
+                        // text child), so keep scanning instead of
+                        // returning an empty `Character`.
                         self.mode = Mode::Normal;
                         self.raw_end_tag = "";
                         self.state = State::Data;
+                        if buf.is_empty() {
+                            return Ok(None);
+                        }
                         return Ok(Some(Token::Character(buf)));
                     }
                     // Not a real end tag — emit `<` as text and
@@ -1054,11 +1249,41 @@ impl<'a> Tokeniser<'a> {
                     // wrong, so it stays as text.
                     buf.push('<');
                     self.cursor.advance();
+                    at_body_start = false;
+                }
+                Some(b'-') if mode == Mode::ScriptData && escaped => {
+                    // `-->` / `--!>` leave script-data escape.
+                    if self.cursor.starts_with("-->") || self.cursor.starts_with("--!>") {
+                        escaped = false;
+                        double_escaped = false;
+                    }
+                    buf.push('-');
+                    self.cursor.advance();
+                    at_body_start = false;
+                }
+                Some(b'&') if mode == Mode::Rcdata => {
+                    if at_body_start {
+                        at_body_start = false;
+                    }
+                    if let Some((decoded, consumed)) = try_character_reference(self.cursor.rest()) {
+                        buf.push_str(&decoded);
+                        self.cursor.advance_n(consumed);
+                    } else {
+                        buf.push('&');
+                        self.cursor.advance();
+                    }
                 }
                 Some(_) => {
                     // One `advance` consumes the whole character,
                     // however many bytes it has.
                     let ch = self.cursor.current_char().expect("peek_byte returned Some");
+                    if at_body_start {
+                        at_body_start = false;
+                        if ch == '\n' {
+                            self.cursor.advance();
+                            continue;
+                        }
+                    }
                     buf.push(ch);
                     self.cursor.advance();
                 }
@@ -1159,8 +1384,7 @@ fn try_character_reference(input: &str) -> Option<(String, usize)> {
 /// or `&#xHH;` / `&#XHH;` hex) at the start of `input`.
 ///
 /// Per HTML5 §13.2.5.77 (the "numeric character reference
-/// end" state), at most seven digits are consumed (whether
-/// decimal or hex). The trailing semicolon is optional in
+/// end" state), all digits are consumed (saturating). The trailing semicolon is optional in
 /// non-attribute contexts and recommended in hex; for the
 /// M4.4.1 minimum we accept the form without a semicolon
 /// (tolerated as a parse error per spec) since it matches
@@ -1189,11 +1413,12 @@ fn try_numeric_ref(input: &str) -> Option<(String, usize)> {
     };
     let digits = &bytes[digits_start..];
 
-    // Consume up to 7 digits, with a parse-error-tolerant stop
-    // on the first non-digit byte.
+    // Consume the digit run (saturating, so an arbitrarily long
+    // run or a long run of leading zeros still resolves to the
+    // right code point, and overflow clamps above U+10FFFF).
     let mut code: u32 = 0;
     let mut count: usize = 0;
-    for &b in digits.iter().take(7) {
+    for &b in digits.iter() {
         let d = match radix {
             10 => match b {
                 b'0'..=b'9' => (b - b'0') as u32,
@@ -1249,7 +1474,7 @@ fn numeric_replacement(code: u32) -> String {
 fn windows_1252_fixup(code: u32) -> Option<char> {
     let mapped = match code {
         0x80 => '\u{20AC}',              // EURO SIGN
-        0x81 => return Some('\u{FFFD}'), // undefined
+        0x81 => return Some('\u{0081}'), // undefined in windows-1252: stays itself
         0x82 => '\u{201A}',              // SINGLE LOW-9 QUOTATION MARK
         0x83 => '\u{0192}',              // LATIN SMALL LETTER F WITH HOOK
         0x84 => '\u{201E}',              // DOUBLE LOW-9 QUOTATION MARK
@@ -1261,10 +1486,10 @@ fn windows_1252_fixup(code: u32) -> Option<char> {
         0x8A => '\u{0160}',              // LATIN CAPITAL LETTER S WITH CARON
         0x8B => '\u{2039}',              // SINGLE LEFT-POINTING ANGLE QUOTATION MARK
         0x8C => '\u{0152}',              // LATIN CAPITAL LIGATURE OE
-        0x8D => return Some('\u{FFFD}'), // undefined
+        0x8D => return Some('\u{008D}'), // undefined in windows-1252: stays itself
         0x8E => '\u{017D}',              // LATIN CAPITAL LETTER Z WITH CARON
-        0x8F => '\u{FFFD}',              // undefined
-        0x90 => '\u{FFFD}',              // undefined
+        0x8F => '\u{008F}',              // undefined in windows-1252: stays itself
+        0x90 => '\u{0090}',              // undefined in windows-1252: stays itself
         0x91 => '\u{2018}',              // LEFT SINGLE QUOTATION MARK
         0x92 => '\u{2019}',              // RIGHT SINGLE QUOTATION MARK
         0x93 => '\u{201C}',              // LEFT DOUBLE QUOTATION MARK
@@ -1277,7 +1502,7 @@ fn windows_1252_fixup(code: u32) -> Option<char> {
         0x9A => '\u{0161}',              // LATIN SMALL LETTER S WITH CARON
         0x9B => '\u{203A}',              // SINGLE RIGHT-POINTING ANGLE QUOTATION MARK
         0x9C => '\u{0153}',              // LATIN SMALL LIGATURE OE
-        0x9D => return Some('\u{FFFD}'), // undefined
+        0x9D => return Some('\u{009D}'), // undefined in windows-1252: stays itself
         0x9E => '\u{017E}',              // LATIN SMALL LETTER Z WITH CARON
         0x9F => '\u{0178}',              // LATIN CAPITAL LETTER Y WITH DIAERESIS
         _ => return None,
@@ -1496,12 +1721,16 @@ fn raw_mode_for_start_tag(name: &str) -> Option<(Mode, &'static str)> {
     match name.to_ascii_lowercase().as_str() {
         "script" => Some((Mode::ScriptData, "script")),
         "style" => Some((Mode::Rawtext, "style")),
-        "title" => Some((Mode::Rawtext, "title")),
-        "textarea" => Some((Mode::Rawtext, "textarea")),
+        "title" => Some((Mode::Rcdata, "title")),
+        "textarea" => Some((Mode::Rcdata, "textarea")),
         "xmp" => Some((Mode::Rawtext, "xmp")),
         "iframe" => Some((Mode::Rawtext, "iframe")),
         "noembed" => Some((Mode::Rawtext, "noembed")),
         "noframes" => Some((Mode::Rawtext, "noframes")),
+        // `<plaintext>` has no end tag: the rest of the input is
+        // its text content. The empty end-tag name makes the
+        // raw-body scan run to EOF.
+        "plaintext" => Some((Mode::Rawtext, "")),
         // `<noscript>` is **not** in this list. Per WHATWG HTML
         // §4.6.7 + §13, the tokeniser's behaviour for
         // `<noscript>` depends on the tree-builder's insertion
@@ -1848,26 +2077,21 @@ mod tests {
     }
 
     #[test]
-    fn numeric_ref_consumes_at_most_seven_digits() {
+    fn numeric_ref_consumes_all_digits() {
         // `&#0000041;` (decimal) parses to code 41 → ')'.
-        // The spec caps consumption at 7 digits; here we
-        // consume exactly 7 (the leading zeros plus `41`)
-        // and stop on `;`. The result is a single `)` token
-        // for the entire reference.
         let toks = collect("&#0000041;");
         assert!(matches!(&toks[0], Token::Character(s) if s == ")"));
     }
 
     #[test]
-    fn numeric_ref_eight_digits_stops_at_seven() {
-        // `&#00000041;` has 8 leading zeros before the `;`.
-        // The spec caps digit consumption at 7, so we take
-        // `0000004` (= 4) and the trailing `1;` is left as
-        // text. Since `state_data` accumulates text into a
-        // single Character token until `<` or EOF, the
-        // resulting token is the whole concatenated string.
+    fn numeric_ref_long_zero_padded_run() {
+        // All digits are consumed (saturating), however long the
+        // zero-padded run: `&#00000041;` is still code 41, and an
+        // overflowing run clamps above U+10FFFF to U+FFFD.
         let toks = collect("&#00000041;");
-        assert!(matches!(&toks[0], Token::Character(s) if s == "\u{4}1;"));
+        assert!(matches!(&toks[0], Token::Character(s) if s == ")"));
+        let toks = collect("&#11111111111;");
+        assert!(matches!(&toks[0], Token::Character(s) if s == "\u{FFFD}"));
     }
 
     #[test]
@@ -1931,5 +2155,138 @@ mod tests {
         // `&#x1F600;` is a non-BMP code point (😀).
         let toks = collect("&#x1F600;");
         assert!(matches!(&toks[0], Token::Character(s) if s == "😀"));
+    }
+
+    #[test]
+    fn lowercase_doctype_is_recognised() {
+        // `<!doctype` matching is ASCII case-insensitive; the
+        // closing `>` must not leak into the data state as text.
+        let toks = collect("<!doctype html><p>x");
+        assert!(matches!(
+            &toks[0],
+            Token::Doctype {
+                name: Some(n),
+                mode: DoctypeMode::NoQuirks,
+                ..
+            } if n == "html"
+        ));
+        assert!(
+            matches!(&toks[1], Token::StartTag { name, .. } if name == "p"),
+            "no stray text token after the doctype: {:?}",
+            toks[1]
+        );
+    }
+
+    #[test]
+    fn abrupt_empty_comments_are_emitted() {
+        for source in ["<!-->", "<!--->", "<!---->"] {
+            let toks = collect(source);
+            assert!(
+                matches!(&toks[0], Token::Comment { text, .. } if text.is_empty()),
+                "{source}: expected one empty comment, got {:?}",
+                toks[0]
+            );
+            assert!(matches!(toks[1], Token::Eof), "{source}: then EOF");
+        }
+    }
+
+    #[test]
+    fn comment_with_central_dashes_is_one_token() {
+        let toks = collect("<!-- --comment -->");
+        assert!(
+            matches!(&toks[0], Token::Comment { text, .. } if text == " --comment "),
+            "got {:?}",
+            toks[0]
+        );
+    }
+
+    #[test]
+    fn bogus_comments_from_processing_instruction_and_bad_end_tag() {
+        let toks = collect("<?#>");
+        assert!(matches!(&toks[0], Token::Comment { text, .. } if text == "?#"));
+        let toks = collect("</1>");
+        assert!(matches!(&toks[0], Token::Comment { text, .. } if text == "1"));
+        let toks = collect("<!foo>");
+        assert!(matches!(&toks[0], Token::Comment { text, .. } if text == "foo"));
+    }
+
+    #[test]
+    fn empty_end_tag_is_ignored() {
+        let toks = collect("a</>b");
+        let text: String = toks
+            .iter()
+            .filter_map(|t| match t {
+                Token::Character(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "ab");
+    }
+
+    #[test]
+    fn cdata_section_emits_cdata_token() {
+        let toks = collect("<![CDATA[x]]>");
+        assert!(
+            matches!(&toks[0], Token::Cdata(s) if s == "x"),
+            "{:?}",
+            toks[0]
+        );
+    }
+
+    #[test]
+    fn tag_and_attribute_names_lowercased_duplicates_dropped() {
+        let toks = collect("<DIV ID=a id=b CLASS=\"C\">");
+        match &toks[0] {
+            Token::StartTag {
+                name, attributes, ..
+            } => {
+                assert_eq!(name, "div");
+                assert_eq!(
+                    attributes
+                        .iter()
+                        .map(|a| (a.name.as_str(), a.value.as_str()))
+                        .collect::<Vec<_>>(),
+                    vec![("id", "a"), ("class", "C")]
+                );
+            }
+            other => panic!("expected start tag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rcdata_decodes_character_references() {
+        let mut t = Tokeniser::new("&lt;</title>");
+        t.enter_raw_mode(Mode::Rcdata, "title");
+        let first = t.next_token().expect("tokenise");
+        assert!(
+            matches!(&first, Token::Character(s) if s == "<"),
+            "{first:?}"
+        );
+        let second = t.next_token().expect("tokenise");
+        assert!(matches!(&second, Token::EndTag { name, .. } if name == "title"));
+    }
+
+    #[test]
+    fn script_data_double_escape_keeps_inner_end_tag_as_text() {
+        let mut t = Tokeniser::new("<!--<script></script>--></script>");
+        t.enter_raw_mode(Mode::ScriptData, "script");
+        let first = t.next_token().expect("tokenise");
+        assert!(
+            matches!(&first, Token::Character(s) if s == "<!--<script></script>-->"),
+            "{first:?}"
+        );
+        let second = t.next_token().expect("tokenise");
+        assert!(matches!(&second, Token::EndTag { name, .. } if name == "script"));
+    }
+
+    #[test]
+    fn empty_rawtext_body_emits_no_character_token() {
+        let mut t = Tokeniser::new("</script>");
+        t.enter_raw_mode(Mode::ScriptData, "script");
+        let first = t.next_token().expect("tokenise");
+        assert!(
+            matches!(&first, Token::EndTag { name, .. } if name == "script"),
+            "empty body must not emit Character(\"\"), got {first:?}"
+        );
     }
 }

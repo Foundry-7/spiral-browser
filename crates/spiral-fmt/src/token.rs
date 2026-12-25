@@ -42,6 +42,11 @@ pub(crate) enum Token {
     },
     /// Literal text content.
     Character(String),
+    /// `<![CDATA[ ... ]]>` section content (the inner text, without
+    /// the brackets). The tree builder emits this as text in
+    /// foreign content and as a bogus comment (`[CDATA[...]]`)
+    /// elsewhere, per the standard's CDATA rules.
+    Cdata(String),
     /// `<!-- ... -->`.
     Comment {
         /// Comment body.
@@ -75,7 +80,7 @@ impl Token {
             | Token::EndTag { position, .. }
             | Token::Comment { position, .. }
             | Token::Doctype { position, .. } => *position,
-            Token::Character(_) | Token::Eof => Position::start(),
+            Token::Character(_) | Token::Cdata(_) | Token::Eof => Position::start(),
         }
     }
 }

@@ -108,13 +108,14 @@ pub(crate) fn parse(
 /// non-rawtext contexts (the tokeniser stays in `Normal` mode).
 fn context_to_tokeniser_mode(tag: &str) -> Option<(Mode, &'static str)> {
     match tag {
-        "title" => Some((Mode::Rawtext, "title")),
-        "textarea" => Some((Mode::Rawtext, "textarea")),
+        "title" => Some((Mode::Rcdata, "title")),
+        "textarea" => Some((Mode::Rcdata, "textarea")),
         "style" => Some((Mode::Rawtext, "style")),
         "xmp" => Some((Mode::Rawtext, "xmp")),
         "iframe" => Some((Mode::Rawtext, "iframe")),
         "noembed" => Some((Mode::Rawtext, "noembed")),
         "noframes" => Some((Mode::Rawtext, "noframes")),
+        "plaintext" => Some((Mode::Rawtext, "")),
         "script" => Some((Mode::ScriptData, "script")),
         _ => None,
     }

@@ -18,7 +18,10 @@
 //! necessarily wrong); an unrecognised or replacement label
 //! keeps the scan going, as the spec requires. Decoding is
 //! replacement-tolerant (invalid sequences become U+FFFD), as
-//! the Encoding Standard requires for HTML.
+//! the Encoding Standard requires for HTML — except when no
+//! encoding was declared at all and the bytes are not valid
+//! UTF-8: then decoding falls back to windows-1252 (the legacy
+//! default) instead of showing replacement marks.
 
 use encoding_rs::Encoding;
 
@@ -86,10 +89,25 @@ pub fn decode_html_bytes(
         let (text, _, had_errors) = encoding.decode(&bytes[bom_len..]);
         return (text.into_owned(), detected(encoding, true), had_errors);
     }
-    let encoding = transport_encoding
+    let decided = transport_encoding
         .and_then(|label| Encoding::for_label(label.as_bytes()))
-        .or_else(|| prescan_meta(bytes))
-        .unwrap_or(encoding_rs::UTF_8);
+        .or_else(|| prescan_meta(bytes));
+    let Some(encoding) = decided else {
+        // Nothing declared the encoding: UTF-8 first, and when the
+        // bytes are not valid UTF-8, windows-1252 as the legacy
+        // fallback instead of replacement characters.
+        let (text, _, had_errors) = encoding_rs::UTF_8.decode(bytes);
+        if had_errors {
+            let fallback = encoding_rs::WINDOWS_1252;
+            let (text, _, _) = fallback.decode(bytes);
+            return (text.into_owned(), detected(fallback, false), false);
+        }
+        return (
+            text.into_owned(),
+            detected(encoding_rs::UTF_8, false),
+            false,
+        );
+    };
     let (text, _, had_errors) = encoding.decode(bytes);
     (text.into_owned(), detected(encoding, false), had_errors)
 }
@@ -405,8 +423,25 @@ mod tests {
     }
 
     #[test]
-    fn invalid_sequences_become_replacements() {
+    fn undeclared_invalid_utf8_falls_back_to_windows1252() {
+        // No BOM, no transport label, no meta: invalid UTF-8 falls
+        // back to windows-1252 rather than U+FFFD.
         let (text, detected, had_errors) = decode_html_bytes(b"a\xffb", None);
+        assert_eq!(detected.name, "windows-1252");
+        assert_eq!(text, "aÿb");
+        assert!(!had_errors);
+        // Valid UTF-8 with no declaration stays UTF-8.
+        let (text, detected, had_errors) = decode_html_bytes("café".as_bytes(), None);
+        assert_eq!(detected.name, "UTF-8");
+        assert_eq!(text, "café");
+        assert!(!had_errors);
+    }
+
+    #[test]
+    fn declared_utf8_keeps_replacement_on_error() {
+        // A declared encoding is honoured as-is: invalid sequences
+        // under a declared UTF-8 become replacement characters.
+        let (text, detected, had_errors) = decode_html_bytes(b"a\xffb", Some("utf-8"));
         assert_eq!(detected.name, "UTF-8");
         assert_eq!(text, "a\u{fffd}b");
         assert!(had_errors);
