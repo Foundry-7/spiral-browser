@@ -124,9 +124,11 @@ fn define_static(obj: &JsObject, name: &str, value: JsValue) {
     obj.define_descriptor(name, PropDesc::data_attrs(value, true, false, true));
 }
 
-/// The internal class tags whose builtin `Object.prototype`
-/// tag is the class name only on instances carrying
-/// `[[ErrorData]]` (see `toString` above).
+/// The internal class tags for the error constructors and
+/// their prototypes. An object carrying `[[ErrorData]]`
+/// reports the builtin tag `"Error"` whatever its class; an
+/// error-class object without the slot (the error prototype
+/// objects) reports `"Object"` (see `toString` below).
 fn is_error_class(class: &str) -> bool {
     matches!(
         class,
@@ -148,9 +150,10 @@ pub(crate) fn install(interp: &mut Interpreter) {
 
     let to_string = interp.make_native("toString", 0, |interp, this, _args, _is_new| {
         // Builtin tag from internal slots (approximated by the
-        // class tag, with the `[[ErrorData]]` refinement: error
-        // prototype objects carry no ErrorData, so their tag is
-        // "Object", not their error class name).
+        // class tag, with the `[[ErrorData]]` refinement:
+        // carriers report "Error", and error prototype
+        // objects, which carry no ErrorData, report "Object",
+        // not their error class name).
         let builtin_tag = match &this {
             JsValue::Undefined => "Undefined".to_string(),
             JsValue::Null => "Null".to_string(),
@@ -163,8 +166,23 @@ pub(crate) fn install(interp: &mut Interpreter) {
                         Some(target) => target.class.to_string(),
                         None => "Object".to_string(),
                     }
-                } else if is_error_class(obj.class) && !obj.has_error_data() {
+                } else if obj.has_error_data() {
+                    // Any [[ErrorData]] carrier — including
+                    // TypeError/RangeError/... instances —
+                    // reports "Error", never its class name.
+                    "Error".to_string()
+                } else if is_error_class(obj.class) {
+                    // Error prototype objects carry no
+                    // [[ErrorData]] slot.
                     "Object".to_string()
+                } else if obj.class == "Symbol" {
+                    // "Symbol" only when the object wraps a
+                    // Symbol primitive ([[SymbolData]]);
+                    // Symbol.prototype itself reports "Object".
+                    match obj.primitive_value() {
+                        Some(JsValue::Symbol(_)) => "Symbol".to_string(),
+                        _ => "Object".to_string(),
+                    }
                 } else {
                     obj.class.to_string()
                 }
@@ -640,5 +658,46 @@ mod tests {
         let result = crate::vortex_eval("var o = { x: 1 }; Object.freeze(o); o.x = 2; o.x")
             .expect("freeze script");
         assert_eq!(result, JsValue::Number(1.0));
+    }
+
+    fn eval_str(script: &str) -> String {
+        match crate::vortex_eval(script) {
+            Ok(JsValue::String(s)) => s,
+            other => panic!("expected string from {script:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn object_to_string_error_and_symbol_tags() {
+        // Any [[ErrorData]] carrier reports "Error", even
+        // error-subclass instances.
+        for script in [
+            "Object.prototype.toString.call(new Error())",
+            "Object.prototype.toString.call(new TypeError())",
+            "Object.prototype.toString.call(new RangeError())",
+        ] {
+            assert_eq!(eval_str(script), "[object Error]", "{script:?}");
+        }
+        // Error prototypes carry no [[ErrorData]] slot.
+        for script in [
+            "Object.prototype.toString.call(Error.prototype)",
+            "Object.prototype.toString.call(TypeError.prototype)",
+        ] {
+            assert_eq!(eval_str(script), "[object Object]", "{script:?}");
+        }
+        // "Symbol" only for a Symbol primitive or a wrapper
+        // around one; Symbol.prototype itself is plain.
+        assert_eq!(
+            eval_str("Object.prototype.toString.call(Symbol('x'))"),
+            "[object Symbol]"
+        );
+        assert_eq!(
+            eval_str("Object.prototype.toString.call(Object(Symbol('x')))"),
+            "[object Symbol]"
+        );
+        assert_eq!(
+            eval_str("Object.prototype.toString.call(Symbol.prototype)"),
+            "[object Object]"
+        );
     }
 }

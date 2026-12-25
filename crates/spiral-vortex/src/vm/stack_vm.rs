@@ -670,6 +670,24 @@ mod tests {
     }
 
     #[test]
+    fn differential_object_numeric_keys_use_js_formatting() {
+        // Object-literal numeric keys go through JS
+        // Number::toString in both engines (`1e+21`, `1e-7`),
+        // never Rust's f64 Display (`1000...`, `0.0000001`).
+        assert_eq!(
+            both_ok(
+                "var o = { 1e21: 'a', 1e-7: 'b' }; \
+                 Object.keys(o).join('|') + ':' + o['1e+21'] + ':' + o['1e-7']"
+            ),
+            JsValue::String("1e+21|1e-7:a:b".to_string())
+        );
+        assert_eq!(
+            both_ok("var o = { 1.5e21: 'a', 0.000001: 'b', 42: 'c' }; Object.keys(o).join('|')"),
+            JsValue::String("42|1.5e+21|0.000001".to_string())
+        );
+    }
+
+    #[test]
     fn differential_completion_and_return_semantics() {
         // Block functions fall off the end -> undefined (both engines).
         assert_eq!(

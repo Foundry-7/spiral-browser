@@ -95,7 +95,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
     });
     prototype_obj.define_descriptor(
         "description",
-        PropDesc::accessor(Some(description_getter), None, false, false),
+        PropDesc::accessor(Some(description_getter), None, false, true),
     );
 
     if let Some(to_prim) = well_known_data
@@ -103,19 +103,17 @@ pub(crate) fn install(interp: &mut Interpreter) {
         .find(|(name, _)| *name == "toPrimitive")
     {
         let to_primitive =
-            interp.make_native("[Symbol.toPrimitive]", 1, |interp, this, args, _n| {
+            // The hint is never inspected: @@toPrimitive on
+            // Symbol.prototype returns the wrapped symbol for
+            // any hint, including a missing or invalid one,
+            // and never throws RangeError for it.
+            interp.make_native("[Symbol.toPrimitive]", 1, |_i, this, _args, _n| {
                 let data = this_symbol(&this, "Symbol.prototype[Symbol.toPrimitive]")?;
-                let hint = interp.to_js_string(&first_arg(&args))?;
-                if !matches!(hint.as_str(), "default" | "string" | "number") {
-                    return Err(FlowError::Engine(VortexError::RangeError(format!(
-                        "Invalid hint value: {hint}"
-                    ))));
-                }
                 Ok(JsValue::Symbol(data))
             });
         prototype_obj.define_descriptor_key(
             &PropKey::Sym(to_prim.1.clone()),
-            PropDesc::data_attrs(to_primitive, false, false, false),
+            PropDesc::data_attrs(to_primitive, false, false, true),
         );
     }
 
@@ -156,7 +154,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
                     Some(key) => JsValue::String(key.to_string()),
                     None => JsValue::Undefined,
                 }),
-                _ => Ok(JsValue::Undefined),
+                _ => Err(type_error("Symbol.keyFor requires a Symbol argument")),
             }
         });
         obj.define_descriptor("keyFor", PropDesc::data_attrs(key_for, true, false, true));
@@ -205,6 +203,14 @@ mod tests {
         // new Symbol() throws.
         let result = crate::vortex_eval("new Symbol('x')");
         assert!(matches!(result, Err(VortexError::TypeError(_))));
+        // Symbol.keyFor on a non-symbol throws.
+        for script in ["Symbol.keyFor('k')", "Symbol.keyFor(1)", "Symbol.keyFor()"] {
+            let result = crate::vortex_eval(script);
+            assert!(
+                matches!(result, Err(VortexError::TypeError(_))),
+                "{script:?} must throw TypeError, got {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -212,7 +218,6 @@ mod tests {
         assert!(eval_bool("Symbol.for('k') === Symbol.for('k')"));
         assert!(eval_bool("Symbol.keyFor(Symbol.for('k')) === 'k'"));
         assert!(eval_bool("Symbol.keyFor(Symbol('k')) === undefined"));
-        assert!(eval_bool("Symbol.keyFor('k') === undefined"));
         assert!(eval_bool("typeof Symbol.iterator === 'symbol'"));
         assert!(eval_bool(
             "Symbol.iterator.description === 'Symbol.iterator'"
@@ -266,5 +271,42 @@ mod tests {
         )
         .expect("toPrimitive string conversion");
         assert_eq!(result, JsValue::String("string".to_string()));
+    }
+
+    #[test]
+    fn symbol_prototype_to_primitive_ignores_hint() {
+        // Missing, valid and invalid hints all return the
+        // symbol itself; no RangeError is ever raised for
+        // the hint.
+        assert!(eval_bool(
+            "var s = Symbol('x'); s[Symbol.toPrimitive]() === s"
+        ));
+        assert!(eval_bool(
+            "var s = Symbol('x'); s[Symbol.toPrimitive]('string') === s \
+             && s[Symbol.toPrimitive]('number') === s \
+             && s[Symbol.toPrimitive]('default') === s"
+        ));
+        assert!(eval_bool(
+            "var s = Symbol('x'); s[Symbol.toPrimitive]('bogus') === s \
+             && s[Symbol.toPrimitive](undefined) === s \
+             && s[Symbol.toPrimitive](42) === s"
+        ));
+        // A wrapper object behaves the same.
+        assert!(eval_bool(
+            "var s = Symbol('x'); Object(s)[Symbol.toPrimitive]('bogus') === s"
+        ));
+    }
+
+    #[test]
+    fn symbol_prototype_descriptors_are_configurable() {
+        assert!(eval_bool(
+            "var d = Object.getOwnPropertyDescriptor(Symbol.prototype, 'description'); \
+             d.configurable === true && d.enumerable === false \
+             && typeof d.get === 'function' && d.set === undefined"
+        ));
+        assert!(eval_bool(
+            "var d = Object.getOwnPropertyDescriptor(Symbol.prototype, Symbol.toPrimitive); \
+             d.configurable === true && d.enumerable === false && d.writable === false"
+        ));
     }
 }

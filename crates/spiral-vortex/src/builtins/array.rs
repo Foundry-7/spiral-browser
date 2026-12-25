@@ -86,8 +86,12 @@ fn element(interp: &mut Interpreter, this: &JsValue, index: usize) -> Result<JsV
 }
 
 /// ArraySpeciesCreate (originalArray, 0): resolve the species
-/// constructor from `originalArray.constructor[Symbol.species]`,
-/// falling back to the intrinsic `Array`.
+/// constructor from `originalArray.constructor[Symbol.species]`.
+/// A non-array original, a non-constructor `constructor`, or a
+/// nullish species all fall back to the intrinsic `Array`; a
+/// non-nullish non-constructor species throws `TypeError`.
+/// The caller constructs the result with the returned
+/// constructor (spec `Construct(species, « 0 »)`).
 fn array_species_create(
     interp: &mut Interpreter,
     original: &JsValue,
@@ -95,6 +99,9 @@ fn array_species_create(
     let array_ctor = interp
         .global_value("Array")
         .unwrap_or_else(|| interp.ctor_prototype("Array"));
+    if !interp.is_array_value(original) {
+        return Ok(array_ctor);
+    }
     let ctor = interp.get_property(original, "constructor")?;
     if !interp.is_constructor(&ctor) {
         return Ok(array_ctor);
@@ -104,7 +111,7 @@ fn array_species_create(
     };
     let species = interp.get_property_key(&ctor, &species_key)?;
     if matches!(species, JsValue::Undefined | JsValue::Null) {
-        return Ok(ctor);
+        return Ok(array_ctor);
     }
     if interp.is_constructor(&species) {
         Ok(species)
@@ -128,6 +135,31 @@ fn is_concat_spreadable(interp: &mut Interpreter, value: &JsValue) -> Result<boo
     } else {
         Ok(spreadable.to_boolean())
     }
+}
+
+/// CreateDataPropertyOrThrow for one `concat` element on the
+/// constructed species result: an own data property on an
+/// ordinary object, the property machinery (Proxy traps
+/// included) otherwise.
+fn define_concat_element(
+    interp: &mut Interpreter,
+    result: &JsValue,
+    index: usize,
+    value: JsValue,
+) -> Result<(), FlowError> {
+    let key = index.to_string();
+    if let Some(obj) = result.as_object() {
+        if obj.proxy().is_none() {
+            obj.define_descriptor(&key, PropDesc::data(value));
+            return Ok(());
+        }
+    }
+    if !interp.set_property(result, &key, value)? {
+        return Err(type_error(format!(
+            "Cannot create property {key} on the concat result"
+        )));
+    }
+    Ok(())
 }
 
 fn require_callback(
@@ -178,6 +210,24 @@ fn iterator_object(interp: &mut Interpreter, values: Vec<JsValue>) -> JsValue {
     obj
 }
 
+/// Build the result of `new Array(...)` on the preallocated
+/// `this` the construct path supplies, so a subclass
+/// prototype carried by that instance survives (the intrinsic
+/// `ArrayCreate` step honours `newTarget`'s prototype).
+/// Returns `None` when `this` is not an object.
+fn constructed_array(this: &JsValue, elements: &[JsValue], length: f64) -> Option<JsValue> {
+    let mut obj = this.as_object()?.clone();
+    obj.class = "Array";
+    for (index, element) in elements.iter().enumerate() {
+        obj.set(index.to_string(), element.clone());
+    }
+    obj.define_descriptor(
+        "length",
+        PropDesc::data_attrs(JsValue::Number(length), true, false, true),
+    );
+    Some(JsValue::Object(obj))
+}
+
 /// Register `Array` and `Array.prototype` into the globals.
 pub(crate) fn install(interp: &mut Interpreter) {
     // Array.prototype is itself an (empty) array.
@@ -189,14 +239,24 @@ pub(crate) fn install(interp: &mut Interpreter) {
     );
     let array_prototype = JsValue::Object(array_prototype_obj.clone());
 
-    let array_ctor = interp.make_native("Array", 1, |interp, _this, args, _is_new| {
+    let array_ctor = interp.make_native("Array", 1, |interp, this, args, is_new| {
         if args.is_empty() {
+            if is_new {
+                if let Some(result) = constructed_array(&this, &[], 0.0) {
+                    return Ok(result);
+                }
+            }
             return Ok(interp.create_array(Vec::new()));
         }
         if args.len() == 1 {
             if let JsValue::Number(n) = &args[0] {
                 let truncated = n.trunc();
                 if truncated == *n && *n >= 0.0 && *n <= 4_294_967_295.0 {
+                    if is_new {
+                        if let Some(result) = constructed_array(&this, &[], truncated) {
+                            return Ok(result);
+                        }
+                    }
                     let obj =
                         JsObject::with_prototype("Array", Some(interp.ctor_prototype("Array")));
                     obj.define_descriptor(
@@ -209,7 +269,17 @@ pub(crate) fn install(interp: &mut Interpreter) {
                     "Invalid array length".to_string(),
                 )));
             }
+            if is_new {
+                if let Some(result) = constructed_array(&this, &args[0..1], 1.0) {
+                    return Ok(result);
+                }
+            }
             return Ok(interp.create_array(vec![args[0].clone()]));
+        }
+        if is_new {
+            if let Some(result) = constructed_array(&this, &args, args.len() as f64) {
+                return Ok(result);
+            }
         }
         Ok(interp.create_array(args.clone()))
     });
@@ -235,7 +305,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
         });
         ctor_obj.define_descriptor_key(
             &species_key,
-            PropDesc::accessor(Some(getter), None, false, false),
+            PropDesc::accessor(Some(getter), None, false, true),
         );
     }
 
@@ -433,46 +503,45 @@ pub(crate) fn install(interp: &mut Interpreter) {
                 "Array.prototype.concat called on null or undefined",
             ));
         }
-        // ArraySpeciesCreate(O, 0), then per-element
-        // IsConcatSpreadable, in spec order (§23.1.3.3).
+        // ArraySpeciesCreate(O, 0) constructs the species
+        // result before any IsConcatSpreadable lookup (§23.1.3.3).
         let species_ctor = array_species_create(interp, &this)?;
-        let mut out: Vec<JsValue> = Vec::new();
-        let append_spreadable = |interp: &mut Interpreter,
-                                 out: &mut Vec<JsValue>,
-                                 value: &JsValue|
-         -> Result<(), FlowError> {
+        let result = interp.construct_value(species_ctor, vec![JsValue::Number(0.0)])?;
+        if !result.is_object() {
+            return Err(type_error(
+                "Array species constructor did not return an object",
+            ));
+        }
+        let mut n = 0usize;
+        for value in std::iter::once(&this).chain(args.iter()) {
             if is_concat_spreadable(interp, value)? {
                 let len = array_len(interp, value)?;
                 for index in 0..len {
                     if interp.has_property(value, &index.to_string())? {
-                        out.push(element(interp, value, index)?);
+                        let element_value = element(interp, value, index)?;
+                        define_concat_element(interp, &result, n, element_value)?;
                     }
+                    n += 1;
                 }
             } else {
-                out.push(value.clone());
+                define_concat_element(interp, &result, n, value.clone())?;
+                n += 1;
             }
-            Ok(())
-        };
-        append_spreadable(interp, &mut out, &this)?;
-        for value in args {
-            append_spreadable(interp, &mut out, &value)?;
         }
-        // ArrayCreate with the species constructor: the result
-        // prototype comes from the species' `prototype` (the
-        // constructor itself is not invoked).
-        let proto = match interp.get_property(&species_ctor, "prototype") {
-            Ok(proto) if proto.is_object() => proto,
-            _ => interp.ctor_prototype("Array"),
-        };
-        let result_obj = JsObject::with_prototype("Array", Some(proto));
-        for (index, value) in out.iter().enumerate() {
-            result_obj.set(index.to_string(), value.clone());
+        // The engine has no array-exotic automatic length
+        // update, so record the final length explicitly (the
+        // constructed Array already carries a writable
+        // non-enumerable `length` descriptor for this).
+        let length = JsValue::Number(n as f64);
+        match result.as_object() {
+            Some(obj) if obj.proxy().is_none() => {
+                obj.define_descriptor("length", PropDesc::data_attrs(length, true, false, true));
+            }
+            _ => {
+                interp.set_property(&result, "length", length)?;
+            }
         }
-        result_obj.define_descriptor(
-            "length",
-            PropDesc::data_attrs(JsValue::Number(out.len() as f64), true, false, true),
-        );
-        Ok(JsValue::Object(result_obj))
+        Ok(result)
     });
     define_method(proto, "concat", concat_fn);
 
@@ -1065,5 +1134,83 @@ mod tests {
         )
         .expect("array methods");
         assert_eq!(result, JsValue::String("1-2-3-4:4".to_string()));
+    }
+
+    fn eval_bool(script: &str) -> bool {
+        match crate::vortex_eval(script) {
+            Ok(JsValue::Bool(b)) => b,
+            other => panic!("expected bool from {script:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn concat_species_nullish_falls_back_to_array() {
+        for species in ["undefined", "null"] {
+            let script = format!(
+                "var a = [1, 2]; function C() {{}} C[Symbol.species] = {species}; \
+                 a.constructor = C; var r = a.concat(3); \
+                 Object.getPrototypeOf(r) === Array.prototype && r instanceof Array \
+                 && !(r instanceof C) && r.length === 3 && r[0] === 1 && r[2] === 3"
+            );
+            assert!(eval_bool(&script), "{script:?}");
+        }
+        // A non-constructor `constructor` value also falls
+        // back to %Array% (ArraySpeciesCreate step 3 guard).
+        assert!(eval_bool(
+            "var a = [1]; a.constructor = 42; var r = a.concat(2); \
+             Object.getPrototypeOf(r) === Array.prototype && r.length === 2"
+        ));
+    }
+
+    #[test]
+    fn concat_species_non_constructor_throws() {
+        let result = crate::vortex_eval(
+            "var a = [1]; function C() {} C[Symbol.species] = 42; \
+             a.constructor = C; a.concat(2)",
+        );
+        assert!(
+            matches!(result, Err(VortexError::TypeError(_))),
+            "non-constructor species must throw TypeError, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn concat_constructs_species_constructor() {
+        assert!(eval_bool(
+            "var calls = []; function C(len) { calls.push(len); this.made = true; } \
+             C[Symbol.species] = C; var a = [1, 2]; a.constructor = C; \
+             var r = a.concat(3); \
+             calls.length === 1 && calls[0] === 0 && r.made === true \
+             && r instanceof C && r.length === 3 && r[0] === 1 && r[2] === 3"
+        ));
+        // An Array subclass species keeps its prototype
+        // through construction.
+        assert!(eval_bool(
+            "class MyArray extends Array {} var a = [1]; a.constructor = MyArray; \
+             var r = a.concat(2); \
+             r instanceof MyArray && Array.isArray(r) && r.length === 2 && r[1] === 2"
+        ));
+        assert!(eval_bool(
+            "class MyArray extends Array {} var m = new MyArray(1, 2); \
+             var r = m.concat(3); \
+             r instanceof MyArray && r.length === 3 && r[0] === 1 && r[2] === 3"
+        ));
+    }
+
+    #[test]
+    fn concat_preserves_holes() {
+        assert!(eval_bool(
+            "var h = [1, , 3]; var r = h.concat(4); \
+             r.length === 4 && !(1 in r) && r[2] === 3 && r[3] === 4"
+        ));
+    }
+
+    #[test]
+    fn array_species_descriptor_is_configurable() {
+        assert!(eval_bool(
+            "var d = Object.getOwnPropertyDescriptor(Array, Symbol.species); \
+             d.configurable === true && d.enumerable === false \
+             && typeof d.get === 'function' && d.set === undefined"
+        ));
     }
 }

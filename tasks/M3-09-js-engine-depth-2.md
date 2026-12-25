@@ -83,10 +83,10 @@ What changed (all in `crates/spiral-vortex/`, plus
   honours a string `@@toStringTag` and reports error
   *prototypes* as `[object Object]` via a new internal
   `[[ErrorData]]` flag set only on constructor-created error
-  instances; `Array.prototype.concat` does spec-order
+  instances;   `Array.prototype.concat` does spec-order
   `ArraySpeciesCreate` + `IsConcatSpreadable` (holes follow
-  HasProperty) and builds its result with the species
-  prototype; `Array[Symbol.species]` getter added;
+  HasProperty) and constructs its result with the species
+  constructor; `Array[Symbol.species]` getter added;
   `Array.prototype[Symbol.iterator]` shares the `values`
   function object; `String.prototype[Symbol.iterator]`
   added; symbol primitives read through `Symbol.prototype`
@@ -157,13 +157,84 @@ Deviations: the smoke `baseline.tsv` refresh is not in this
 PR (outside `owns:`; see Reachability). New task files
 M3-80..M3-85 were created in this PR by necessity (the ADR
 0033 leftover rule), outside `owns:` the same way M3-06
-filed M3-46. Two audit-named doc lines ride along under the
+filed M3-46. One audit-named doc line rides along under the
 AGENTS §4.3 exception: `docs/product-feature-map.md` moves
-M3-09 from Open to Shipped, and `STATE.md` gains the M3-09
-row only (flipping `done` otherwise breached the drift
-script's STATE lag limit of 4, already used by
-M3-13/M3-42/M3-44/M3-58; the orchestrator confirms the row
-at the wave checkpoint).
+M3-09 from Open to Shipped. `STATE.md` is not changed in
+this PR (an earlier claim here that it gained the M3-09
+row was wrong and is removed: the orchestrator updates
+`STATE.md` per wave, and glue #190 records merged tasks).
+
+Fix round for the PR #189 review (head `d3c9be7`), all
+inside `crates/spiral-vortex/` plus this file:
+
+- **TextDecoder BOM.** `decode()` (which sniffs and can
+  switch encoding) is replaced by
+  `decode_without_bom_handling` with only the configured
+  encoding's own BOM stripped when `ignoreBOM` is false.
+  Regression tests: UTF-16LE BOM bytes under `utf-8` decode
+  as replacement characters, a UTF-8 BOM under
+  `windows-1252` decodes literally, and a matching UTF-8
+  BOM is still stripped.
+- **`ArraySpeciesCreate` / `concat`.** Nullish species now
+  falls back to `%Array%` (not the original constructor);
+  a non-array original or a non-constructor `constructor`
+  value also falls back to `%Array%`, and a non-nullish
+  non-constructor species throws `TypeError` (both edges
+  tested). `concat` now actually constructs the species
+  constructor with `0` before any `IsConcatSpreadable`
+  lookup and populates that result (holes keep their
+  index); the `Array` constructor builds on the
+  preallocated `this` when constructed, so an Array
+  subclass species keeps its subclass prototype. Tested
+  with a recording plain-function species and with
+  `class MyArray extends Array`.
+- **`Object.prototype.toString` tags.** Any object with
+  `[[ErrorData]]` reports `"Error"` (subclass instances
+  included); error prototypes report `"[object Object]"`;
+  `"Symbol"` only for a Symbol primitive or a wrapper
+  around one, with `Symbol.prototype` reporting
+  `"[object Object]"`. Tested for all of these.
+- **Symbol edges.** `Symbol.keyFor` throws `TypeError` for
+  non-symbol arguments (the earlier test asserting
+  `undefined` is updated);
+  `Symbol.prototype[Symbol.toPrimitive]` ignores the hint
+  entirely and never throws `RangeError` for a missing or
+  invalid hint. Tested.
+- **`new String(Symbol('x'))`** throws `TypeError`; plain
+  `String(Symbol('x'))` still renders `"Symbol(x)"`.
+  Tested both.
+- **VM object-literal numeric keys** now use
+  `value::number::format_number` like the tree-walker, so
+  `1e21` / `1e-7` keys agree across engines; pinned by a
+  differential test in `stack_vm`.
+- **Descriptor nits.** `Symbol.prototype.description`,
+  `Symbol.prototype[Symbol.toPrimitive]` and
+  `Array[Symbol.species]` are `configurable: true` per
+  spec. Tested via `getOwnPropertyDescriptor`.
+
+Commands run for the fix round, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-vortex decoder_bom_must_match_encoding`
+  — pass; `cargo test -p spiral-vortex concat_` — 4 pass;
+  `cargo test -p spiral-vortex symbol_` — 9 pass;
+  `cargo test -p spiral-vortex array_species_descriptor_is_configurable`
+  — pass;
+  `cargo test -p spiral-vortex differential_object_numeric_keys_use_js_formatting`
+  — pass.
+- `cargo fmt --all` — applied (no output).
+- `cargo test -p spiral-vortex` — 218 passed, 2 ignored,
+  plus 38 `vortex_surface` tests passed.
+- `cargo run --release --manifest-path tests/test262-smoke/Cargo.toml`
+  (accept, exact command) — exit 0, **TOTAL 164/326
+  (50.3%)**, unchanged per area (no regression; the
+  incidental `tests/test262-smoke/Cargo.lock` regeneration
+  from that run was reverted as outside `owns:`).
+- `just check` — first run exceeded the 120 s tool timeout
+  during the wiring audit and was terminated by the
+  harness (not a check failure); rerun with a longer
+  timeout: **ALL GREEN** (fmt, clippy, workspace tests,
+  build, orphan-exports and doc-drift audits: 0 findings).
 
 Left over, each owned by a named task:
 

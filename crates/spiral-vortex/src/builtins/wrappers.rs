@@ -111,6 +111,11 @@ fn install_string(interp: &mut Interpreter) {
 
     let ctor = interp.make_native("String", 1, |interp, _this, args, is_new| {
         let arg = first_arg(&args);
+        // `new String(sym)` throws: the constructor path does
+        // not take the plain-call Symbol rendering below.
+        if is_new && matches!(arg, JsValue::Symbol(_)) {
+            return Err(type_error("Cannot convert a Symbol value to a string"));
+        }
         // `String(sym)` is the one implicit conversion that
         // renders a Symbol instead of throwing (§20.1.1.1).
         let text = match &arg {
@@ -966,5 +971,18 @@ mod tests {
         let result = crate::vortex_eval("'hello'.charAt(1) + ':' + 'a,b'.split(',').length")
             .expect("string methods");
         assert_eq!(result, JsValue::String("e:2".to_string()));
+    }
+
+    #[test]
+    fn test_new_string_symbol_throws() {
+        // Plain `String(sym)` renders the symbol…
+        let result = crate::vortex_eval("String(Symbol('x'))").expect("String(Symbol)");
+        assert_eq!(result, JsValue::String("Symbol(x)".to_string()));
+        // …but `new String(sym)` is a TypeError.
+        let result = crate::vortex_eval("new String(Symbol('x'))");
+        assert!(
+            matches!(result, Err(VortexError::TypeError(_))),
+            "new String(Symbol) must throw TypeError, got {result:?}"
+        );
     }
 }

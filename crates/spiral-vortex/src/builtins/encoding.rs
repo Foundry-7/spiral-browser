@@ -9,7 +9,8 @@
 //! `RangeError` as the standard requires. Invalid sequences
 //! become U+FFFD unless `fatal: true`; BOM handling follows
 //! the standard's decode algorithm (`ignoreBOM: true` keeps
-//! the BOM as U+FEFF).
+//! the BOM as U+FEFF, and only a BOM matching the decoder's
+//! own encoding is stripped otherwise).
 //!
 //! Subset boundaries, documented: the engine has no
 //! `ArrayBuffer`/`Uint8Array` surface yet, so
@@ -55,6 +56,19 @@ fn resolve_encoding(label: &str) -> Result<&'static encoding_rs::Encoding, FlowE
 /// `utf-16le`, `windows-1252`, …).
 fn canonical_name(encoding: &'static encoding_rs::Encoding) -> String {
     encoding.name().to_ascii_lowercase()
+}
+
+/// The byte-order mark for `encoding`, or an empty slice when
+/// the encoding defines none. Only a BOM matching the
+/// decoder's own encoding is stripped (when `ignoreBOM` is
+/// false); a mismatched BOM is ordinary input bytes.
+fn encoding_bom(encoding: &'static encoding_rs::Encoding) -> &'static [u8] {
+    match canonical_name(encoding).as_str() {
+        "utf-8" => &[0xEF, 0xBB, 0xBF],
+        "utf-16le" => &[0xFF, 0xFE],
+        "utf-16be" => &[0xFE, 0xFF],
+        _ => &[],
+    }
 }
 
 /// Read byte values from a JS Array of numbers (or a string's
@@ -151,7 +165,18 @@ pub(crate) fn install(interp: &mut Interpreter) {
             let (text, had_errors) = encoding.decode_without_bom_handling(&bytes);
             (text.into_owned(), had_errors)
         } else {
-            let (text, _actual, had_errors) = encoding.decode(&bytes);
+            // Strip only this encoding's own BOM. `decode()`
+            // must not be used here: it sniffs the BOM and can
+            // switch to a different encoding (a UTF-16LE BOM
+            // under a UTF-8 decoder, say), which the standard
+            // forbids — mismatched BOM bytes decode literally.
+            let bom = encoding_bom(encoding);
+            let input = if bytes.starts_with(bom) && !bom.is_empty() {
+                &bytes[bom.len()..]
+            } else {
+                &bytes[..]
+            };
+            let (text, had_errors) = encoding.decode_without_bom_handling(input);
             (text.into_owned(), had_errors)
         };
         if fatal && had_errors {
@@ -289,6 +314,28 @@ mod tests {
             result,
             Err(crate::error::VortexError::TypeError(_))
         ));
+    }
+
+    #[test]
+    fn decoder_bom_must_match_encoding() {
+        // A matching BOM is stripped by default…
+        assert_eq!(
+            eval_str("new TextDecoder('utf-8').decode([0xEF, 0xBB, 0xBF, 65])"),
+            "A"
+        );
+        // …but a UTF-16LE BOM under a UTF-8 decoder is not
+        // sniffed: both bytes are invalid UTF-8 and become
+        // U+FFFD (the trailing NUL decodes as U+0000).
+        assert_eq!(
+            eval_str("new TextDecoder('utf-8').decode([255, 254, 65, 0])"),
+            "\u{fffd}\u{fffd}A\u{0}"
+        );
+        // A UTF-8 BOM under windows-1252 decodes literally
+        // (ï » ¿), never stripped or re-interpreted as UTF-8.
+        assert_eq!(
+            eval_str("new TextDecoder('windows-1252').decode([0xEF, 0xBB, 0xBF, 65])"),
+            "\u{00ef}\u{00bb}\u{00bf}A"
+        );
     }
 
     #[test]
