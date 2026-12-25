@@ -17,6 +17,7 @@ owns:
   - crates/spiral-browser/src/mcp.rs
   - crates/spiral-browser/src/event_loop.rs
   - crates/spiral-browser/tests/renderer_process_swap.rs
+  - crates/spiral-browser/tests/window_links.rs
   - crates/spiral-browser/tests/cookie_store.rs
   - crates/spiral-browser/tests/renderer_broker.rs
   - crates/spiral-core/src/lib.rs
