@@ -102,6 +102,22 @@ OpenChamber's); this ADR adopts the review half.
    it, manual commands still work but automatic reviews
    silently never start — the symptom that surfaced this.
    Environment branch policies do not substitute for it.
+   The rule is an **allowlist over every event the targeted
+   files declare**, not just `pull_request_target`: an event
+   omitted from `allowed_events` fails at startup with zero
+   jobs. That omission broke the merge-conflict labeller
+   (M3-44): `label-merge-conflict.yml` is named in policy
+   36679, which allowed only the three PR-comment events, so
+   its `push` and `workflow_dispatch` runs ended in
+   `startup_failure` on every push to `main` from 2026-12-20
+   while its `pull_request_target` runs succeeded. Adding an
+   event to a targeted workflow, or targeting a file that
+   declares one, requires adding that event to the policy in
+   the same change (owner action in Settings → Actions →
+   Policies, or the REST API). `owner-approval-reset.yml`
+   declares only `pull_request_target` and is deliberately
+   not targeted; the default block still applies to it, so
+   its runs skip cleanly.
 
 ## Consequences
 
