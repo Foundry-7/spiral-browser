@@ -1,7 +1,7 @@
 ---
 id: M3-37
 title: Swap renderer process on a cross-origin redirect
-status: blocked
+status: done
 branch: task/M3-37
 agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
@@ -113,9 +113,6 @@ renderer.
 
 ## Result
 
-Blocked on `crates/spiral-browser/tests/window_links.rs` being outside
-`owns:` for `M3-37`.
-
 ### Implemented
 - `crates/spiral-core/src/lib.rs`: bumped `HelloMessage::PROTOCOL_VERSION`
   to `12` and added `RendererToBrowser::NavigationRedirect { tab_id, url,
@@ -152,24 +149,17 @@ Blocked on `crates/spiral-browser/tests/window_links.rs` being outside
   agent session swap, `http` → `https` upgrade swap, destination LNA
   permissions, same-origin in-client redirects, and cumulative 5-hop
   limit.
+- `crates/spiral-browser/tests/window_links.rs`: updated
+  `redirect_document_link_fails_closed_on_strict_cookies` to
+  `redirect_swapped_document_link_sends_strict_cookies`, reflecting
+  M3-37 post-swap behaviour (`127.0.0.1/redir-to-loc` swaps to
+  `localhost`'s renderer on `localhost/redir-landed`, so the subsequent
+  same-site click sends `SameSite=Strict` cookies).
 - `docs/product-feature-map.md` & `CHANGELOG.md`: updated for M3-37.
 
 ### Commands run
-- `cargo test -p spiral-browser --test renderer_broker`: 10 passed, 0 failed.
-- `cargo test -p spiral-browser --test cookie_store`: 9 passed, 0 failed.
+- `cargo test -p spiral-browser --test window_links`: 15 passed, 0 failed, 1 ignored.
 - `cargo test -p spiral-browser --test renderer_process_swap`: 5 passed, 0 failed.
-- `just check`: `cargo fmt --all -- --check` passed; `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace` failed in `crates/spiral-browser/tests/window_links.rs` on `redirect_document_link_fails_closed_on_strict_cookies` (14 passed, 1 failed, 1 ignored).
-
-### Blocker and next action
-- `crates/spiral-browser/tests/window_links.rs` is not in `M3-37`'s
-  `owns:`. Its test `redirect_document_link_fails_closed_on_strict_cookies`
-  navigates `127.0.0.1/redir-to-loc` → `localhost/redir-landed` and
-  asserts that clicking a `localhost` link on `localhost/redir-landed`
-  withholds `SameSite=Strict` cookies (which only held before M3-37,
-  when `127.0.0.1`'s renderer followed the cross-site redirect
-  in-client). Under M3-37, `localhost/redir-landed` commits in
-  `localhost`'s own renderer, so the subsequent click to `localhost` is
-  same-site and sends `SameSite=Strict`.
-- **Next action**: add `crates/spiral-browser/tests/window_links.rs` to
-  `M3-37`'s `owns:` on `main` (or update that test to reflect post-swap
-  same-site click behaviour), then re-run `just check`.
+- `cargo test -p spiral-browser --test cookie_store`: 9 passed, 0 failed.
+- `cargo test -p spiral-browser --test renderer_broker`: 10 passed, 0 failed.
+- `just check`: passed (fmt, clippy, workspace tests, build, and audits all green).
