@@ -50,7 +50,7 @@ say so in Result.
 **Which subscription:** spread work so no subscription runs dry.
 `bash scripts/agent.sh usage` shows each one's 5-hour/weekly(/monthly)
 use against its headless cap in toolchain `[budget]` (the rest is
-kept for the owner's desktop-app use). OpenRouter models are pay-as-you-go (no subscription windows): `usage` still reports Go headroom for the subscription this Mac also carries, but it no longer gates OpenRouter runs (auto fails closed on unknown; named runs warn and proceed).
+kept for the owner's desktop-app use). OpenRouter models are pay-as-you-go (no subscription windows): an all-OpenRouter `opencode` config counts as unlimited for auto-routing (owner-directed 2026-12-25; its `budget_*` caps set the synthetic headroom ceiling, so lowering them throttles auto-picks), while a mixed config with any `opencode-go` model reports real Go headroom.
 `--agent auto` picks the one with the most headroom (cheapest first
 among near ties); a named agent over its cap is refused unless
 `--ignore-budget`. `bash scripts/agent.sh spend` reports measured
