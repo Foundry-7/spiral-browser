@@ -178,7 +178,29 @@ fn respond(path: &str, cookie_header: &str, port: u16) -> (&'static str, String,
             format!("{html}set-cookie: sid=ka2; Domain=127.0.0.1; Path=/\r\n"),
             html_page("KA2 done", "<p>rotated</p>"),
         ),
-        _ => ("404 Not Found", String::new(), Vec::new()),
+        _ => {
+            if let Some(target_port) = path.strip_prefix("/attack-link-") {
+                return (
+                    ok,
+                    html,
+                    html_page(
+                        "Attack",
+                        &format!(
+                            "<a href=\"http://localhost:{target_port}/bounce-to-{port}\" \
+                             style=\"display:block;height:60px\">go</a>"
+                        ),
+                    ),
+                );
+            }
+            if let Some(target_port) = path.strip_prefix("/bounce-to-") {
+                return (
+                    "302 Found",
+                    format!("{html}location: http://localhost:{target_port}/strict-landing\r\n"),
+                    Vec::new(),
+                );
+            }
+            ("404 Not Found", String::new(), Vec::new())
+        }
     }
 }
 
@@ -646,4 +668,33 @@ async fn agent_sessions_have_their_own_store() {
         .await
         .expect("blocking join");
     assert!(isolated, "agent cookie leaked to user");
+}
+
+#[test]
+fn attacker_link_redirect_chain_withholds_strict_cookies() {
+    let port_a = start_server();
+    let port_b = start_server();
+    let mut app = ephemeral_shell();
+
+    // Sign in to localhost:port_a (sets Lax loc=1 and Strict loc_strict=1).
+    open(&mut app, &format!("http://localhost:{port_a}/loc-login"));
+    assert_eq!(app.find_text("loc in").1, 1);
+
+    // Visit attacker page on 127.0.0.1:port_a with a link to
+    // localhost:port_b/bounce-to-{port_a} (cross-origin same-site swap
+    // back to localhost:port_a/strict-landing).
+    open(&mut app, &url(port_a, &format!("/attack-link-{port_b}")));
+    app.click_at(20.0, 30.0);
+    settle(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(
+        app.current_url(),
+        format!("http://localhost:{port_a}/strict-landing")
+    );
+    assert_eq!(app.find_text("loc=1").1, 1, "Lax cookie arrives");
+    assert_eq!(
+        app.find_text("loc_strict=1").1,
+        0,
+        "SameSite=Strict must not be laundered across redirect swap"
+    );
 }

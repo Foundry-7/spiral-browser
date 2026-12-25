@@ -467,6 +467,20 @@ pub enum BrowserToRenderer {
         /// from the destination's.
         initiator: Option<String>,
     },
+    /// Navigate to a URL with a reduced cumulative redirect budget
+    /// after one or more cross-origin renderer swaps (M3-37).
+    NavigateWithRedirects {
+        /// Tab to navigate.
+        tab_id: TabId,
+        /// Destination URL.
+        url: String,
+        /// The page that started this navigation, or `None` when
+        /// the user or agent named the address.
+        initiator: Option<String>,
+        /// Remaining redirect hops allowed for this navigation
+        /// (cumulative across renderer swaps, max 5).
+        max_redirects: u8,
+    },
     /// Update DOM operations.
     UpdateDOM {
         /// Target tab.
@@ -768,6 +782,9 @@ pub enum RendererToBrowser {
         /// Redirecting hop URL (used to judge SameSite when
         /// it matches the reporting renderer's site).
         redirecting_url: String,
+        /// Number of redirect hops consumed in this renderer
+        /// (same-origin hops plus this cross-origin hop).
+        hops: u8,
     },
     /// Find-in-page status answering a `FindText`/`FindAdvance`
     /// request: `current` is 1-based (0 when there are no

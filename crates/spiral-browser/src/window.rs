@@ -1142,7 +1142,7 @@ async fn drive_navigation(
         &site,
         url,
         (viewport.0, viewport.1),
-        0,
+        (0, initiator.clone()),
         None,
     )
     .await?;
@@ -1163,12 +1163,12 @@ async fn await_navigation_frame(
     initial_site: &str,
     initial_url: &str,
     viewport: (f32, f32),
-    initial_redirects: usize,
+    initial_chain: (usize, Option<String>),
     form_action: Option<(&[String], &str)>,
 ) -> Result<PresentedFrame, McpSessionError> {
     let mut current_site = initial_site.to_string();
     let mut current_url = initial_url.to_string();
-    let mut redirects = initial_redirects;
+    let (mut redirects, mut chain_initiator) = initial_chain;
     loop {
         let site_for_wait = current_site.clone();
         let url_for_wait = current_url.clone();
@@ -1177,6 +1177,7 @@ async fn await_navigation_frame(
             Redirect {
                 next_url: String,
                 redirecting_url: String,
+                hops: u8,
             },
         }
         let wait = async {
@@ -1216,11 +1217,13 @@ async fn await_navigation_frame(
                     IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
                         url: next_url,
                         redirecting_url,
+                        hops,
                         ..
                     }) => {
                         return Ok(WaitStep::Redirect {
                             next_url,
                             redirecting_url,
+                            hops,
                         });
                     }
                     IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
@@ -1254,8 +1257,9 @@ async fn await_navigation_frame(
             WaitStep::Redirect {
                 next_url,
                 redirecting_url,
+                hops,
             } => {
-                redirects += 1;
+                redirects += usize::from(hops.max(1));
                 if redirects > 5 {
                     return Err(McpSessionError::Network(format!(
                         "too many redirects (max 5) for {next_url}"
@@ -1273,14 +1277,20 @@ async fn await_navigation_frame(
                         )));
                     }
                 }
-                let hop_initiator =
-                    crate::renderer_host::redirect_initiator(&current_site, &redirecting_url);
+                let next_initiator = crate::renderer_host::next_chain_initiator(
+                    &current_site,
+                    &redirecting_url,
+                    chain_initiator.as_deref(),
+                );
+                chain_initiator = Some(next_initiator.clone());
+                let remaining_redirects = 5usize.saturating_sub(redirects) as u8;
                 let outcome = host
-                    .ensure_renderer_from(
+                    .ensure_renderer_with_redirects(
                         SHELL_TAB_ID,
                         &next_url,
                         viewport,
-                        Some(hop_initiator.as_str()),
+                        Some(next_initiator.as_str()),
+                        remaining_redirects,
                     )
                     .await
                     .map_err(|err| worker_error("renderer", &err))?;
@@ -1451,7 +1461,7 @@ async fn drive_click(
                         &new_site,
                         &url,
                         (viewport.0, viewport.1),
-                        0,
+                        (0, Some(initiator.clone())),
                         None,
                     )
                     .await
@@ -1842,11 +1852,12 @@ async fn drive_form_submit(
                     }
                     let url = next_url;
                     let outcome = host
-                        .ensure_renderer_from(
+                        .ensure_renderer_with_redirects(
                             SHELL_TAB_ID,
                             &url,
                             (viewport.0, viewport.1),
                             Some(initiator.as_str()),
+                            5usize.saturating_sub(redirects) as u8,
                         )
                         .await;
                     let new_site = match outcome {
@@ -1870,7 +1881,7 @@ async fn drive_form_submit(
                         &new_site,
                         &url,
                         (viewport.0, viewport.1),
-                        redirects,
+                        (redirects, Some(initiator.clone())),
                         Some((&plan.csp_policies, &source_url)),
                     )
                     .await
@@ -1914,7 +1925,7 @@ async fn drive_form_submit(
         &new_site,
         &url,
         (viewport.0, viewport.1),
-        0,
+        (0, Some(initiator.clone())),
         Some((&plan.csp_policies, get_source_url)),
     )
     .await

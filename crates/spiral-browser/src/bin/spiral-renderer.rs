@@ -1283,7 +1283,22 @@ enum NavigateOutcome {
     CrossSiteRedirect {
         target: String,
         redirecting_url: String,
+        hops: u8,
     },
+}
+
+enum NavigationFetch {
+    Response(spiral_network::StreamingResponse),
+    CrossSiteRedirect {
+        target: String,
+        redirecting_url: String,
+        hops: u8,
+    },
+}
+
+enum WindowPostLoopStop {
+    Redirect(WindowPostOutcome),
+    Error(McpSessionError),
 }
 
 /// Outcome of a window POST (M3-55 round 2): adopted in
@@ -1315,6 +1330,7 @@ impl RendererSession {
         &mut self,
         url: &str,
         initiator: Option<&str>,
+        max_redirects: u8,
     ) -> Result<NavigateOutcome, McpSessionError> {
         // Snapshot the previous document context: the inner
         // navigation installs a navigation context before
@@ -1325,7 +1341,10 @@ impl RendererSession {
         // navigation context instead of the retained page's
         // policies.
         let previous_context = self.client.security_context();
-        match self.navigate_inner(url, initiator).await {
+        match self
+            .navigate_inner(url, initiator, usize::from(max_redirects))
+            .await
+        {
             Ok(NavigateOutcome::Committed(bytes)) => {
                 self.last_navigation_error = None;
                 Ok(NavigateOutcome::Committed(bytes))
@@ -1347,6 +1366,7 @@ impl RendererSession {
         &mut self,
         url: &str,
         initiator: Option<&str>,
+        max_redirects: usize,
     ) -> Result<NavigateOutcome, McpSessionError> {
         let parsed = Url::parse(url).map_err(|err| McpSessionError::Network(err.to_string()))?;
         let mut context = navigation_security_context(&parsed);
@@ -1359,65 +1379,25 @@ impl RendererSession {
         self.client.set_security_context(Some(context));
         let previous_redirects = self.client.max_redirects();
         self.client.set_max_redirects(0);
-        let outcome = self.navigate_inner_loop(url, parsed).await;
+        let fetched = self.fetch_navigation_response(&parsed, max_redirects).await;
+        // Restore the client's redirect budget before reading the
+        // document and running page scripts so external <script> /
+        // subresource fetches can follow bounded redirects under the
+        // document policy.
         self.client.set_max_redirects(previous_redirects);
-        outcome
-    }
-
-    async fn navigate_inner_loop(
-        &mut self,
-        url: &str,
-        parsed: Url,
-    ) -> Result<NavigateOutcome, McpSessionError> {
-        let mut current = parsed.clone();
-        let mut redirects = 0usize;
-        let mut response = loop {
-            let current_str = current.to_string();
-            if let Some(upgraded) = self.client.hsts_upgrade_target(&current_str) {
-                if spiral_browser::site_key(&upgraded) != spiral_browser::site_key(&current_str) {
-                    return Ok(NavigateOutcome::CrossSiteRedirect {
-                        target: upgraded,
-                        redirecting_url: current_str,
-                    });
-                }
+        let mut response = match fetched? {
+            NavigationFetch::Response(resp) => resp,
+            NavigationFetch::CrossSiteRedirect {
+                target,
+                redirecting_url,
+                hops,
+            } => {
+                return Ok(NavigateOutcome::CrossSiteRedirect {
+                    target,
+                    redirecting_url,
+                    hops,
+                });
             }
-            let mut resp = self.client.get_streaming(&current_str).await?;
-            if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
-                if let Some(location) = resp.headers().get("location").cloned() {
-                    let next = Url::parse_with_base(&location, &current).map_err(|e| {
-                        McpSessionError::Network(format!(
-                            "invalid redirect Location {location:?}: {e}"
-                        ))
-                    })?;
-                    if !matches!(next.scheme(), "http" | "https") {
-                        return Err(McpSessionError::Network(format!(
-                            "redirect to unsupported scheme {:?}",
-                            next.scheme()
-                        )));
-                    }
-                    // Drain the 3xx body so the connection
-                    // returns to the pool without touching the
-                    // redirect destination.
-                    while resp.next_chunk().await?.is_some() {}
-                    let next_str = next.to_string();
-                    if spiral_browser::site_key(&next_str) != spiral_browser::site_key(&current_str)
-                    {
-                        return Ok(NavigateOutcome::CrossSiteRedirect {
-                            target: next_str,
-                            redirecting_url: current_str,
-                        });
-                    }
-                    redirects += 1;
-                    if redirects > 5 {
-                        return Err(McpSessionError::Network(format!(
-                            "too many redirects (max 5) for {current_str}"
-                        )));
-                    }
-                    current = next;
-                    continue;
-                }
-            }
-            break resp;
         };
         let final_url = response.final_url().to_string();
         let headers: Vec<(String, String)> = response
@@ -1461,6 +1441,71 @@ impl RendererSession {
         self.find.clear();
         self.forms = spiral_paint::FormState::default();
         Ok(NavigateOutcome::Committed(document.bytes))
+    }
+
+    async fn fetch_navigation_response(
+        &mut self,
+        parsed: &Url,
+        max_redirects: usize,
+    ) -> Result<NavigationFetch, McpSessionError> {
+        let mut current = parsed.clone();
+        let mut redirects = 0usize;
+        loop {
+            let current_str = current.to_string();
+            if let Some(upgraded) = self.client.hsts_upgrade_target(&current_str) {
+                if spiral_browser::site_key(&upgraded) != spiral_browser::site_key(&current_str) {
+                    redirects += 1;
+                    if redirects > max_redirects {
+                        return Err(McpSessionError::Network(format!(
+                            "too many redirects (max 5) for {current_str}"
+                        )));
+                    }
+                    return Ok(NavigationFetch::CrossSiteRedirect {
+                        target: upgraded,
+                        redirecting_url: current_str,
+                        hops: redirects.min(u8::MAX as usize) as u8,
+                    });
+                }
+            }
+            let mut resp = self.client.get_streaming(&current_str).await?;
+            if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = resp.headers().get("location").cloned() {
+                    let next = Url::parse_with_base(&location, &current).map_err(|e| {
+                        McpSessionError::Network(format!(
+                            "invalid redirect Location {location:?}: {e}"
+                        ))
+                    })?;
+                    if !matches!(next.scheme(), "http" | "https") {
+                        return Err(McpSessionError::Network(format!(
+                            "redirect to unsupported scheme {:?}",
+                            next.scheme()
+                        )));
+                    }
+                    // Drain the 3xx body so the connection
+                    // returns to the pool without touching the
+                    // redirect destination.
+                    while resp.next_chunk().await?.is_some() {}
+                    redirects += 1;
+                    if redirects > max_redirects {
+                        return Err(McpSessionError::Network(format!(
+                            "too many redirects (max 5) for {current_str}"
+                        )));
+                    }
+                    let next_str = next.to_string();
+                    if spiral_browser::site_key(&next_str) != spiral_browser::site_key(&current_str)
+                    {
+                        return Ok(NavigationFetch::CrossSiteRedirect {
+                            target: next_str,
+                            redirecting_url: current_str,
+                            hops: redirects.min(u8::MAX as usize) as u8,
+                        });
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            return Ok(NavigationFetch::Response(resp));
+        }
     }
 
     /// Fetch one external script's text through this
@@ -2097,8 +2142,18 @@ impl RendererSession {
         context.navigation_initiator = Some(source_doc.clone());
         self.client.set_security_context(Some(context));
         self.client.set_max_redirects(0);
-        let outcome = self.window_post_loop(plan, &source_doc).await;
+        let fetched = self.window_post_loop(plan, &source_doc).await;
         self.client.set_max_redirects(previous_redirects);
+        let outcome = match fetched {
+            Ok((url_str, current, response)) => {
+                let adopted = self
+                    .adopt_post_response(&url_str, &current, response, plan.source_url.clone())
+                    .await;
+                adopted.map(|_| WindowPostOutcome::Adopted)
+            }
+            Err(WindowPostLoopStop::Redirect(redirect)) => Ok(redirect),
+            Err(WindowPostLoopStop::Error(err)) => Err(err),
+        };
         match &outcome {
             Ok(WindowPostOutcome::Adopted) => outcome,
             _ => {
@@ -2112,22 +2167,22 @@ impl RendererSession {
         &mut self,
         plan: &WindowSubmitPlan,
         source_doc: &Url,
-    ) -> Result<WindowPostOutcome, McpSessionError> {
-        let mut current =
-            Url::parse(&plan.url).map_err(|e| McpSessionError::Network(e.to_string()))?;
+    ) -> Result<(String, Url, spiral_core::HttpResponse), WindowPostLoopStop> {
+        let mut current = Url::parse(&plan.url)
+            .map_err(|e| WindowPostLoopStop::Error(McpSessionError::Network(e.to_string())))?;
         let mut post_body: Option<String> = Some(plan.body.clone());
         let mut redirects = 0usize;
         loop {
             if spiral_network::policy::mixed_content_decision(source_doc, &current).is_blocked() {
-                return Err(McpSessionError::Network(format!(
-                    "blocked as mixed content: {current}"
+                return Err(WindowPostLoopStop::Error(McpSessionError::Network(
+                    format!("blocked as mixed content: {current}"),
                 )));
             }
             for raw in &plan.csp_policies {
                 let policy = spiral_network::policy::CspPolicy::parse(raw);
                 if !spiral_network::policy::csp_allows_form_action(&policy, source_doc, &current) {
-                    return Err(McpSessionError::Network(format!(
-                        "blocked by Content-Security-Policy (form-action): {current}"
+                    return Err(WindowPostLoopStop::Error(McpSessionError::Network(
+                        format!("blocked by Content-Security-Policy (form-action): {current}"),
                     )));
                 }
             }
@@ -2136,7 +2191,7 @@ impl RendererSession {
                 Some(body) => self.client.post(&url_str, body.as_bytes()).await,
                 None => self.client.get(&url_str).await,
             }
-            .map_err(McpSessionError::from)?;
+            .map_err(|e| WindowPostLoopStop::Error(McpSessionError::from(e)))?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 let location = response
                     .headers
@@ -2144,12 +2199,13 @@ impl RendererSession {
                     .or_else(|| response.headers.get("Location"))
                     .cloned();
                 if let Some(location) = location {
-                    let next = Url::parse_with_base(&location, &current)
-                        .map_err(|e| McpSessionError::Network(e.to_string()))?;
+                    let next = Url::parse_with_base(&location, &current).map_err(|e| {
+                        WindowPostLoopStop::Error(McpSessionError::Network(e.to_string()))
+                    })?;
                     let same_site = site_of(&next) == site_of(&current);
                     if !same_site {
                         let replay = post_body.is_some() && matches!(response.status, 307 | 308);
-                        return Ok(WindowPostOutcome::Redirect {
+                        return Err(WindowPostLoopStop::Redirect(WindowPostOutcome::Redirect {
                             url: next.to_string(),
                             post_replay: replay,
                             body: if replay {
@@ -2157,12 +2213,12 @@ impl RendererSession {
                             } else {
                                 String::new()
                             },
-                        });
+                        }));
                     }
                     redirects += 1;
                     if redirects > 5 {
-                        return Err(McpSessionError::Network(format!(
-                            "too many redirects (max 5) for {current}"
+                        return Err(WindowPostLoopStop::Error(McpSessionError::Network(
+                            format!("too many redirects (max 5) for {current}"),
                         )));
                     }
                     if matches!(response.status, 303)
@@ -2174,11 +2230,7 @@ impl RendererSession {
                     continue;
                 }
             }
-            let adopted = self
-                .adopt_post_response(&url_str, &current, response, plan.source_url.clone())
-                .await?;
-            let _ = adopted;
-            return Ok(WindowPostOutcome::Adopted);
+            return Ok((url_str, current, response));
         }
     }
 
@@ -3113,6 +3165,7 @@ async fn serve_navigation(
     tab_id: TabId,
     url: &str,
     initiator: Option<&str>,
+    max_redirects: u8,
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
     viewport: (f32, f32, f32),
@@ -3141,11 +3194,12 @@ async fn serve_navigation(
     let previous_scroll_y = session.scroll_y;
     let previous_status = session.status;
     let previous_context = session.client.security_context();
-    match session.navigate(url, initiator).await {
+    match session.navigate(url, initiator, max_redirects).await {
         Ok(NavigateOutcome::Committed(_)) => {}
         Ok(NavigateOutcome::CrossSiteRedirect {
             target,
             redirecting_url,
+            hops,
         }) => {
             session.persist_hsts(profile_dir);
             transport
@@ -3154,6 +3208,7 @@ async fn serve_navigation(
                         tab_id,
                         url: target,
                         redirecting_url,
+                        hops,
                     },
                 ))
                 .await?;
@@ -3512,6 +3567,31 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     tab_id,
                     &url,
                     initiator.as_deref(),
+                    5,
+                    &args.profile_dir,
+                    &broker,
+                    viewport,
+                )
+                .await?;
+            }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::NavigateWithRedirects {
+                tab_id,
+                url,
+                initiator,
+                max_redirects,
+            }) => {
+                let viewport = pending_viewports.remove(&tab_id).unwrap_or((
+                    args.width,
+                    args.height,
+                    args.scale,
+                ));
+                serve_navigation(
+                    &mut transport,
+                    &mut sessions,
+                    tab_id,
+                    &url,
+                    initiator.as_deref(),
+                    max_redirects,
                     &args.profile_dir,
                     &broker,
                     viewport,
@@ -3535,6 +3615,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             tab_id,
                             &url,
                             initiator.as_deref(),
+                            5,
                             &args.profile_dir,
                             &broker,
                             viewport,

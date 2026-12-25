@@ -82,6 +82,92 @@ fn start_redirect_server() -> u16 {
                         format!("content-type: text/html\r\nlocation: http://127.0.0.1:{port}/bounce-a\r\n"),
                         Vec::new(),
                     ),
+                    "/script-redirect-page" => (
+                        "200 OK",
+                        "content-type: text/html\r\n".to_string(),
+                        b"<html><head><title>ScriptRedir</title></head><body>\
+                          <p id=\"out\">before</p>\
+                          <script src=\"/script-redir.js\"></script>\
+                          </body></html>"
+                            .to_vec(),
+                    ),
+                    "/script-redir.js" => (
+                        "302 Found",
+                        format!(
+                            "content-type: application/javascript\r\nlocation: http://127.0.0.1:{port}/script-target.js\r\n"
+                        ),
+                        Vec::new(),
+                    ),
+                    "/script-target.js" => (
+                        "200 OK",
+                        "content-type: application/javascript\r\n".to_string(),
+                        b"document.getElementById('out').textContent = 'script-redirected-ok';"
+                            .to_vec(),
+                    ),
+                    "/mixed-0" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-1\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-1" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-2\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-2" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-3\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-3" => (
+                        "302 Found",
+                        format!(
+                            "content-type: text/html\r\nlocation: http://localhost:{port}/mixed-4\r\n"
+                        ),
+                        Vec::new(),
+                    ),
+                    "/mixed-4" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-5\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-5" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-6\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-6" => (
+                        "200 OK",
+                        "content-type: text/html\r\n".to_string(),
+                        b"<html><body><p>should-not-reach</p></body></html>".to_vec(),
+                    ),
+                    "/mixed-5-ok-1" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-5-ok-2\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-5-ok-2" => (
+                        "302 Found",
+                        format!(
+                            "content-type: text/html\r\nlocation: http://localhost:{port}/mixed-5-ok-3\r\n"
+                        ),
+                        Vec::new(),
+                    ),
+                    "/mixed-5-ok-3" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-5-ok-4\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-5-ok-4" => (
+                        "302 Found",
+                        "content-type: text/html\r\nlocation: /mixed-5-ok-5\r\n".to_string(),
+                        Vec::new(),
+                    ),
+                    "/mixed-5-ok-5" => (
+                        "200 OK",
+                        "content-type: text/html\r\n".to_string(),
+                        b"<html><body><p>mixed-5-ok</p></body></html>".to_vec(),
+                    ),
                     _ => ("404 Not Found", "content-type: text/html\r\n".to_string(), Vec::new()),
                 };
                 let head = format!(
@@ -165,6 +251,7 @@ fn cross_origin_redirect_commits_in_destination_renderer_and_isolates_first() {
                     tab_id,
                     url,
                     redirecting_url,
+                    hops: _,
                 }) => {
                     assert_eq!(tab_id, tab);
                     break (url, redirecting_url);
@@ -369,4 +456,44 @@ fn same_origin_redirects_stay_in_client_and_cumulative_limit_applies() {
         app.navigation_error().is_some(),
         "cross-origin redirect loop must fail after 5 hops"
     );
+}
+
+#[test]
+fn redirected_external_script_executes() {
+    let port = start_redirect_server();
+    let mut app = ephemeral_shell();
+
+    app.navigate_to(&format!("http://127.0.0.1:{port}/script-redirect-page"))
+        .expect("navigate script-redirect-page");
+    settle(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("script-redirected-ok").1, 1);
+    assert_eq!(app.find_text("before").1, 0);
+}
+
+#[test]
+fn mixed_same_and_cross_site_chain_over_five_hops_is_refused() {
+    let port = start_redirect_server();
+    let mut app = ephemeral_shell();
+
+    // 4 total hops across a swap (1 same-origin + 1 cross-origin + 2 same-origin) succeeds.
+    app.navigate_to(&format!("http://127.0.0.1:{port}/mixed-5-ok-1"))
+        .expect("navigate 4-hop mixed chain");
+    settle(&mut app);
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("mixed-5-ok").1, 1);
+
+    // 6 total hops across a swap (3 same-origin + 1 cross-origin + 2 same-origin)
+    // exceeds the cumulative 5-hop limit and is refused.
+    app.navigate_to(&format!("http://127.0.0.1:{port}/mixed-0"))
+        .expect("navigate 6-hop mixed chain");
+    settle(&mut app);
+    let err = app
+        .navigation_error()
+        .expect("6-hop mixed chain must be refused");
+    assert!(
+        err.contains("too many redirects"),
+        "expected redirect-limit failure, got: {err}"
+    );
+    assert_eq!(app.find_text("should-not-reach").1, 0);
 }

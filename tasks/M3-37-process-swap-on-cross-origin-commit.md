@@ -115,40 +115,45 @@ renderer.
 
 ### Implemented
 - `crates/spiral-core/src/lib.rs`: bumped `HelloMessage::PROTOCOL_VERSION`
-  to `12` and added `RendererToBrowser::NavigationRedirect { tab_id, url,
-  redirecting_url }`.
+  to `12`, added `RendererToBrowser::NavigationRedirect { tab_id, url,
+  redirecting_url, hops }`, and added
+  `BrowserToRenderer::NavigateWithRedirects` to carry the remaining
+  cumulative redirect budget across renderer swaps.
 - `crates/spiral-network/src/lib.rs`: added `Client::hsts_upgrade_target`
   so the renderer can detect HSTS `http` → `https` upgrades before
   dialling, plus a colocated unit test.
 - `crates/spiral-browser/src/bin/spiral-renderer.rs`: `navigate_inner`
-  now sets `max_redirects(0)` and loops manually — same-origin redirects
-  continue in-client up to 5 hops; cross-origin redirects (including
-  `http` → `https` upgrades and HSTS upgrades) drain the 3xx body and
-  emit `NavigationRedirect` without fetching or committing the
-  destination body.
+  and `window_submit_post_core` set `max_redirects(0)` only around their
+  manual navigation/POST fetch loops and restore the client's redirect
+  budget before `run_page_scripts` so redirected external `<script>`
+  fetches execute under the document policy; `fetch_navigation_response`
+  enforces the renderer's remaining `max_redirects` budget and reports
+  consumed `hops` on `NavigationRedirect`.
 - `crates/spiral-browser/src/broker.rs` & `renderer_host.rs`:
   `NavigationGrants::revoke` preserves `dialled` endpoints until
   `clear_dials` on `close_tab` so `A -> B -> A` redirect chains reusing
   pooled keep-alive connections still bind `cookie_store`; `next_message`
-  completes grants on `NavigationRedirect`; added `redirect_initiator` to
-  fail closed to `CROSS_SITE_INITIATOR` if a renderer's reported
-  `redirecting_url` does not match its own site, plus colocated unit
+  completes grants on `NavigationRedirect`; added `redirect_initiator`,
+  `next_chain_initiator` (preserves original initiator while same-site
+  and fails closed to `CROSS_SITE_INITIATOR` once a chain crosses a site
+  boundary), and `ensure_renderer_with_redirects`, plus colocated unit
   tests.
 - `crates/spiral-browser/src/window.rs`, `mcp.rs`, `event_loop.rs`:
-  `await_navigation_frame` and `drive_to_report` follow
-  `NavigationRedirect` across renderer processes up to the cumulative
-  5-hop limit, validating target URLs and `redirecting_url` against the
-  reporting renderer's site; `event_loop.rs` handles
-  `NavigationRedirect` as `ProcessOutcome::Idle`.
+  `await_navigation_frame` and `drive_to_report` carry the chain
+  initiator via `next_chain_initiator`, accumulate `hops` across
+  renderer swaps up to the 5-hop limit, and pass the remaining budget to
+  the next renderer; `event_loop.rs` handles `NavigationRedirect` as
+  `ProcessOutcome::Idle`.
 - `crates/spiral-browser/tests/cookie_store.rs`: updated
   `cross_host_redirect_chain_keeps_identity_hop_cookie` and
   `cross_site_redirect_hop_withholds_strict_and_sends_lax`, and added
-  `forged_redirect_report_cannot_read_third_site_cookies`.
-- `crates/spiral-browser/tests/renderer_process_swap.rs`: added 5
+  `forged_redirect_report_cannot_read_third_site_cookies` and
+  `attacker_link_redirect_chain_withholds_strict_cookies`.
+- `crates/spiral-browser/tests/renderer_process_swap.rs`: added 7
   integration tests covering cross-origin process swap & isolation,
   agent session swap, `http` → `https` upgrade swap, destination LNA
-  permissions, same-origin in-client redirects, and cumulative 5-hop
-  limit.
+  permissions, same-origin in-client redirects, redirected external
+  script execution, and cumulative 5-hop limit on mixed chains.
 - `crates/spiral-browser/tests/window_links.rs`: updated
   `redirect_document_link_fails_closed_on_strict_cookies` to
   `redirect_swapped_document_link_sends_strict_cookies`, reflecting
@@ -158,8 +163,8 @@ renderer.
 - `docs/product-feature-map.md` & `CHANGELOG.md`: updated for M3-37.
 
 ### Commands run
-- `cargo test -p spiral-browser --test window_links`: 15 passed, 0 failed, 1 ignored.
-- `cargo test -p spiral-browser --test renderer_process_swap`: 5 passed, 0 failed.
-- `cargo test -p spiral-browser --test cookie_store`: 9 passed, 0 failed.
-- `cargo test -p spiral-browser --test renderer_broker`: 10 passed, 0 failed.
 - `just check`: passed (fmt, clippy, workspace tests, build, and audits all green).
+- `cargo test -p spiral-browser --test renderer_process_swap`: 7 passed, 0 failed.
+- `cargo test -p spiral-browser --test cookie_store`: 10 passed, 0 failed.
+- `cargo test -p spiral-browser --test renderer_broker`: 10 passed, 0 failed.
+- `cargo test -p spiral-browser --test window_links`: 15 passed, 0 failed, 1 ignored.

@@ -63,7 +63,7 @@ use thiserror::Error;
 use crate::agent::AgentRuntime;
 use crate::find::{FindMatch, FindSession};
 use crate::renderer_host::{
-    classify_url, redirect_initiator, shared_trusted_hosts, EnsureOutcome, IsolationClass,
+    classify_url, next_chain_initiator, shared_trusted_hosts, EnsureOutcome, IsolationClass,
     RendererHost,
 };
 use crate::slice::{document_from_response, read_document, DocumentError};
@@ -1240,12 +1240,14 @@ async fn drive_to_report(
     };
     let mut current_url = url.to_string();
     let mut redirects = 0usize;
+    let mut chain_initiator = initiator.clone();
     loop {
         enum WaitStep {
             Report(AgentNavReport),
             Redirect {
                 next_url: String,
                 redirecting_url: String,
+                hops: u8,
             },
         }
         let site_ref = site.clone();
@@ -1292,11 +1294,13 @@ async fn drive_to_report(
                     IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
                         url: next_url,
                         redirecting_url,
+                        hops,
                         ..
                     }) => {
                         return Ok(WaitStep::Redirect {
                             next_url,
                             redirecting_url,
+                            hops,
                         });
                     }
                     IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
@@ -1318,8 +1322,9 @@ async fn drive_to_report(
             WaitStep::Redirect {
                 next_url,
                 redirecting_url,
+                hops,
             } => {
-                redirects += 1;
+                redirects += usize::from(hops.max(1));
                 if redirects > 5 {
                     return Err(McpSessionError::Network(format!(
                         "too many redirects (max 5) for {next_url}"
@@ -1335,13 +1340,17 @@ async fn drive_to_report(
                         "agent sessions cannot follow redirect to {next_url:?}"
                     )));
                 }
-                let hop_initiator = redirect_initiator(&site, &redirecting_url);
+                let next_initiator =
+                    next_chain_initiator(&site, &redirecting_url, chain_initiator.as_deref());
+                chain_initiator = Some(next_initiator.clone());
+                let remaining_redirects = 5usize.saturating_sub(redirects) as u8;
                 let outcome = host
-                    .ensure_renderer_from(
+                    .ensure_renderer_with_redirects(
                         AGENT_TAB_ID,
                         &next_url,
                         AGENT_VIEWPORT,
-                        Some(hop_initiator.as_str()),
+                        Some(next_initiator.as_str()),
+                        remaining_redirects,
                     )
                     .await
                     .map_err(|err| {
