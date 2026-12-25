@@ -1934,7 +1934,25 @@ fn split_top_level_keyword(text: &str, keyword: &str) -> Vec<String> {
     // boundary check passes.
     let bytes = text.as_bytes();
     let kw = keyword.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
     while k + kw.len() <= bytes.len() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if bytes[k] == b'\\' {
+                escaped = true;
+            } else if bytes[k] == q {
+                quote = None;
+            }
+            k += 1;
+            continue;
+        }
+        if bytes[k] == b'"' || bytes[k] == b'\'' {
+            quote = Some(bytes[k]);
+            k += 1;
+            continue;
+        }
         match bytes[k] {
             b'(' | b'[' => {
                 depth += 1;
@@ -4676,6 +4694,10 @@ mod tests {
         );
         assert_eq!(
             width("@supports (font-family: \"a:b\") { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (font-family: \")\") and (display: flex) { div { width: 5px; } }"),
             Some(Value::Length(5.0))
         );
         // A declaration value containing a top-level
