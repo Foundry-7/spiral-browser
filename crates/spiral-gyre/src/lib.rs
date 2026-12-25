@@ -101,8 +101,24 @@ impl LayoutEngine {
         stylesheet: &Stylesheet,
         image_sizes: &std::collections::HashMap<spiral_dom::NodeId, (u32, u32)>,
     ) -> Result<LayoutNode> {
+        // Evaluate @media/@supports against the viewport
+        // (M3-13): the filtered sheet is what layout
+        // resolves against for this pass. The caller's
+        // sheet is untouched (paint and hit-testing keep
+        // resolving against it directly; see the M3-13
+        // Result for that recorded subset).
+        let media = style::MediaContext::from_viewport(self.viewport_width, self.viewport_height);
+        let filtered;
+        let active_stylesheet = if style::rules_contain_conditional(&stylesheet.rules) {
+            filtered = Stylesheet {
+                rules: style::evaluate_conditional_rules(&stylesheet.rules, &media),
+            };
+            &filtered
+        } else {
+            stylesheet
+        };
         let ctx = block::LayoutCtx {
-            stylesheet,
+            stylesheet: active_stylesheet,
             viewport: LayoutDimensions {
                 x: 0.0,
                 y: 0.0,
@@ -175,5 +191,31 @@ mod tests {
         engine.resize(1024.0, 768.0);
         assert_eq!(engine.viewport_width, 1024.0);
         assert_eq!(engine.viewport_height, 768.0);
+    }
+
+    #[test]
+    fn test_layout_evaluates_media_against_viewport() {
+        // M3-13: LayoutEngine bakes @media/@supports
+        // against its viewport before laying out, so the
+        // same sheet lays out differently at different
+        // viewport widths.
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        let stylesheet = spiral_fmt::parse_css(
+            "@media (min-width: 600px) { div { width: 123px; } } \
+             @supports (display: flex) { div { height: 45px; } }",
+        )
+        .expect("css parse");
+        let wide = LayoutEngine::new(1024.0, 768.0);
+        let layout = wide.layout(&dom, &stylesheet).unwrap();
+        assert_eq!(layout.children[0].box_model.content.width, 123.0);
+        assert_eq!(layout.children[0].box_model.content.height, 45.0);
+        let narrow = LayoutEngine::new(320.0, 768.0);
+        let layout = narrow.layout(&dom, &stylesheet).unwrap();
+        assert_eq!(layout.children[0].box_model.content.width, 320.0);
+        // @supports holds at any width, so the height
+        // still applies.
+        assert_eq!(layout.children[0].box_model.content.height, 45.0);
     }
 }

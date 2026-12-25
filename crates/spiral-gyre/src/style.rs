@@ -57,11 +57,16 @@
 //!   Everything else prefixed is ignored.
 //!
 //! Conditional at-rules other than `@layer` (`@media`,
-//! `@supports`, …) are not evaluated: style resolution
-//! has no media or supports context, so their contents
-//! never apply. Pseudo-classes are structural only
-//! (`:root`, `:first-child`, `:last-child`,
-//! `:only-child`, the `nth-*` family, `:empty`);
+//! `@supports`, …) are not evaluated by style resolution
+//! itself, which has no media or supports context:
+//! `LayoutEngine` evaluates `@media`/`@supports` against
+//! its viewport before layout and splices the surviving
+//! rules in place (M3-13, `evaluate_conditional_rules`),
+//! so resolution proper never sees them. Pseudo-classes
+//! are structural only (`:root`, `:first-child`,
+//! `:last-child`, `:only-child`, the `nth-*` family,
+//! `:empty`), plus the functional `:not()` / `:is()` /
+//! `:where()` selector-list pseudo-classes (M3-13);
 //! dynamic and unsupported pseudo-classes never match
 //! statically, and pseudo-elements never match a real
 //! element (Gyre generates no pseudo boxes).
@@ -1282,6 +1287,722 @@ fn collect_declarations(
         }
     }
     out
+}
+
+// ------------------------------------------------------------
+// Conditional group rules: @media / @supports (M3-13)
+// ------------------------------------------------------------
+
+/// The media context layout evaluates `@media` against:
+/// a screen medium at the layout viewport size. Style
+/// resolution itself (`resolve`) has no viewport, so
+/// `LayoutEngine` bakes conditional rules against this
+/// context before laying out; see
+/// `evaluate_conditional_rules`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MediaContext {
+    width: f32,
+    height: f32,
+}
+
+impl MediaContext {
+    /// A screen context at `width` x `height` CSS pixels.
+    /// Non-finite or non-positive dimensions become 0 (no
+    /// width or height feature can match them).
+    pub(crate) fn from_viewport(width: f32, height: f32) -> Self {
+        Self {
+            width: if width.is_finite() && width > 0.0 {
+                width
+            } else {
+                0.0
+            },
+            height: if height.is_finite() && height > 0.0 {
+                height
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Whether any rule in the list is, or contains, a
+/// conditional group rule. `LayoutEngine` uses this to
+/// skip the filtered-sheet clone entirely when a sheet
+/// has no `@media`/`@supports` for evaluation to do.
+pub(crate) fn rules_contain_conditional(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| match rule {
+        Rule::At(at) => {
+            at.name.eq_ignore_ascii_case("media")
+                || at.name.eq_ignore_ascii_case("supports")
+                || at
+                    .block
+                    .as_ref()
+                    .is_some_and(|block| rules_contain_conditional(&block.rules))
+        }
+        Rule::Qualified(_) => false,
+    })
+}
+
+/// Splice an author stylesheet's rules for one layout
+/// pass: `@media` blocks whose query list matches
+/// `media` and `@supports` blocks whose condition holds
+/// are replaced, in place, by their (recursively
+/// evaluated) contents; the rest are dropped. `@layer`
+/// blocks keep their wrapper with evaluated contents,
+/// and every other rule passes through unchanged, so
+/// cascade order is preserved exactly. Statement-form
+/// conditional rules (`@media …;`) carry no rules and
+/// are dropped.
+///
+/// This is the one place conditional rules are
+/// evaluated: resolution proper never sees them, which
+/// is why direct `ResolvedStyle::resolve` callers
+/// without a viewport (paint, find, hit-testing) do not
+/// apply `@media`/`@supports` rules. Wiring those
+/// callers to a media context is tracked as a follow-up
+/// (see the M3-13 Result).
+pub(crate) fn evaluate_conditional_rules(rules: &[Rule], media: &MediaContext) -> Vec<Rule> {
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules {
+        match rule {
+            Rule::Qualified(_) => out.push(rule.clone()),
+            Rule::At(at_rule) if at_rule.name.eq_ignore_ascii_case("media") => {
+                if let Some(block) = &at_rule.block {
+                    let prelude = render_prelude(&at_rule.prelude);
+                    if media_query_list_matches(&prelude, media) {
+                        out.extend(evaluate_conditional_rules(&block.rules, media));
+                    }
+                }
+            }
+            Rule::At(at_rule) if at_rule.name.eq_ignore_ascii_case("supports") => {
+                if let Some(block) = &at_rule.block {
+                    let prelude = render_prelude(&at_rule.prelude);
+                    if supports_condition_matches(&prelude) {
+                        out.extend(evaluate_conditional_rules(&block.rules, media));
+                    }
+                }
+            }
+            Rule::At(at_rule) if at_rule.name.eq_ignore_ascii_case("layer") => {
+                let mut kept = at_rule.clone();
+                if let Some(block) = &mut kept.block {
+                    block.rules = evaluate_conditional_rules(&block.rules, media);
+                }
+                out.push(Rule::At(kept));
+            }
+            Rule::At(_) => out.push(rule.clone()),
+        }
+    }
+    out
+}
+
+/// Split on commas that sit outside any parentheses or
+/// brackets (media query lists, selector arguments the
+/// parser already handled elsewhere are unaffected).
+fn split_top_level_commas(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth: i32 = 0;
+    let mut current = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    parts.push(current);
+    parts
+}
+
+/// Whether a rendered `@media` prelude matches `media`.
+/// An empty query list matches everything; otherwise
+/// any one query in the comma-separated list matching
+/// is enough. A malformed query never matches.
+fn media_query_list_matches(prelude: &str, media: &MediaContext) -> bool {
+    if prelude.trim().is_empty() {
+        return true;
+    }
+    split_top_level_commas(prelude)
+        .iter()
+        .any(|query| media_query_matches(query, media).unwrap_or(false))
+}
+
+/// Evaluate one media query: `[only|not]? (type |
+/// condition) (and condition)*`. Returns `None` for a
+/// malformed query (which then never matches, `not`
+/// included); an unsupported but well-formed condition
+/// evaluates to false before negation.
+fn media_query_matches(query: &str, media: &MediaContext) -> Option<bool> {
+    #[derive(Debug, PartialEq)]
+    enum Tok {
+        Word(String),
+        Cond(String),
+    }
+    let chars: Vec<char> = query.chars().collect();
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            let mut depth: i32 = 0;
+            let start = i;
+            while i < chars.len() {
+                match chars[i] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            toks.push(Tok::Cond(chars[start + 1..i].iter().collect()));
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            return None;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '(' && chars[i] != ')' {
+            i += 1;
+        }
+        toks.push(Tok::Word(
+            chars[start..i]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        ));
+    }
+    if toks.is_empty() {
+        return None;
+    }
+    let mut idx = 0;
+    let mut negate = false;
+    if let Some(Tok::Word(word)) = toks.first() {
+        if word == "only" {
+            idx = 1;
+        } else if word == "not" {
+            negate = true;
+            idx = 1;
+        }
+    }
+    let mut result = match toks.get(idx) {
+        Some(Tok::Word(word)) if word != "and" => {
+            idx += 1;
+            media_type_matches(word)
+        }
+        Some(Tok::Cond(cond)) => {
+            idx += 1;
+            media_condition_matches(cond, media)?
+        }
+        _ => return None,
+    };
+    while idx < toks.len() {
+        match (&toks[idx], toks.get(idx + 1)) {
+            (Tok::Word(word), Some(Tok::Cond(cond))) if word == "and" => {
+                result = media_condition_matches(cond, media)? && result;
+                idx += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some(if negate { !result } else { result })
+}
+
+/// Whether a media type names this engine's medium: a
+/// screen. `all` matches every medium; every other
+/// named or unknown type does not match a screen.
+fn media_type_matches(media_type: &str) -> bool {
+    matches!(media_type, "all" | "screen")
+}
+
+/// Evaluate one parenthesised media condition. Returns
+/// `None` for malformed or unsupported syntax (range
+/// comparisons such as `(width > 600px)`), which makes
+/// the whole query not match; a well-formed condition
+/// over an unsupported feature is simply false.
+fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
+    let cond = cond.trim();
+    if cond.is_empty() {
+        return None;
+    }
+    // Range syntax (`(width > 600px)`, `(400px < width)`)
+    // is well-formed MQ4 but not evaluated here.
+    if cond.bytes().any(|b| matches!(b, b'<' | b'>' | b'=')) {
+        return None;
+    }
+    let (feature, raw_value) = match split_first_top_level_colon(cond) {
+        Some((name, raw)) => (name.trim(), Some(raw.trim())),
+        None => (cond, None),
+    };
+    let feature = feature.to_ascii_lowercase();
+    let feature = feature.as_str();
+    // CSS keywords are ASCII case-insensitive; numeric
+    // values (lengths, ratios, bit counts) are unaffected
+    // by lowercasing, so normalise the whole value once.
+    let value_owned = raw_value.map(|value| value.to_ascii_lowercase());
+    let value = value_owned.as_deref();
+    Some(match feature {
+        "width" => return media_length_feature("", media.width, value, media),
+        "min-width" => return media_length_feature("min-", media.width, value, media),
+        "max-width" => return media_length_feature("max-", media.width, value, media),
+        "height" => return media_length_feature("", media.height, value, media),
+        "min-height" => return media_length_feature("min-", media.height, value, media),
+        "max-height" => return media_length_feature("max-", media.height, value, media),
+        "orientation" => match value {
+            None => true,
+            Some("landscape") => media.width > media.height,
+            Some("portrait") => media.height >= media.width,
+            Some(_) => return None,
+        },
+        "aspect-ratio" | "min-aspect-ratio" | "max-aspect-ratio" => {
+            let Some(raw) = value else {
+                // Bare prefixed forms are invalid; the
+                // bare exact form is true when a ratio
+                // exists at all.
+                return Some(feature == "aspect-ratio" && media.width > 0.0 && media.height > 0.0);
+            };
+            let (a, b) = parse_media_ratio(raw)?;
+            // Compare width/height with a/b by cross
+            // multiplication, with a small relative
+            // tolerance for the equality form.
+            let lhs = media.width * b;
+            let rhs = media.height * a;
+            let tolerance = 0.01 + 1e-6 * lhs.max(rhs);
+            match feature {
+                "aspect-ratio" => (lhs - rhs).abs() <= tolerance,
+                "min-aspect-ratio" => lhs + tolerance >= rhs,
+                _ => lhs <= rhs + tolerance,
+            }
+        }
+        "prefers-color-scheme" => match value {
+            None | Some("light") => true,
+            Some("dark") => false,
+            Some(_) => return None,
+        },
+        "prefers-reduced-motion" => match value {
+            None | Some("no-preference") => true,
+            Some("reduce") => false,
+            Some(_) => return None,
+        },
+        "prefers-contrast" => match value {
+            None | Some("no-preference") => true,
+            Some("less" | "more" | "custom") => false,
+            Some(_) => return None,
+        },
+        "hover" | "any-hover" => match value {
+            None | Some("hover") => true,
+            Some("none") => false,
+            Some(_) => return None,
+        },
+        "pointer" | "any-pointer" => match value {
+            None | Some("fine") => true,
+            Some("coarse" | "none") => false,
+            Some(_) => return None,
+        },
+        "color" | "min-color" | "max-color" => {
+            // sRGB rendering at 8 bits per component.
+            let Some(raw) = value else {
+                return Some(feature == "color");
+            };
+            let bits: f32 = raw.trim().parse().ok()?;
+            match feature {
+                "color" => bits == 8.0,
+                "min-color" => bits <= 8.0,
+                _ => bits >= 8.0,
+            }
+        }
+        // Every other feature (resolution, grid,
+        // update, colour-gamut, …) is unsupported: a
+        // well-formed condition over it is false.
+        _ => false,
+    })
+}
+
+/// Compare one viewport dimension against a media
+/// length for the exact / `min-` / `max-` feature forms.
+/// A bare exact feature is true when the dimension is
+/// non-zero; bare prefixed features are invalid and
+/// never match.
+fn media_length_feature(
+    prefix: &str,
+    dimension: f32,
+    value: Option<&str>,
+    media: &MediaContext,
+) -> Option<bool> {
+    let Some(raw) = value else {
+        return Some(prefix.is_empty() && dimension > 0.0);
+    };
+    let limit = parse_media_length(raw, media)?;
+    Some(match prefix {
+        "min-" => dimension >= limit,
+        "max-" => dimension <= limit,
+        _ => (dimension - limit).abs() < 1e-3,
+    })
+}
+
+/// Parse a media-query length to CSS pixels. `em`/`rem`
+/// anchor at the initial font size (16px), as media
+/// queries require; viewport units use `media`; the
+/// absolute units use the CSS 96px-per-inch anchor. A
+/// unitless value is valid only for zero, and negative
+/// lengths never form a valid width/height query.
+fn parse_media_length(text: &str, media: &MediaContext) -> Option<f32> {
+    let text = text.trim().to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut has_digit = i > digits_start;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let fraction_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_digit |= i > fraction_start;
+    }
+    if !has_digit {
+        return None;
+    }
+    // An exponent counts only when digits (optionally
+    // signed) follow the `e`, so `37.5em` keeps its unit.
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let (number, unit) = text.split_at(i);
+    let value: f32 = number.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let pixels = match unit.trim() {
+        "" => {
+            if value == 0.0 {
+                0.0
+            } else {
+                return None;
+            }
+        }
+        "px" => value,
+        "em" | "rem" => value * 16.0,
+        "vw" | "vi" => value * media.width / 100.0,
+        "vh" | "vb" => value * media.height / 100.0,
+        "vmin" => value * media.width.min(media.height) / 100.0,
+        "vmax" => value * media.width.max(media.height) / 100.0,
+        "in" => value * 96.0,
+        "cm" => value * 96.0 / 2.54,
+        "mm" => value * 96.0 / 25.4,
+        "pt" => value * 96.0 / 72.0,
+        "pc" => value * 16.0,
+        _ => return None,
+    };
+    Some(pixels)
+}
+
+/// Parse an `a/b` media ratio with positive parts.
+fn parse_media_ratio(text: &str) -> Option<(f32, f32)> {
+    let (a, b) = text.split_once('/')?;
+    let a: f32 = a.trim().parse().ok()?;
+    let b: f32 = b.trim().parse().ok()?;
+    if a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite() {
+        Some((a, b))
+    } else {
+        None
+    }
+}
+
+/// The first `:` at nesting depth zero, as byte halves
+/// of `text`.
+fn split_first_top_level_colon(text: &str) -> Option<(&str, &str)> {
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ':' if depth == 0 => return Some((&text[..idx], &text[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte index of the `)` matching the `(` at `open`.
+fn matching_paren_close(text: &str, open: usize) -> Option<usize> {
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices().skip_while(|(i, _)| *i < open) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a rendered `@supports` prelude holds in this
+/// engine. The supported subset is declaration
+/// conditions over properties the cascade knows (values
+/// are checked only for non-emptiness), `selector(…)`
+/// conditions that re-parse, `style(--prop: value)`
+/// custom-property conditions, and `not` / `and` / `or`
+/// composition. Anything else is false.
+fn supports_condition_matches(prelude: &str) -> bool {
+    supports_or(prelude.trim())
+}
+
+fn supports_or(text: &str) -> bool {
+    let parts = split_top_level_keyword(text, "or");
+    if parts.len() > 1 {
+        parts.iter().any(|part| supports_and(part))
+    } else {
+        supports_and(text)
+    }
+}
+
+fn supports_and(text: &str) -> bool {
+    let parts = split_top_level_keyword(text, "and");
+    if parts.len() > 1 {
+        parts.iter().all(|part| supports_unary(part))
+    } else {
+        supports_unary(text)
+    }
+}
+
+fn supports_unary(text: &str) -> bool {
+    let text = text.trim();
+    if let Some(rest) = strip_keyword(text, "not") {
+        return !supports_unary(rest);
+    }
+    supports_primary(text)
+}
+
+fn supports_primary(text: &str) -> bool {
+    let text = text.trim();
+    if text.starts_with('(') {
+        let Some(close) = matching_paren_close(text, 0) else {
+            return false;
+        };
+        if close != text.len() - 1 {
+            return false;
+        }
+        let inner = text[1..close].trim();
+        // A nested condition (parenthesised, negated or
+        // compound) recurses; a plain `prop: value`
+        // inside the parens is a declaration condition.
+        // A declaration whose value contains a top-level
+        // `and`/`or` word (`font-family: A and B`) is
+        // still a declaration: a property name precedes
+        // any such keyword, so gate the compound check on
+        // the inner text not being a declaration.
+        let is_declaration = split_first_top_level_colon(inner).is_some_and(|(prop, _)| {
+            let prop = prop.trim();
+            !prop.is_empty()
+                && prop
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+        if inner.starts_with('(')
+            || strip_keyword(inner, "not").is_some()
+            || (!is_declaration
+                && (split_top_level_keyword(inner, "and").len() > 1
+                    || split_top_level_keyword(inner, "or").len() > 1))
+        {
+            return supports_or(inner);
+        }
+        let Some((prop, value)) = split_first_top_level_colon(inner) else {
+            return false;
+        };
+        return !value.trim().is_empty() && is_supported_property(prop.trim());
+    }
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let name = text[..open].trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    let Some(close) = matching_paren_close(text, open) else {
+        return false;
+    };
+    if close != text.len() - 1 {
+        return false;
+    }
+    let arg = &text[open + 1..close];
+    match name.to_ascii_lowercase().as_str() {
+        "selector" => {
+            let arg = arg.trim();
+            !arg.is_empty() && spiral_fmt::parse_selector_list_str(arg).is_ok()
+        }
+        "style" => match split_first_top_level_colon(arg) {
+            Some((prop, value)) => prop.trim().starts_with("--") && !value.trim().is_empty(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the cascade implements property `prop`, for
+/// `@supports` declaration conditions. Custom
+/// properties are always supported.
+fn is_supported_property(prop: &str) -> bool {
+    if prop.starts_with("--") {
+        return prop.len() > 2;
+    }
+    let canonical = canonical_property_name(prop);
+    KNOWN_PROPERTIES.contains(&canonical.as_str())
+        || matches!(
+            canonical.as_str(),
+            "background" | "font-family" | "font-weight" | "font-style"
+        )
+}
+
+/// Split `text` on each top-level `keyword` (nesting
+/// depth zero, word-bounded). Returns the whole text as
+/// the single part when the keyword never occurs.
+fn split_top_level_keyword(text: &str, keyword: &str) -> Vec<String> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut parts = Vec::new();
+    let mut depth: i32 = 0;
+    let mut start = 0usize;
+    let mut k: usize = 0;
+    // Byte-wise scan; `keyword` is ASCII, so byte
+    // matching and char boundaries agree wherever a
+    // boundary check passes.
+    let bytes = text.as_bytes();
+    let kw = keyword.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while k + kw.len() <= bytes.len() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if bytes[k] == b'\\' {
+                escaped = true;
+            } else if bytes[k] == q {
+                quote = None;
+            }
+            k += 1;
+            continue;
+        }
+        if bytes[k] == b'"' || bytes[k] == b'\'' {
+            quote = Some(bytes[k]);
+            k += 1;
+            continue;
+        }
+        match bytes[k] {
+            b'(' | b'[' => {
+                depth += 1;
+                k += 1;
+                continue;
+            }
+            b')' | b']' => {
+                depth -= 1;
+                k += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0
+            && bytes[k..k + kw.len()].eq_ignore_ascii_case(kw)
+            && text[..k].chars().next_back().is_none_or(|c| !is_word(c))
+            && text[k + kw.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word(c))
+        {
+            parts.push(text[start..k].to_string());
+            k += kw.len();
+            start = k;
+            continue;
+        }
+        // Advance one UTF-8 char.
+        k += text[k..].chars().next().map_or(1, char::len_utf8);
+    }
+    if parts.is_empty() {
+        return vec![text.to_string()];
+    }
+    parts.push(text[start..].to_string());
+    parts
+}
+
+/// Strip a leading whole-word `keyword` from `text`,
+/// returning the trimmed remainder.
+fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let text = text.trim();
+    let rest = text
+        .get(..keyword.len())
+        .filter(|head| head.eq_ignore_ascii_case(keyword))
+        .map(|_| &text[keyword.len()..])?;
+    let boundary = |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if rest.is_empty() || rest.chars().next().is_none_or(boundary) {
+        Some(rest.trim())
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------
@@ -2765,10 +3486,13 @@ fn sibling_position(siblings: &[NodeId], node_id: NodeId, from_end: bool) -> Opt
     })
 }
 
-/// Evaluate a structural pseudo-class. The `of S`
-/// selector-list form of the `nth-*` family is not
-/// supported (its argument fails to parse and the
-/// pseudo-class does not match).
+/// Evaluate a pseudo-class. The `of S` selector-list
+/// form of the `nth-*` family is not supported (its
+/// argument fails to parse and the pseudo-class does not
+/// match). `:not()` / `:is()` / `:where()` evaluate
+/// their selector-list argument against the element
+/// itself (M3-13); `:has()` is not evaluated and never
+/// matches statically.
 fn matches_pseudo_class(dom: &Dom, node_id: NodeId, name: &str, arg: Option<&str>) -> bool {
     match name.to_ascii_lowercase().as_str() {
         "root" => match dom.get_parent(node_id) {
@@ -2805,6 +3529,32 @@ fn matches_pseudo_class(dom: &Dom, node_id: NodeId, name: &str, arg: Option<&str
             match sibling_position(&siblings, node_id, from_end) {
                 Some(index) => nth_matches(a, b, index as i32),
                 None => false,
+            }
+        }
+        "not" | "is" | "where" => {
+            // Functional selector-list pseudo-classes
+            // (M3-13): re-parse the argument string the
+            // CSS parser preserved and match each complex
+            // selector against this element, combinators
+            // included. `:is()`/`:where()` match when any
+            // alternative matches; `:not()` when none
+            // does. An argument that does not re-parse
+            // invalidates the whole selector, so none of
+            // the three matches.
+            let Some(arg) = arg else {
+                return false;
+            };
+            let Ok(list) = spiral_fmt::parse_selector_list_str(arg) else {
+                return false;
+            };
+            let any = list
+                .alternatives
+                .iter()
+                .any(|selector| matches_selector(dom, node_id, selector));
+            if name.eq_ignore_ascii_case("not") {
+                !any
+            } else {
+                any
             }
         }
         _ => false,
@@ -3390,6 +4140,81 @@ mod tests {
     }
 
     #[test]
+    fn not_is_where_match_selector_lists() {
+        let mut dom = Dom::new();
+        let root = dom.create_element("div");
+        dom.append_child(dom.root, root).unwrap();
+        let plain = dom.create_element("p");
+        dom.append_child(root, plain).unwrap();
+        dom.set_attribute(plain, "class", "a b").expect("class");
+        let skipped = dom.create_element("p");
+        dom.append_child(root, skipped).unwrap();
+        dom.set_attribute(skipped, "class", "skip").expect("class");
+        let sheet = spiral_fmt::parse_css(
+            "p:not(.skip) { width: 11px; } \
+             p:is(.a, .missing) { height: 12px; } \
+             p:where(.a) { margin-top: 3px; } \
+             div p:not(:is(.a)) { padding-top: 4px; } \
+             p:not(.a,,) { top: 9px; }",
+        )
+        .expect("css");
+        let plain_style = ResolvedStyle::resolve(&dom, plain, &sheet);
+        assert_eq!(plain_style.width, Some(Value::Length(11.0)));
+        assert_eq!(plain_style.height, Some(Value::Length(12.0)));
+        assert_eq!(plain_style.margin_top, Value::Length(3.0));
+        // Nested :not(:is(.a)) excludes the .a element.
+        assert_eq!(plain_style.padding_top, Value::Length(0.0));
+        // The invalid-argument rule never matches.
+        assert_eq!(plain_style.top, None);
+        let skipped_style = ResolvedStyle::resolve(&dom, skipped, &sheet);
+        assert_eq!(skipped_style.width, None);
+        assert_eq!(skipped_style.height, None);
+        assert_eq!(skipped_style.margin_top, Value::Length(0.0));
+        // …while :not(:is(.a)) applies to it, combinator
+        // in the outer selector included.
+        assert_eq!(skipped_style.padding_top, Value::Length(4.0));
+    }
+
+    #[test]
+    fn not_is_where_pseudo_class_direct() {
+        let mut dom = Dom::new();
+        let p = dom.create_element("p");
+        dom.append_child(dom.root, p).unwrap();
+        dom.set_attribute(p, "class", "a").expect("class");
+        assert!(matches_pseudo_class(&dom, p, "not", Some(".skip")));
+        assert!(!matches_pseudo_class(&dom, p, "not", Some(".a")));
+        assert!(matches_pseudo_class(&dom, p, "is", Some(".a, .b")));
+        assert!(matches_pseudo_class(&dom, p, "where", Some(".a")));
+        // Missing or unparseable arguments never match.
+        assert!(!matches_pseudo_class(&dom, p, "not", None));
+        assert!(!matches_pseudo_class(&dom, p, "is", Some("")));
+        assert!(!matches_pseudo_class(&dom, p, "not", Some(".a,,")));
+        // :has() is not evaluated statically.
+        assert!(!matches_pseudo_class(&dom, p, "has", Some("*")));
+    }
+
+    #[test]
+    fn is_and_where_specificity_drive_the_cascade() {
+        let mut dom = Dom::new();
+        let p = dom.create_element("p");
+        dom.append_child(dom.root, p).unwrap();
+        dom.set_attribute(p, "id", "x").expect("id");
+        dom.set_attribute(p, "class", "a").expect("class");
+        let sheet = spiral_fmt::parse_css(
+            "p:is(#x, .a) { width: 1px; } #x { width: 2px; } \
+             p:where(#x) { height: 1px; } .a { height: 2px; }",
+        )
+        .expect("css");
+        let style = ResolvedStyle::resolve(&dom, p, &sheet);
+        // :is() specificity is (1,0,1) from its #x
+        // argument, beating the later bare #x rule (1,0,0).
+        assert_eq!(style.width, Some(Value::Length(1.0)));
+        // :where() contributes nothing, so the class rule
+        // (0,1,0) beats p:where(#x) at (0,0,1).
+        assert_eq!(style.height, Some(Value::Length(2.0)));
+    }
+
+    #[test]
     fn dynamic_and_pseudo_element_selectors_do_not_match_elements() {
         let (_, _, style) = styled("div:hover { width: 1px; } div::before { height: 2px; }");
         assert_eq!(style.width, None);
@@ -3412,11 +4237,507 @@ mod tests {
     }
 
     #[test]
-    fn media_rules_are_not_evaluated() {
+    fn media_rules_are_not_evaluated_by_resolve_itself() {
         // Style resolution has no media context, so
-        // @media contents never apply (documented subset).
+        // @media contents never apply through resolve();
+        // LayoutEngine evaluates @media/@supports against
+        // its viewport during layout (M3-13; see the
+        // conditional-rule tests below).
         let (_, _, style) = styled("@media screen { div { width: 5px; } }");
         assert_eq!(style.width, None);
+    }
+
+    /// Resolve a lone `div` at a conditional-evaluation
+    /// viewport: parse, bake conditional rules for the
+    /// given viewport size, then resolve.
+    fn styled_media(css: &str, width: f32, height: f32) -> ResolvedStyle {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        let sheet = spiral_fmt::parse_css(css).expect("css parse");
+        let media = MediaContext::from_viewport(width, height);
+        let baked = Stylesheet {
+            rules: evaluate_conditional_rules(&sheet.rules, &media),
+        };
+        ResolvedStyle::resolve(&dom, div, &baked)
+    }
+
+    #[test]
+    fn media_types_and_negation_evaluate() {
+        let width = |css: &str| styled_media(css, 1024.0, 768.0).width;
+        assert_eq!(
+            width("@media screen { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media all { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media only screen { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(width("@media print { div { width: 5px; } }"), None);
+        assert_eq!(width("@media not screen { div { width: 5px; } }"), None);
+        assert_eq!(
+            width("@media not print { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(width("@media tv { div { width: 5px; } }"), None);
+        // An empty query list matches everything.
+        assert_eq!(
+            width("@media { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Comma lists are OR; one match is enough.
+        assert_eq!(
+            width("@media print, (min-width: 600px) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media print, (min-width: 2000px) { div { width: 5px; } }"),
+            None
+        );
+        // Malformed queries never match, `not` included.
+        assert_eq!(width("@media screen and { div { width: 5px; } }"), None);
+        assert_eq!(width("@media not screen and { div { width: 5px; } }"), None);
+    }
+
+    #[test]
+    fn media_width_height_and_orientation_features_evaluate() {
+        let at = |css: &str, w: f32, h: f32| styled_media(css, w, h).width;
+        let wide = "@media (min-width: 600px) { div { width: 5px; } }";
+        assert_eq!(at(wide, 1024.0, 768.0), Some(Value::Length(5.0)));
+        assert_eq!(at(wide, 320.0, 768.0), None);
+        assert_eq!(
+            at(
+                "@media (max-width: 600px) { div { width: 5px; } }",
+                320.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (width: 1024px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (min-height: 700px) and (max-height: 800px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        // Bare exact feature: non-zero dimension.
+        assert_eq!(
+            at("@media (width) { div { width: 5px; } }", 1024.0, 768.0),
+            Some(Value::Length(5.0))
+        );
+        // Orientation at the harness-like viewports.
+        let land = "@media (orientation: landscape) { div { width: 5px; } }";
+        assert_eq!(at(land, 1024.0, 768.0), Some(Value::Length(5.0)));
+        assert_eq!(at(land, 600.0, 900.0), None);
+        assert_eq!(
+            at(
+                "@media (orientation: portrait) { div { width: 5px; } }",
+                600.0,
+                900.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        // Keyword values are ASCII case-insensitive.
+        assert_eq!(
+            at(
+                "@media (orientation: LANDSCAPE) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (orientation: PORTRAIT) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        // Aspect ratio by cross multiplication: 1024x768
+        // is exactly 4/3.
+        assert_eq!(
+            at(
+                "@media (aspect-ratio: 4/3) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (min-aspect-ratio: 16/9) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        // Range syntax is unsupported and never matches.
+        assert_eq!(
+            at(
+                "@media (width > 600px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        // Unknown features are false (and negate cleanly).
+        assert_eq!(
+            at(
+                "@media (unknown-feature: 1) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "@media not (unknown-feature: 1) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+    }
+
+    #[test]
+    fn media_lengths_anchor_units() {
+        let at = |css: &str, w: f32, h: f32| styled_media(css, w, h).width;
+        // em/rem in media queries anchor at 16px:
+        // 40em = 640px.
+        assert_eq!(
+            at(
+                "@media (min-width: 40em) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (min-width: 40em) { div { width: 5px; } }",
+                320.0,
+                768.0
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "@media (min-width: 40rem) { div { width: 5px; } }",
+                320.0,
+                768.0
+            ),
+            None
+        );
+        // Viewport units resolve against the viewport:
+        // 50vw at 1024 is 512, so max-width: 50vw fails.
+        assert_eq!(
+            at(
+                "@media (max-width: 50vw) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "@media (min-width: 50vw) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        // Absolute units: 10in = 960px.
+        assert_eq!(
+            at(
+                "@media (min-width: 10in) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        // Unitless non-zero and negative lengths are
+        // invalid queries and never match.
+        assert_eq!(
+            at(
+                "@media (min-width: 600) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "@media (min-width: -5px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "@media (min-width: 0) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+    }
+
+    #[test]
+    fn media_preference_features_evaluate() {
+        let width = |css: &str| styled_media(css, 1024.0, 768.0).width;
+        assert_eq!(
+            width("@media (prefers-color-scheme: light) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (prefers-color-scheme: dark) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@media (prefers-reduced-motion: no-preference) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (prefers-reduced-motion: reduce) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@media (hover: hover) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(width("@media (hover: none) { div { width: 5px; } }"), None);
+        assert_eq!(
+            width("@media (pointer: fine) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Keyword values are ASCII case-insensitive, and
+        // a recognised keyword negates instead of
+        // invalidating the query.
+        assert_eq!(
+            width("@media (prefers-color-scheme: LIGHT) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (prefers-color-scheme: DARK) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@media not (prefers-color-scheme: DARK) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (prefers-reduced-motion: NO-PREFERENCE) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (hover: HOVER) and (pointer: FINE) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+    }
+
+    #[test]
+    fn conditional_containment_scan_finds_nested_rules() {
+        let contains = |css: &str| {
+            let sheet = spiral_fmt::parse_css(css).expect("css parse");
+            rules_contain_conditional(&sheet.rules)
+        };
+        assert!(!contains("div { width: 1px; }"));
+        assert!(!contains("@layer a { div { width: 1px; } }"));
+        assert!(!contains("@keyframes k { div { width: 1px; } }"));
+        assert!(contains("@media screen { div { width: 1px; } }"));
+        assert!(contains(
+            "@supports (display: flex) { div { width: 1px; } }"
+        ));
+        assert!(contains(
+            "@layer a { @media screen { div { width: 1px; } } }"
+        ));
+        assert!(contains(
+            "@media screen { @layer a { div { width: 1px; } } }"
+        ));
+    }
+
+    #[test]
+    fn conditional_rules_splice_in_place_and_recurse() {
+        // Cascade order is preserved: a matching @media
+        // earlier than a plain rule loses to it.
+        let style = styled_media(
+            "@media screen { div { width: 1px; } } div { width: 2px; }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, Some(Value::Length(2.0)));
+        let style = styled_media(
+            "div { width: 2px; } @media screen { div { width: 1px; } }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, Some(Value::Length(1.0)));
+        // Nested conditional rules recurse.
+        let style = styled_media(
+            "@media screen { @media (min-width: 600px) { div { width: 7px; } } }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, Some(Value::Length(7.0)));
+        let style = styled_media(
+            "@media screen { @media (min-width: 2000px) { div { width: 7px; } } }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, None);
+        // @layer keeps its wrapper in both directions.
+        let style = styled_media(
+            "@media screen { @layer a { div { width: 3px; } } }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, Some(Value::Length(3.0)));
+        let style = styled_media(
+            "@layer a { @media (min-width: 600px) { div { width: 3px; } } }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, Some(Value::Length(3.0)));
+        let style = styled_media(
+            "@layer a { @media (min-width: 2000px) { div { width: 3px; } } }",
+            1024.0,
+            768.0,
+        );
+        assert_eq!(style.width, None);
+    }
+
+    #[test]
+    fn supports_conditions_evaluate() {
+        let width = |css: &str| styled_media(css, 1024.0, 768.0).width;
+        assert_eq!(
+            width("@supports (display: flex) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (unknown-prop: 1) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@supports not (unknown-prop: 1) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (display: flex) and (width: 1px) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (display: flex) and (unknown-prop: 1) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@supports (unknown-prop: 1) or (display: flex) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports ((display: flex)) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (not (unknown-prop: 1)) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Empty declaration values do not hold.
+        assert_eq!(width("@supports (display: ) { div { width: 5px; } }"), None);
+        // Custom properties are supported.
+        assert_eq!(
+            width("@supports (--brand: 1) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports style(--brand: 1) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // selector() holds when the argument parses.
+        assert_eq!(
+            width("@supports selector(div.a, #b) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(width("@supports selector() { div { width: 5px; } }"), None);
+        assert_eq!(
+            width("@supports font-tech(color-COLRv1) { div { width: 5px; } }"),
+            None
+        );
+        // Condition keywords are ASCII case-insensitive.
+        assert_eq!(
+            width("@supports (display: flex) AND (color: red) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports NOT (unknown-prop: 1) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Quoted strings are skipped when balancing parens and
+        // splitting on the declaration colon.
+        assert_eq!(
+            width("@supports (font-family: \")\") { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (font-family: \"a:b\") { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (font-family: \")\") and (display: flex) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // A declaration value containing a top-level
+        // `and`/`or` word is still one declaration
+        // condition (values are checked non-empty only).
+        assert_eq!(
+            width("@supports (font-family: A and B) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (font-family: A or B) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports not (font-family: A and B) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@supports (font-family: A and B) and (display: flex) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports ((font-family: A and B)) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Vendor-prefixed known properties hold via their
+        // canonical alias.
+        assert_eq!(
+            width("@supports (-webkit-flex-direction: column) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // @supports nested in @media recurses both ways.
+        assert_eq!(
+            width("@media screen { @supports (display: flex) { div { width: 6px; } } }"),
+            Some(Value::Length(6.0))
+        );
+        assert_eq!(
+            width("@media print { @supports (display: flex) { div { width: 6px; } } }"),
+            None
+        );
     }
 
     #[test]

@@ -21,8 +21,15 @@ grid-gap	1	1
 grid-two-col	1	1
 inline-block-row	1	1
 inline-wrap	1	1
+is-selector	1	1
+media-min-width-match	1	1
+media-min-width-nomatch	1	1
+media-screen-print	1	1
 nested-padding	1	1
+not-selector	1	1
+overflow-hidden-clip	1	1
 percent-height	1	1
 relative-offset	1	1
 sticky-in-flow	1	1
+supports-conditions	1	1
 text-align-center	1	1

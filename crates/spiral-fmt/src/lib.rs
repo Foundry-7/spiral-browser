@@ -147,9 +147,10 @@ pub fn parse_css(source: &str) -> Result<css::Stylesheet, FormatError> {
 // while still exposing the types callers need.
 #[allow(unused_imports)]
 pub use css::{
-    parse as parse_stylesheet, AtBlock, AtRule, AttributeCase, AttributeMatcher, AttributeSelector,
-    Combinator, ComplexSelector, ComplexSelectorStep, CompoundSelector, Declaration, QualifiedRule,
-    Rule, SelectorList, Specificity, Stylesheet, TypeSelector, Value,
+    parse as parse_stylesheet, parse_selector_list_str, AtBlock, AtRule, AttributeCase,
+    AttributeMatcher, AttributeSelector, Combinator, ComplexSelector, ComplexSelectorStep,
+    CompoundSelector, Declaration, QualifiedRule, Rule, SelectorList, Specificity, Stylesheet,
+    TypeSelector, Value,
 };
 
 mod css;
