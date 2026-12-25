@@ -1,9 +1,9 @@
 ---
 id: M3-42
 title: Find-in-page counts text the page does not show
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-42
+agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
   - M3-40
 owns:
