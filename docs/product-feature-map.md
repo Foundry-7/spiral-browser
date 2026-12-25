@@ -41,7 +41,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 
 | Area | Shipped | Open |
 |---|---|---|
-| History, downloads, find-in-page | M3-02, M3-21 | M3-42 |
+| History, downloads, find-in-page | M3-02, M3-21, M3-42 | — |
 | Windowed shell, per-site renderers | M3-01, M3-19, M3-37, M3-60 | — |
 | Page stylesheets, other page files, images | M3-50, M3-51, M3-52 | — |
 | Scrolling, links, back/forward, forms in the window | M3-53, M3-54, M3-55 | M3-70 |
