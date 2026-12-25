@@ -98,7 +98,10 @@ OpenChamber's); this ADR adopts the review half.
    policy; spiralbrowser.com policy created for the bot
    workflows), each restricted to the bot/intake workflow
    paths and the events `pull_request_target`,
-   `issue_comment`, `pull_request_review_comment`. Without
+   `issue_comment`, `pull_request_review_comment` (the
+   spiral-browser policy additionally allows `push` and
+   `workflow_dispatch` for the merge-conflict labeller, per
+   the M3-44 paragraph below). Without
    it, manual commands still work but automatic reviews
    silently never start — the symptom that surfaced this.
    Environment branch policies do not substitute for it.
@@ -115,9 +118,13 @@ OpenChamber's); this ADR adopts the review half.
    declares one, requires adding that event to the policy in
    the same change (owner action in Settings → Actions →
    Policies, or the REST API). `owner-approval-reset.yml`
-   declares only `pull_request_target` and is deliberately
-   not targeted; the default block still applies to it, so
-   its runs skip cleanly.
+   declares only `pull_request_target`; it is now also
+   targeted by policy 36679 (added 2026-12-25) so its
+   label-removal job cannot be default-blocked at startup
+   on fork PRs, where a startup failure would leave a stale
+   `owner:approved` label on a new head. On same-repo PRs
+   its job is created and skips via the label `if:`
+   condition when the label is absent.
 
 ## Consequences
 

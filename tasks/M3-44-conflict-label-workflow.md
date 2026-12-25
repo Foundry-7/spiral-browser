@@ -71,8 +71,11 @@ evidence (read-only `gh` calls, nothing written):
   only `pull_request_target`/`issue_comment`/
   `pull_request_review_comment`, so they are unaffected.
   `owner-approval-reset.yml` declares only
-  `pull_request_target` and is not targeted; its runs skip
-  cleanly under the default block.
+  `pull_request_target`; it was untargeted at diagnosis
+  (same-repo runs create the reset job and skip via its
+  label `if:`), and policy 36679 now targets it too
+  (2026-12-25) so fork-PR pushes cannot startup-fail the
+  label removal.
 
 In-repo changes (complete; the fix itself is an owner action
 outside the tree):
