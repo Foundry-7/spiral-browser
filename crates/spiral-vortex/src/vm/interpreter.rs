@@ -347,6 +347,11 @@ struct EvalFrame {
     home_object: Option<JsValue>,
     super_class: Option<JsValue>,
     super_called: bool,
+    /// The `this` value `super(...)` rebound to, when it
+    /// differs from the preallocated instance (for example
+    /// `ArrayCreate` on a subclass instance). A derived
+    /// constructor that returns no object yields this.
+    bound_this: Option<JsValue>,
     class_fields: Vec<ResolvedField>,
     class_env: Option<Environment>,
     fields_initialized: bool,
@@ -1044,7 +1049,7 @@ impl Interpreter {
     pub(crate) fn is_array_value(&self, value: &JsValue) -> bool {
         match value.as_object() {
             Some(obj) => {
-                if obj.class == "Array" {
+                if obj.class() == "Array" {
                     return true;
                 }
                 match obj.proxy() {
@@ -1070,6 +1075,7 @@ impl Interpreter {
         };
         let prototype = self.ctor_prototype(error_name);
         let obj = JsObject::with_prototype(class, Some(prototype));
+        obj.set_error_data();
         obj.define_descriptor(
             "message",
             PropDesc::data_attrs(JsValue::String(message), true, false, true),
@@ -1117,7 +1123,7 @@ impl Interpreter {
                         Some(JsValue::String(text)) => text,
                         _ => value.to_string(),
                     };
-                    return match obj.class {
+                    return match obj.class() {
                         "TypeError" => VortexError::TypeError(message),
                         "RangeError" => VortexError::RangeError(message),
                         "ReferenceError" => VortexError::ReferenceError(message),
@@ -1451,7 +1457,7 @@ impl Interpreter {
                 }
                 // Boxed `String` objects expose length and indices
                 // from their primitive payload.
-                if obj.class == "String" {
+                if obj.class() == "String" {
                     if let Some(JsValue::String(text)) = obj.primitive_value() {
                         if key.as_str() == Some("length") {
                             return Ok(JsValue::Number(
@@ -1539,7 +1545,7 @@ impl Interpreter {
         let Some(key) = key.as_str() else {
             return;
         };
-        if obj.class != "Array" {
+        if obj.class() != "Array" {
             return;
         }
         if key == "length" {
@@ -1589,8 +1595,10 @@ impl Interpreter {
             JsValue::Null => Err(type_error(format!(
                 "Cannot set properties of null (setting '{key_label}')"
             ))),
-            JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) => Ok(false),
-            JsValue::Symbol(_) | JsValue::BigInt => Err(type_error(format!(
+            JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) | JsValue::Symbol(_) => {
+                Ok(false)
+            }
+            JsValue::BigInt => Err(type_error(format!(
                 "Cannot set properties of {} (setting '{key_label}')",
                 base.type_of()
             ))),
@@ -1611,7 +1619,7 @@ impl Interpreter {
                     let target = slot.target.clone();
                     return self.set_with_receiver_key(&target, key, value, target.clone());
                 }
-                if obj.class == "Array" && key_str == Some("length") {
+                if obj.class() == "Array" && key_str == Some("length") {
                     let number = self.to_number_value(&value)?;
                     // ArraySetLength: the value must already be a
                     // uint32 (`len = ToUint32(num)`; a mismatch is
@@ -1662,7 +1670,7 @@ impl Interpreter {
                     }
                     return Ok(true);
                 }
-                if obj.class == "String" && obj.primitive_value().is_some() {
+                if obj.class() == "String" && obj.primitive_value().is_some() {
                     let is_index = key_str
                         .map(|s| {
                             s.parse::<usize>()
@@ -1829,6 +1837,24 @@ impl Interpreter {
                     }
                     return self.has_property_key(&slot.target, key);
                 }
+                // Boxed `String` objects expose length and
+                // indices as own properties (the get path
+                // already reads them virtually), so `in` and
+                // HasProperty see them too.
+                if obj.class() == "String" {
+                    if let Some(JsValue::String(text)) = obj.primitive_value() {
+                        if let Some(key_str) = key.as_str() {
+                            if key_str == "length" {
+                                return Ok(true);
+                            }
+                            if let Ok(index) = key_str.parse::<usize>() {
+                                if index.to_string() == key_str {
+                                    return Ok(index < crate::value::string::utf16_len(&text));
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(self.find_descriptor_in_chain_key(&obj, key).is_some())
             }
             JsValue::BigInt => Ok(false),
@@ -1862,6 +1888,22 @@ impl Interpreter {
                 let obj = obj.clone();
                 if obj.proxy().is_some() {
                     return Ok(self.get_own_property_descriptor_key(base, key)?.is_some());
+                }
+                // Boxed `String` length/indices are own
+                // properties, matching the get path.
+                if obj.class() == "String" {
+                    if let Some(JsValue::String(text)) = obj.primitive_value() {
+                        if let Some(key_str) = key.as_str() {
+                            if key_str == "length" {
+                                return Ok(true);
+                            }
+                            if let Ok(index) = key_str.parse::<usize>() {
+                                if index.to_string() == key_str {
+                                    return Ok(index < crate::value::string::utf16_len(&text));
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(obj.has_own_key(key))
             }
@@ -2590,7 +2632,7 @@ impl Interpreter {
                     Some(proto) if proto.is_object() => proto,
                     _ => self.object_prototype.clone(),
                 };
-                let instance = self.create_object(obj.class, Some(prototype));
+                let instance = self.create_object(obj.class(), Some(prototype));
                 let native = self.native_fns.get(index).cloned().ok_or_else(|| {
                     FlowError::Engine(VortexError::Internal(format!(
                         "native function #{index} is not registered"
@@ -2724,7 +2766,7 @@ impl Interpreter {
                     // through a subclass `super(...)` call):
                     // fields are initialised by the `super(...)`
                     // handling inside the body.
-                    let (result, super_called) = self.run_user_function_full(
+                    let (result, super_called, bound_this) = self.run_user_function_full(
                         ctor_uf,
                         instance.clone(),
                         args,
@@ -2740,7 +2782,11 @@ impl Interpreter {
                              before super() is called",
                         ));
                     }
-                    Ok(instance)
+                    // Yield the `this` `super(...)` rebound
+                    // to (for example the `ArrayCreate` result
+                    // of an `Array` subclass), not the
+                    // preallocated instance handle.
+                    Ok(bound_this.unwrap_or(instance))
                 } else {
                     self.init_class_fields(&data.fields, &instance, &ctor_uf.env)?;
                     let result =
@@ -2821,7 +2867,7 @@ impl Interpreter {
         this_arg: JsValue,
         args: Vec<JsValue>,
     ) -> FlowResult<JsValue> {
-        let (value, _) = self.run_user_function_full(uf.clone(), this_arg, args, &[], None)?;
+        let (value, ..) = self.run_user_function_full(uf.clone(), this_arg, args, &[], None)?;
         Ok(value)
     }
 
@@ -2848,7 +2894,8 @@ impl Interpreter {
     }
 
     /// Execute a user function body, also reporting whether a
-    /// derived constructor called `super(...)`.
+    /// derived constructor called `super(...)` and the `this`
+    /// value that call rebound to, if any.
     fn run_user_function_full(
         &mut self,
         uf: UserFunction,
@@ -2856,7 +2903,7 @@ impl Interpreter {
         args: Vec<JsValue>,
         class_fields: &[ResolvedField],
         class_env: Option<Environment>,
-    ) -> FlowResult<(JsValue, bool)> {
+    ) -> FlowResult<(JsValue, bool, Option<JsValue>)> {
         let this_value = self.resolve_this(&uf, this_arg);
         let snapshot = self.snapshot_exec();
         self.await_ctx = None;
@@ -2867,6 +2914,7 @@ impl Interpreter {
             home_object: uf.home_object.clone(),
             super_class: uf.super_class.clone(),
             super_called: false,
+            bound_this: None,
             class_fields: class_fields.to_vec(),
             class_env: class_env.clone().or_else(|| {
                 if class_fields.is_empty() {
@@ -2891,6 +2939,7 @@ impl Interpreter {
         });
         let frame = self.frames.pop().unwrap_or_default();
         let super_called = frame.super_called;
+        let bound_this = frame.bound_this.clone();
         self.restore_exec(snapshot);
         match result {
             // Only an explicit `return` (or an arrow expression
@@ -2898,8 +2947,8 @@ impl Interpreter {
             // function result. A block body that falls off the
             // end returns `undefined`, never the completion
             // value of its last statement.
-            Ok(Flow::Return(value)) => Ok((value, super_called)),
-            Ok(_) => Ok((JsValue::Undefined, super_called)),
+            Ok(Flow::Return(value)) => Ok((value, super_called, bound_this)),
+            Ok(_) => Ok((JsValue::Undefined, super_called, bound_this)),
             Err(error) => Err(error),
         }
     }
@@ -3346,6 +3395,7 @@ impl Interpreter {
             home_object: func.home_object.clone(),
             super_class: func.super_class.clone(),
             super_called: false,
+            bound_this: None,
             class_fields: Vec::new(),
             class_env: None,
             fields_initialized: false,
@@ -4942,10 +4992,7 @@ impl Interpreter {
                 self.get_with_receiver_key(&base, &key, receiver)
             }
             ExprKind::SuperCall(args) => {
-                let mut values = Vec::new();
-                for arg in args {
-                    values.push(self.eval_expr(arg)?);
-                }
+                let values = self.eval_arguments(args)?;
                 self.eval_super_call(values)
             }
             ExprKind::Call { callee, args } => self.eval_call(callee, args),
@@ -5139,6 +5186,9 @@ impl Interpreter {
             this_value
         };
         self.this = bound_this.clone();
+        if let Some(frame) = self.frames.last_mut() {
+            frame.bound_this = Some(bound_this.clone());
+        }
         let already = self
             .frames
             .last()
@@ -5885,5 +5935,25 @@ mod tests {
             "var p = new Proxy({ n: 20 }, { get: function (t, k) { return t[k] + 22; } }); p.n",
         );
         assert!(matches!(result, JsValue::Number(v) if v == 42.0));
+    }
+
+    #[test]
+    fn test_caught_engine_error_has_error_data_tag() {
+        // Engine-raised errors are built by `make_error`, which
+        // must mark them with [[ErrorData]] so the tag lookup
+        // reports "Error" (native error instances already do).
+        let result = eval("try { null.x; } catch (e) { Object.prototype.toString.call(e); }");
+        assert_eq!(result, JsValue::String("[object Error]".to_string()));
+        let result = eval("try { null.x; } catch (e) { e instanceof TypeError; }");
+        assert_eq!(result, JsValue::Bool(true));
+    }
+
+    #[test]
+    fn test_symbol_primitive_sloppy_write_yields_rhs() {
+        // Sloppy-mode writes to a Symbol primitive are ignored
+        // (like number/string/boolean primitives) and the
+        // assignment expression yields the RHS, not a TypeError.
+        let result = eval("var s = Symbol(); s.foo = 1");
+        assert!(matches!(result, JsValue::Number(v) if v == 1.0));
     }
 }

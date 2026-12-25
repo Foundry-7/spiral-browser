@@ -345,6 +345,12 @@ pub(crate) enum PromiseReaction {
 }
 
 struct JsObjectInner {
+    /// Internal `[[Class]]` name (e.g. `"Array"`, `"Date"`,
+    /// `"RegExp"`). Shared by every handle to this object, so
+    /// a class tag assigned through one handle (for example
+    /// `ArrayCreate` on a subclass instance) is visible
+    /// through all of them.
+    class: &'static str,
     properties: Vec<(PropKey, PropDesc)>,
     prototype: Option<JsValue>,
     callable: Option<CallableData>,
@@ -362,8 +368,6 @@ struct JsObjectInner {
 /// A JavaScript object: an `Rc` handle to shared property storage.
 #[derive(Clone)]
 pub struct JsObject {
-    /// Internal `[[Class]]` name (e.g. `"Array"`, `"Date"`, `"RegExp"`).
-    pub class: &'static str,
     inner: Rc<RefCell<JsObjectInner>>,
 }
 
@@ -373,8 +377,8 @@ impl JsObject {
     /// `Object.prototype` at creation in script code).
     pub fn new(class: &'static str) -> Self {
         Self {
-            class,
             inner: Rc::new(RefCell::new(JsObjectInner {
+                class,
                 properties: Vec::new(),
                 prototype: None,
                 callable: None,
@@ -403,6 +407,18 @@ impl JsObject {
     /// True when both handles share the same underlying object.
     pub fn same_object(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// The internal `[[Class]]` name shared by all handles to
+    /// this object.
+    pub(crate) fn class(&self) -> &'static str {
+        self.inner.borrow().class
+    }
+
+    /// Set the internal `[[Class]]` name on the shared record,
+    /// visible through every handle.
+    pub(crate) fn set_class(&self, class: &'static str) {
+        self.inner.borrow_mut().class = class;
     }
 
     /// Stable identity of the shared record, for clone memoisation
@@ -741,7 +757,7 @@ impl fmt::Debug for JsObject {
             let inner = self.inner.borrow();
             inner.properties.iter().map(|(k, _)| k.label()).collect()
         };
-        write!(f, "JsObject(class={:?}, keys={keys:?})", self.class)
+        write!(f, "JsObject(class={:?}, keys={keys:?})", self.class())
     }
 }
 
@@ -772,6 +788,17 @@ mod tests {
         assert_eq!(obj.get("count"), Some(JsValue::Number(1.0)));
         assert!(obj.same_object(&alias));
         assert_eq!(obj, alias);
+    }
+
+    #[test]
+    fn test_class_shared_across_handles() {
+        // The class tag lives in the shared record, so setting
+        // it through one handle (ArrayCreate on a subclass
+        // instance) is visible through every other handle.
+        let obj = JsObject::new("Object");
+        let alias = obj.clone();
+        alias.set_class("Array");
+        assert_eq!(obj.class(), "Array");
     }
 
     #[test]

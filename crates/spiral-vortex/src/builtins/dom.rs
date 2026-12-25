@@ -264,7 +264,7 @@ mod tests {
     fn test_element_object_reflection() {
         let (dom, div, _) = sample_dom();
         let el = create_element_object(div, &dom).expect("element object");
-        assert_eq!(el.class, "Element");
+        assert_eq!(el.class(), "Element");
         assert_eq!(prop(&el, "tagName"), JsValue::String("DIV".into()));
         assert_eq!(prop(&el, "localName"), JsValue::String("div".into()));
         assert_eq!(prop(&el, "id"), JsValue::String("main".into()));
@@ -283,7 +283,7 @@ mod tests {
         let JsValue::Object(class_list) = prop(&el, "classList") else {
             panic!("classList must be an object");
         };
-        assert_eq!(class_list.class, "DOMTokenList");
+        assert_eq!(class_list.class(), "DOMTokenList");
         assert_eq!(prop(&class_list, "length"), JsValue::Number(2.0));
         assert_eq!(prop(&class_list, "1"), JsValue::String("beta".into()));
         assert_eq!(
@@ -294,18 +294,18 @@ mod tests {
         let JsValue::Object(dataset) = prop(&el, "dataset") else {
             panic!("dataset must be an object");
         };
-        assert_eq!(dataset.class, "DOMStringMap");
+        assert_eq!(dataset.class(), "DOMStringMap");
         assert_eq!(prop(&dataset, "userId"), JsValue::String("42".into()));
         // attributes NamedNodeMap snapshot
         let JsValue::Object(attrs) = prop(&el, "attributes") else {
             panic!("attributes must be an object");
         };
-        assert_eq!(attrs.class, "NamedNodeMap");
+        assert_eq!(attrs.class(), "NamedNodeMap");
         assert_eq!(prop(&attrs, "length"), JsValue::Number(4.0));
         let JsValue::Object(id_attr) = prop(&attrs, "id") else {
             panic!("named attr must be an object");
         };
-        assert_eq!(id_attr.class, "Attr");
+        assert_eq!(id_attr.class(), "Attr");
         assert_eq!(prop(&id_attr, "value"), JsValue::String("main".into()));
     }
 
@@ -337,7 +337,7 @@ mod tests {
         let JsValue::Object(child_nodes) = prop(&el, "childNodes") else {
             panic!("childNodes must be an object");
         };
-        assert_eq!(child_nodes.class, "NodeList");
+        assert_eq!(child_nodes.class(), "NodeList");
         assert_eq!(prop(&child_nodes, "length"), JsValue::Number(2.0));
         let JsValue::Object(first) = prop(&child_nodes, "0") else {
             panic!("first child must be an object");
@@ -346,17 +346,17 @@ mod tests {
         let JsValue::Object(second) = prop(&child_nodes, "1") else {
             panic!("second child must be an object");
         };
-        assert_eq!(second.class, "Text");
+        assert_eq!(second.class(), "Text");
         assert_eq!(prop(&second, "data"), JsValue::String("hello".into()));
         // children HTMLCollection: elements only
         let JsValue::Object(children) = prop(&el, "children") else {
             panic!("children must be an object");
         };
-        assert_eq!(children.class, "HTMLCollection");
+        assert_eq!(children.class(), "HTMLCollection");
         assert_eq!(prop(&children, "length"), JsValue::Number(1.0));
         // direct builders agree
         let live = dom.child_node_list(div);
-        assert_eq!(create_node_list_object(&live, &dom).class, "NodeList");
+        assert_eq!(create_node_list_object(&live, &dom).class(), "NodeList");
         let frozen = dom.static_node_list(vec![span]);
         let frozen_obj = create_node_list_object(&frozen, &dom);
         assert_eq!(prop(&frozen_obj, "length"), JsValue::Number(1.0));
@@ -369,7 +369,7 @@ mod tests {
         let dt = dom.create_document_type("html", "-//W3C//DTD HTML 4.01//EN", "sys.dtd");
         dom.append_child(dom.root, dt).unwrap();
         let obj = create_document_type_object(dt, &dom).expect("doctype object");
-        assert_eq!(obj.class, "DocumentType");
+        assert_eq!(obj.class(), "DocumentType");
         assert_eq!(prop(&obj, "name"), JsValue::String("html".into()));
         assert_eq!(
             prop(&obj, "publicId"),

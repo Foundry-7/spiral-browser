@@ -77,7 +77,7 @@ fn type_error(message: impl Into<String>) -> FlowError {
     FlowError::Engine(VortexError::TypeError(message.into()))
 }
 
-fn require_object(
+pub(crate) fn require_object(
     interp: &mut Interpreter,
     value: &JsValue,
     what: &str,
@@ -163,7 +163,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 if let Some(slot) = obj.proxy() {
                     match slot.target.as_object() {
-                        Some(target) => target.class.to_string(),
+                        Some(target) => target.class().to_string(),
                         None => "Object".to_string(),
                     }
                 } else if obj.has_error_data() {
@@ -171,11 +171,11 @@ pub(crate) fn install(interp: &mut Interpreter) {
                     // TypeError/RangeError/... instances —
                     // reports "Error", never its class name.
                     "Error".to_string()
-                } else if is_error_class(obj.class) {
+                } else if is_error_class(obj.class()) {
                     // Error prototype objects carry no
                     // [[ErrorData]] slot.
                     "Object".to_string()
-                } else if obj.class == "Symbol" {
+                } else if obj.class() == "Symbol" {
                     // "Symbol" only when the object wraps a
                     // Symbol primitive ([[SymbolData]]);
                     // Symbol.prototype itself reports "Object".
@@ -184,7 +184,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
                         _ => "Object".to_string(),
                     }
                 } else {
-                    obj.class.to_string()
+                    obj.class().to_string()
                 }
             }
             JsValue::Symbol(_) => "Symbol".to_string(),

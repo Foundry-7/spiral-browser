@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn navigator_defaults_to_en_au() {
         let nav = create_navigator_object(&[]);
-        assert_eq!(nav.class, "Navigator");
+        assert_eq!(nav.class(), "Navigator");
         assert_eq!(prop(&nav, "language"), JsValue::String("en-AU".to_string()));
         let JsValue::Object(languages) = prop(&nav, "languages") else {
             panic!("languages must be an object");

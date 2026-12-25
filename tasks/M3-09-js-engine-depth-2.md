@@ -236,6 +236,77 @@ Commands run for the fix round, with outcomes:
   timeout: **ALL GREEN** (fmt, clippy, workspace tests,
   build, orphan-exports and doc-drift audits: 0 findings).
 
+Fix round 2 for the PR #189 review (head `fc94793`), all
+inside `crates/spiral-vortex/` plus this file:
+
+- **`ArraySpeciesCreate` (§9.4.2.3).** Only an `undefined`
+  `constructor` (or a nullish species on an object
+  `constructor`) falls back to `%Array%`; any other
+  non-object `constructor` (`42`, `null`, strings) now
+  throws `TypeError`, and `[Symbol.species]` is read from
+  object `constructor` values whether or not they are
+  themselves constructors (`{ [Symbol.species]: MyArr }`
+  constructs `MyArr`; a non-constructor species there
+  throws). The earlier test asserting `a.constructor = 42`
+  succeeds is replaced by TypeError assertions.
+- **`concat` receiver and result writes.** `this` is
+  coerced with `ToObject` (`require_object`, now
+  `pub(crate)`) before species creation and spreading, so
+  `Array.prototype.concat.call(42)` yields a `Number`
+  wrapper element and a spreadable string receiver spreads
+  into characters (the latter needed boxed-`String`
+  length/index presence in `has_property_key` and
+  `has_own_property_key`, matching the existing virtual
+  get path). Element writes are `CreateDataPropertyOrThrow`:
+  a non-extensible species result or a non-configurable
+  existing index throws `TypeError` instead of being
+  mutated directly. The final `length` goes through
+  `Set` (`set_property`, throwing on rejection), so a
+  species-prototype `length` setter runs.
+- **Array subclass instances keep `class = "Array"`.** The
+  class tag now lives in the shared `JsObjectInner` record
+  (`JsObject::class()` / `set_class()`, all former `.class`
+  field reads updated), so `ArrayCreate` on a subclass
+  instance is visible through every handle. Independently,
+  `eval_super_call` now records the rebound `this` on the
+  frame and a derived constructor with no object return
+  yields that bound `this` instead of the preallocated
+  instance; `SuperCall` arguments now go through
+  `eval_arguments`, so `super(...args)` spreads like other
+  calls (previously the rest array was passed whole).
+  Regression: `class MyArray extends Array {
+  constructor(...args) { super(...args); } }` —
+  `new MyArray(1, 2)` is an array of length 2 and its
+  `concat` result stays `MyArray`.
+- **Engine errors carry `[[ErrorData]]`.**
+  `Interpreter::make_error` now calls `set_error_data()`
+  like the native error constructors, so caught engine
+  errors (and `Promise.any` aggregates built the same
+  way) report `[object Error]` from
+  `Object.prototype.toString` instead of `[object Object]`.
+- **Sloppy writes to Symbol primitives.** `Symbol` joined
+  the `Ok(false)` arm in `set_with_receiver_key` alongside
+  string/number/boolean, so `var s = Symbol(); s.foo = 1`
+  yields `1` in sloppy mode instead of throwing.
+
+Commands run for fix round 2, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-vortex` — first run 225 passed /
+  2 failed (the new rest-`super(...args)` spread and the
+  spreadable-string `HasProperty` cases above, both fixed
+  at the root); final run **227 passed, 0 failed,
+  2 ignored**, plus 38 `vortex_surface` tests passed.
+- `cargo fmt --all` — applied (no output).
+- `cargo run --release --manifest-path tests/test262-smoke/Cargo.toml`
+  (accept, exact command) — exit 0, **TOTAL 164/326
+  (50.3%)**, unchanged per area (the incidental
+  `tests/test262-smoke/Cargo.lock` regeneration from that
+  run was reverted as outside `owns:`).
+- `just check` — **ALL GREEN** (fmt, clippy, workspace
+  tests, build, orphan-exports and doc-drift audits:
+  0 findings).
+
 Left over, each owned by a named task:
 
 - Baseline refresh 148→164 rows and harness fail-closed

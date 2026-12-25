@@ -32,7 +32,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             ));
         }
         let target_callable = interp.is_callable(&target);
-        let class: &'static str = target.as_object().map(|o| o.class).unwrap_or("Object");
+        let class: &'static str = target.as_object().map(|o| o.class()).unwrap_or("Object");
         let target_prototype = target.as_object().and_then(|obj| obj.prototype_value());
         let proxy_obj = crate::value::object::JsObject::with_prototype(class, target_prototype);
         proxy_obj.set_proxy(crate::value::object::ProxySlot {
