@@ -1,9 +1,9 @@
 ---
 id: M3-13
 title: Layout/CSS depth 2
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-13
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-07
   - M3-06
