@@ -1546,12 +1546,17 @@ fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
     if cond.bytes().any(|b| matches!(b, b'<' | b'>' | b'=')) {
         return None;
     }
-    let (feature, value) = match split_first_top_level_colon(cond) {
+    let (feature, raw_value) = match split_first_top_level_colon(cond) {
         Some((name, raw)) => (name.trim(), Some(raw.trim())),
         None => (cond, None),
     };
     let feature = feature.to_ascii_lowercase();
     let feature = feature.as_str();
+    // CSS keywords are ASCII case-insensitive; numeric
+    // values (lengths, ratios, bit counts) are unaffected
+    // by lowercasing, so normalise the whole value once.
+    let value_owned = raw_value.map(|value| value.to_ascii_lowercase());
+    let value = value_owned.as_deref();
     Some(match feature {
         "width" => return media_length_feature("", media.width, value, media),
         "min-width" => return media_length_feature("min-", media.width, value, media),
@@ -1818,10 +1823,23 @@ fn supports_primary(text: &str) -> bool {
         // A nested condition (parenthesised, negated or
         // compound) recurses; a plain `prop: value`
         // inside the parens is a declaration condition.
+        // A declaration whose value contains a top-level
+        // `and`/`or` word (`font-family: A and B`) is
+        // still a declaration: a property name precedes
+        // any such keyword, so gate the compound check on
+        // the inner text not being a declaration.
+        let is_declaration = split_first_top_level_colon(inner).is_some_and(|(prop, _)| {
+            let prop = prop.trim();
+            !prop.is_empty()
+                && prop
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
         if inner.starts_with('(')
             || strip_keyword(inner, "not").is_some()
-            || split_top_level_keyword(inner, "and").len() > 1
-            || split_top_level_keyword(inner, "or").len() > 1
+            || (!is_declaration
+                && (split_top_level_keyword(inner, "and").len() > 1
+                    || split_top_level_keyword(inner, "or").len() > 1))
         {
             return supports_or(inner);
         }
@@ -4285,6 +4303,23 @@ mod tests {
             ),
             Some(Value::Length(5.0))
         );
+        // Keyword values are ASCII case-insensitive.
+        assert_eq!(
+            at(
+                "@media (orientation: LANDSCAPE) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (orientation: PORTRAIT) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
         // Aspect ratio by cross multiplication: 1024x768
         // is exactly 4/3.
         assert_eq!(
@@ -4443,6 +4478,29 @@ mod tests {
             width("@media (pointer: fine) { div { width: 5px; } }"),
             Some(Value::Length(5.0))
         );
+        // Keyword values are ASCII case-insensitive, and
+        // a recognised keyword negates instead of
+        // invalidating the query.
+        assert_eq!(
+            width("@media (prefers-color-scheme: LIGHT) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (prefers-color-scheme: DARK) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@media not (prefers-color-scheme: DARK) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (prefers-reduced-motion: NO-PREFERENCE) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@media (hover: HOVER) and (pointer: FINE) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
     }
 
     #[test]
@@ -4571,6 +4629,29 @@ mod tests {
         assert_eq!(
             width("@supports font-tech(color-COLRv1) { div { width: 5px; } }"),
             None
+        );
+        // A declaration value containing a top-level
+        // `and`/`or` word is still one declaration
+        // condition (values are checked non-empty only).
+        assert_eq!(
+            width("@supports (font-family: A and B) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports (font-family: A or B) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports not (font-family: A and B) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(
+            width("@supports (font-family: A and B) and (display: flex) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            width("@supports ((font-family: A and B)) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
         );
         // Vendor-prefixed known properties hold via their
         // canonical alias.

@@ -123,6 +123,47 @@ Commands run, with outcomes:
   done" (this status flip); re-run after the flip passed
   (see below).
 
+Review fix round (PR #187):
+
+- **Empty overflow clip** (`spiral-paint`): a non-empty
+  descendant painting is now wrapped in `RenderOp::Clip`
+  even when the padding box is empty (the wrapper is only
+  dropped when the descendants paint nothing), so a
+  zero-size `overflow:hidden` box clips its descendants to
+  nothing instead of painting them unclipped. Regression
+  test `overflow_empty_padding_box_clips_descendants`
+  (zero content size, zero padding).
+- **Media keyword case** (`spiral-gyre::style`): media
+  feature values are normalised to lower case once in
+  `media_condition_matches`, so `@media (orientation:
+  LANDSCAPE)`, `(prefers-color-scheme: LIGHT)` and
+  `not (prefers-color-scheme: DARK)` evaluate as CSS
+  requires (previously the last returned no match at all
+  instead of negating `false`). Tests cover `LANDSCAPE`/
+  `PORTRAIT`, `LIGHT`/`DARK` with negation, `NO-PREFERENCE`,
+  and `HOVER`/`FINE`.
+- **`@supports` declaration values** (`supports_primary`):
+  a declaration whose value contains a top-level
+  `and`/`or` word (`font-family: A and B`) is no longer
+  misclassified as a compound condition; the compound
+  recursion is gated on the inner text not being a
+  declaration (a property name before the first top-level
+  colon). Tests cover `A and B`, `A or B`, negation of the
+  former, an outer compound, and double parenthesation.
+
+Commands run in the fix round, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-paint --lib overflow_` — 2 passed.
+- `cargo test -p spiral-gyre --lib media_` — 6 passed.
+- `cargo test -p spiral-gyre --lib supports_conditions_evaluate`
+  — 1 passed.
+- `cargo fmt` — clean, no output.
+- Accept: `cargo run --release --manifest-path tests/layout-wpt/Cargo.toml`
+  — 32/32, exit success.
+- Accept: `just check` — ALL GREEN (fmt, clippy, tests,
+  build, orphan-exports and doc-drift audits).
+
 Leftovers, each owned:
 
 - Media context for paint/find/hit-testing and the renderer

@@ -801,7 +801,7 @@ impl PaintEngine {
                             bm.content.width + bm.padding.left + bm.padding.right,
                             bm.content.height + bm.padding.top + bm.padding.bottom,
                         );
-                        if !rect.is_empty() && !inner.is_empty() {
+                        if !inner.is_empty() {
                             ops.push(RenderOp::Clip {
                                 x: rect.x,
                                 y: rect.y,
@@ -809,8 +809,6 @@ impl PaintEngine {
                                 height: rect.height,
                                 ops: inner,
                             });
-                        } else {
-                            ops.extend(inner);
                         }
                     }
                 }
@@ -1679,6 +1677,41 @@ mod tests {
             &list.ops[0],
             RenderOp::DrawText { text, .. } if text == "Hi"
         ));
+    }
+
+    #[test]
+    fn overflow_empty_padding_box_clips_descendants() {
+        // `width:0;height:0;overflow:hidden` with no
+        // padding: the padding box is empty, so the
+        // child's painting must stay inside an (empty)
+        // Clip rather than being extended unclipped.
+        let (dom, layout, sheet) = styled_tree(
+            "overflow: hidden",
+            "Hi",
+            BoxModel {
+                content: dims(0.0, 0.0, 0.0, 0.0),
+                ..BoxModel::default()
+            },
+            BoxModel {
+                content: dims(0.0, 0.0, 20.0, 20.0),
+                ..BoxModel::default()
+            },
+        );
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        assert_eq!(list.ops.len(), 1, "got {:?}", list.ops);
+        match &list.ops[0] {
+            RenderOp::Clip {
+                x,
+                y,
+                width,
+                height,
+                ops,
+            } => {
+                assert_eq!((*x, *y, *width, *height), (0.0, 0.0, 0.0, 0.0));
+                assert!(!ops.is_empty());
+            }
+            other => panic!("expected empty Clip, got {other:?}"),
+        }
     }
 
     #[test]
