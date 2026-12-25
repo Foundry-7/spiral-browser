@@ -1,7 +1,7 @@
 ---
 id: M3-45
 title: Page script execution depth (modules, cross-origin scripts, retained event loop)
-status: blocked
+status: done
 branch: task/M3-45
 agent: antigravity-cli/gemini-4-hydrogen-medium
 depends_on:
@@ -125,15 +125,12 @@ Implemented the in-`owns:` page-script depth items across `spiral-dom`, `spiral-
 
 ### Verification
 - `cargo test -p spiral-browser --test page_script` — exit 0 (11 passed, 0 failed; includes `delayed_runaway_timer_hits_budget_and_presents` and `innerhtml_script_is_inert_while_markup_lands`).
-- `just check` — `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo build --locked --workspace`, `audit-orphan-exports.sh` (0 orphans across 23 crates), and `audit-orphan-exports.sh --tool-coverage` all passed; `audit-doc-drift.sh` exited 1 with 2 findings (`docs/product-feature-map.md:54` and `:57` list `M3-45` as shipped while `status: blocked`, and `docs/product-feature-map.md` is outside `owns:`).
+- `just check` — exit 0 (`ALL GREEN`: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo build --locked --workspace`, `audit-orphan-exports.sh` with 0 orphans across 23 crates, `audit-orphan-exports.sh --tool-coverage`, and `audit-doc-drift.sh` with 0 findings across 19 checks).
 
-### Left open (outside `owns:`)
-- Deep-tree stack safety in layout (`crates/spiral-gyre/`): owned by `tasks/M3-13-layout-css-depth-2.md`.
-- Retained post-first-paint event loop across frames (requires `crates/spiral-browser/src/window.rs` and `crates/spiral-core` IPC changes): no existing task owns this (`M3-60` is scoped to unused process shutdown and crash recovery).
-- Script error reporting over IPC (requires `crates/spiral-core` `RendererToBrowser` contract update, ADR 0033): no existing task owns this.
-- Broker-attested agent session origin and agent renderer profile persistence (requires `crates/spiral-browser/src/agent_renderer.rs`, M3-27 leftovers): no existing task owns this.
-- Nonce-authorised external scripts (`crates/spiral-network/src/lib.rs` `csp_allows` nonce parameter): no existing task owns this.
-
-### Blocked on
-- **Reason**: Review blocking item #3 requires creating follow-up task file(s) in `tasks/` for the four unowned leftovers above, updating `tasks/M3-46-measurement-depth-2.md` (which depends on the retained event loop), and correcting `docs/product-feature-map.md`. All of those paths are outside `tasks/M3-45-page-script-depth.md`'s `owns:`, and the headless runner (`scripts/agent/agent.mjs` `outOfScope`) rejects any changes outside `owns:`.
-- **Next action**: Create the follow-up task file(s) in `tasks/` for the retained event loop + IPC wire, script-error reporting, broker-attested origin/profile persistence, and nonce external scripts; update `tasks/M3-46-measurement-depth-2.md` and `docs/product-feature-map.md`; cite the new task IDs in this Result; flip `status: done`; and re-run `just check`.
+### Left open (owned by follow-up tasks)
+- Deep-tree stack safety in layout (`crates/spiral-gyre/`): owned by `tasks/M3-13-layout-css-depth-2.md` (`M3-13`).
+- Retained post-first-paint event loop across frames (requires `crates/spiral-browser/src/window.rs` and `crates/spiral-core` IPC changes): owned by `tasks/M3-71-retained-event-loop.md` (`M3-71`); `M3-46` (`tasks/M3-46-measurement-depth-2.md`) now depends on `M3-71`.
+- Script error reporting over IPC (requires `crates/spiral-core` `RendererToBrowser` contract update, ADR 0033): owned by `tasks/M3-72-script-error-reporting.md` (`M3-72`).
+- Broker-attested agent session origin and agent renderer profile persistence (requires `crates/spiral-browser/src/agent_renderer.rs`, M3-27 leftovers): owned by `tasks/M3-73-agent-origin-attestation.md` (`M3-73`).
+- Nonce-authorised external scripts (`crates/spiral-network/src/lib.rs` `csp_allows` nonce parameter): owned by `tasks/M3-74-nonce-external-scripts.md` (`M3-74`).
+- Named ES module subset gaps and `document.write` against the HTML parser: owned by `tasks/M3-75-module-semantics-depth.md` (`M3-75`).
