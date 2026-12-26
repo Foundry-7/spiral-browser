@@ -78,12 +78,16 @@ Required design: Vortex `install_globals` gains
 `fetch`/`WebSocket` builtins that call into the renderer
 session, which executes them through its existing
 client under a `Connect` context installed alongside
-the document context (browser-derived from the recorded
-navigation/document headers — never renderer-claimed).
-Per hop: the renderer client runs preflight (cache),
-CORS-mode `Origin` and actual-response checks and STS
-recording *before* the broker dials that hop's socket;
-redirect taint and hop counting follow the M3-47 rules.
+the document context. The context is derived
+renderer-side from the document URL and the response
+headers/meta policies the renderer itself received
+(the browser records URLs and spawn/target/initiator
+state for dial confinement; it never sees response
+headers). Per hop, in order: preflight (its own broker
+dial, cache-checked) → actual request with CORS-mode
+`Origin` (broker dial) → actual-response CORS check and
+STS recording on the received response → redirect taint
+and hop counting per the M3-47 rules, then the next hop.
 WebSocket completes `connect_websocket` under the same
 `Connect` context through the same connector. Boundary
 crossed: renderer → browser IPC only if context
@@ -95,11 +99,13 @@ never dials or resolves directly.
 ## Reachability
 
 `main.rs --window` → page `fetch()`/WebSocket in
-renderer → renderer `spiral-network` policy under the
-installed `Connect` context (preflight/CORS/STS per
-hop) → broker raw-TCP dial per hop → response in the
-renderer. Covered by `page_fetch_connect.rs` through
-the user-driven window path.
+renderer → renderer `spiral-network` client under the
+installed `Connect` context: per hop it preflights
+(broker dial), sends the actual request with `Origin`
+(broker dial), then checks the actual response and
+records STS in the renderer → response body/events in
+the renderer. Covered by `page_fetch_connect.rs`
+through the user-driven window path.
 
 ## Result
 
