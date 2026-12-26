@@ -14,6 +14,9 @@
 //!   pixels (not only the renderer DOM find queries);
 //! - a microtask queued by a post-paint click listener
 //!   runs and repaints the presented frame;
+//! - a pump repaint landing during a click miss exchange
+//!   (the pump was queued just before the click) reaches
+//!   the presented frame, with no later pump needed;
 //! - navigating retires the old loop: its interval never
 //!   fires again on the new page;
 //! - an infinite post-paint timer is budget-aborted without
@@ -381,6 +384,77 @@ fn click_queued_microtask_mutates_the_presented_frame() {
         "control: the microtask mutation differs from the presented-at-load page"
     );
     assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn pump_repaint_landing_during_a_click_miss_reaches_the_presented_frame() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/late-timer"));
+
+    // At presentation the timer has not fired: the frame is
+    // the unmutated page.
+    let original = expected_frame(late_timer_page("Original"));
+    assert_eq!(
+        app.frame().pixels(),
+        original.pixels(),
+        "first presented frame must not yet show the late timer's mutation"
+    );
+
+    // Let the 2.5s timer become due without driving any
+    // pump: the retained loop only runs when the shell
+    // pumps, so the due timer stays pending in the
+    // renderer. (The timer was scheduled before the first
+    // frame was presented, so waiting past its delay from
+    // presentation guarantees it is due.)
+    std::thread::sleep(Duration::from_millis(2800));
+
+    // Queue one pump, then immediately click non-interactive
+    // page area. The click's field probe blocks this thread
+    // on the host worker, which is single-threaded: it
+    // finishes the queued pump first (the timer fires and
+    // the mutated frame is posted to the frame channel),
+    // then answers the field probe, and only then does the
+    // click set the in-flight flag and go out. The pump
+    // frame therefore lands in the channel ahead of the
+    // click-miss result, while the click exchange holds the
+    // in-flight flag.
+    app.pump_retained_loop();
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None, "click miss must not fail");
+
+    // The renderer really did mutate (find queries its DOM),
+    // so a stale presented frame here cannot be blamed on
+    // the pump never running.
+    assert_eq!(app.find_text("Late").1, 1);
+
+    // The presented pixels must show the mutation without
+    // any further pump: deliberately poll only. A later
+    // pump would run nothing (the mutation already synced
+    // back renderer-side), so the pixels can only arrive
+    // via the pump frame posted during the click exchange.
+    let late = expected_frame(late_timer_page("Late"));
+    let expected_pixels = late.pixels().to_vec();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.frame().pixels() != expected_pixels.as_slice() {
+        let _ = app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "presented frame never showed the pump mutation from the click exchange"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.frame().pixels(),
+        expected_pixels.as_slice(),
+        "pump mutation landing during a click exchange must be presented"
+    );
+    assert_ne!(
+        app.frame().pixels(),
+        original.pixels(),
+        "control: the late mutation differs from the presented-at-load page"
+    );
 }
 
 #[test]

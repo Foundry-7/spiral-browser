@@ -3551,6 +3551,13 @@ async fn serve_navigation(
             session.final_url = previous_final;
             session.initiator = previous_initiator;
             session.retained = previous_retained.clone();
+            // The new document's retained runtime was
+            // installed while its scripts ran (the previous
+            // page's was dropped then and cannot be
+            // restored), so the rolled-back page keeps none:
+            // a pump must never sync the restored DOM into
+            // the failed document's runtime.
+            session.page_runtime = None;
             session.scroll_y = previous_scroll_y;
             session.status = previous_status;
             session.client.set_security_context(previous_context);
@@ -3578,6 +3585,9 @@ async fn serve_navigation(
         session.final_url = previous_final;
         session.initiator = previous_initiator;
         session.retained = previous_retained.clone();
+        // As on the render-failure rollback above: no
+        // retained runtime survives into the rolled-back page.
+        session.page_runtime = None;
         session.scroll_y = previous_scroll_y;
         session.status = previous_status;
         session.client.set_security_context(previous_context);
@@ -4250,6 +4260,14 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                                         session.final_url = final_url;
                                         session.initiator = initiator;
                                         session.retained = retained;
+                                        // Mirror serve_navigation's
+                                        // rollback: the failed
+                                        // document's retained
+                                        // runtime (the previous
+                                        // page's was dropped when
+                                        // its scripts ran) must not
+                                        // survive into this page.
+                                        session.page_runtime = None;
                                         session.scroll_y = scroll_y;
                                         session.status = status;
                                         session.client.set_security_context(context);
@@ -4265,6 +4283,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                                         session.final_url = None;
                                         session.initiator = None;
                                         session.retained = None;
+                                        session.page_runtime = None;
                                         session.scroll_y = 0.0;
                                         session.status = 0;
                                         session.client.set_security_context(None);

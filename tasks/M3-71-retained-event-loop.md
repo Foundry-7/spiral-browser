@@ -70,7 +70,13 @@ remote page → `about_to_wait` drives
 renderer `RendererSession::pump_retained` fires due
 timers under `PAGE_EXEC_BUDGET`, repaints as a view
 `Frame`, and the worker forwards it on the frame channel
-as `PUMP_GENERATION` → `poll_frames` adopts it.
+as `PUMP_GENERATION` → `poll_frames` adopts it. That
+adoption is URL-guarded but not gated on
+`navigation_in_flight`, so a pump queued just before a
+click exchange still presents its repaint (the pump frame
+lands ahead of the click result while the click holds the
+flag); a pump frame for a superseded page is dropped by
+the URL guard.
 Window clicks: `ShellApp::click_at` (FieldClick for
 controls, else Click) → renderer
 `dispatch_click_listeners` runs document/window click
@@ -244,6 +250,68 @@ each as its own call):
   — **5 passed, 0 failed** (12.00s): the four original
   tests (click test now pixel-asserting) plus the new
   microtask test.
+- `just check` — **ALL GREEN** (fmt, clippy, full
+  workspace tests, build, orphan-exports and doc-drift
+  audits).
+
+Fix round (review of head `c311485`, REQUEST CHANGES with
+one blocker):
+
+- **Pump repaint dropped during a click exchange**
+  (`window.rs`): a pump queued just before a click is
+  finished first by the single-threaded host worker while
+  `click_at`'s field probe blocks the shell thread, so its
+  mutated frame is posted ahead of the click result — but
+  `poll_frames` required `!navigation_in_flight` for
+  `PUMP_GENERATION`, and the click exchange held that flag
+  until its own (miss) result was processed next in the
+  drain, so the pump frame was discarded. No later pump
+  recovered the paint: the renderer had already synced the
+  mutated DOM back, so later pumps ran nothing. Fix: pump
+  adoption now uses the same URL-guarded adoption as click
+  repaints (`kind == Remote`, no failure page, frame URL
+  equals the presented page's URL) with no in-flight gate;
+  `pump_outstanding` is still cleared unconditionally
+  first. A pump frame for a superseded page is still
+  dropped (URL guard once the new page is presented), and
+  the worker posts replies in command order, so an older
+  pump frame is never queued behind the newer page's
+  frame. New regression test:
+  `pump_repaint_landing_during_a_click_miss_reaches_the_presented_frame`
+  — it lets the late timer become due with no pumps driven,
+  queues one pump, immediately clicks a non-interactive
+  miss, then polls (sending no further pumps) until the
+  presented pixels show the timer mutation; the test
+  asserts find also sees the mutation, so the paint can
+  only have arrived via the pump frame posted during the
+  click exchange.
+- Suggestions also addressed: navigation/POST rollback in
+  `spiral-renderer.rs` now clears `page_runtime` (both
+  `serve_navigation` failure blocks and both
+  `WindowSubmitPost` rollback branches) — the previous
+  page's runtime was dropped when the new document's
+  scripts ran and cannot be restored, so the rolled-back
+  page keeps no retained runtime for a pump to sync into;
+  and the host worker's `Pump` error arm now clears
+  `last_site` when `site_for_tab` is `None`, after the
+  crash check has matched a dead site if it can (the
+  Scroll/Resize parity the review noted). Element-target
+  listener dispatch is unchanged and remains **M3-91**.
+
+Commands run in this second fix round (all in this
+worktree, each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-browser --test retained_event_loop pump_repaint_landing_during_a_click_miss_reaches_the_presented_frame`
+  — before the fix: **FAILED** (1 failed, 14.14s: find saw
+  the mutation, presented pixels never showed it within
+  the poll-only deadline), confirming the regression test
+  catches the blocker.
+- `cargo fmt --all` — clean (run after the edits).
+- `cargo test -p spiral-browser --test retained_event_loop pump_repaint_landing_during_a_click_miss_reaches_the_presented_frame`
+  — after the fix: **1 passed** (4.17s).
+- `cargo test -p spiral-browser --test retained_event_loop`
+  — **6 passed, 0 failed** (11.97s).
 - `just check` — **ALL GREEN** (fmt, clippy, full
   workspace tests, build, orphan-exports and doc-drift
   audits).

@@ -464,8 +464,11 @@ const FIND_GENERATION: u64 = u64::MAX - 1;
 const CRASH_GENERATION: u64 = u64::MAX - 2;
 /// Frame-channel tag for retained-loop pump repaints
 /// (M3-71): adopted like find repaints (never counted
-/// against outstanding view requests) under the same
-/// presented-page guards.
+/// against outstanding view requests) under the
+/// presented-page guards, and — like click repaints —
+/// during a click exchange that started after the pump
+/// was queued (see the `PUMP_GENERATION` arm in
+/// `poll_frames`).
 const PUMP_GENERATION: u64 = u64::MAX - 3;
 /// Frame-channel tag for click-listener repaints forwarded
 /// ahead of a click's own generation result (M3-71):
@@ -906,6 +909,12 @@ async fn host_command_loop(
                         // drains the host's dead-renderer list
                         // and surfaces the crash, and the
                         // periodic prune removes the handle.
+                        // Clearing `last_site` afterwards (as
+                        // the Scroll/Resize arms do, and only
+                        // once that crash check has matched the
+                        // dead site if it can) stops a gone
+                        // renderer being retried on every pump
+                        // until the tick reaps it.
                         let _ = frame_tx.send((
                             PUMP_GENERATION,
                             Err(FrameFailure::Navigation(McpSessionError::NoMatch(
@@ -918,6 +927,9 @@ async fn host_command_loop(
                             &mut presented_url,
                             &frame_tx,
                         );
+                        if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                            last_site = None;
+                        }
                     }
                 }
             }
@@ -3642,14 +3654,28 @@ impl ShellApp {
                     }
                 }
                 Ok((generation, result)) if generation == PUMP_GENERATION => {
-                    // Retained-loop repaint (M3-71): adopt only
-                    // for the page still presented; a late reply
-                    // for a retired page is dropped.
+                    // Retained-loop repaint (M3-71): adopt for
+                    // the page still presented, clearing the
+                    // outstanding flag either way. Deliberately
+                    // not gated on `navigation_in_flight`: a
+                    // pump queued just before a click exchange
+                    // posts its frame ahead of the click
+                    // result, while the click still holds the
+                    // flag (the field probe blocks the shell
+                    // thread while the single-threaded worker
+                    // finishes the pump first). Dropping that
+                    // frame loses the paint for good — the
+                    // renderer already synced the mutated DOM
+                    // back, so later pumps run nothing and
+                    // report no change. The URL guard still
+                    // drops a pump repaint for a superseded
+                    // page (a different URL than the presented
+                    // one), and the worker posts replies in
+                    // command order, so an older pump frame is
+                    // never queued behind the newer page's
+                    // frame.
                     self.pump_outstanding = false;
-                    if !self.navigation_in_flight
-                        && self.kind == PageKind::Remote
-                        && !self.failure_shown
-                    {
+                    if self.kind == PageKind::Remote && !self.failure_shown {
                         if let Ok(frame) = result {
                             if self.remote_url.as_deref() == Some(frame.url.as_str()) {
                                 presented |= self.adopt_frame(frame, false);
