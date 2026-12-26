@@ -101,12 +101,25 @@ fn run_probe(profile: &ConfinementProfile, args: &[&str]) -> ExitStatus {
     let _spawn_guard = SPAWN_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    init();
     let probe = probe_path();
     let probe_str = probe.to_string_lossy().into_owned();
-    let mut child = spawn_confined(profile, &probe_str, args)
-        .unwrap_or_else(|e| panic!("spawn_confined({args:?}) failed: {e:?}"));
-    child.wait().unwrap()
+    spawn_and_wait(profile, &probe_str, args)
+        .unwrap_or_else(|e| panic!("spawn_confined({args:?}) failed: {e}"))
+}
+
+/// Spawn without taking `SPAWN_LOCK`: for tests that already hold
+/// it across ACL snapshots (the M3-48 cleanup tests), and for
+/// the concurrent-launch test whose whole point is parallel
+/// spawns under one outer guard.
+fn spawn_and_wait(
+    profile: &ConfinementProfile,
+    program: &str,
+    args: &[&str],
+) -> std::io::Result<ExitStatus> {
+    init();
+    let mut child = spawn_confined(profile, program, args)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    child.wait()
 }
 
 #[test]
@@ -221,7 +234,8 @@ fn sddl(path: &Path, scratch: &Scratch) -> String {
 }
 
 /// Granting traverse on an ancestor must touch that folder alone
-/// (M3-35). The by-name ACL API re-derives inherited entries for the
+/// (M3-35), and the grant must be gone again once the child exits
+/// (M3-48). The by-name ACL API re-derives inherited entries for the
 /// whole subtree, which made every launch walk Temp, the user's home
 /// and the build folder. A file moved in from another folder keeps
 /// that folder's inherited entries until such a walk replaces them,
@@ -246,6 +260,7 @@ fn ancestor_grants_do_not_walk_the_subtree() {
     assert!(moved_before.contains(";;;BG)"), "setup: {moved_before}");
     let tree_before = sddl(&tree, &scratch);
     assert!(tree_before.starts_with("D:P"), "setup: {tree_before}");
+    let writable_before = sddl(&writable, &scratch);
 
     let profile = ConfinementProfile::new()
         .with_readable_dir(&writable)
@@ -261,13 +276,424 @@ fn ancestor_grants_do_not_walk_the_subtree() {
         moved_before,
         "a sibling was rewritten"
     );
-    // The ancestor gained the grant and kept everything else,
-    // including its inheritance flags.
+    // M3-48: the traverse grant the launch made on the ancestor,
+    // and the full grant on the writable root, were revoked when
+    // the child exited — both objects read exactly as they did
+    // before the launch, inheritance flags included. (Before
+    // M3-48 the ancestor kept its grant permanently.)
     let tree_after = sddl(&tree, &scratch);
-    assert_ne!(tree_after, tree_before, "no traverse grant was written");
-    let flags = |sddl: &str| sddl.split('(').next().unwrap().to_string();
-    assert_eq!(flags(&tree_after), flags(&tree_before));
-    for ace in tree_before.split('(').skip(1) {
-        assert!(tree_after.contains(ace), "lost ({ace} from {tree_after}");
+    assert_eq!(tree_after, tree_before, "ancestor grant was not revoked");
+    assert_eq!(
+        sddl(&writable, &scratch),
+        writable_before,
+        "writable-root grant was not revoked"
+    );
+}
+
+/// Layout for the M3-48 cleanup tests: a test-owned ancestor
+/// (`tree`) with a writable root below it, so the ancestor's
+/// access list can be snapshotted before and after launches.
+/// The probe binary itself is the other shared object whose
+/// access list used to grow by one entry per launch.
+struct CleanupLayout {
+    scratch: Scratch,
+    tree: PathBuf,
+    writable: PathBuf,
+}
+
+impl CleanupLayout {
+    fn new(label: &str) -> Self {
+        let scratch = Scratch::new(label);
+        let tree = scratch.root.join("tree");
+        let writable = tree.join("writable");
+        std::fs::create_dir_all(&writable).unwrap();
+        Self {
+            scratch,
+            tree,
+            writable,
+        }
     }
+
+    fn profile(&self) -> ConfinementProfile {
+        ConfinementProfile::new()
+            .with_readable_dir(&self.writable)
+            .with_writable_dir(&self.writable)
+            .with_program(probe_path())
+            .with_child_processes_allowed(true)
+    }
+}
+
+fn probe_str() -> String {
+    probe_path().to_string_lossy().into_owned()
+}
+
+/// Hold the spawn lock for a whole cleanup test: other tests'
+/// launches grant on the shared probe binary, so ACL snapshots
+/// outside the lock could catch a foreign launch mid-flight.
+fn hold_spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Repeated launches leave the access lists of the binary, the
+/// ancestor and the writable root exactly as they were (M3-48
+/// verification). Before M3-48 each launch left one more entry
+/// on each of them; the lists are capped near 64 KB, so the
+/// pile-up would eventually have failed the binary grant and
+/// every launch with it.
+#[test]
+fn repeated_launches_leave_access_lists_as_they_were() {
+    let _guard = hold_spawn_lock();
+    init();
+    let layout = CleanupLayout::new("cleanup");
+    let program = probe_path();
+    let tree_before = sddl(&layout.tree, &layout.scratch);
+    let writable_before = sddl(&layout.writable, &layout.scratch);
+    let program_before = sddl(&program, &layout.scratch);
+    let profile = layout.profile();
+    let probe = probe_str();
+
+    for i in 0..3 {
+        let ok_file = layout.writable.join(format!("ok-{i}.txt"));
+        let status = spawn_and_wait(
+            &profile,
+            &probe,
+            &["write", ok_file.to_string_lossy().as_ref()],
+        )
+        .expect("confined write launch");
+        assert!(status.success(), "launch {i} write failed: {status:?}");
+        assert!(ok_file.exists(), "launch {i} did not write its file");
+    }
+
+    assert_eq!(
+        sddl(&layout.tree, &layout.scratch),
+        tree_before,
+        "ancestor access list changed across launches"
+    );
+    assert_eq!(
+        sddl(&layout.writable, &layout.scratch),
+        writable_before,
+        "writable-root access list changed across launches"
+    );
+    assert_eq!(
+        sddl(&program, &layout.scratch),
+        program_before,
+        "program access list changed across launches"
+    );
+}
+
+/// Registry entries naming `helper_pid` in the live-launch
+/// registry the helper maintains under the temp directory.
+fn live_files_for(helper_pid: u32) -> Vec<PathBuf> {
+    let dir = std::env::temp_dir().join("spiral-winlaunch-live");
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("{helper_pid}-");
+    read.flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// A helper killed mid-launch cannot revoke its grants or retire
+/// its profile; the next launch touching the same objects must
+/// sweep both (M3-48). The sleeping probe keeps the confined
+/// child alive while the test kills the supervisor (whose job
+/// handle then terminates the child, kill-on-close).
+#[test]
+fn killed_helper_residue_is_swept_by_the_next_launch() {
+    let _guard = hold_spawn_lock();
+    init();
+    let layout = CleanupLayout::new("killed");
+    let program = probe_path();
+    let tree_before = sddl(&layout.tree, &layout.scratch);
+    let program_before = sddl(&program, &layout.scratch);
+    let profile = layout.profile();
+    let probe = probe_str();
+
+    let mut child = spawn_confined(&profile, &probe, &["sleep", "60000"])
+        .unwrap_or_else(|e| panic!("sleeping confined spawn failed: {e:?}"));
+    let helper_pid = child.id();
+    // Grants are in place while the child runs (the ready signal
+    // that released `spawn_confined` comes after granting).
+    let tree_during = sddl(&layout.tree, &layout.scratch);
+    let program_during = sddl(&program, &layout.scratch);
+    let registered = live_files_for(helper_pid);
+    child.kill().expect("killing the supervisor");
+    let _ = child.wait();
+
+    assert!(
+        !registered.is_empty(),
+        "helper never registered its live entry"
+    );
+    assert_ne!(tree_during, tree_before, "no ancestor grant while running");
+    assert_ne!(
+        program_during, program_before,
+        "no program grant while running"
+    );
+    assert_ne!(
+        sddl(&program, &layout.scratch),
+        program_before,
+        "killed helper left no residue to sweep (test setup wrong)"
+    );
+    assert!(
+        !live_files_for(helper_pid).is_empty(),
+        "killed helper's entry vanished before the sweep"
+    );
+
+    let status = spawn_and_wait(&profile, &probe, &["echo", "sweep-ok"]).expect("sweep launch");
+    assert!(
+        status.success(),
+        "launch after the sweep failed: {status:?}"
+    );
+    assert_eq!(
+        sddl(&program, &layout.scratch),
+        program_before,
+        "sweep did not remove the killed helper's program grant"
+    );
+    assert_eq!(
+        sddl(&layout.tree, &layout.scratch),
+        tree_before,
+        "sweep did not remove the killed helper's ancestor grant"
+    );
+    assert!(
+        live_files_for(helper_pid).is_empty(),
+        "sweep left the dead helper's registry entry"
+    );
+}
+
+/// Two helpers editing the same access lists at once must not
+/// lose each other's entry (M3-48): four launches in parallel
+/// against one writable root and one program binary. A lost
+/// grant shows up as a failed write inside the root (or a
+/// refused exec); leftover or duplicated entries show up as
+/// access lists that differ from their pre-launch state.
+#[test]
+fn concurrent_launches_keep_each_others_grants() {
+    let _guard = hold_spawn_lock();
+    init();
+    let layout = CleanupLayout::new("concurrent");
+    let program = probe_path();
+    let tree_before = sddl(&layout.tree, &layout.scratch);
+    let writable_before = sddl(&layout.writable, &layout.scratch);
+    let program_before = sddl(&program, &layout.scratch);
+    let probe = probe_str();
+
+    let outcomes: Vec<bool> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let writable = layout.writable.clone();
+            let profile = ConfinementProfile::new()
+                .with_readable_dir(&writable)
+                .with_writable_dir(&writable)
+                .with_program(probe_path())
+                .with_child_processes_allowed(true);
+            let probe_ref = &probe;
+            handles.push(scope.spawn(move || {
+                let ok_file = writable.join(format!("parallel-{i}.txt"));
+                match spawn_and_wait(
+                    &profile,
+                    probe_ref,
+                    &["write", ok_file.to_string_lossy().as_ref()],
+                ) {
+                    Ok(status) => status.success() && ok_file.exists(),
+                    Err(_) => false,
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("launcher thread panicked"))
+            .collect()
+    });
+    assert!(
+        outcomes.iter().all(|ok| *ok),
+        "a parallel launch lost its grants: {outcomes:?}"
+    );
+
+    assert_eq!(sddl(&layout.tree, &layout.scratch), tree_before);
+    assert_eq!(sddl(&layout.writable, &layout.scratch), writable_before);
+    assert_eq!(sddl(&program, &layout.scratch), program_before);
+}
+
+/// A syntactically valid SID `S-1-5-<sub_auths...>` in binary
+/// form (authority 5), for filling an access list with entries
+/// no launch owns.
+fn fake_sid(sub_auths: &[u32]) -> Vec<u8> {
+    let mut sid = vec![1u8, sub_auths.len() as u8, 0, 0, 0, 0, 0, 5];
+    for sub in sub_auths {
+        sid.extend_from_slice(&sub.to_le_bytes());
+    }
+    sid
+}
+
+/// Fill `path`'s DACL with foreign ALLOW entries until it is
+/// near the format's 64 KB ceiling (the `AclSize` field is a
+/// `u16`); returns the final DACL size in bytes. Batches of 128
+/// entries keep this to a handful of native edits.
+fn fill_acl(path: &Path) -> u32 {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+        NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+        TRUSTEE_W,
+    };
+    use windows::Win32::Security::{
+        ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+    fn local_free(ptr: *mut std::ffi::c_void) {
+        if !ptr.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(ptr)));
+            }
+        }
+    }
+    fn dacl_size(path: &Path) -> u32 {
+        unsafe {
+            let wide_name = wide_path(path);
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let err = GetNamedSecurityInfoW(
+                PCWSTR(wide_name.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                &mut sd,
+            );
+            assert_eq!(
+                err,
+                ERROR_SUCCESS,
+                "reading DACL size of {}",
+                path.display()
+            );
+            let size =
+                *(dacl as *const u8).add(2) as u32 | ((*(dacl as *const u8).add(3) as u32) << 8);
+            local_free(sd.0);
+            size
+        }
+    }
+
+    unsafe {
+        let wide_name = wide_path(path);
+        let mut added: u32 = 0;
+        loop {
+            if dacl_size(path) > 60_000 {
+                break;
+            }
+            let sid_bufs: Vec<Vec<u8>> = (0..128)
+                .map(|i| fake_sid(&[21, 1_000_100, 2_000_200, 3_000_300, added + i]))
+                .collect();
+            let mut dacl_before: *mut ACL = std::ptr::null_mut();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = GetNamedSecurityInfoW(
+                PCWSTR(wide_name.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl_before),
+                None,
+                &mut sd,
+            );
+            assert_eq!(err, ERROR_SUCCESS, "reading DACL of {}", path.display());
+            let eas: Vec<EXPLICIT_ACCESS_W> = sid_bufs
+                .iter()
+                .map(|buf| EXPLICIT_ACCESS_W {
+                    grfAccessPermissions: 0x1F01FF,
+                    grfAccessMode: SET_ACCESS,
+                    grfInheritance: ACE_FLAGS(0),
+                    Trustee: TRUSTEE_W {
+                        pMultipleTrustee: std::ptr::null_mut(),
+                        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                        TrusteeForm: TRUSTEE_IS_SID,
+                        TrusteeType: TRUSTEE_IS_USER,
+                        ptstrName: PWSTR(buf.as_ptr() as *mut u16),
+                    },
+                })
+                .collect();
+            let mut new_dacl: *mut ACL = std::ptr::null_mut();
+            let err = SetEntriesInAclW(Some(&eas), Some(dacl_before), &mut new_dacl);
+            local_free(sd.0);
+            if err != ERROR_SUCCESS {
+                break;
+            }
+            let err2 = SetNamedSecurityInfoW(
+                PCWSTR(wide_name.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(new_dacl),
+                None,
+            );
+            local_free(new_dacl as *mut std::ffi::c_void);
+            if err2 != ERROR_SUCCESS {
+                break;
+            }
+            added += 128;
+            assert!(added < 8192, "fill loop unbounded at {added} entries");
+        }
+    }
+    dacl_size(path)
+}
+
+/// Goal 1 reproduction (M3-48): fill a throwaway copy of the
+/// probe binary's access list to near the 64 KB ceiling with
+/// entries no launch owns, then record what a confined launch
+/// does. The read+execute grant for the AppContainer SID cannot
+/// be added (the list is full), and the copy carries no default
+/// grant an AppContainer token can execute through, so process
+/// creation is refused and the launch fails closed with a typed
+/// error — never an unconfined fallback. A control launch of
+/// the unfilled copy proves the path itself works. This is why
+/// launches must not accumulate entries: past the ceiling,
+/// confinement setup fails for a reason no caller can fix.
+#[test]
+fn full_access_list_fails_closed() {
+    let _guard = hold_spawn_lock();
+    init();
+    let scratch = Scratch::new("full-acl");
+    let copy = scratch.inside.join("probe-copy.exe");
+    std::fs::copy(probe_path(), &copy).unwrap();
+    let copy_str = copy.to_string_lossy().into_owned();
+    let profile = ConfinementProfile::new()
+        .with_readable_dir(&scratch.inside)
+        .with_writable_dir(&scratch.inside)
+        .with_program(&copy)
+        .with_child_processes_allowed(true);
+
+    let control = spawn_and_wait(&profile, &copy_str, &["token-check"]).expect("control launch");
+    assert!(
+        control.success(),
+        "unfilled-copy control failed: {control:?}"
+    );
+
+    let size = fill_acl(&copy);
+    assert!(
+        size > 60_000,
+        "fill stopped short of the ceiling: {size} bytes"
+    );
+
+    let outcome = spawn_and_wait(&profile, &copy_str, &["token-check"]);
+    assert!(
+        outcome.is_err(),
+        "launch against a full access list unexpectedly succeeded: {outcome:?}"
+    );
 }
