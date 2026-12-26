@@ -1,9 +1,9 @@
 ---
 id: M3-05
 title: WebDriver BiDi subset
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-05
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M2-21
   - M3-01
