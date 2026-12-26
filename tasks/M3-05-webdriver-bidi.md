@@ -126,3 +126,37 @@ rescue used on M3-09):
 - **M3-89** — BiDi depth: multiple contexts, navigation ids
   and events, gated `script.evaluate`, standard
   `input.performActions`.
+
+Fix round (cross-vendor review blockers on PR #193):
+
+- Renumbered the leftover BiDi follow-ons from M3-86/M3-87
+  to M3-88/M3-89 everywhere they were still named: the
+  comments in `bidi.rs`, ADR 0048, the CHANGELOG entry
+  (always allowed), and the feature-map row in
+  `docs/product-feature-map.md` (already in this PR's diff;
+  the row names the renumbered tasks so the map stays
+  true). No M3-86/M3-87 reference remains in the tree.
+- `read_handshake_head` no longer uses the unbounded
+  `read_until`: it reads via `fill_buf`/`consume` and
+  checks `head.len() + line_len > MAX_HANDSHAKE_BYTES`
+  before copying each chunk into `head`, so a
+  newline-free stream fails closed as soon as the 16 KiB
+  cap is exceeded instead of buffering until EOF or the
+  handshake timeout. Two colocated tests cover it:
+  `oversized_single_line_handshake_fails_closed_without_newline`
+  (cap + 1 byte, no newline, client still connected) and
+  `handshake_head_reads_through_the_blank_line` (a normal
+  head still completes at the blank line without EOF).
+  The colocated unit count above is now 14.
+
+Commands run in the fix round (exact, each as its own
+call):
+
+- `cargo test -p spiral-browser --lib bidi` — 14 passed.
+- `cargo test -p spiral-browser --test bidi_drives_shell`
+  — 1 passed.
+- `just check` — the first attempt stopped at the fmt
+  step on the layout of the two new tests (formatting
+  only); after reformatting, `just check` — ALL GREEN
+  (fmt, clippy, workspace tests, build, both audits;
+  audit-doc-drift 0 findings).

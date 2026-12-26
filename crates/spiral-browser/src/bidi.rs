@@ -91,7 +91,7 @@
 //!
 //! Starting this server from the shipped binary (profile,
 //! ledger and trusted-origin configuration, and the
-//! operator approval prompt) is M3-86; the embedder-facing
+//! operator approval prompt) is M3-88; the embedder-facing
 //! construction and serving API here is the same one that
 //! wiring will call, and `bidi_drives_shell.rs` proves the
 //! whole path over a real socket.
@@ -236,7 +236,7 @@ fn classify(method: &str) -> CommandKind {
         // Standard BiDi commands outside the named subset.
         // `script.evaluate` in particular must never be
         // faked: it would need a gated renderer IPC path
-        // of its own (M3-87), and the gate has no evaluate
+        // of its own (M3-89), and the gate has no evaluate
         // tool to authorise it today.
         "browsingContext.create"
         | "browsingContext.close"
@@ -664,7 +664,7 @@ impl BidiServer {
                 // (the renderer round-trip has finished when it
                 // returns), so `navigation` is honestly null:
                 // the agent session exposes no navigation id
-                // (M3-87 owns navigation ids and events).
+                // (M3-89 owns navigation ids and events).
                 self.run_tool("navigate", json!({"url": url}), approval_ref)
                     .await?;
                 let landed = self.current_url().await;
@@ -907,26 +907,39 @@ fn validate_handshake(
 }
 
 /// Read one upgrade handshake head (through the blank
-/// line), bounded in total and in time by the caller.
+/// line), bounded in total and in time by the caller. The
+/// byte cap is checked against each buffered chunk before
+/// it is copied into `head`, so a stream with no newline
+/// fails closed as soon as the cap is exceeded instead of
+/// buffering without bound until the timeout fires.
 async fn read_handshake_head<R>(reader: &mut BufReader<R>) -> Result<String, String>
 where
     R: AsyncRead + Unpin,
 {
     let mut head = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|e| format!("handshake read failed: {e}"))?;
-        if read == 0 {
-            return Err("handshake closed before headers completed".to_string());
-        }
-        head.extend_from_slice(&line);
-        if head.len() > MAX_HANDSHAKE_BYTES {
-            return Err(format!("handshake exceeds {MAX_HANDSHAKE_BYTES} bytes"));
-        }
-        if line == b"\r\n" || line == b"\n" {
+        let (line_len, is_blank_line) = {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|e| format!("handshake read failed: {e}"))?;
+            if available.is_empty() {
+                return Err("handshake closed before headers completed".to_string());
+            }
+            let line_len = match available.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => pos + 1,
+                None => available.len(),
+            };
+            if head.len() + line_len > MAX_HANDSHAKE_BYTES {
+                return Err(format!("handshake exceeds {MAX_HANDSHAKE_BYTES} bytes"));
+            }
+            let is_blank_line =
+                &available[..line_len] == b"\r\n" || &available[..line_len] == b"\n";
+            head.extend_from_slice(&available[..line_len]);
+            (line_len, is_blank_line)
+        };
+        reader.consume(line_len);
+        if is_blank_line {
             break;
         }
     }
@@ -1509,6 +1522,42 @@ mod tests {
             Ok(_) => panic!("duplicate refused"),
             Err(err) => assert!(err.contains("duplicate"), "{err}"),
         }
+    }
+
+    #[tokio::test]
+    async fn handshake_head_reads_through_the_blank_line() {
+        let (server_end, mut client) = tokio::io::duplex(65_536);
+        let expected = "GET /session HTTP/1.1\r\nhost: 127.0.0.1:9\r\n\r\n";
+        client
+            .write_all(expected.as_bytes())
+            .await
+            .expect("write head");
+        // The client stays open: the read must finish at
+        // the blank line, not wait for EOF.
+        let mut buffered = BufReader::new(server_end);
+        let head = tokio::time::timeout(Duration::from_secs(5), read_handshake_head(&mut buffered))
+            .await
+            .expect("within timeout")
+            .expect("head read");
+        assert_eq!(head, expected);
+    }
+
+    #[tokio::test]
+    async fn oversized_single_line_handshake_fails_closed_without_newline() {
+        let (server_end, mut client) = tokio::io::duplex(65_536);
+        // One byte past the cap and no newline anywhere:
+        // the read must refuse as soon as the cap is
+        // exceeded, while the client is still connected,
+        // rather than buffering until EOF or the timeout.
+        let oversized = vec![b'a'; MAX_HANDSHAKE_BYTES + 1];
+        client.write_all(&oversized).await.expect("write oversized");
+        let mut buffered = BufReader::new(server_end);
+        let err = tokio::time::timeout(Duration::from_secs(5), read_handshake_head(&mut buffered))
+            .await
+            .expect("within timeout")
+            .expect_err("oversized single line must be refused");
+        assert!(err.contains("handshake exceeds"), "{err}");
+        assert!(err.contains(&MAX_HANDSHAKE_BYTES.to_string()), "{err}");
     }
 
     #[test]

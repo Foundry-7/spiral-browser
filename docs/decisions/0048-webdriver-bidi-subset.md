@@ -104,10 +104,10 @@ refuses them by name.
 - Standard BiDi clients that lean on `script.evaluate` or
   `input.performActions` will be refused by name today;
   those commands need gated renderer paths of their own
-  (M3-87), not BiDi-layer shortcuts.
+  (M3-89), not BiDi-layer shortcuts.
 - Starting the server from the shipped binary — profile
   and ledger configuration, trusted-origin enrolment, and
-  the operator approval prompt a grant needs — is M3-86,
+  the operator approval prompt a grant needs — is M3-88,
   mirroring M3-61 for MCP. Until then the embedder-facing
   API (`BidiServer::serve_loopback` over an `McpBridge`)
   is the reachability path, as it was for MCP HTTP.
@@ -133,6 +133,6 @@ Implemented by **M3-05** (`crates/spiral-browser/src/bidi.rs`;
 the shared gated outcome in `src/mcp.rs`; integration test
 `tests/bidi_drives_shell.rs`). Open wiring, recorded not
 claimed: binary/window start with the operator approval
-prompt (M3-86); multiple contexts, navigation ids and
+prompt (M3-88); multiple contexts, navigation ids and
 events, gated `script.evaluate`, and standard input actions
-(M3-87).
+(M3-89).
