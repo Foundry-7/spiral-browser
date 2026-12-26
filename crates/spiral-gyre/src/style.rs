@@ -20,7 +20,8 @@
 //!   `revert-layer` (previous layer in the same origin,
 //!   else previous tranche).
 //! - **Inheritance** for the inherited properties layout
-//!   consumes (`font-size`, `line-height`, `text-align`)
+//!   consumes (`font-size`, `line-height`, `text-align`,
+//!   `white-space`)
 //!   plus all custom properties. Percentage `font-size`
 //!   and `line-height` compute to absolute lengths at the
 //!   element that declares them, as the spec requires;
@@ -168,6 +169,11 @@ pub struct ResolvedStyle {
     /// `text-align` keyword, empty when not specified on this element
     /// or inherited from an ancestor (see `resolve`).
     pub text_align: String,
+    /// `white-space` keyword (inherited; `normal` is the
+    /// initial value). One of `normal`, `nowrap`, `pre`,
+    /// `pre-wrap`, `pre-line` or `break-spaces`; layout
+    /// consumes it in `measure`/`inline`.
+    pub white_space: String,
     /// `vertical-align` keyword (`baseline` when unspecified);
     /// length/percentage offsets are not retained.
     pub vertical_align: String,
@@ -260,6 +266,7 @@ impl Default for ResolvedStyle {
             font_style: None,
             line_height: None,
             text_align: String::new(),
+            white_space: "normal".to_string(),
             vertical_align: "baseline".to_string(),
             color: None,
             background_color: None,
@@ -428,10 +435,70 @@ impl<'a> CascadeStylesheets<'a> {
     }
 }
 
-/// Tags that are `display: block` by default.
+/// Tags that are `display: block` by default (HTML Standard
+/// §15.3.2–15.3.3, §15.3.6–15.3.7, §15.3.12: the page, flow
+/// content, sections and headings, lists, and `fieldset`).
 const BLOCK_TAGS: &[&str] = &[
-    "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "section",
-    "header", "footer", "nav", "article", "aside", "hr",
+    "html",
+    "body",
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "center",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "legend",
+    "listing",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "plaintext",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "ul",
+    "xmp",
+];
+
+/// Table-internal tags and their default `display` (HTML
+/// Standard §15.3.8). Gyre has no table formatter yet, so
+/// these format as block containers inside their parents;
+/// the values still resolve so author sheets see the
+/// standard defaults and the tags are not inline.
+const TABLE_DISPLAY_TAGS: &[(&str, &str)] = &[
+    ("table", "table"),
+    ("caption", "table-caption"),
+    ("colgroup", "table-column-group"),
+    ("col", "table-column"),
+    ("thead", "table-header-group"),
+    ("tbody", "table-row-group"),
+    ("tfoot", "table-footer-group"),
+    ("tr", "table-row"),
+    ("td", "table-cell"),
+    ("th", "table-cell"),
 ];
 
 /// Tags HTML never displays: `display: none` by default.
@@ -440,40 +507,113 @@ const HIDDEN_TAGS: &[&str] = &[
     "rp", "script", "style", "template", "title",
 ];
 
-/// The built-in UA stylesheet: the default `display` of each
-/// tag, expressed as rules so author and user sheets override
-/// it through the ordinary cascade. Font weight/style
-/// defaults for emphasis and code elements (M3-57) ride
-/// along as ordinary UA rules.
+/// The built-in UA stylesheet: the HTML Standard's
+/// suggested default rendering (§15.3) for the elements
+/// Gyre can lay out, expressed as rules so author and user
+/// sheets override it through the ordinary cascade.
+///
+/// Font sizes and margins in the standard are stated in
+/// `em`, but `spiral-fmt`'s value parser drops `em`/`rem`
+/// units to bare numbers (the M3-78 backlog: carrying units
+/// to computed-value time), so `em` here would compute as
+/// pixels of the bare number. The sheet therefore uses
+/// percentages for the heading font sizes relative to the
+/// parent's size (which the cascade computes correctly)
+/// and pixel equivalents of the standard's `em` margins at
+/// each element's default font size (1em = 16px at the
+/// initial size): correct at default sizes, and they do
+/// not scale with an author-changed `font-size` until
+/// units are carried through (M3-78).
 fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
     UA.get_or_init(|| {
+        let table_display = TABLE_DISPLAY_TAGS
+            .iter()
+            .map(|(tag, display)| format!("{tag} {{ display: {display}; }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let css = format!(
-            "* {{ display: inline; }}\n{} {{ display: block; }}\n{} {{ display: none; }}",
-            BLOCK_TAGS.join(", "),
-            HIDDEN_TAGS.join(", "),
+            "* {{ display: inline; }}\n\
+             {blocks} {{ display: block; }}\n\
+             li {{ display: list-item; }}\n\
+             {table_display}\n\
+             input, button {{ display: inline-block; }}\n\
+             {hidden} {{ display: none; }}\n\
+             dialog:not([open]) {{ display: none; }}\n\
+             body {{ margin-top: 8px; margin-right: 8px; margin-bottom: 8px; margin-left: 8px; }}\n\
+             blockquote, figure, listing, p, plaintext, pre, xmp \
+             {{ margin-top: 16px; margin-bottom: 16px; }}\n\
+             blockquote, figure {{ margin-left: 40px; margin-right: 40px; }}\n\
+             dir, dl, menu, ol, ul \
+             {{ margin-top: 16px; margin-bottom: 16px; padding-left: 40px; }}\n\
+             :is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) \
+             {{ margin-top: 0px; margin-bottom: 0px; }}\n\
+             dd {{ margin-left: 40px; }}\n\
+             h1 {{ font-size: 200%; margin-top: 21.44px; margin-bottom: 21.44px; }}\n\
+             h2 {{ font-size: 150%; margin-top: 19.92px; margin-bottom: 19.92px; }}\n\
+             h3 {{ font-size: 117%; margin-top: 18.72px; margin-bottom: 18.72px; }}\n\
+             h4 {{ font-size: 100%; margin-top: 21.28px; margin-bottom: 21.28px; }}\n\
+             h5 {{ font-size: 83%; margin-top: 22.18px; margin-bottom: 22.18px; }}\n\
+             h6 {{ font-size: 67%; margin-top: 24.98px; margin-bottom: 24.98px; }}\n\
+             hr \
+             {{ color: gray; border-width: 1px; overflow: hidden; \
+                margin-top: 8px; margin-bottom: 8px; \
+                margin-left: auto; margin-right: auto; }}\n\
+             fieldset \
+             {{ margin-left: 2px; margin-right: 2px; \
+                padding-top: 5.6px; padding-bottom: 10px; \
+                padding-left: 12px; padding-right: 12px; \
+                border-width: 2px; }}\n\
+             legend {{ padding-left: 2px; padding-right: 2px; }}\n\
+             table {{ box-sizing: border-box; }}\n\
+             caption {{ text-align: center; }}\n\
+             td, th {{ padding: 1px; }}\n\
+             center {{ text-align: center; }}",
+            blocks = BLOCK_TAGS.join(", "),
+            hidden = HIDDEN_TAGS.join(", "),
         );
-        // M3-57 UA text defaults (overridable like any UA
-        // rule): emphasis and headings are bold/italic,
-        // code elements monospace.
+        // UA text defaults (overridable like any UA rule):
+        // emphasis and headings are bold/italic, pre-like
+        // elements monospace with preserved whitespace
+        // (HTML Standard §15.3.3–15.3.4, §15.3.10).
         let css = format!(
-            "{css} strong, b, h1, h2, h3, h4, h5, h6 {{ font-weight: bold; }} \
-             em, i, dfn, cite, var {{ font-style: italic; }} \
-             code, kbd, samp, pre, tt {{ font-family: monospace; }}"
+            "{css} strong, b, h1, h2, h3, h4, h5, h6, th {{ font-weight: bold; }} \
+             em, i, dfn, cite, var, address {{ font-style: italic; }} \
+             code, kbd, samp, tt {{ font-family: monospace; }} \
+             listing, plaintext, pre, xmp \
+             {{ font-family: monospace; white-space: pre; }} \
+             textarea {{ white-space: pre-wrap; }} \
+             nobr {{ white-space: nowrap; }} \
+             big {{ font-size: larger; }} \
+             small {{ font-size: smaller; }} \
+             sub {{ vertical-align: sub; font-size: smaller; line-height: normal; }} \
+             sup {{ vertical-align: super; font-size: smaller; line-height: normal; }} \
+             mark {{ background-color: yellow; color: black; }}"
         );
         spiral_fmt::parse_css(&css).expect("built-in UA stylesheet must parse")
     })
 }
 
-/// Default `display` by tag, used only when a
-/// `display` value is present but is not a keyword this
-/// engine recognises.
+/// Default `display` by tag, mirroring the built-in UA
+/// stylesheet. Used only as a last resort when a `display`
+/// value reaches style assembly unresolved (invalid
+/// declarations are dropped before that point; see
+/// `push_expanded`).
 fn tag_default_display(tag: &str) -> &'static str {
     let is_tag = |known: &&str| known.eq_ignore_ascii_case(tag);
     if BLOCK_TAGS.iter().any(is_tag) {
         "block"
     } else if HIDDEN_TAGS.iter().any(is_tag) {
         "none"
+    } else if tag.eq_ignore_ascii_case("li") {
+        "list-item"
+    } else if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("button") {
+        "inline-block"
+    } else if let Some((_, display)) = TABLE_DISPLAY_TAGS
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(tag))
+    {
+        display
     } else {
         "inline"
     }
@@ -778,6 +918,7 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "font-size",
     "line-height",
     "text-align",
+    "white-space",
     "vertical-align",
 ];
 
@@ -1081,6 +1222,21 @@ fn push_expanded(
         return;
     }
     for (longhand, value) in expand_declaration(&name, &decl.value) {
+        // CSS drops an invalid declaration at parse time,
+        // so an unknown `display`/`white-space` keyword
+        // never enters the cascade and an earlier valid
+        // declaration still wins. The `var()` exception
+        // is handled in `prepare_regular_pool`:
+        // a substitution that lands on an invalid keyword
+        // is invalid at computed-value time and behaves
+        // as `unset` there.
+        if matches!(longhand.as_str(), "display" | "white-space")
+            && !contains_var(&value)
+            && wide_keyword(&value).is_none()
+            && !valid_keyword_value(&longhand, &value)
+        {
+            continue;
+        }
         out.push(DeclEntry {
             name: longhand,
             value,
@@ -2261,6 +2417,20 @@ fn prepare_regular_pool(
         } else {
             entry.value.clone()
         };
+        // A `var()` substitution that lands on an unknown
+        // `display`/`white-space` keyword is invalid at
+        // computed-value time: it behaves as `unset`
+        // rather than reviving an earlier declaration
+        // (literal invalid values were already dropped in
+        // `push_expanded`).
+        let value = if matches!(entry.name.as_str(), "display" | "white-space")
+            && wide_keyword(&value).is_none()
+            && !valid_keyword_value(&entry.name, &value)
+        {
+            Value::Keyword("unset".to_string())
+        } else {
+            value
+        };
         if shorthand_longhands(&entry.name).is_some() {
             for (longhand, longhand_value) in expand_declaration(&entry.name, &value) {
                 let mut expanded = entry.clone();
@@ -2615,11 +2785,13 @@ fn font_size_px(value: Option<&Value>) -> f32 {
 fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> ResolvedStyle {
     let defaults = ResolvedStyle::default();
 
-    // Display. The UA stylesheet supplies `inline`/`block`
-    // by tag; `display: initial` is `inline` per spec. A
-    // present but unrecognised keyword falls back to the
-    // tag default (invalid values are dropped, as at
-    // parse time in a full engine).
+    // Display. The UA stylesheet supplies `inline` per
+    // tag defaults; `display: initial` is `inline` per
+    // spec. Invalid keywords never reach here (dropped in
+    // `push_expanded`, or converted to `unset` after
+    // `var()` substitution in `prepare_regular_pool`), so
+    // the tag-default fallback is only a defensive last
+    // resort for values no resolver recognises.
     let display = match effective_folded(pool, "display", false) {
         EffectiveValue::Inherited => parent.display.clone(),
         EffectiveValue::Initial => "inline".to_string(),
@@ -2920,6 +3092,33 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
         EffectiveValue::Concrete(Value::Percentage(pct)) => {
             Some(Value::Length(pct / 100.0 * parent_font_px))
         }
+        EffectiveValue::Concrete(Value::Keyword(kw)) => {
+            // Absolute and relative font-size keywords
+            // (CSS Fonts 4 §2.2; the UA sheet uses
+            // `larger`/`smaller` for `big`/`small`/`sub`/
+            // `sup`). Relative sizes scale the parent's
+            // computed size; absolute sizes are the
+            // conventional UA table. An unknown keyword
+            // keeps the parent's computed size.
+            let lowered = kw.to_ascii_lowercase();
+            let px = match lowered.as_str() {
+                "xx-small" => Some(9.0),
+                "x-small" => Some(10.0),
+                "small" => Some(13.0),
+                "medium" => Some(16.0),
+                "large" => Some(18.0),
+                "x-large" => Some(24.0),
+                "xx-large" => Some(32.0),
+                "xxx-large" => Some(48.0),
+                "larger" => Some(parent_font_px * 1.2),
+                "smaller" => Some(parent_font_px / 1.2),
+                _ => None,
+            };
+            match px {
+                Some(px) => Some(Value::Length(px)),
+                None => parent.font_size.clone(),
+            }
+        }
         EffectiveValue::Concrete(value) => Some(value),
     };
     let own_font_px = font_size_px(style.font_size.as_ref());
@@ -2954,6 +3153,16 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
         parent.text_align.clone(),
         &defaults.text_align,
     );
+    // `white-space` inherits; an invalid keyword never
+    // reaches here (dropped/converted like `display`),
+    // and a defensive fallback keeps the parent value.
+    style.white_space = match effective_folded(pool, "white-space", true) {
+        EffectiveValue::Concrete(value) => {
+            resolve_white_space_value(&value).unwrap_or_else(|| parent.white_space.clone())
+        }
+        EffectiveValue::Inherited => parent.white_space.clone(),
+        EffectiveValue::Initial => defaults.white_space.clone(),
+    };
     style.vertical_align = keyword_value(
         effective_folded(pool, "vertical-align", false),
         parent.vertical_align.clone(),
@@ -3212,18 +3421,92 @@ fn display_alias(word: &str) -> &str {
     }
 }
 
+/// Single-keyword `display` values recognised by this
+/// engine (CSS Display 3): the outside/inside keywords it
+/// formats with, plus the table, list-item, contents and
+/// ruby keywords it passes through as block-level boxes.
+/// Anything else (for example `bogus`) is an invalid
+/// declaration and is dropped.
+const DISPLAY_KEYWORDS: &[&str] = &[
+    "none",
+    "block",
+    "inline",
+    "run-in",
+    "contents",
+    "inline-block",
+    "inline-table",
+    "inline-flex",
+    "inline-grid",
+    "inline-flow-root",
+    "table",
+    "flex",
+    "grid",
+    "flow-root",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-row",
+    "table-cell",
+    "table-column-group",
+    "table-column",
+    "table-caption",
+    "list-item",
+    "ruby",
+    "ruby-base",
+    "ruby-text",
+    "ruby-base-container",
+    "ruby-text-container",
+];
+
+/// Outer keywords of the two-keyword `display` syntax
+/// (CSS Display 3 §2.2).
+const DISPLAY_OUTSIDE_KEYWORDS: &[&str] = &["block", "inline", "run-in"];
+
+/// Inner keywords of the two-keyword `display` syntax.
+const DISPLAY_INSIDE_KEYWORDS: &[&str] = &[
+    "flow",
+    "flow-root",
+    "table",
+    "flex",
+    "grid",
+    "ruby",
+    "list-item",
+];
+
+/// The `white-space` keywords this engine implements
+/// (CSS Text 3 §4.1): the single-keyword values. The
+/// two-keyword `white-space-collapse`/`text-wrap-mode`
+/// syntax of CSS Text 4 is not accepted.
+const WHITE_SPACE_KEYWORDS: &[&str] = &[
+    "normal",
+    "nowrap",
+    "pre",
+    "pre-wrap",
+    "pre-line",
+    "break-spaces",
+];
+
 /// Resolve a `display` value, including the two-keyword syntax
 /// (`inline flex`, `block flow-root`, …) from CSS Display 3
 /// and the minimal legacy vendor aliases (`-webkit-flex`,
-/// `-webkit-inline-flex`, `-webkit-box`).
+/// `-webkit-inline-flex`, `-webkit-box`). Returns `None`
+/// for any other shape so callers drop the declaration.
 fn resolve_display_value(val: &Value) -> Option<String> {
     let words = keyword_words(val);
     match words.len() {
         0 => None,
-        1 => Some(display_alias(&words[0]).to_string()),
-        _ => {
+        1 => {
+            let word = display_alias(&words[0]).to_string();
+            DISPLAY_KEYWORDS.contains(&word.as_str()).then_some(word)
+        }
+        2 => {
             let outer = words[0].as_str();
             let inner = display_alias(&words[1]).to_string();
+            if !DISPLAY_OUTSIDE_KEYWORDS.contains(&outer)
+                || !DISPLAY_INSIDE_KEYWORDS.contains(&inner.as_str())
+            {
+                return None;
+            }
             match inner.as_str() {
                 "flow-root" => Some("flow-root".to_string()),
                 "flex" | "grid" | "table" => {
@@ -3236,6 +3519,30 @@ fn resolve_display_value(val: &Value) -> Option<String> {
                 _ => Some(outer.to_string()),
             }
         }
+        _ => None,
+    }
+}
+
+/// Resolve a `white-space` value to its single keyword,
+/// or `None` when the value is not one keyword from
+/// [`WHITE_SPACE_KEYWORDS`].
+fn resolve_white_space_value(val: &Value) -> Option<String> {
+    let words = keyword_words(val);
+    match words.as_slice() {
+        [word] if WHITE_SPACE_KEYWORDS.contains(&word.as_str()) => Some(word.clone()),
+        _ => None,
+    }
+}
+
+/// Whether `value` is a valid literal value for the
+/// keyword-checked property `name` (`display` or
+/// `white-space`). CSS-wide keywords are the caller's
+/// concern and are valid for both properties.
+fn valid_keyword_value(name: &str, value: &Value) -> bool {
+    match name {
+        "display" => resolve_display_value(value).is_some(),
+        "white-space" => resolve_white_space_value(value).is_some(),
+        _ => true,
     }
 }
 
@@ -4169,7 +4476,9 @@ mod tests {
         let skipped_style = ResolvedStyle::resolve(&dom, skipped, &sheet);
         assert_eq!(skipped_style.width, None);
         assert_eq!(skipped_style.height, None);
-        assert_eq!(skipped_style.margin_top, Value::Length(0.0));
+        // No author margin-top matches, so the UA `p`
+        // margin (1em at the default size, M3-41) applies.
+        assert_eq!(skipped_style.margin_top, Value::Length(16.0));
         // …while :not(:is(.a)) applies to it, combinator
         // in the outer selector included.
         assert_eq!(skipped_style.padding_top, Value::Length(4.0));
@@ -4975,11 +5284,18 @@ mod tests {
         }
 
         // The stylesheet and the fallback for a non-keyword
-        // `display` value agree.
+        // `display` value agree. A closed `dialog` is the
+        // one block tag that resolves to `none`.
         let invalid = spiral_fmt::parse_css("* { display: 1px; }").expect("css parse");
-        let blocks = BLOCK_TAGS.iter().map(|tag| (*tag, "block"));
+        let blocks = BLOCK_TAGS
+            .iter()
+            .filter(|tag| **tag != "dialog")
+            .map(|tag| (*tag, "block"));
         let hidden = HIDDEN_TAGS.iter().map(|tag| (*tag, "none"));
-        for (tag, display) in blocks.chain(hidden).chain([("span", "inline")]) {
+        for (tag, display) in blocks
+            .chain(hidden)
+            .chain([("span", "inline"), ("dialog", "none")])
+        {
             let mut dom = Dom::new();
             let node = dom.create_element(tag);
             dom.append_child(dom.root, node).unwrap();
@@ -4988,5 +5304,345 @@ mod tests {
                 assert_eq!(style.display, display, "<{tag}>");
             }
         }
+        // An open `dialog` is a block.
+        let mut dom = Dom::new();
+        let node = dom.create_element("dialog");
+        dom.append_child(dom.root, node).unwrap();
+        dom.set_attribute(node, "open", "").expect("open attr");
+        assert_eq!(ResolvedStyle::resolve(&dom, node, &sheet).display, "block");
+    }
+
+    #[test]
+    fn html_default_styles() {
+        fn style_for(tag: &str, css: &str) -> ResolvedStyle {
+            let mut dom = Dom::new();
+            let node = dom.create_element(tag);
+            dom.append_child(dom.root, node).unwrap();
+            let sheet = spiral_fmt::parse_css(css).expect("css parse");
+            ResolvedStyle::resolve(&dom, node, &sheet)
+        }
+        fn approx(a: f32, b: f32) -> bool {
+            (a - b).abs() < 0.01
+        }
+
+        // Display defaults (HTML Standard §15.3).
+        for tag in [
+            "main",
+            "figure",
+            "blockquote",
+            "pre",
+            "form",
+            "article",
+            "aside",
+            "nav",
+            "section",
+            "header",
+            "footer",
+            "address",
+            "fieldset",
+            "details",
+            "summary",
+            "search",
+            "center",
+            "figcaption",
+            "hgroup",
+            "listing",
+            "plaintext",
+            "xmp",
+            "dd",
+            "dt",
+            "dl",
+            "menu",
+            "dir",
+        ] {
+            assert_eq!(style_for(tag, "").display, "block", "<{tag}>");
+        }
+        assert_eq!(style_for("li", "").display, "list-item");
+        assert_eq!(style_for("table", "").display, "table");
+        assert_eq!(style_for("caption", "").display, "table-caption");
+        assert_eq!(style_for("colgroup", "").display, "table-column-group");
+        assert_eq!(style_for("col", "").display, "table-column");
+        assert_eq!(style_for("thead", "").display, "table-header-group");
+        assert_eq!(style_for("tbody", "").display, "table-row-group");
+        assert_eq!(style_for("tfoot", "").display, "table-footer-group");
+        assert_eq!(style_for("tr", "").display, "table-row");
+        assert_eq!(style_for("td", "").display, "table-cell");
+        assert_eq!(style_for("th", "").display, "table-cell");
+        assert_eq!(style_for("input", "").display, "inline-block");
+        assert_eq!(style_for("button", "").display, "inline-block");
+        assert_eq!(style_for("span", "").display, "inline");
+
+        // Heading sizes scale with the parent size, and
+        // the standard's block margins apply (pixel
+        // equivalents at the default size; see the UA
+        // sheet docs for the `em` limitation).
+        let headings = [
+            ("h1", 32.0, 21.44),
+            ("h2", 24.0, 19.92),
+            ("h3", 18.72, 18.72),
+            ("h4", 16.0, 21.28),
+            ("h5", 13.28, 22.18),
+            ("h6", 10.72, 24.98),
+        ];
+        for (tag, px, margin) in headings {
+            let style = style_for(tag, "");
+            assert!(
+                approx(style.font_size_px(), px),
+                "<{tag}> font size {} vs {px}",
+                style.font_size_px()
+            );
+            assert_eq!(
+                style.margin_top,
+                Value::Length(margin),
+                "<{tag}> margin-top"
+            );
+            assert_eq!(
+                style.margin_bottom,
+                Value::Length(margin),
+                "<{tag}> margin-bottom"
+            );
+        }
+        // A heading inside a larger parent scales up.
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        let h1 = dom.create_element("h1");
+        dom.append_child(div, h1).unwrap();
+        let sheet = spiral_fmt::parse_css("div { font-size: 20px; }").expect("css parse");
+        let style = ResolvedStyle::resolve(&dom, h1, &sheet);
+        assert!(
+            approx(style.font_size_px(), 40.0),
+            "h1 in 20px div: {}",
+            style.font_size_px()
+        );
+
+        // Body and flow-content margins/padding.
+        let body = style_for("body", "");
+        for margin in [
+            body.margin_top.clone(),
+            body.margin_right.clone(),
+            body.margin_bottom.clone(),
+            body.margin_left.clone(),
+        ] {
+            assert_eq!(margin, Value::Length(8.0));
+        }
+        for tag in ["p", "blockquote", "figure", "pre", "listing", "xmp"] {
+            let style = style_for(tag, "");
+            assert_eq!(style.margin_top, Value::Length(16.0), "<{tag}> margin-top");
+            assert_eq!(
+                style.margin_bottom,
+                Value::Length(16.0),
+                "<{tag}> margin-bottom"
+            );
+        }
+        for tag in ["blockquote", "figure"] {
+            let style = style_for(tag, "");
+            assert_eq!(
+                style.margin_left,
+                Value::Length(40.0),
+                "<{tag}> margin-left"
+            );
+            assert_eq!(
+                style.margin_right,
+                Value::Length(40.0),
+                "<{tag}> margin-right"
+            );
+        }
+        for tag in ["ul", "ol", "dl", "menu", "dir"] {
+            let style = style_for(tag, "");
+            assert_eq!(style.margin_top, Value::Length(16.0), "<{tag}> margin-top");
+            assert_eq!(
+                style.padding_left,
+                Value::Length(40.0),
+                "<{tag}> padding-left"
+            );
+        }
+        assert_eq!(style_for("dd", "").margin_left, Value::Length(40.0));
+        // A list nested in a list loses its block margins.
+        let mut dom = Dom::new();
+        let outer = dom.create_element("ul");
+        dom.append_child(dom.root, outer).unwrap();
+        let inner = dom.create_element("ul");
+        dom.append_child(outer, inner).unwrap();
+        let sheet = spiral_fmt::parse_css("").expect("css parse");
+        assert_eq!(
+            ResolvedStyle::resolve(&dom, inner, &sheet).margin_top,
+            Value::Length(0.0)
+        );
+
+        // Relative/absolute font-size keywords and the
+        // `sub`/`sup` defaults compose through the UA sheet.
+        assert!(approx(style_for("big", "").font_size_px(), 19.2));
+        assert!(approx(style_for("small", "").font_size_px(), 16.0 / 1.2));
+        let sub = style_for("sub", "");
+        assert_eq!(sub.vertical_align, "sub");
+        assert!(approx(sub.font_size_px(), 16.0 / 1.2));
+        assert_eq!(style_for("sup", "").vertical_align, "super");
+        assert!(approx(
+            style_for("small", "small { font-size: large; }").font_size_px(),
+            18.0
+        ));
+
+        // `white-space` resolves and inherits; `pre` uses
+        // `pre`, as do the other pre-like elements.
+        assert_eq!(style_for("pre", "").white_space, "pre");
+        assert_eq!(style_for("listing", "").white_space, "pre");
+        assert_eq!(style_for("xmp", "").white_space, "pre");
+        assert_eq!(style_for("textarea", "").white_space, "pre-wrap");
+        assert_eq!(style_for("nobr", "").white_space, "nowrap");
+        assert_eq!(style_for("div", "").white_space, "normal");
+        let mut dom = Dom::new();
+        let pre = dom.create_element("pre");
+        dom.append_child(dom.root, pre).unwrap();
+        let span = dom.create_element("span");
+        dom.append_child(pre, span).unwrap();
+        let sheet = spiral_fmt::parse_css("").expect("css parse");
+        assert_eq!(
+            ResolvedStyle::resolve(&dom, span, &sheet).white_space,
+            "pre"
+        );
+
+        // An unknown `display` keyword is dropped: the UA
+        // default applies, an earlier valid author rule
+        // still wins over a later bogus one, and a bogus
+        // two-keyword value is dropped whole.
+        assert_eq!(style_for("div", "div { display: bogus; }").display, "block");
+        assert_eq!(
+            style_for("span", "span { display: bogus; }").display,
+            "inline"
+        );
+        assert_eq!(
+            style_for("div", "div { display: flex; } div { display: bogus; }").display,
+            "flex"
+        );
+        assert_eq!(
+            style_for(
+                "div",
+                "div { display: flex; } div { display: inline bogus; }"
+            )
+            .display,
+            "flex"
+        );
+        assert_eq!(style_for("div", "div { display: 1px; }").display, "block");
+        // A valid two-keyword value still resolves.
+        assert_eq!(
+            style_for("div", "div { display: inline-grid; }").display,
+            "inline-grid"
+        );
+        assert_eq!(
+            style_for("div", "div { display: block flex; }").display,
+            "flex"
+        );
+        // Through `var()`: a valid substitution works, an
+        // invalid one is invalid at computed-value time
+        // and behaves as `unset` (initial `inline` for
+        // `display`), not as the earlier rule.
+        assert_eq!(
+            style_for("div", ":root { --d: flex; } div { display: var(--d); }").display,
+            "flex"
+        );
+        assert_eq!(
+            style_for(
+                "div",
+                ":root { --d: bogus; } div { display: flex; } div { display: var(--d); }"
+            )
+            .display,
+            "inline"
+        );
+        // The same dropping applies to `white-space`.
+        assert_eq!(
+            style_for(
+                "div",
+                "div { white-space: pre; } div { white-space: bogus; }"
+            )
+            .white_space,
+            "pre"
+        );
+        assert_eq!(
+            style_for("div", "div { white-space: bogus; }").white_space,
+            "normal"
+        );
+
+        // Author rules still override the UA sheet.
+        let style = style_for("p", "p { margin-top: 0px; }");
+        assert_eq!(style.margin_top, Value::Length(0.0));
+        assert_eq!(style.margin_bottom, Value::Length(16.0));
+        let style = style_for("h1", "h1 { font-size: 10px; }");
+        assert_eq!(style.font_size, Some(Value::Length(10.0)));
+    }
+
+    #[test]
+    fn pre_preserves_whitespace_in_layout() {
+        fn lines_of(html: &str, width: f32) -> Vec<(String, f32)> {
+            let dom = spiral_fmt::parse_html(html).expect("html parse");
+            let sheet = spiral_fmt::Stylesheet::default();
+            let layout = crate::LayoutEngine::new(width, 600.0)
+                .layout(&dom, &sheet)
+                .expect("layout");
+            fn collect(node: &crate::LayoutNode, out: &mut Vec<(String, f32)>) {
+                if !node.lines.is_empty() {
+                    out.extend(node.lines.iter().map(|line| (line.text.clone(), line.x)));
+                    return;
+                }
+                for child in &node.children {
+                    collect(child, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect(&layout, &mut out);
+            out
+        }
+        let page = |inner: &str| format!("<html><body style=\"margin:0\">{inner}</body></html>");
+
+        // `pre` preserves runs of spaces and segment
+        // breaks; the same text in a plain `div` collapses
+        // to one line.
+        let pre = lines_of(&page("<pre>a  b\n  c</pre>"), 800.0);
+        assert_eq!(pre.len(), 2, "pre lines: {pre:?}");
+        assert_eq!(pre[0].0, "a  b");
+        assert_eq!(pre[1].0, "  c");
+        assert!(
+            pre[1].0.starts_with("  "),
+            "indentation is in the line text"
+        );
+        let div = lines_of(&page("<div>a  b\n  c</div>"), 800.0);
+        assert_eq!(div.len(), 1, "collapsed div lines: {div:?}");
+        assert!(div[0].0.contains("a b c"), "collapsed text: {:?}", div[0].0);
+
+        // A blank line inside `pre` is a line of its own,
+        // and tabs expand to the next 8-column tab stop.
+        let blank = lines_of(&page("<pre>a\n\nb</pre>"), 800.0);
+        assert_eq!(blank.len(), 3, "blank-line pre lines: {blank:?}");
+        assert_eq!(blank[1].0, "");
+        let tabs = lines_of(&page("<pre>a\tb</pre>"), 800.0);
+        assert_eq!(tabs.len(), 1, "tab pre lines: {tabs:?}");
+        assert_eq!(tabs[0].0, "a       b");
+
+        // `pre` does not soft-wrap; `pre-wrap` does, and
+        // `nowrap` suppresses wrapping in a narrow box.
+        let long = "aaaa bbbb cccc dddd eeee ffff";
+        let pre_long = lines_of(&page(&format!("<pre>{long}</pre>")), 120.0);
+        assert_eq!(pre_long.len(), 1, "pre long lines: {pre_long:?}");
+        let wrap_long = lines_of(
+            &page(&format!(
+                "<div style=\"white-space: pre-wrap\">{long}</div>"
+            )),
+            120.0,
+        );
+        assert!(wrap_long.len() > 1, "pre-wrap lines: {wrap_long:?}");
+        let nowrap_long = lines_of(
+            &page(&format!("<div style=\"white-space: nowrap\">{long}</div>")),
+            120.0,
+        );
+        assert_eq!(nowrap_long.len(), 1, "nowrap lines: {nowrap_long:?}");
+
+        // `pre-line` preserves breaks but collapses spaces.
+        let pre_line = lines_of(
+            &page("<div style=\"white-space: pre-line\">a   b\nc</div>"),
+            800.0,
+        );
+        assert_eq!(pre_line.len(), 2, "pre-line lines: {pre_line:?}");
+        assert_eq!(pre_line[0].0, "a b");
+        assert_eq!(pre_line[1].0, "c");
     }
 }

@@ -166,6 +166,255 @@ pub fn collapsed_words(content: &str) -> Vec<Word> {
     words
 }
 
+/// How a text run's whitespace is treated (CSS Text 3 §4.1,
+/// single-keyword values; the CSS Text 4 two-keyword syntax
+/// is not accepted by style resolution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhiteSpaceMode {
+    /// Collapse whitespace, trim segment ends, soft-wrap.
+    Normal,
+    /// Collapse like `normal`, but never soft-wrap.
+    Nowrap,
+    /// Preserve spaces, tabs and segment breaks; no wrapping.
+    Pre,
+    /// Preserve like `pre`, but soft-wrap at break
+    /// opportunities.
+    PreWrap,
+    /// Collapse spaces/tabs like `normal`, but preserve
+    /// segment breaks as forced breaks.
+    PreLine,
+    /// Preserve like `pre-wrap`, with breaks allowed after
+    /// any preserved space run (approximated as `pre-wrap`
+    /// with space-attached segments).
+    BreakSpaces,
+}
+
+impl WhiteSpaceMode {
+    /// The mode for a resolved `white-space` keyword.
+    /// Unknown keywords behave as `normal` (style
+    /// resolution drops them earlier; this is defensive).
+    #[must_use]
+    pub(crate) fn parse(keyword: &str) -> Self {
+        match keyword {
+            "nowrap" => Self::Nowrap,
+            "pre" => Self::Pre,
+            "pre-wrap" => Self::PreWrap,
+            "pre-line" => Self::PreLine,
+            "break-spaces" => Self::BreakSpaces,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Whether soft wrapping at break opportunities applies.
+    #[must_use]
+    pub(crate) fn wraps(self) -> bool {
+        matches!(
+            self,
+            Self::Normal | Self::PreWrap | Self::PreLine | Self::BreakSpaces
+        )
+    }
+}
+
+/// One piece of a text run after `white-space` processing:
+/// a word (with any preserved leading spaces already in
+/// `text`), or an empty piece marking a blank line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WhiteSpaceSegment {
+    /// The segment text (may be empty for a blank line).
+    pub text: String,
+    /// Whether a collapsed space precedes it (modes that
+    /// collapse; preserved modes carry their spaces in
+    /// `text` instead).
+    pub space_before: bool,
+    /// Whether a forced break (a preserved segment break)
+    /// precedes it.
+    pub break_before: bool,
+}
+
+/// The `white-space` mode applying to a text node's run:
+/// the nearest element ancestor's resolved (already
+/// inherited) `white-space`.
+#[must_use]
+pub(crate) fn white_space_mode_for(
+    dom: &Dom,
+    node_id: NodeId,
+    stylesheet: &Stylesheet,
+) -> WhiteSpaceMode {
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        if matches!(dom.get_node(id), Some(Node::Element(_))) {
+            let style = ResolvedStyle::resolve(dom, id, stylesheet);
+            return WhiteSpaceMode::parse(&style.white_space);
+        }
+        cursor = dom.get_parent(id);
+    }
+    WhiteSpaceMode::Normal
+}
+
+/// The hard lines of `content`, split on segment breaks
+/// (`\n`, `\r`, `\r\n`). A break at the very end of the
+/// content does not yield a trailing empty line (the
+/// final segment break is removed, as in CSS Text).
+fn hard_lines(content: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut chars = content.chars().peekable();
+    let mut ended_with_break = false;
+    while let Some(ch) = chars.next() {
+        ended_with_break = false;
+        match ch {
+            '\n' => {
+                lines.push(std::mem::take(&mut current));
+                ended_with_break = true;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                lines.push(std::mem::take(&mut current));
+                ended_with_break = true;
+            }
+            _ => current.push(ch),
+        }
+    }
+    lines.push(current);
+    if ended_with_break {
+        lines.pop();
+    }
+    lines
+}
+
+/// Whether `content` ends with a segment break. Inline
+/// collection uses this to carry a forced break across
+/// text-node boundaries (the break itself yields no
+/// segment inside its own node when it is last, matching
+/// the trailing-break removal in [`hard_lines`]).
+#[must_use]
+pub(crate) fn ends_with_segment_break(content: &str) -> bool {
+    content.ends_with('\n') || content.ends_with('\r')
+}
+
+/// Expand tabs in one hard line to the next multiple-of-8
+/// tab stop (the default `tab-size`), counting the
+/// starting column in display columns of the text before
+/// the line in the same run.
+fn expand_tabs(line: &str, start_column: usize) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut column = start_column;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let count = 8 - (column % 8);
+            for _ in 0..count {
+                out.push(' ');
+            }
+            column += count;
+        } else {
+            out.push(ch);
+            column += crate::text::east_asian_width_units(ch) as usize;
+        }
+    }
+    out
+}
+
+/// Whether a text run has any content under `mode`:
+/// preserved spaces/breaks count as content, collapsed-
+/// away whitespace does not. Flex/grid use this to skip
+/// whitespace-only text items.
+#[must_use]
+pub(crate) fn white_space_has_content(content: &str, mode: WhiteSpaceMode) -> bool {
+    let segments = white_space_segments(content, mode, 0);
+    !(segments.is_empty()
+        || (segments.len() == 1 && segments[0].text.is_empty() && !segments[0].break_before))
+}
+
+/// The segments of a text run under `mode`: collapsed
+/// words for the collapsing modes, preserved-space words
+/// for the preserving modes. `start_column` is the
+/// display column at which the run's first line begins
+/// (for tab-stop expansion); later hard lines restart at
+/// column zero. Blank hard lines yield one empty segment.
+#[must_use]
+pub(crate) fn white_space_segments(
+    content: &str,
+    mode: WhiteSpaceMode,
+    start_column: usize,
+) -> Vec<WhiteSpaceSegment> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let segment = |text: String, space_before: bool, break_before: bool| WhiteSpaceSegment {
+        text,
+        space_before,
+        break_before,
+    };
+    match mode {
+        WhiteSpaceMode::Normal | WhiteSpaceMode::Nowrap => collapsed_words(content)
+            .into_iter()
+            .map(|word| segment(word.text, word.space_before, false))
+            .collect(),
+        WhiteSpaceMode::PreLine => {
+            let mut out = Vec::new();
+            for (index, line) in hard_lines(content).iter().enumerate() {
+                let words = collapsed_words(line);
+                if words.is_empty() {
+                    out.push(segment(String::new(), false, index > 0));
+                } else {
+                    for (word_index, word) in words.into_iter().enumerate() {
+                        out.push(segment(
+                            word.text,
+                            word.space_before,
+                            index > 0 && word_index == 0,
+                        ));
+                    }
+                }
+            }
+            out
+        }
+        WhiteSpaceMode::Pre | WhiteSpaceMode::PreWrap | WhiteSpaceMode::BreakSpaces => {
+            let mut out = Vec::new();
+            for (index, raw_line) in hard_lines(content).iter().enumerate() {
+                let line = expand_tabs(raw_line, if index == 0 { start_column } else { 0 });
+                let mut pending = String::new();
+                let mut emitted = false;
+                for raw in crate::text::break_segments(&line) {
+                    // The non-whitespace core of this
+                    // segment (if any), with its byte span.
+                    let mut core: Option<(usize, usize)> = None;
+                    for (at, ch) in raw.char_indices() {
+                        if !ch.is_whitespace() {
+                            let end = at + ch.len_utf8();
+                            core = Some(match core {
+                                Some((start, _)) => (start, end),
+                                None => (at, end),
+                            });
+                        }
+                    }
+                    let Some((core_start, core_end)) = core else {
+                        pending.push_str(&raw);
+                        continue;
+                    };
+                    pending.push_str(&raw[..core_start]);
+                    let mut text = std::mem::take(&mut pending);
+                    text.push_str(&raw[core_start..core_end]);
+                    out.push(segment(text, false, index > 0 && !emitted));
+                    emitted = true;
+                    pending = raw[core_end..].to_string();
+                }
+                if emitted {
+                    if let Some(last) = out.last_mut() {
+                        last.text.push_str(&pending);
+                    }
+                } else if pending.is_empty() {
+                    out.push(segment(String::new(), false, index > 0));
+                } else {
+                    out.push(segment(pending, false, index > 0));
+                }
+            }
+            out
+        }
+    }
+}
+
 /// Width of one word under `metrics`: the shaped advance
 /// sum in the metrics' bundled font (M3-57), so layout
 /// measures with the face the rasteriser draws — including
@@ -176,6 +425,74 @@ pub fn collapsed_words(content: &str) -> Vec<Word> {
 #[must_use]
 pub fn word_width(word: &str, metrics: TextMetrics) -> f32 {
     crate::fonts::shaped_width_px(word, metrics.font, metrics.font_size)
+}
+
+/// Intrinsic width of one text run under its
+/// `white-space` mode: collapsed measuring for the
+/// collapsing modes, longest preserved hard line for
+/// `pre` (min- and max-content alike, since it does not
+/// wrap), and per-line collapsed/word measures for
+/// `pre-line`/`pre-wrap`/`break-spaces`.
+fn intrinsic_text_width(
+    content: &str,
+    mode: WhiteSpaceMode,
+    metrics: TextMetrics,
+    min_mode: bool,
+) -> f32 {
+    let collapsed_width = |line: &str| -> f32 {
+        let words = collapsed_words(line);
+        let text_width: f32 = words.iter().map(|w| word_width(&w.text, metrics)).sum();
+        let spaces = words.iter().filter(|w| w.space_before).count();
+        text_width + metrics.char_width * spaces as f32
+    };
+    let longest_word = |line: &str| -> f32 {
+        collapsed_words(line)
+            .iter()
+            .map(|w| word_width(&w.text, metrics))
+            .fold(0.0, f32::max)
+    };
+    match mode {
+        WhiteSpaceMode::Normal => {
+            if min_mode {
+                longest_word(content)
+            } else {
+                collapsed_width(content)
+            }
+        }
+        // `nowrap` never wraps, so its min-content is its
+        // full collapsed width.
+        WhiteSpaceMode::Nowrap => collapsed_width(content),
+        WhiteSpaceMode::PreLine => {
+            if min_mode {
+                hard_lines(content)
+                    .iter()
+                    .map(|line| longest_word(line))
+                    .fold(0.0, f32::max)
+            } else {
+                hard_lines(content)
+                    .iter()
+                    .map(|line| collapsed_width(line))
+                    .fold(0.0, f32::max)
+            }
+        }
+        WhiteSpaceMode::Pre => hard_lines(content)
+            .iter()
+            .map(|line| word_width(&expand_tabs(line, 0), metrics))
+            .fold(0.0, f32::max),
+        WhiteSpaceMode::PreWrap | WhiteSpaceMode::BreakSpaces => {
+            if min_mode {
+                white_space_segments(content, mode, 0)
+                    .iter()
+                    .map(|seg| word_width(seg.text.trim(), metrics))
+                    .fold(0.0, f32::max)
+            } else {
+                hard_lines(content)
+                    .iter()
+                    .map(|line| word_width(&expand_tabs(line, 0), metrics))
+                    .fold(0.0, f32::max)
+            }
+        }
+    }
 }
 
 /// Horizontal border-plus-padding extras of a style, and the
@@ -781,19 +1098,8 @@ fn intrinsic_width_inner(
     match node {
         Node::Text(text) => {
             let metrics = text_metrics_for(dom, node_id, stylesheet);
-            let words = collapsed_words(&text.content);
-            if words.is_empty() {
-                return 0.0;
-            }
-            if min_mode {
-                return words
-                    .iter()
-                    .map(|w| word_width(&w.text, metrics))
-                    .fold(0.0, f32::max);
-            }
-            let text_width: f32 = words.iter().map(|w| word_width(&w.text, metrics)).sum();
-            let spaces = words.iter().filter(|w| w.space_before).count();
-            text_width + metrics.char_width * spaces as f32
+            let mode = white_space_mode_for(dom, node_id, stylesheet);
+            intrinsic_text_width(&text.content, mode, metrics, min_mode)
         }
         Node::Comment(_) => 0.0,
         Node::Document(doc) => doc
@@ -1231,6 +1537,50 @@ mod tests {
         assert_eq!(clamp_width(&style, 800.0, 100.0), 90.0);
         style.min_width = Some(CssValue::Length(120.0));
         assert_eq!(clamp_width(&style, 800.0, 100.0), 120.0);
+    }
+
+    #[test]
+    fn intrinsic_widths_follow_white_space_mode() {
+        // Under `pre` (the UA default for the element),
+        // intrinsic widths are the longest preserved hard
+        // line, min and max alike; under `nowrap` both are
+        // the full collapsed width.
+        let mut dom = Dom::new();
+        let pre = dom.create_element("pre");
+        dom.append_child(dom.root, pre).unwrap();
+        let text = dom.create_text("a  b\nc");
+        dom.append_child(pre, text).unwrap();
+        let sheet = Stylesheet { rules: Vec::new() };
+        let metrics = text_metrics_for(&dom, text, &sheet);
+        let widest = word_width("a  b", metrics);
+        let actual_max = max_content_width(&dom, &sheet, text, 800.0, no_images());
+        let actual_min = min_content_width(&dom, &sheet, text, 800.0, no_images());
+        assert!(
+            (actual_max - widest).abs() < 1e-3,
+            "pre max-content {actual_max} vs preserved line {widest}"
+        );
+        assert!(
+            (actual_min - widest).abs() < 1e-3,
+            "pre min-content {actual_min} vs preserved line {widest}"
+        );
+        assert!(
+            widest > word_width("a b", metrics),
+            "preserved spaces measure wider"
+        );
+
+        let sheet = spiral_fmt::parse_css("div { white-space: nowrap; }").expect("css parse");
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        let text = dom.create_text("aaaa bbbb");
+        dom.append_child(div, text).unwrap();
+        let metrics = text_metrics_for(&dom, text, &sheet);
+        let full = word_width("aaaa", metrics) + word_width("bbbb", metrics) + metrics.char_width;
+        let actual_min = min_content_width(&dom, &sheet, text, 800.0, no_images());
+        assert!(
+            (actual_min - full).abs() < 1e-3,
+            "nowrap min-content {actual_min} vs full collapsed {full}"
+        );
     }
 
     #[test]

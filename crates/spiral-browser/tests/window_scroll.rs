@@ -17,7 +17,11 @@ const GREEN: [u8; 4] = [0, 170, 0, 255];
 const MAGENTA: [u8; 4] = [255, 0, 255, 255];
 
 fn html_page(body: &str) -> Vec<u8> {
-    format!("<html><head><title>t</title></head><body>{body}</body></html>").into_bytes()
+    // `margin: 0` keeps the bands at exact 60px offsets
+    // from the page top, independent of the UA body
+    // margin (M3-41) these tests do not exercise.
+    format!("<html><head><title>t</title></head><body style=\"margin:0\">{body}</body></html>")
+        .into_bytes()
 }
 
 fn bands(count: usize) -> String {

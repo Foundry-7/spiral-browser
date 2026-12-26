@@ -1123,11 +1123,16 @@ pub(crate) fn layout_text_box(
         }
     };
     let metrics = crate::measure::text_metrics_for(dom, node_id, ctx.stylesheet);
-    let words = crate::measure::collapsed_words(&text.content);
+    let mode = crate::measure::white_space_mode_for(dom, node_id, ctx.stylesheet);
+    let segments = crate::measure::white_space_segments(&text.content, mode, 0);
     let mut box_model = BoxModel::default();
     box_model.content.x = x;
     box_model.content.y = y;
-    if words.is_empty() {
+    // No segments, or a lone empty segment (collapsed-away
+    // whitespace): an empty box, as before.
+    if segments.is_empty()
+        || (segments.len() == 1 && segments[0].text.is_empty() && !segments[0].break_before)
+    {
         box_model.content.width = box_width.unwrap_or(0.0);
         box_model.content.height = 0.0;
         return Ok(Placed::new(crate::LayoutNode {
@@ -1137,20 +1142,24 @@ pub(crate) fn layout_text_box(
             lines: Vec::new(),
         }));
     }
-    // Greedy word wrap against the available width.
+    // Greedy wrap against the available width, honouring
+    // forced breaks and preserved spaces per `mode`.
     let wrap_width = box_width.unwrap_or(available_width);
+    let wraps = mode.wraps();
     let mut lines: Vec<(String, f32)> = Vec::new();
-    for word in words {
-        let word_w = crate::measure::word_width(&word.text, metrics);
-        let space = if word.space_before { " " } else { "" };
+    for seg in segments {
+        let word_w = crate::measure::word_width(&seg.text, metrics);
+        let space = if seg.space_before { " " } else { "" };
         let advance = space.len() as f32 * metrics.char_width + word_w;
         match lines.last_mut() {
-            Some((line, line_w)) if *line_w + advance <= wrap_width => {
+            Some((line, line_w))
+                if !seg.break_before && (!wraps || *line_w + advance <= wrap_width) =>
+            {
                 line.push_str(space);
-                line.push_str(&word.text);
+                line.push_str(&seg.text);
                 *line_w += advance;
             }
-            _ => lines.push((word.text, word_w)),
+            _ => lines.push((seg.text, word_w)),
         }
     }
     let widest = lines.iter().map(|(_, w)| *w).fold(0.0, f32::max);
