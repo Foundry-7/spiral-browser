@@ -8,7 +8,7 @@
 //! getters, setters and Proxy traps are honoured.
 
 use crate::error::VortexError;
-use crate::value::object::{JsObject, PropDesc};
+use crate::value::object::{JsObject, PropDesc, PropKey};
 use crate::value::JsValue;
 use crate::vm::interpreter::{first_arg, FlowError, Interpreter};
 
@@ -54,10 +54,10 @@ pub fn create(proto: Option<JsValue>) -> JsObject {
 /// Object.freeze(obj) — make every own property non-writable and
 /// non-configurable, then prevent extensions.
 pub fn freeze(obj: &JsObject) {
-    let snapshot = obj.descriptors();
+    let snapshot = obj.all_descriptors();
     for (key, mut desc) in snapshot {
         desc.freeze_attrs();
-        obj.define_descriptor(&key, desc);
+        obj.define_descriptor_key(&key, desc);
     }
     obj.set_extensible(false);
 }
@@ -65,10 +65,10 @@ pub fn freeze(obj: &JsObject) {
 /// Object.seal(obj) — make every own property non-configurable,
 /// then prevent extensions.
 pub fn seal(obj: &JsObject) {
-    let snapshot = obj.descriptors();
+    let snapshot = obj.all_descriptors();
     for (key, mut desc) in snapshot {
         desc.seal_attrs();
-        obj.define_descriptor(&key, desc);
+        obj.define_descriptor_key(&key, desc);
     }
     obj.set_extensible(false);
 }
@@ -77,7 +77,7 @@ fn type_error(message: impl Into<String>) -> FlowError {
     FlowError::Engine(VortexError::TypeError(message.into()))
 }
 
-fn require_object(
+pub(crate) fn require_object(
     interp: &mut Interpreter,
     value: &JsValue,
     what: &str,
@@ -108,9 +108,12 @@ fn require_object(
         JsValue::Null => Err(type_error(format!(
             "Cannot convert undefined or null to object ({what})"
         ))),
-        JsValue::Symbol => Err(type_error(format!(
-            "Cannot convert a Symbol value to an object ({what})"
-        ))),
+        JsValue::Symbol(_) => {
+            let proto = interp.ctor_prototype("Symbol");
+            let obj = JsObject::with_prototype("Symbol", Some(proto));
+            obj.set_primitive_value(value.clone());
+            Ok(JsValue::Object(obj))
+        }
         JsValue::BigInt => Err(type_error(format!(
             "Cannot convert a BigInt value to an object ({what})"
         ))),
@@ -121,13 +124,37 @@ fn define_static(obj: &JsObject, name: &str, value: JsValue) {
     obj.define_descriptor(name, PropDesc::data_attrs(value, true, false, true));
 }
 
+/// The internal class tags for the error constructors and
+/// their prototypes. An object carrying `[[ErrorData]]`
+/// reports the builtin tag `"Error"` whatever its class; an
+/// error-class object without the slot (the error prototype
+/// objects) reports `"Object"` (see `toString` below).
+fn is_error_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Error"
+            | "EvalError"
+            | "RangeError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "TypeError"
+            | "URIError"
+            | "AggregateError"
+    )
+}
+
 /// Register the `Object` constructor, `Object.prototype` methods
 /// and statics into the global environment.
 pub(crate) fn install(interp: &mut Interpreter) {
     let object_prototype = interp.object_prototype_value();
 
-    let to_string = interp.make_native("toString", 0, |_interp, this, _args, _is_new| {
-        let tag = match &this {
+    let to_string = interp.make_native("toString", 0, |interp, this, _args, _is_new| {
+        // Builtin tag from internal slots (approximated by the
+        // class tag, with the `[[ErrorData]]` refinement:
+        // carriers report "Error", and error prototype
+        // objects, which carry no ErrorData, report "Object",
+        // not their error class name).
+        let builtin_tag = match &this {
             JsValue::Undefined => "Undefined".to_string(),
             JsValue::Null => "Null".to_string(),
             JsValue::Bool(_) => "Boolean".to_string(),
@@ -136,15 +163,45 @@ pub(crate) fn install(interp: &mut Interpreter) {
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 if let Some(slot) = obj.proxy() {
                     match slot.target.as_object() {
-                        Some(target) => target.class.to_string(),
+                        Some(target) => target.class().to_string(),
                         None => "Object".to_string(),
                     }
+                } else if obj.has_error_data() {
+                    // Any [[ErrorData]] carrier — including
+                    // TypeError/RangeError/... instances —
+                    // reports "Error", never its class name.
+                    "Error".to_string()
+                } else if is_error_class(obj.class()) {
+                    // Error prototype objects carry no
+                    // [[ErrorData]] slot.
+                    "Object".to_string()
+                } else if obj.class() == "Symbol" {
+                    // "Symbol" only when the object wraps a
+                    // Symbol primitive ([[SymbolData]]);
+                    // Symbol.prototype itself reports "Object".
+                    match obj.primitive_value() {
+                        Some(JsValue::Symbol(_)) => "Symbol".to_string(),
+                        _ => "Object".to_string(),
+                    }
                 } else {
-                    obj.class.to_string()
+                    obj.class().to_string()
                 }
             }
-            JsValue::Symbol => "Symbol".to_string(),
+            JsValue::Symbol(_) => "Symbol".to_string(),
             JsValue::BigInt => "BigInt".to_string(),
+        };
+        // @@toStringTag override: a string tag wins; anything
+        // else falls back to the builtin tag.
+        let tag = if this.is_object() {
+            match interp.well_known_key("toStringTag") {
+                Some(key) => match interp.get_property_key(&this, &key)? {
+                    JsValue::String(s) => s,
+                    _ => builtin_tag,
+                },
+                None => builtin_tag,
+            }
+        } else {
+            builtin_tag
         };
         Ok(JsValue::String(format!("[object {tag}]")))
     });
@@ -163,7 +220,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             }
             let key_value = first_arg(&args);
             let key = interp.to_property_key(&key_value)?;
-            Ok(JsValue::Bool(interp.has_own_property(&this, &key)?))
+            Ok(JsValue::Bool(interp.has_own_property_key(&this, &key)?))
         });
     if let Some(proto) = object_prototype.as_object() {
         proto.define_descriptor(
@@ -255,11 +312,12 @@ pub(crate) fn install(interp: &mut Interpreter) {
                 continue;
             }
             let source_obj = require_object(interp, source, "Object.assign source")?;
-            for key in interp.enumerable_own_keys(&source_obj.clone())? {
-                let value = interp.get_property(&source_obj, &key)?;
-                if !interp.set_property(&target, &key, value)? {
+            for key in interp.enumerable_own_keys_all(&source_obj.clone())? {
+                let value = interp.get_property_key(&source_obj, &key)?;
+                if !interp.set_property_key(&target, &key, value)? {
                     return Err(type_error(format!(
-                        "Cannot assign to read only property '{key}'"
+                        "Cannot assign to read only property '{}'",
+                        key.label()
                     )));
                 }
             }
@@ -305,8 +363,11 @@ pub(crate) fn install(interp: &mut Interpreter) {
             if !desc.is_object() {
                 return Err(type_error("Property description must be an object"));
             }
-            if !interp.define_property_from_object(&target, &key, &desc)? {
-                return Err(type_error(format!("Cannot define property {key}")));
+            if !interp.define_property_from_object_key(&target, &key, &desc)? {
+                return Err(type_error(format!(
+                    "Cannot define property {}",
+                    key.label()
+                )));
             }
             Ok(target)
         });
@@ -339,7 +400,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             }
             let key_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
             let key = interp.to_property_key(&key_value)?;
-            match interp.get_own_property_descriptor(&target, &key)? {
+            match interp.get_own_property_descriptor_key(&target, &key)? {
                 Some(desc) => Ok(interp.descriptor_to_object(&desc)),
                 None => Ok(JsValue::Undefined),
             }
@@ -384,6 +445,27 @@ pub(crate) fn install(interp: &mut Interpreter) {
         });
     define_static(&ctor_obj, "getOwnPropertyNames", get_own_names_fn);
 
+    let get_own_symbols_fn = interp.make_native(
+        "getOwnPropertySymbols",
+        1,
+        |interp, _this, args, _is_new| {
+            let target = first_arg(&args);
+            if matches!(target, JsValue::Undefined | JsValue::Null) {
+                return Err(type_error("Cannot convert undefined or null to object"));
+            }
+            let symbols: Vec<JsValue> = interp
+                .own_property_keys_all(&target)?
+                .into_iter()
+                .filter_map(|key| match key {
+                    PropKey::Sym(data) => Some(JsValue::Symbol(data)),
+                    PropKey::Str(_) => None,
+                })
+                .collect();
+            Ok(interp.create_array(symbols))
+        },
+    );
+    define_static(&ctor_obj, "getOwnPropertySymbols", get_own_symbols_fn);
+
     let freeze_fn = interp.make_native("freeze", 1, |interp, _this, args, _is_new| {
         let target = first_arg(&args);
         if !target.is_object() {
@@ -393,11 +475,11 @@ pub(crate) fn install(interp: &mut Interpreter) {
         // each own property as non-configurable (and
         // non-writable for data properties).
         interp.prevent_extensions_of(&target)?;
-        for key in interp.own_property_keys(&target.clone())? {
-            if let Some(desc) = interp.get_own_property_descriptor(&target, &key)? {
+        for key in interp.own_property_keys_all(&target.clone())? {
+            if let Some(desc) = interp.get_own_property_descriptor_key(&target, &key)? {
                 let frozen = freeze_descriptor(&desc);
                 let desc_obj = interp.descriptor_to_object(&frozen);
-                interp.define_property_from_object(&target, &key, &desc_obj)?;
+                interp.define_property_from_object_key(&target, &key, &desc_obj)?;
             }
         }
         Ok(target)
@@ -410,11 +492,11 @@ pub(crate) fn install(interp: &mut Interpreter) {
             return Ok(target);
         }
         interp.prevent_extensions_of(&target)?;
-        for key in interp.own_property_keys(&target.clone())? {
-            if let Some(desc) = interp.get_own_property_descriptor(&target, &key)? {
+        for key in interp.own_property_keys_all(&target.clone())? {
+            if let Some(desc) = interp.get_own_property_descriptor_key(&target, &key)? {
                 let sealed = seal_descriptor(&desc);
                 let desc_obj = interp.descriptor_to_object(&sealed);
-                interp.define_property_from_object(&target, &key, &desc_obj)?;
+                interp.define_property_from_object_key(&target, &key, &desc_obj)?;
             }
         }
         Ok(target)
@@ -440,8 +522,8 @@ pub(crate) fn install(interp: &mut Interpreter) {
         if interp.is_extensible_of(&target)? {
             return Ok(JsValue::Bool(false));
         }
-        for key in interp.own_property_keys(&target.clone())? {
-            if let Some(desc) = interp.get_own_property_descriptor(&target, &key)? {
+        for key in interp.own_property_keys_all(&target.clone())? {
+            if let Some(desc) = interp.get_own_property_descriptor_key(&target, &key)? {
                 if desc.is_configurable() {
                     return Ok(JsValue::Bool(false));
                 }
@@ -462,8 +544,8 @@ pub(crate) fn install(interp: &mut Interpreter) {
         if interp.is_extensible_of(&target)? {
             return Ok(JsValue::Bool(false));
         }
-        for key in interp.own_property_keys(&target.clone())? {
-            if let Some(desc) = interp.get_own_property_descriptor(&target, &key)? {
+        for key in interp.own_property_keys_all(&target.clone())? {
+            if let Some(desc) = interp.get_own_property_descriptor_key(&target, &key)? {
                 if desc.is_configurable() {
                     return Ok(JsValue::Bool(false));
                 }
@@ -491,7 +573,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             let key_value = pair.first().cloned().unwrap_or(JsValue::Undefined);
             let key = interp.to_property_key(&key_value)?;
             let value = pair.get(1).cloned().unwrap_or(JsValue::Undefined);
-            interp.set_property(&obj, &key, value)?;
+            interp.set_property_key(&obj, &key, value)?;
         }
         Ok(obj)
     });
@@ -503,13 +585,16 @@ fn define_properties(
     target: &JsValue,
     props: &JsValue,
 ) -> Result<(), FlowError> {
-    for key in interp.enumerable_own_keys(props)? {
-        let desc = interp.get_property(props, &key)?;
+    for key in interp.enumerable_own_keys_all(props)? {
+        let desc = interp.get_property_key(props, &key)?;
         if !desc.is_object() {
             return Err(type_error("Property description must be an object"));
         }
-        if !interp.define_property_from_object(target, &key, &desc)? {
-            return Err(type_error(format!("Cannot define property {key}")));
+        if !interp.define_property_from_object_key(target, &key, &desc)? {
+            return Err(type_error(format!(
+                "Cannot define property {}",
+                key.label()
+            )));
         }
     }
     Ok(())
@@ -573,5 +658,46 @@ mod tests {
         let result = crate::vortex_eval("var o = { x: 1 }; Object.freeze(o); o.x = 2; o.x")
             .expect("freeze script");
         assert_eq!(result, JsValue::Number(1.0));
+    }
+
+    fn eval_str(script: &str) -> String {
+        match crate::vortex_eval(script) {
+            Ok(JsValue::String(s)) => s,
+            other => panic!("expected string from {script:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn object_to_string_error_and_symbol_tags() {
+        // Any [[ErrorData]] carrier reports "Error", even
+        // error-subclass instances.
+        for script in [
+            "Object.prototype.toString.call(new Error())",
+            "Object.prototype.toString.call(new TypeError())",
+            "Object.prototype.toString.call(new RangeError())",
+        ] {
+            assert_eq!(eval_str(script), "[object Error]", "{script:?}");
+        }
+        // Error prototypes carry no [[ErrorData]] slot.
+        for script in [
+            "Object.prototype.toString.call(Error.prototype)",
+            "Object.prototype.toString.call(TypeError.prototype)",
+        ] {
+            assert_eq!(eval_str(script), "[object Object]", "{script:?}");
+        }
+        // "Symbol" only for a Symbol primitive or a wrapper
+        // around one; Symbol.prototype itself is plain.
+        assert_eq!(
+            eval_str("Object.prototype.toString.call(Symbol('x'))"),
+            "[object Symbol]"
+        );
+        assert_eq!(
+            eval_str("Object.prototype.toString.call(Object(Symbol('x')))"),
+            "[object Symbol]"
+        );
+        assert_eq!(
+            eval_str("Object.prototype.toString.call(Symbol.prototype)"),
+            "[object Object]"
+        );
     }
 }

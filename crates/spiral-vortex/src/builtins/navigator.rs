@@ -8,8 +8,9 @@
 //! user-locale source yet, so the default preference list is
 //! `["en-AU"]` ([`DEFAULT_LANGUAGES`]) — Australian English per
 //! this project's convention — overridable by any future locale
-//! wiring without shape changes. Registration as the `navigator`
-//! global lands with the `install_globals` task.
+//! wiring without shape changes. Registered as the
+//! `navigator` global by `Interpreter::install_globals`
+//! (M3-09).
 //!
 //! Element `lang` / `dir` reflection lives with the element
 //! builder in [`crate::builtins::dom`] (reading the attributes
@@ -73,7 +74,7 @@ mod tests {
     #[test]
     fn navigator_defaults_to_en_au() {
         let nav = create_navigator_object(&[]);
-        assert_eq!(nav.class, "Navigator");
+        assert_eq!(nav.class(), "Navigator");
         assert_eq!(prop(&nav, "language"), JsValue::String("en-AU".to_string()));
         let JsValue::Object(languages) = prop(&nav, "languages") else {
             panic!("languages must be an object");

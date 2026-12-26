@@ -33,7 +33,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
         let key_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         let key = interp.to_property_key(&key_value)?;
         let receiver = args.get(2).cloned().unwrap_or_else(|| target.clone());
-        interp.get_with_receiver(&target, &key, receiver)
+        interp.get_with_receiver_key(&target, &key, receiver)
     });
     define(&obj, "get", get_fn);
 
@@ -44,7 +44,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
         let value = args.get(2).cloned().unwrap_or(JsValue::Undefined);
         let receiver = args.get(3).cloned().unwrap_or_else(|| target.clone());
         Ok(JsValue::Bool(
-            interp.set_with_receiver(&target, &key, value, receiver)?,
+            interp.set_with_receiver_key(&target, &key, value, receiver)?,
         ))
     });
     define(&obj, "set", set_fn);
@@ -53,7 +53,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
         let target = require_object(&first_arg(&args), "Reflect.has")?;
         let key_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         let key = interp.to_property_key(&key_value)?;
-        Ok(JsValue::Bool(interp.has_property(&target, &key)?))
+        Ok(JsValue::Bool(interp.has_property_key(&target, &key)?))
     });
     define(&obj, "has", has_fn);
 
@@ -61,14 +61,14 @@ pub(crate) fn install(interp: &mut Interpreter) {
         let target = require_object(&first_arg(&args), "Reflect.deleteProperty")?;
         let key_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         let key = interp.to_property_key(&key_value)?;
-        Ok(JsValue::Bool(interp.delete_property(&target, &key)?))
+        Ok(JsValue::Bool(interp.delete_property_key(&target, &key)?))
     });
     define(&obj, "deleteProperty", delete_fn);
 
     let own_keys_fn = interp.make_native("ownKeys", 1, |interp, _t, args, _n| {
         let target = require_object(&first_arg(&args), "Reflect.ownKeys")?;
-        let keys = interp.own_property_keys(&target)?;
-        Ok(interp.create_array(keys.into_iter().map(JsValue::String).collect()))
+        let keys = interp.own_property_keys_all(&target)?;
+        Ok(interp.create_array(keys.into_iter().map(|key| key.to_value()).collect()))
     });
     define(&obj, "ownKeys", own_keys_fn);
 
@@ -111,7 +111,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
             return Err(type_error("Property description must be an object"));
         }
         Ok(JsValue::Bool(
-            interp.define_property_from_object(&target, &key, &desc)?,
+            interp.define_property_from_object_key(&target, &key, &desc)?,
         ))
     });
     define(&obj, "defineProperty", define_fn);
@@ -120,7 +120,7 @@ pub(crate) fn install(interp: &mut Interpreter) {
         let target = require_object(&first_arg(&args), "Reflect.getOwnPropertyDescriptor")?;
         let key_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         let key = interp.to_property_key(&key_value)?;
-        match interp.get_own_property_descriptor(&target, &key)? {
+        match interp.get_own_property_descriptor_key(&target, &key)? {
             Some(desc) => Ok(interp.descriptor_to_object(&desc)),
             None => Ok(JsValue::Undefined),
         }

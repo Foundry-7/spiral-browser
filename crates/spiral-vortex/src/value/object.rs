@@ -16,11 +16,68 @@
 use crate::ast::expr::Expr;
 use crate::ast::expr::Param;
 use crate::ast::stmt::Stmt;
+use crate::value::jsvalue::SymbolData;
 use crate::value::JsValue;
 use crate::vm::interpreter::{AsyncState, Environment};
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+
+/// A property key: a string, or a Symbol value. Symbol keys are
+/// first-class storage keys here (never encoded into strings),
+/// so a user string can never collide with a symbol key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum PropKey {
+    /// An ordinary string key.
+    Str(String),
+    /// A Symbol key.
+    Sym(SymbolData),
+}
+
+impl PropKey {
+    /// The string form, for string keys.
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            PropKey::Str(s) => Some(s),
+            PropKey::Sym(_) => None,
+        }
+    }
+
+    /// The key as a JS value (for Proxy trap arguments and
+    /// `Reflect.ownKeys` results).
+    pub(crate) fn to_value(&self) -> JsValue {
+        match self {
+            PropKey::Str(s) => JsValue::String(s.clone()),
+            PropKey::Sym(data) => JsValue::Symbol(data.clone()),
+        }
+    }
+
+    /// A readable label for error messages.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            PropKey::Str(s) => s.clone(),
+            PropKey::Sym(data) => data.to_display_string(),
+        }
+    }
+}
+
+impl From<&str> for PropKey {
+    fn from(key: &str) -> Self {
+        PropKey::Str(key.to_string())
+    }
+}
+
+impl From<String> for PropKey {
+    fn from(key: String) -> Self {
+        PropKey::Str(key)
+    }
+}
+
+impl From<&SymbolData> for PropKey {
+    fn from(key: &SymbolData) -> Self {
+        PropKey::Sym(key.clone())
+    }
+}
 
 /// One own-property descriptor (data or accessor).
 #[derive(Debug, Clone)]
@@ -223,7 +280,7 @@ pub(crate) struct ClassData {
 /// A class field whose key was resolved when the class was defined.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedField {
-    pub key: String,
+    pub key: PropKey,
     pub init: Option<Expr>,
 }
 
@@ -288,7 +345,13 @@ pub(crate) enum PromiseReaction {
 }
 
 struct JsObjectInner {
-    properties: Vec<(String, PropDesc)>,
+    /// Internal `[[Class]]` name (e.g. `"Array"`, `"Date"`,
+    /// `"RegExp"`). Shared by every handle to this object, so
+    /// a class tag assigned through one handle (for example
+    /// `ArrayCreate` on a subclass instance) is visible
+    /// through all of them.
+    class: &'static str,
+    properties: Vec<(PropKey, PropDesc)>,
     prototype: Option<JsValue>,
     callable: Option<CallableData>,
     proxy: Option<ProxySlot>,
@@ -296,13 +359,15 @@ struct JsObjectInner {
     primitive: Option<JsValue>,
     node_id: Option<spiral_dom::NodeId>,
     extensible: bool,
+    /// `[[ErrorData]]` slot presence: set only on objects a
+    /// native Error constructor created, never on the error
+    /// prototype objects (their builtin tag is `"Object"`).
+    error_data: bool,
 }
 
 /// A JavaScript object: an `Rc` handle to shared property storage.
 #[derive(Clone)]
 pub struct JsObject {
-    /// Internal `[[Class]]` name (e.g. `"Array"`, `"Date"`, `"RegExp"`).
-    pub class: &'static str,
     inner: Rc<RefCell<JsObjectInner>>,
 }
 
@@ -312,8 +377,8 @@ impl JsObject {
     /// `Object.prototype` at creation in script code).
     pub fn new(class: &'static str) -> Self {
         Self {
-            class,
             inner: Rc::new(RefCell::new(JsObjectInner {
+                class,
                 properties: Vec::new(),
                 prototype: None,
                 callable: None,
@@ -322,6 +387,7 @@ impl JsObject {
                 primitive: None,
                 node_id: None,
                 extensible: true,
+                error_data: false,
             })),
         }
     }
@@ -343,6 +409,18 @@ impl JsObject {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// The internal `[[Class]]` name shared by all handles to
+    /// this object.
+    pub(crate) fn class(&self) -> &'static str {
+        self.inner.borrow().class
+    }
+
+    /// Set the internal `[[Class]]` name on the shared record,
+    /// visible through every handle.
+    pub(crate) fn set_class(&self, class: &'static str) {
+        self.inner.borrow_mut().class = class;
+    }
+
     /// Stable identity of the shared record, for clone memoisation
     /// and inline-cache holder checks.
     pub(crate) fn identity_id(&self) -> usize {
@@ -350,8 +428,22 @@ impl JsObject {
     }
 
     fn find(&self, key: &str) -> Option<usize> {
+        self.find_key(&PropKey::Str(key.to_string()))
+    }
+
+    fn find_key(&self, key: &PropKey) -> Option<usize> {
         let inner = self.inner.borrow();
         inner.properties.iter().position(|(k, _)| k == key)
+    }
+
+    /// `[[ErrorData]]` slot presence (error instances only).
+    pub(crate) fn has_error_data(&self) -> bool {
+        self.inner.borrow().error_data
+    }
+
+    /// Mark this object as carrying `[[ErrorData]]`.
+    pub(crate) fn set_error_data(&self) {
+        self.inner.borrow_mut().error_data = true;
     }
 
     /// The prototype value, if one is linked.
@@ -381,7 +473,11 @@ impl JsObject {
     pub fn get(&self, key: &str) -> Option<JsValue> {
         let (own, prototype) = {
             let inner = self.inner.borrow();
-            match inner.properties.iter().find(|(k, _)| k == key) {
+            match inner
+                .properties
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(key))
+            {
                 Some((_, desc)) => (desc.data_value(), inner.prototype.clone()),
                 None => (None, inner.prototype.clone()),
             }
@@ -405,7 +501,7 @@ impl JsObject {
     /// construction path; script assignment goes through the
     /// interpreter, which honours writability and setters.
     pub fn set(&self, key: impl Into<String>, value: JsValue) {
-        let key = key.into();
+        let key = PropKey::Str(key.into());
         let mut inner = self.inner.borrow_mut();
         match inner.properties.iter().position(|(k, _)| *k == key) {
             Some(index) => {
@@ -420,6 +516,11 @@ impl JsObject {
     /// Check if the object (not its prototype chain) has the property.
     pub fn has_own(&self, key: &str) -> bool {
         self.find(key).is_some()
+    }
+
+    /// Check if the object (not its prototype chain) has `key`.
+    pub(crate) fn has_own_key(&self, key: &PropKey) -> bool {
+        self.find_key(key).is_some()
     }
 
     /// Check if the object or its prototype chain has the property.
@@ -437,6 +538,11 @@ impl JsObject {
     /// array `pop` and builders). Script `delete` honours
     /// configurability in the interpreter.
     pub fn delete(&self, key: &str) -> bool {
+        self.delete_key(&PropKey::Str(key.to_string()))
+    }
+
+    /// Delete an own property by key, unconditionally.
+    pub(crate) fn delete_key(&self, key: &PropKey) -> bool {
         let mut inner = self.inner.borrow_mut();
         match inner.properties.iter().position(|(k, _)| k == key) {
             Some(index) => {
@@ -447,16 +553,35 @@ impl JsObject {
         }
     }
 
-    /// All own property names in ECMAScript own-key order: integer
-    /// indices ascending, then remaining keys in creation order.
+    /// All own string property names in ECMAScript own-key order:
+    /// integer indices ascending, then remaining string keys in
+    /// creation order. Symbol keys are excluded (this is the
+    /// `Object.keys`/`getOwnPropertyNames` view).
     pub fn own_keys(&self) -> Vec<String> {
+        self.own_keys_all()
+            .into_iter()
+            .filter_map(|key| match key {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect()
+    }
+
+    /// All own property keys in ECMAScript own-key order: integer
+    /// indices ascending, then string keys in creation order,
+    /// then symbol keys in creation order.
+    pub(crate) fn own_keys_all(&self) -> Vec<PropKey> {
         let inner = self.inner.borrow();
-        let mut indexed: Vec<(u32, String)> = Vec::new();
-        let mut named: Vec<String> = Vec::new();
+        let mut indexed: Vec<(u32, PropKey)> = Vec::new();
+        let mut named: Vec<PropKey> = Vec::new();
+        let mut symbols: Vec<PropKey> = Vec::new();
         for (key, _) in &inner.properties {
-            match integer_index(key) {
-                Some(index) => indexed.push((index, key.clone())),
-                None => named.push(key.clone()),
+            match key {
+                PropKey::Str(s) => match integer_index(s) {
+                    Some(index) => indexed.push((index, key.clone())),
+                    None => named.push(key.clone()),
+                },
+                PropKey::Sym(_) => symbols.push(key.clone()),
             }
         }
         indexed.sort_by_key(|(index, _)| *index);
@@ -464,21 +589,38 @@ impl JsObject {
             .into_iter()
             .map(|(_, key)| key)
             .chain(named)
+            .chain(symbols)
             .collect()
     }
 
-    /// Own enumerable property names in ECMAScript own-key order.
+    /// Own enumerable string property names in own-key order.
     pub(crate) fn own_enumerable_keys(&self) -> Vec<String> {
+        self.own_enumerable_keys_all()
+            .into_iter()
+            .filter_map(|key| match key {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect()
+    }
+
+    /// Own enumerable property keys (string and symbol) in
+    /// own-key order.
+    pub(crate) fn own_enumerable_keys_all(&self) -> Vec<PropKey> {
         let inner = self.inner.borrow();
-        let mut indexed: Vec<(u32, String)> = Vec::new();
-        let mut named: Vec<String> = Vec::new();
+        let mut indexed: Vec<(u32, PropKey)> = Vec::new();
+        let mut named: Vec<PropKey> = Vec::new();
+        let mut symbols: Vec<PropKey> = Vec::new();
         for (key, desc) in &inner.properties {
             if !desc.is_enumerable() {
                 continue;
             }
-            match integer_index(key) {
-                Some(index) => indexed.push((index, key.clone())),
-                None => named.push(key.clone()),
+            match key {
+                PropKey::Str(s) => match integer_index(s) {
+                    Some(index) => indexed.push((index, key.clone())),
+                    None => named.push(key.clone()),
+                },
+                PropKey::Sym(_) => symbols.push(key.clone()),
             }
         }
         indexed.sort_by_key(|(index, _)| *index);
@@ -486,16 +628,37 @@ impl JsObject {
             .into_iter()
             .map(|(_, key)| key)
             .chain(named)
+            .chain(symbols)
+            .collect()
+    }
+
+    /// Snapshot of own string-keyed descriptors in creation
+    /// order (the Rust-side builder/test view; symbol-keyed
+    /// descriptors are in [`Self::all_descriptors`]).
+    pub(crate) fn descriptors(&self) -> Vec<(String, PropDesc)> {
+        self.inner
+            .borrow()
+            .properties
+            .iter()
+            .filter_map(|(key, desc)| match key {
+                PropKey::Str(s) => Some((s.clone(), desc.clone())),
+                PropKey::Sym(_) => None,
+            })
             .collect()
     }
 
     /// Snapshot of all own descriptors in creation order.
-    pub(crate) fn descriptors(&self) -> Vec<(String, PropDesc)> {
+    pub(crate) fn all_descriptors(&self) -> Vec<(PropKey, PropDesc)> {
         self.inner.borrow().properties.clone()
     }
 
     /// The own descriptor for `key`, if any.
     pub(crate) fn own_descriptor(&self, key: &str) -> Option<PropDesc> {
+        self.own_descriptor_key(&PropKey::Str(key.to_string()))
+    }
+
+    /// The own descriptor for a string-or-symbol key, if any.
+    pub(crate) fn own_descriptor_key(&self, key: &PropKey) -> Option<PropDesc> {
         let inner = self.inner.borrow();
         inner
             .properties
@@ -507,10 +670,16 @@ impl JsObject {
     /// Define or replace an own descriptor (Rust-side path and the
     /// interpreter's `Reflect.defineProperty`).
     pub(crate) fn define_descriptor(&self, key: &str, desc: PropDesc) {
+        self.define_descriptor_key(&PropKey::Str(key.to_string()), desc);
+    }
+
+    /// Define or replace an own descriptor under a
+    /// string-or-symbol key.
+    pub(crate) fn define_descriptor_key(&self, key: &PropKey, desc: PropDesc) {
         let mut inner = self.inner.borrow_mut();
         match inner.properties.iter_mut().find(|(k, _)| k == key) {
             Some(slot) => slot.1 = desc,
-            None => inner.properties.push((key.to_string(), desc)),
+            None => inner.properties.push((key.clone(), desc)),
         }
     }
 
@@ -586,9 +755,9 @@ impl fmt::Debug for JsObject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let keys: Vec<String> = {
             let inner = self.inner.borrow();
-            inner.properties.iter().map(|(k, _)| k.clone()).collect()
+            inner.properties.iter().map(|(k, _)| k.label()).collect()
         };
-        write!(f, "JsObject(class={:?}, keys={keys:?})", self.class)
+        write!(f, "JsObject(class={:?}, keys={keys:?})", self.class())
     }
 }
 
@@ -619,6 +788,17 @@ mod tests {
         assert_eq!(obj.get("count"), Some(JsValue::Number(1.0)));
         assert!(obj.same_object(&alias));
         assert_eq!(obj, alias);
+    }
+
+    #[test]
+    fn test_class_shared_across_handles() {
+        // The class tag lives in the shared record, so setting
+        // it through one handle (ArrayCreate on a subclass
+        // instance) is visible through every other handle.
+        let obj = JsObject::new("Object");
+        let alias = obj.clone();
+        alias.set_class("Array");
+        assert_eq!(obj.class(), "Array");
     }
 
     #[test]

@@ -2,14 +2,15 @@
 //!
 //! Each submodule registers its globals through
 //! `Interpreter::make_native` / `define_global` when the
-//! interpreter installs builtins: `Object`, `Array`, `Error`
+//! interpreter installs builtins: `Symbol` (with the
+//! well-known symbols, first, so later builtins can key
+//! properties by them), `Object`, `Array`, `Error`
 //! and subclasses, `String`/`Number`/`Boolean` with prototypes,
 //! `Math`, `JSON`, `console`, `Promise`, `Proxy`, `Reflect`,
 //! `structuredClone`, `globalThis`, `parseInt`/`parseFloat`,
-//! `isNaN`/`isFinite` and `queueMicrotask`. `encoding`
-//! (TextEncoder/TextDecoder, M2-12) and `navigator` (M2-12)
-//! ship as builders with colocated tests; their registration
-//! in `install_globals` is owned by the interpreter task.
+//! `isNaN`/`isFinite`, `queueMicrotask`, `TextEncoder`/
+//! `TextDecoder` (M2-12, registered by M3-09), and the
+//! `navigator` snapshot global (M2-12, registered by M3-09).
 
 pub mod array;
 pub mod console;
@@ -27,4 +28,7 @@ pub(crate) mod promise;
 pub(crate) mod proxy;
 pub(crate) mod reflect;
 pub(crate) mod structured_clone;
+/// `Symbol` constructor, prototype, well-known symbols and
+/// the global symbol registry.
+pub(crate) mod symbol;
 pub(crate) mod wrappers;

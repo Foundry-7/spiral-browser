@@ -1409,11 +1409,11 @@ mod tests {
         dom.set_attribute(html, "id", "root-el").unwrap();
         dom.append_child(dom.root, html).unwrap();
         let doc = create_document_object(&dom);
-        assert_eq!(doc.class, "Document");
+        assert_eq!(doc.class(), "Document");
         let JsValue::Object(doctype) = doc.get("doctype").expect("doctype") else {
             panic!("doctype must be an object");
         };
-        assert_eq!(doctype.class, "DocumentType");
+        assert_eq!(doctype.class(), "DocumentType");
         assert_eq!(doctype.get("name"), Some(JsValue::String("html".into())));
         let JsValue::Object(element) = doc.get("documentElement").expect("documentElement") else {
             panic!("documentElement must be an object");
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(doc.get("doctype"), Some(JsValue::Null));
         assert_eq!(doc.get("documentElement"), Some(JsValue::Null));
         let window = create_window_object();
-        assert_eq!(window.class, "Window");
+        assert_eq!(window.class(), "Window");
         assert_eq!(window.get("length"), Some(JsValue::Number(0.0)));
     }
 

@@ -22,9 +22,11 @@ use crate::ast::stmt::{ForInit, StmtKind};
 use crate::ast::{Expr, Program, Stmt};
 use crate::builtins;
 use crate::error::{VortexError, VortexResult};
+use crate::value::jsvalue::SymbolData;
 use crate::value::number::{to_int32, to_uint32};
 use crate::value::object::{
-    CallableData, JsObject, PromiseReaction, PropDesc, ResolvedField, UserBody, UserFunction,
+    CallableData, JsObject, PromiseReaction, PropDesc, PropKey, ResolvedField, UserBody,
+    UserFunction,
 };
 use crate::value::JsValue;
 use std::cell::RefCell;
@@ -345,6 +347,11 @@ struct EvalFrame {
     home_object: Option<JsValue>,
     super_class: Option<JsValue>,
     super_called: bool,
+    /// The `this` value `super(...)` rebound to, when it
+    /// differs from the preallocated instance (for example
+    /// `ArrayCreate` on a subclass instance). A derived
+    /// constructor that returns no object yields this.
+    bound_this: Option<JsValue>,
     class_fields: Vec<ResolvedField>,
     class_env: Option<Environment>,
     fields_initialized: bool,
@@ -397,6 +404,13 @@ pub struct Interpreter {
     call_depth: usize,
     /// Bytecode VM vs tree-walker selection (M2-06).
     exec_mode: ExecMode,
+    /// Next Symbol identity to mint in this realm.
+    next_symbol_id: u64,
+    /// The `Symbol.for` global registry, key → symbol value.
+    symbol_registry: HashMap<String, JsValue>,
+    /// Well-known symbols by intrinsic name (`"iterator"`, …),
+    /// populated by `builtins::symbol::install`.
+    well_known_symbols: Vec<(&'static str, JsValue)>,
     /// Evaluated ES module namespace objects keyed by canonical URL (M3-45).
     modules: HashMap<String, JsObject>,
 }
@@ -440,6 +454,9 @@ impl Interpreter {
             await_ctx: None,
             call_depth: 0,
             exec_mode: ExecMode::Auto,
+            next_symbol_id: 1,
+            symbol_registry: HashMap::new(),
+            well_known_symbols: Vec::new(),
             modules: HashMap::new(),
         };
         interp.install_globals();
@@ -458,6 +475,9 @@ impl Interpreter {
         self.function_prototype = function_prototype.clone();
         self.install_function_prototype_props();
 
+        // Symbol first: other builtins look well-known symbols
+        // up at install time (e.g. `Array[Symbol.species]`).
+        builtins::symbol::install(self);
         builtins::error::install(self);
         builtins::object::install(self);
         builtins::array::install(self);
@@ -469,6 +489,13 @@ impl Interpreter {
         builtins::reflect::install(self);
         builtins::structured_clone::install(self);
         builtins::json::install(self);
+        builtins::encoding::install(self);
+        self.define_global(
+            "navigator",
+            JsValue::Object(builtins::navigator::create_navigator_object(
+                builtins::navigator::DEFAULT_LANGUAGES,
+            )),
+        );
 
         // The `Function` constructor builds a function by parsing
         // the supplied parameter list and body source.
@@ -554,6 +581,52 @@ impl Interpreter {
                 Ok(JsValue::Undefined)
             });
         self.define_global("clearInterval", clear_interval);
+    }
+
+    /// Mint a fresh Symbol value with the given description.
+    pub(crate) fn mint_symbol(&mut self, description: Option<String>) -> JsValue {
+        let id = self.next_symbol_id;
+        self.next_symbol_id = self.next_symbol_id.wrapping_add(1).max(1);
+        JsValue::Symbol(SymbolData::new(id, description, None))
+    }
+
+    /// `Symbol.for(key)`: the registry symbol for `key`, minted
+    /// on first use (its description is the key).
+    pub(crate) fn symbol_for(&mut self, key: &str) -> JsValue {
+        if let Some(existing) = self.symbol_registry.get(key) {
+            return existing.clone();
+        }
+        let id = self.next_symbol_id;
+        self.next_symbol_id = self.next_symbol_id.wrapping_add(1).max(1);
+        let value = JsValue::Symbol(SymbolData::new(
+            id,
+            Some(key.to_string()),
+            Some(key.to_string()),
+        ));
+        self.symbol_registry.insert(key.to_string(), value.clone());
+        value
+    }
+
+    /// Record a well-known symbol under its intrinsic name
+    /// (install time, from `builtins::symbol`).
+    pub(crate) fn set_well_known_symbol(&mut self, name: &'static str, value: JsValue) {
+        self.well_known_symbols.push((name, value));
+    }
+
+    /// The well-known symbol value for `name`, if installed.
+    pub(crate) fn well_known_symbol(&self, name: &str) -> Option<JsValue> {
+        self.well_known_symbols
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// The well-known symbol for `name` as a property key.
+    pub(crate) fn well_known_key(&self, name: &str) -> Option<PropKey> {
+        match self.well_known_symbol(name) {
+            Some(JsValue::Symbol(data)) => Some(PropKey::Sym(data)),
+            _ => None,
+        }
     }
 
     fn schedule_timer(&mut self, args: &[JsValue], interval: Option<()>) -> FlowResult<JsValue> {
@@ -976,7 +1049,7 @@ impl Interpreter {
     pub(crate) fn is_array_value(&self, value: &JsValue) -> bool {
         match value.as_object() {
             Some(obj) => {
-                if obj.class == "Array" {
+                if obj.class() == "Array" {
                     return true;
                 }
                 match obj.proxy() {
@@ -1002,6 +1075,7 @@ impl Interpreter {
         };
         let prototype = self.ctor_prototype(error_name);
         let obj = JsObject::with_prototype(class, Some(prototype));
+        obj.set_error_data();
         obj.define_descriptor(
             "message",
             PropDesc::data_attrs(JsValue::String(message), true, false, true),
@@ -1049,7 +1123,7 @@ impl Interpreter {
                         Some(JsValue::String(text)) => text,
                         _ => value.to_string(),
                     };
-                    return match obj.class {
+                    return match obj.class() {
                         "TypeError" => VortexError::TypeError(message),
                         "RangeError" => VortexError::RangeError(message),
                         "ReferenceError" => VortexError::ReferenceError(message),
@@ -1148,19 +1222,10 @@ impl Interpreter {
 
 #[allow(clippy::wrong_self_convention)]
 impl Interpreter {
-    /// Format a number the way JS `String(number)` does for the
-    /// values this engine distinguishes.
+    /// Format a number the way JS `String(number)` does
+    /// (delegates to `value::number::format_number`).
     fn format_number(n: f64) -> String {
-        if n.is_nan() {
-            return "NaN".to_string();
-        }
-        if n.is_infinite() {
-            return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-        }
-        if n == 0.0 {
-            return "0".to_string();
-        }
-        format!("{n}")
+        crate::value::number::format_number(n)
     }
 
     /// ToString conversion, invoking `toString`/`valueOf` on objects.
@@ -1171,7 +1236,7 @@ impl Interpreter {
             JsValue::Bool(b) => Ok(b.to_string()),
             JsValue::Number(n) => Ok(Self::format_number(*n)),
             JsValue::String(s) => Ok(s.clone()),
-            JsValue::Symbol => Err(type_error("cannot convert a Symbol to a string")),
+            JsValue::Symbol(_) => Err(type_error("cannot convert a Symbol to a string")),
             JsValue::BigInt => Err(type_error("cannot convert a BigInt to a number")),
             JsValue::Object(_) | JsValue::Function(_) => {
                 let primitive = self.to_primitive(value, "string")?;
@@ -1184,6 +1249,34 @@ impl Interpreter {
     pub(crate) fn to_primitive(&mut self, value: &JsValue, hint: &str) -> FlowResult<JsValue> {
         if !value.is_object() {
             return Ok(value.clone());
+        }
+        // Exotic @@toPrimitive first (spec step for objects):
+        // when present it must be callable and return a
+        // non-object; null/undefined means "fall through" to
+        // ordinary conversion.
+        if let Some(to_prim_key) = self.well_known_key("toPrimitive") {
+            let exotic = self.get_property_key(value, &to_prim_key)?;
+            if !matches!(exotic, JsValue::Undefined | JsValue::Null) {
+                if !self.is_callable(&exotic) {
+                    return Err(type_error("Symbol.toPrimitive is not callable"));
+                }
+                // Spec hint names: "string" and "number" pass
+                // through; the default hint is "default".
+                let hint_name = if hint == "string" || hint == "number" {
+                    hint
+                } else {
+                    "default"
+                };
+                let result = self.call_value(
+                    exotic,
+                    value.clone(),
+                    vec![JsValue::String(hint_name.to_string())],
+                )?;
+                if result.is_object() {
+                    return Err(type_error("Cannot convert object to primitive value"));
+                }
+                return Ok(result);
+            }
         }
         let order: [&str; 2] = if hint == "string" {
             ["toString", "valueOf"]
@@ -1208,19 +1301,27 @@ impl Interpreter {
             let primitive = self.to_primitive(value, "number")?;
             return self.to_number_value(&primitive);
         }
-        Ok(value.to_number())
+        match value {
+            JsValue::Symbol(_) => Err(type_error("Cannot convert a Symbol value to a number")),
+            JsValue::BigInt => Err(type_error("Cannot convert a BigInt value to a number")),
+            _ => Ok(value.to_number()),
+        }
     }
 
-    /// ToPropertyKey: a string, or a number formatted as a string.
-    pub(crate) fn to_property_key(&mut self, value: &JsValue) -> FlowResult<String> {
+    /// ToPropertyKey: a Symbol stays a symbol key; anything
+    /// else is converted to a string key.
+    pub(crate) fn to_property_key(&mut self, value: &JsValue) -> FlowResult<PropKey> {
         if let JsValue::String(s) = value {
-            return Ok(s.clone());
+            return Ok(PropKey::Str(s.clone()));
+        }
+        if let JsValue::Symbol(data) = value {
+            return Ok(PropKey::Sym(data.clone()));
         }
         if value.is_object() {
             let primitive = self.to_primitive(value, "string")?;
-            return self.to_js_string(&primitive);
+            return self.to_property_key(&primitive);
         }
-        self.to_js_string(value)
+        Ok(PropKey::Str(self.to_js_string(value)?))
     }
 
     /// Abstract equality (`==`) with ToPrimitive coercion.
@@ -1277,6 +1378,7 @@ impl Interpreter {
             JsValue::String(_) => "String",
             JsValue::Number(_) => "Number",
             JsValue::Bool(_) => "Boolean",
+            JsValue::Symbol(_) => "Symbol",
             _ => return None,
         };
         Some(self.ctor_prototype(ctor_name))
@@ -1309,58 +1411,76 @@ impl Interpreter {
         key: &str,
         receiver: JsValue,
     ) -> FlowResult<JsValue> {
+        self.get_with_receiver_key(base, &PropKey::Str(key.to_string()), receiver)
+    }
+
+    /// Property read by a string-or-symbol key.
+    pub(crate) fn get_with_receiver_key(
+        &mut self,
+        base: &JsValue,
+        key: &PropKey,
+        receiver: JsValue,
+    ) -> FlowResult<JsValue> {
+        let key_label = key.label();
         match base {
             JsValue::Undefined => Err(type_error(format!(
-                "Cannot read properties of undefined (reading '{key}')"
+                "Cannot read properties of undefined (reading '{key_label}')"
             ))),
             JsValue::Null => Err(type_error(format!(
-                "Cannot read properties of null (reading '{key}')"
+                "Cannot read properties of null (reading '{key_label}')"
             ))),
-            JsValue::String(text) => self.string_get(text, key, receiver),
-            JsValue::Number(_) | JsValue::Bool(_) => match self.primitive_prototype(base) {
-                Some(proto) => self.get_with_receiver(&proto, key, receiver),
-                None => Ok(JsValue::Undefined),
+            JsValue::String(text) => match key.as_str() {
+                Some(s) => self.string_get(text, s, receiver),
+                None => {
+                    let proto = self.ctor_prototype("String");
+                    self.get_with_receiver_key(&proto, key, receiver)
+                }
             },
-            JsValue::Symbol | JsValue::BigInt => Err(type_error(format!(
-                "Cannot read properties of {} (reading '{key}')",
+            JsValue::Number(_) | JsValue::Bool(_) | JsValue::Symbol(_) => {
+                match self.primitive_prototype(base) {
+                    Some(proto) => self.get_with_receiver_key(&proto, key, receiver),
+                    None => Ok(JsValue::Undefined),
+                }
+            }
+            JsValue::BigInt => Err(type_error(format!(
+                "Cannot read properties of {} (reading '{key_label}')",
                 base.type_of()
             ))),
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 let obj = obj.clone();
                 if let Some(slot) = obj.proxy() {
-                    let args = vec![
-                        slot.target.clone(),
-                        JsValue::String(key.to_string()),
-                        receiver.clone(),
-                    ];
+                    let args = vec![slot.target.clone(), key.to_value(), receiver.clone()];
                     if let Some(result) = self.call_trap(&slot.handler, "get", args)? {
                         return Ok(result);
                     }
-                    return self.get_with_receiver(&slot.target, key, receiver);
+                    return self.get_with_receiver_key(&slot.target, key, receiver);
                 }
                 // Boxed `String` objects expose length and indices
                 // from their primitive payload.
-                if obj.class == "String" {
+                if obj.class() == "String" {
                     if let Some(JsValue::String(text)) = obj.primitive_value() {
-                        if key == "length" {
+                        if key.as_str() == Some("length") {
                             return Ok(JsValue::Number(
                                 crate::value::string::utf16_len(&text) as f64
                             ));
                         }
-                        if let Ok(index) = key.parse::<usize>() {
-                            if index.to_string() == key {
-                                if let Some(unit) = crate::value::string::char_code_at(&text, index)
-                                {
-                                    return Ok(JsValue::String(
-                                        crate::value::string::from_char_code(unit),
-                                    ));
+                        if let Some(key_str) = key.as_str() {
+                            if let Ok(index) = key_str.parse::<usize>() {
+                                if index.to_string() == key_str {
+                                    if let Some(unit) =
+                                        crate::value::string::char_code_at(&text, index)
+                                    {
+                                        return Ok(JsValue::String(
+                                            crate::value::string::from_char_code(unit),
+                                        ));
+                                    }
+                                    return Ok(JsValue::Undefined);
                                 }
-                                return Ok(JsValue::Undefined);
                             }
                         }
                     }
                 }
-                if let Some(desc) = obj.own_descriptor(key) {
+                if let Some(desc) = obj.own_descriptor_key(key) {
                     if let Some(getter) = desc.getter() {
                         if self.is_callable(&getter) {
                             return self.call_value(getter, receiver, Vec::new());
@@ -1375,7 +1495,7 @@ impl Interpreter {
                     return Ok(JsValue::Undefined);
                 }
                 match obj.prototype_value() {
-                    Some(proto) => self.get_with_receiver(&proto, key, receiver),
+                    Some(proto) => self.get_with_receiver_key(&proto, key, receiver),
                     None => Ok(JsValue::Undefined),
                 }
             }
@@ -1387,9 +1507,22 @@ impl Interpreter {
         self.get_with_receiver(base, key, base.clone())
     }
 
-    /// Find a descriptor walking the prototype chain of an object
-    /// value, returning the descriptor and its holder.
-    fn find_descriptor_in_chain(&self, base: &JsObject, key: &str) -> Option<(JsValue, PropDesc)> {
+    /// Ordinary property read by a string-or-symbol key.
+    pub(crate) fn get_property_key(
+        &mut self,
+        base: &JsValue,
+        key: &PropKey,
+    ) -> FlowResult<JsValue> {
+        self.get_with_receiver_key(base, key, base.clone())
+    }
+
+    /// Find a descriptor by string-or-symbol key, walking the
+    /// prototype chain.
+    fn find_descriptor_in_chain_key(
+        &self,
+        base: &JsObject,
+        key: &PropKey,
+    ) -> Option<(JsValue, PropDesc)> {
         let mut current: Option<JsValue> = Some(JsValue::Object(base.clone()));
         let mut guard = 0;
         while let Some(value) = current {
@@ -1398,7 +1531,7 @@ impl Interpreter {
                 return None;
             }
             let obj = value.as_object()?;
-            if let Some(desc) = obj.own_descriptor(key) {
+            if let Some(desc) = obj.own_descriptor_key(key) {
                 return Some((value.clone(), desc));
             }
             current = obj.prototype_value();
@@ -1407,9 +1540,12 @@ impl Interpreter {
     }
 
     /// Array `length` synchronisation after a successful index
-    /// definition.
-    fn sync_array_length(&self, obj: &JsObject, key: &str) {
-        if obj.class != "Array" {
+    /// definition (string keys only; symbol keys never index).
+    fn sync_array_length_key(&self, obj: &JsObject, key: &PropKey) {
+        let Some(key) = key.as_str() else {
+            return;
+        };
+        if obj.class() != "Array" {
             return;
         }
         if key == "length" {
@@ -1439,16 +1575,31 @@ impl Interpreter {
         value: JsValue,
         receiver: JsValue,
     ) -> FlowResult<bool> {
+        self.set_with_receiver_key(base, &PropKey::Str(key.to_string()), value, receiver)
+    }
+
+    /// Property write by a string-or-symbol key.
+    pub(crate) fn set_with_receiver_key(
+        &mut self,
+        base: &JsValue,
+        key: &PropKey,
+        value: JsValue,
+        receiver: JsValue,
+    ) -> FlowResult<bool> {
+        let key_label = key.label();
+        let key_str = key.as_str();
         match base {
             JsValue::Undefined => Err(type_error(format!(
-                "Cannot set properties of undefined (setting '{key}')"
+                "Cannot set properties of undefined (setting '{key_label}')"
             ))),
             JsValue::Null => Err(type_error(format!(
-                "Cannot set properties of null (setting '{key}')"
+                "Cannot set properties of null (setting '{key_label}')"
             ))),
-            JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) => Ok(false),
-            JsValue::Symbol | JsValue::BigInt => Err(type_error(format!(
-                "Cannot set properties of {} (setting '{key}')",
+            JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) | JsValue::Symbol(_) => {
+                Ok(false)
+            }
+            JsValue::BigInt => Err(type_error(format!(
+                "Cannot set properties of {} (setting '{key_label}')",
                 base.type_of()
             ))),
             JsValue::Object(obj) | JsValue::Function(obj) => {
@@ -1456,7 +1607,7 @@ impl Interpreter {
                 if let Some(slot) = obj.proxy() {
                     let args = vec![
                         slot.target.clone(),
-                        JsValue::String(key.to_string()),
+                        key.to_value(),
                         value.clone(),
                         receiver.clone(),
                     ];
@@ -1466,9 +1617,9 @@ impl Interpreter {
                     // No trap: ordinary set on the target with the
                     // target as receiver (see module notes).
                     let target = slot.target.clone();
-                    return self.set_with_receiver(&target, key, value, target.clone());
+                    return self.set_with_receiver_key(&target, key, value, target.clone());
                 }
-                if obj.class == "Array" && key == "length" {
+                if obj.class() == "Array" && key_str == Some("length") {
                     let number = self.to_number_value(&value)?;
                     // ArraySetLength: the value must already be a
                     // uint32 (`len = ToUint32(num)`; a mismatch is
@@ -1519,17 +1670,20 @@ impl Interpreter {
                     }
                     return Ok(true);
                 }
-                if obj.class == "String" && obj.primitive_value().is_some() {
-                    let is_index = key
-                        .parse::<usize>()
-                        .map(|i| i.to_string() == key)
+                if obj.class() == "String" && obj.primitive_value().is_some() {
+                    let is_index = key_str
+                        .map(|s| {
+                            s.parse::<usize>()
+                                .map(|i| i.to_string() == s)
+                                .unwrap_or(false)
+                        })
                         .unwrap_or(false);
-                    if key == "length" || is_index {
+                    if key_str == Some("length") || is_index {
                         return Ok(false);
                     }
                 }
                 let receiver_obj = receiver.as_object().cloned();
-                match obj.own_descriptor(key) {
+                match obj.own_descriptor_key(key) {
                     Some(desc) if desc.is_accessor() => match desc.setter() {
                         Some(setter) if self.is_callable(&setter) => {
                             self.call_value(setter, receiver.clone(), vec![value])?;
@@ -1546,11 +1700,11 @@ impl Interpreter {
                                 if !target.is_extensible() && !target.same_object(&obj) {
                                     return Ok(false);
                                 }
-                                target.define_descriptor(
+                                target.define_descriptor_key(
                                     key,
                                     PropDesc::data_attrs(value, true, true, true),
                                 );
-                                self.sync_array_length(target, key);
+                                self.sync_array_length_key(target, key);
                                 Ok(true)
                             }
                             None => Ok(false),
@@ -1573,9 +1727,14 @@ impl Interpreter {
                             if proto_obj.proxy().is_some() {
                                 // A Proxy in the chain: forward the
                                 // set through it with the receiver.
-                                return self.set_with_receiver(&proto_value, key, value, receiver);
+                                return self.set_with_receiver_key(
+                                    &proto_value,
+                                    key,
+                                    value,
+                                    receiver,
+                                );
                             }
-                            if let Some(desc) = proto_obj.own_descriptor(key) {
+                            if let Some(desc) = proto_obj.own_descriptor_key(key) {
                                 if desc.is_accessor() {
                                     return match desc.setter() {
                                         Some(setter) if self.is_callable(&setter) => {
@@ -1597,11 +1756,11 @@ impl Interpreter {
                                 if !target.is_extensible() {
                                     return Ok(false);
                                 }
-                                target.define_descriptor(
+                                target.define_descriptor_key(
                                     key,
                                     PropDesc::data_attrs(value, true, true, true),
                                 );
-                                self.sync_array_length(target, key);
+                                self.sync_array_length_key(target, key);
                                 Ok(true)
                             }
                             None => Ok(false),
@@ -1624,58 +1783,102 @@ impl Interpreter {
         self.set_with_receiver(base, key, value, base.clone())
     }
 
+    /// Ordinary property write by a string-or-symbol key.
+    pub(crate) fn set_property_key(
+        &mut self,
+        base: &JsValue,
+        key: &PropKey,
+        value: JsValue,
+    ) -> FlowResult<bool> {
+        self.set_with_receiver_key(base, key, value, base.clone())
+    }
+
     /// `in` operator semantics.
     pub(crate) fn has_property(&mut self, base: &JsValue, key: &str) -> FlowResult<bool> {
+        self.has_property_key(base, &PropKey::Str(key.to_string()))
+    }
+
+    /// `in` operator semantics for a string-or-symbol key.
+    pub(crate) fn has_property_key(&mut self, base: &JsValue, key: &PropKey) -> FlowResult<bool> {
+        let key_label = key.label();
         match base {
             JsValue::Undefined => Err(type_error(format!(
-                "Cannot use 'in' operator to search for '{key}' in undefined"
+                "Cannot use 'in' operator to search for '{key_label}' in undefined"
             ))),
             JsValue::Null => Err(type_error(format!(
-                "Cannot use 'in' operator to search for '{key}' in null"
+                "Cannot use 'in' operator to search for '{key_label}' in null"
             ))),
             JsValue::String(text) => {
-                if key == "length" {
-                    return Ok(true);
-                }
-                if let Ok(index) = key.parse::<usize>() {
-                    if index.to_string() == key {
-                        return Ok(index < crate::value::string::utf16_len(text));
+                if let Some(key) = key.as_str() {
+                    if key == "length" {
+                        return Ok(true);
+                    }
+                    if let Ok(index) = key.parse::<usize>() {
+                        if index.to_string() == key {
+                            return Ok(index < crate::value::string::utf16_len(text));
+                        }
                     }
                 }
                 let proto = self.ctor_prototype("String");
-                self.has_property(&proto, key)
+                self.has_property_key(&proto, key)
             }
-            JsValue::Number(_) | JsValue::Bool(_) => match self.primitive_prototype(base) {
-                Some(proto) => self.has_property(&proto, key),
-                None => Ok(false),
-            },
+            JsValue::Number(_) | JsValue::Bool(_) | JsValue::Symbol(_) => {
+                match self.primitive_prototype(base) {
+                    Some(proto) => self.has_property_key(&proto, key),
+                    None => Ok(false),
+                }
+            }
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 let obj = obj.clone();
                 if let Some(slot) = obj.proxy() {
-                    let args = vec![slot.target.clone(), JsValue::String(key.to_string())];
+                    let args = vec![slot.target.clone(), key.to_value()];
                     if let Some(result) = self.call_trap(&slot.handler, "has", args)? {
                         return Ok(result.to_boolean());
                     }
-                    return self.has_property(&slot.target, key);
+                    return self.has_property_key(&slot.target, key);
                 }
-                Ok(self.find_descriptor_in_chain(&obj, key).is_some())
+                // Boxed `String` objects expose length and
+                // indices as own properties (the get path
+                // already reads them virtually), so `in` and
+                // HasProperty see them too.
+                if obj.class() == "String" {
+                    if let Some(JsValue::String(text)) = obj.primitive_value() {
+                        if let Some(key_str) = key.as_str() {
+                            if key_str == "length" {
+                                return Ok(true);
+                            }
+                            if let Ok(index) = key_str.parse::<usize>() {
+                                if index.to_string() == key_str {
+                                    return Ok(index < crate::value::string::utf16_len(&text));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(self.find_descriptor_in_chain_key(&obj, key).is_some())
             }
-            JsValue::Symbol | JsValue::BigInt => Ok(false),
+            JsValue::BigInt => Ok(false),
         }
     }
 
-    /// `hasOwnProperty` semantics.
-    pub(crate) fn has_own_property(&mut self, base: &JsValue, key: &str) -> FlowResult<bool> {
+    /// `hasOwnProperty` semantics for a string-or-symbol key.
+    pub(crate) fn has_own_property_key(
+        &mut self,
+        base: &JsValue,
+        key: &PropKey,
+    ) -> FlowResult<bool> {
         match base {
             JsValue::Undefined => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::Null => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::String(text) => {
-                if key == "length" {
-                    return Ok(true);
-                }
-                if let Ok(index) = key.parse::<usize>() {
-                    if index.to_string() == key {
-                        return Ok(index < crate::value::string::utf16_len(text));
+                if let Some(key) = key.as_str() {
+                    if key == "length" {
+                        return Ok(true);
+                    }
+                    if let Ok(index) = key.parse::<usize>() {
+                        if index.to_string() == key {
+                            return Ok(index < crate::value::string::utf16_len(text));
+                        }
                     }
                 }
                 Ok(false)
@@ -1684,26 +1887,54 @@ impl Interpreter {
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 let obj = obj.clone();
                 if obj.proxy().is_some() {
-                    return Ok(self.get_own_property_descriptor(base, key)?.is_some());
+                    return Ok(self.get_own_property_descriptor_key(base, key)?.is_some());
                 }
-                Ok(obj.has_own(key))
+                // Boxed `String` length/indices are own
+                // properties, matching the get path.
+                if obj.class() == "String" {
+                    if let Some(JsValue::String(text)) = obj.primitive_value() {
+                        if let Some(key_str) = key.as_str() {
+                            if key_str == "length" {
+                                return Ok(true);
+                            }
+                            if let Ok(index) = key_str.parse::<usize>() {
+                                if index.to_string() == key_str {
+                                    return Ok(index < crate::value::string::utf16_len(&text));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(obj.has_own_key(key))
             }
-            JsValue::Symbol | JsValue::BigInt => Ok(false),
+            JsValue::Symbol(_) | JsValue::BigInt => Ok(false),
         }
     }
 
     /// `delete` semantics.
     pub(crate) fn delete_property(&mut self, base: &JsValue, key: &str) -> FlowResult<bool> {
+        self.delete_property_key(base, &PropKey::Str(key.to_string()))
+    }
+
+    /// `delete` semantics for a string-or-symbol key.
+    pub(crate) fn delete_property_key(
+        &mut self,
+        base: &JsValue,
+        key: &PropKey,
+    ) -> FlowResult<bool> {
         match base {
             JsValue::Undefined => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::Null => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::String(text) => {
-                if key == "length" {
-                    return Ok(false);
-                }
-                if let Ok(index) = key.parse::<usize>() {
-                    if index.to_string() == key && index < crate::value::string::utf16_len(text) {
+                if let Some(key) = key.as_str() {
+                    if key == "length" {
                         return Ok(false);
+                    }
+                    if let Ok(index) = key.parse::<usize>() {
+                        if index.to_string() == key && index < crate::value::string::utf16_len(text)
+                        {
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
@@ -1712,16 +1943,16 @@ impl Interpreter {
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 let obj = obj.clone();
                 if let Some(slot) = obj.proxy() {
-                    let args = vec![slot.target.clone(), JsValue::String(key.to_string())];
+                    let args = vec![slot.target.clone(), key.to_value()];
                     if let Some(result) = self.call_trap(&slot.handler, "deleteProperty", args)? {
                         return Ok(result.to_boolean());
                     }
-                    return self.delete_property(&slot.target, key);
+                    return self.delete_property_key(&slot.target, key);
                 }
-                match obj.own_descriptor(key) {
+                match obj.own_descriptor_key(key) {
                     Some(desc) => {
                         if desc.is_configurable() {
-                            obj.delete(key);
+                            obj.delete_key(key);
                             Ok(true)
                         } else {
                             Ok(false)
@@ -1730,20 +1961,32 @@ impl Interpreter {
                     None => Ok(true),
                 }
             }
-            JsValue::Symbol | JsValue::BigInt => Ok(true),
+            JsValue::Symbol(_) | JsValue::BigInt => Ok(true),
         }
     }
 
-    /// Own property keys (`Reflect.ownKeys` / proxy `ownKeys`).
+    /// Own string property keys (`Object.getOwnPropertyNames`).
     pub(crate) fn own_property_keys(&mut self, base: &JsValue) -> FlowResult<Vec<String>> {
+        Ok(self
+            .own_property_keys_all(base)?
+            .into_iter()
+            .filter_map(|key| match key {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect())
+    }
+
+    /// Own property keys, string and symbol (`Reflect.ownKeys`).
+    pub(crate) fn own_property_keys_all(&mut self, base: &JsValue) -> FlowResult<Vec<PropKey>> {
         match base {
             JsValue::Undefined => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::Null => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::String(text) => {
-                let mut keys: Vec<String> = (0..crate::value::string::utf16_len(text))
-                    .map(|i| i.to_string())
+                let mut keys: Vec<PropKey> = (0..crate::value::string::utf16_len(text))
+                    .map(|i| PropKey::Str(i.to_string()))
                     .collect();
-                keys.push("length".to_string());
+                keys.push(PropKey::Str("length".to_string()));
                 Ok(keys)
             }
             JsValue::Number(_) | JsValue::Bool(_) => Ok(Vec::new()),
@@ -1752,40 +1995,58 @@ impl Interpreter {
                 if let Some(slot) = obj.proxy() {
                     let args = vec![slot.target.clone()];
                     if let Some(result) = self.call_trap(&slot.handler, "ownKeys", args)? {
-                        return self.key_list_from(&result);
+                        return self.key_list_from_all(&result);
                     }
-                    return self.own_property_keys(&slot.target);
+                    return self.own_property_keys_all(&slot.target);
                 }
-                Ok(obj.own_keys())
+                Ok(obj.own_keys_all())
             }
-            JsValue::Symbol | JsValue::BigInt => Ok(Vec::new()),
+            JsValue::Symbol(_) | JsValue::BigInt => Ok(Vec::new()),
         }
     }
 
-    fn key_list_from(&mut self, value: &JsValue) -> FlowResult<Vec<String>> {
+    fn key_list_from_all(&mut self, value: &JsValue) -> FlowResult<Vec<PropKey>> {
         let values = self.iterable_values(value)?;
         let mut keys = Vec::new();
         for item in values {
             match &item {
-                JsValue::String(s) => keys.push(s.clone()),
-                _ => return Err(type_error("proxy ownKeys trap returned a non-string key")),
+                JsValue::String(s) => keys.push(PropKey::Str(s.clone())),
+                JsValue::Symbol(data) => keys.push(PropKey::Sym(data.clone())),
+                _ => {
+                    return Err(type_error(
+                        "proxy ownKeys trap returned a non-string/symbol key",
+                    ))
+                }
             }
         }
         Ok(keys)
     }
 
-    /// Own enumerable keys, honouring Proxy traps.
+    /// Own enumerable string keys, honouring Proxy traps.
     pub(crate) fn enumerable_own_keys(&mut self, base: &JsValue) -> FlowResult<Vec<String>> {
+        Ok(self
+            .enumerable_own_keys_all(base)?
+            .into_iter()
+            .filter_map(|key| match key {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect())
+    }
+
+    /// Own enumerable keys, string and symbol, honouring Proxy
+    /// traps (`Object.assign` and object spread copy both).
+    pub(crate) fn enumerable_own_keys_all(&mut self, base: &JsValue) -> FlowResult<Vec<PropKey>> {
         match base {
             JsValue::String(text) => Ok((0..crate::value::string::utf16_len(text))
-                .map(|i| i.to_string())
+                .map(|i| PropKey::Str(i.to_string()))
                 .collect()),
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 let obj = obj.clone();
                 if obj.proxy().is_some() {
                     let mut result = Vec::new();
-                    for key in self.own_property_keys(base)? {
-                        if let Some(desc) = self.get_own_property_descriptor(base, &key)? {
+                    for key in self.own_property_keys_all(base)? {
+                        if let Some(desc) = self.get_own_property_descriptor_key(base, &key)? {
                             if desc.is_enumerable() {
                                 result.push(key);
                             }
@@ -1793,7 +2054,7 @@ impl Interpreter {
                     }
                     return Ok(result);
                 }
-                Ok(obj.own_enumerable_keys())
+                Ok(obj.own_enumerable_keys_all())
             }
             _ => Ok(Vec::new()),
         }
@@ -1804,7 +2065,7 @@ impl Interpreter {
         match base {
             JsValue::Undefined => Err(type_error("Cannot convert undefined or null to object")),
             JsValue::Null => Err(type_error("Cannot convert undefined or null to object")),
-            JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) => {
+            JsValue::String(_) | JsValue::Number(_) | JsValue::Bool(_) | JsValue::Symbol(_) => {
                 Ok(self.primitive_prototype(base).unwrap_or(JsValue::Null))
             }
             JsValue::Object(obj) | JsValue::Function(obj) => {
@@ -1823,7 +2084,7 @@ impl Interpreter {
                 }
                 Ok(obj.prototype_value().unwrap_or(JsValue::Null))
             }
-            JsValue::Symbol | JsValue::BigInt => Ok(JsValue::Null),
+            JsValue::BigInt => Ok(JsValue::Null),
         }
     }
 
@@ -1901,16 +2162,17 @@ impl Interpreter {
     }
 
     /// Read an own descriptor, Proxy-aware.
-    pub(crate) fn get_own_property_descriptor(
+    /// Read an own descriptor by string-or-symbol key, Proxy-aware.
+    pub(crate) fn get_own_property_descriptor_key(
         &mut self,
         base: &JsValue,
-        key: &str,
+        key: &PropKey,
     ) -> FlowResult<Option<PropDesc>> {
         match base {
             JsValue::Object(obj) | JsValue::Function(obj) => {
                 let obj = obj.clone();
                 if let Some(slot) = obj.proxy() {
-                    let args = vec![slot.target.clone(), JsValue::String(key.to_string())];
+                    let args = vec![slot.target.clone(), key.to_value()];
                     if let Some(result) =
                         self.call_trap(&slot.handler, "getOwnPropertyDescriptor", args)?
                     {
@@ -1919,11 +2181,14 @@ impl Interpreter {
                         }
                         return Ok(Some(self.descriptor_from_object(&result)?));
                     }
-                    return self.get_own_property_descriptor(&slot.target, key);
+                    return self.get_own_property_descriptor_key(&slot.target, key);
                 }
-                Ok(obj.own_descriptor(key))
+                Ok(obj.own_descriptor_key(key))
             }
             JsValue::String(text) => {
+                let Some(key) = key.as_str() else {
+                    return Ok(None);
+                };
                 if key == "length" {
                     return Ok(Some(PropDesc::data_attrs(
                         JsValue::Number(crate::value::string::utf16_len(text) as f64),
@@ -2016,14 +2281,15 @@ impl Interpreter {
         Ok(spec)
     }
 
-    /// `Object.defineProperty` semantics from a descriptor object:
-    /// merge with the existing descriptor where present, then
-    /// define. Returns false (rather than throwing) when the
-    /// change violates a non-configurable property.
-    pub(crate) fn define_property_from_object(
+    /// `Object.defineProperty` semantics from a descriptor object
+    /// for a string-or-symbol key: merge with the existing
+    /// descriptor where present, then define. Returns false
+    /// (rather than throwing) when the change violates a
+    /// non-configurable property.
+    pub(crate) fn define_property_from_object_key(
         &mut self,
         base: &JsValue,
-        key: &str,
+        key: &PropKey,
         desc_obj: &JsValue,
     ) -> FlowResult<bool> {
         let Some(obj) = base.as_object().cloned() else {
@@ -2031,30 +2297,26 @@ impl Interpreter {
         };
         let spec = self.descriptor_spec_from_object(desc_obj)?;
         if let Some(slot) = obj.proxy() {
-            let args = vec![
-                slot.target.clone(),
-                JsValue::String(key.to_string()),
-                desc_obj.clone(),
-            ];
+            let args = vec![slot.target.clone(), key.to_value(), desc_obj.clone()];
             if let Some(result) = self.call_trap(&slot.handler, "defineProperty", args)? {
                 return Ok(result.to_boolean());
             }
-            return self.define_property_from_object(&slot.target, key, desc_obj);
+            return self.define_property_from_object_key(&slot.target, key, desc_obj);
         }
-        let merged = match obj.own_descriptor(key) {
+        let merged = match obj.own_descriptor_key(key) {
             Some(existing) => merge_descriptor(&existing, &spec),
             None => spec.to_descriptor(),
         };
-        if !obj.is_extensible() && !obj.has_own(key) {
+        if !obj.is_extensible() && !obj.has_own_key(key) {
             return Ok(false);
         }
-        if let Some(existing) = obj.own_descriptor(key) {
+        if let Some(existing) = obj.own_descriptor_key(key) {
             if !existing.is_configurable() && !descriptor_change_allowed(&existing, &merged) {
                 return Ok(false);
             }
         }
-        obj.define_descriptor(key, merged);
-        self.sync_array_length(&obj, key);
+        obj.define_descriptor_key(key, merged);
+        self.sync_array_length_key(&obj, key);
         Ok(true)
     }
 }
@@ -2370,7 +2632,7 @@ impl Interpreter {
                     Some(proto) if proto.is_object() => proto,
                     _ => self.object_prototype.clone(),
                 };
-                let instance = self.create_object(obj.class, Some(prototype));
+                let instance = self.create_object(obj.class(), Some(prototype));
                 let native = self.native_fns.get(index).cloned().ok_or_else(|| {
                     FlowError::Engine(VortexError::Internal(format!(
                         "native function #{index} is not registered"
@@ -2504,7 +2766,7 @@ impl Interpreter {
                     // through a subclass `super(...)` call):
                     // fields are initialised by the `super(...)`
                     // handling inside the body.
-                    let (result, super_called) = self.run_user_function_full(
+                    let (result, super_called, bound_this) = self.run_user_function_full(
                         ctor_uf,
                         instance.clone(),
                         args,
@@ -2520,7 +2782,11 @@ impl Interpreter {
                              before super() is called",
                         ));
                     }
-                    Ok(instance)
+                    // Yield the `this` `super(...)` rebound
+                    // to (for example the `ArrayCreate` result
+                    // of an `Array` subclass), not the
+                    // preallocated instance handle.
+                    Ok(bound_this.unwrap_or(instance))
                 } else {
                     self.init_class_fields(&data.fields, &instance, &ctor_uf.env)?;
                     let result =
@@ -2581,11 +2847,14 @@ impl Interpreter {
                 None => JsValue::Undefined,
             };
             // Fields use define semantics, not assignment.
-            if !target.is_extensible() && !target.has_own(&field.key) {
-                result = Err(type_error(format!("Cannot define property {}", field.key)));
+            if !target.is_extensible() && !target.has_own_key(&field.key) {
+                result = Err(type_error(format!(
+                    "Cannot define property {}",
+                    field.key.label()
+                )));
                 break;
             }
-            target.define_descriptor(&field.key, PropDesc::data_attrs(value, true, true, true));
+            target.define_descriptor_key(&field.key, PropDesc::data_attrs(value, true, true, true));
         }
         self.restore_exec(snapshot);
         result
@@ -2598,7 +2867,7 @@ impl Interpreter {
         this_arg: JsValue,
         args: Vec<JsValue>,
     ) -> FlowResult<JsValue> {
-        let (value, _) = self.run_user_function_full(uf.clone(), this_arg, args, &[], None)?;
+        let (value, ..) = self.run_user_function_full(uf.clone(), this_arg, args, &[], None)?;
         Ok(value)
     }
 
@@ -2625,7 +2894,8 @@ impl Interpreter {
     }
 
     /// Execute a user function body, also reporting whether a
-    /// derived constructor called `super(...)`.
+    /// derived constructor called `super(...)` and the `this`
+    /// value that call rebound to, if any.
     fn run_user_function_full(
         &mut self,
         uf: UserFunction,
@@ -2633,7 +2903,7 @@ impl Interpreter {
         args: Vec<JsValue>,
         class_fields: &[ResolvedField],
         class_env: Option<Environment>,
-    ) -> FlowResult<(JsValue, bool)> {
+    ) -> FlowResult<(JsValue, bool, Option<JsValue>)> {
         let this_value = self.resolve_this(&uf, this_arg);
         let snapshot = self.snapshot_exec();
         self.await_ctx = None;
@@ -2644,6 +2914,7 @@ impl Interpreter {
             home_object: uf.home_object.clone(),
             super_class: uf.super_class.clone(),
             super_called: false,
+            bound_this: None,
             class_fields: class_fields.to_vec(),
             class_env: class_env.clone().or_else(|| {
                 if class_fields.is_empty() {
@@ -2668,6 +2939,7 @@ impl Interpreter {
         });
         let frame = self.frames.pop().unwrap_or_default();
         let super_called = frame.super_called;
+        let bound_this = frame.bound_this.clone();
         self.restore_exec(snapshot);
         match result {
             // Only an explicit `return` (or an arrow expression
@@ -2675,8 +2947,8 @@ impl Interpreter {
             // function result. A block body that falls off the
             // end returns `undefined`, never the completion
             // value of its last statement.
-            Ok(Flow::Return(value)) => Ok((value, super_called)),
-            Ok(_) => Ok((JsValue::Undefined, super_called)),
+            Ok(Flow::Return(value)) => Ok((value, super_called, bound_this)),
+            Ok(_) => Ok((JsValue::Undefined, super_called, bound_this)),
             Err(error) => Err(error),
         }
     }
@@ -2789,7 +3061,7 @@ impl Interpreter {
                 }
                 for property in properties {
                     let key = self.resolve_static_key(&property.key, env)?;
-                    let mut item = self.get_property(&value, &key)?;
+                    let mut item = self.get_property_key(&value, &key)?;
                     if matches!(item, JsValue::Undefined) {
                         if let Some(default) = &property.default {
                             let saved = self.env.clone();
@@ -2801,8 +3073,9 @@ impl Interpreter {
                     }
                     if matches!(property.pattern, BindingPattern::Rest(_)) {
                         // Object rest: remaining enumerable own
-                        // properties not named by other entries.
-                        let mut named: Vec<String> = Vec::new();
+                        // properties (string and symbol) not named
+                        // by other entries.
+                        let mut named: Vec<PropKey> = Vec::new();
                         for other in properties {
                             if matches!(other.pattern, BindingPattern::Rest(_)) {
                                 continue;
@@ -2815,13 +3088,16 @@ impl Interpreter {
                         }
                         let rest_obj =
                             self.create_object("Object", Some(self.object_prototype.clone()));
-                        for key in self.enumerable_own_keys(&value)? {
+                        for key in self.enumerable_own_keys_all(&value)? {
                             if named.contains(&key) {
                                 continue;
                             }
-                            let item = self.get_property(&value, &key)?;
+                            let item = self.get_property_key(&value, &key)?;
                             if let Some(rest_target) = rest_obj.as_object().cloned() {
-                                rest_target.set(key, item);
+                                rest_target.define_descriptor_key(
+                                    &key,
+                                    PropDesc::data_attrs(item, true, true, true),
+                                );
                             }
                         }
                         self.bind_pattern(&property.pattern, rest_obj, env, mutable, is_var)?;
@@ -2834,11 +3110,12 @@ impl Interpreter {
         }
     }
 
-    /// Resolve a static/computed property key to its string form.
-    fn resolve_static_key(&mut self, key: &PropertyKey, env: &Environment) -> FlowResult<String> {
+    /// Resolve a static/computed property key to its
+    /// string-or-symbol form.
+    fn resolve_static_key(&mut self, key: &PropertyKey, env: &Environment) -> FlowResult<PropKey> {
         match key {
-            PropertyKey::Ident(name) | PropertyKey::String(name) => Ok(name.clone()),
-            PropertyKey::Number(n) => Ok(Self::format_number(*n)),
+            PropertyKey::Ident(name) | PropertyKey::String(name) => Ok(PropKey::Str(name.clone())),
+            PropertyKey::Number(n) => Ok(PropKey::Str(Self::format_number(*n))),
             PropertyKey::Computed(expr) => {
                 let saved = self.env.clone();
                 self.env = env.clone();
@@ -3118,6 +3395,7 @@ impl Interpreter {
             home_object: func.home_object.clone(),
             super_class: func.super_class.clone(),
             super_called: false,
+            bound_this: None,
             class_fields: Vec::new(),
             class_env: None,
             fields_initialized: false,
@@ -4169,7 +4447,7 @@ impl Interpreter {
             ExprKind::Member(op, object, property) => {
                 let base = self.eval_expr(object)?;
                 let key = self.member_key(*op, property)?;
-                self.set_property(&base, &key, value)?;
+                self.set_property_key(&base, &key, value)?;
                 Ok(())
             }
             ExprKind::Array(_) | ExprKind::Object(_) => {
@@ -4406,10 +4684,17 @@ impl Interpreter {
             } else {
                 prototype_value.clone()
             };
-            let uf_name = match method.kind {
-                crate::ast::expr::ClassMethodKind::Get => Some(format!("get {key}")),
-                crate::ast::expr::ClassMethodKind::Set => Some(format!("set {key}")),
-                _ => Some(key.clone()),
+            // Function name inference applies to string keys
+            // only; symbol-keyed methods get the empty name.
+            let uf_name = match (&method.kind, &key) {
+                (crate::ast::expr::ClassMethodKind::Get, PropKey::Str(s)) => {
+                    Some(format!("get {s}"))
+                }
+                (crate::ast::expr::ClassMethodKind::Set, PropKey::Str(s)) => {
+                    Some(format!("set {s}"))
+                }
+                (_, PropKey::Str(s)) => Some(s.clone()),
+                _ => Some(String::new()),
             };
             let uf = UserFunction {
                 name: uf_name,
@@ -4444,11 +4729,13 @@ impl Interpreter {
             match method.kind {
                 crate::ast::expr::ClassMethodKind::Method
                 | crate::ast::expr::ClassMethodKind::Constructor => {
-                    target_obj
-                        .define_descriptor(&key, PropDesc::data_attrs(fn_value, true, false, true));
+                    target_obj.define_descriptor_key(
+                        &key,
+                        PropDesc::data_attrs(fn_value, true, false, true),
+                    );
                 }
                 crate::ast::expr::ClassMethodKind::Get | crate::ast::expr::ClassMethodKind::Set => {
-                    let existing = target_obj.own_descriptor(&key);
+                    let existing = target_obj.own_descriptor_key(&key);
                     let (mut get, mut set) = match &existing {
                         Some(desc) if desc.is_accessor() => (desc.getter(), desc.setter()),
                         _ => (None, None),
@@ -4458,7 +4745,8 @@ impl Interpreter {
                     } else {
                         set = Some(fn_value);
                     }
-                    target_obj.define_descriptor(&key, PropDesc::accessor(get, set, false, true));
+                    target_obj
+                        .define_descriptor_key(&key, PropDesc::accessor(get, set, false, true));
                 }
             }
         }
@@ -4475,7 +4763,7 @@ impl Interpreter {
             };
             self.restore_exec(snapshot);
             let value = value?;
-            ctor_obj.define_descriptor(&key, PropDesc::data_attrs(value, true, true, true));
+            ctor_obj.define_descriptor_key(&key, PropDesc::data_attrs(value, true, true, true));
         }
         // Instance field keys resolve now; initialisers run per
         // instance at construction.
@@ -4507,11 +4795,11 @@ impl Interpreter {
         }
     }
 
-    fn member_key(&mut self, op: MemberOp, property: &Expr) -> FlowResult<String> {
+    fn member_key(&mut self, op: MemberOp, property: &Expr) -> FlowResult<PropKey> {
         match op {
             MemberOp::Dot => {
                 if let ExprKind::Identifier(name) = &property.kind {
-                    Ok(name.clone())
+                    Ok(PropKey::Str(name.clone()))
                 } else {
                     Err(FlowError::Engine(VortexError::Internal(
                         "dot member without identifier".to_string(),
@@ -4695,19 +4983,16 @@ impl Interpreter {
             ExprKind::Member(op, object, property) => {
                 let base = self.eval_expr(object)?;
                 let key = self.member_key(*op, property)?;
-                self.get_property(&base, &key)
+                self.get_property_key(&base, &key)
             }
             ExprKind::SuperMember(op, property) => {
                 let key = self.member_key(*op, property)?;
                 let base = self.super_prototype_base()?;
                 let receiver = self.this.clone();
-                self.get_with_receiver(&base, &key, receiver)
+                self.get_with_receiver_key(&base, &key, receiver)
             }
             ExprKind::SuperCall(args) => {
-                let mut values = Vec::new();
-                for arg in args {
-                    values.push(self.eval_expr(arg)?);
-                }
+                let values = self.eval_arguments(args)?;
                 self.eval_super_call(values)
             }
             ExprKind::Call { callee, args } => self.eval_call(callee, args),
@@ -4833,7 +5118,7 @@ impl Interpreter {
                 if let ExprKind::Member(op, object, property) = &inner.kind {
                     let base = self.eval_expr(object)?;
                     let key = self.member_key(*op, property)?;
-                    return Ok(JsValue::Bool(self.delete_property(&base, &key)?));
+                    return Ok(JsValue::Bool(self.delete_property_key(&base, &key)?));
                 }
                 if let ExprKind::Identifier(name) = &inner.kind {
                     let unresolvable = self.env.get(name).is_none()
@@ -4901,6 +5186,9 @@ impl Interpreter {
             this_value
         };
         self.this = bound_this.clone();
+        if let Some(frame) = self.frames.last_mut() {
+            frame.bound_this = Some(bound_this.clone());
+        }
         let already = self
             .frames
             .last()
@@ -4923,14 +5211,14 @@ impl Interpreter {
             ExprKind::Member(op, object, property) => {
                 let base = self.eval_expr(object)?;
                 let key = self.member_key(*op, property)?;
-                let func = self.get_property(&base, &key)?;
+                let func = self.get_property_key(&base, &key)?;
                 Ok((func, base))
             }
             ExprKind::SuperMember(op, property) => {
                 let key = self.member_key(*op, property)?;
                 let base = self.super_prototype_base()?;
                 let receiver = self.this.clone();
-                let func = self.get_with_receiver(&base, &key, receiver.clone())?;
+                let func = self.get_with_receiver_key(&base, &key, receiver.clone())?;
                 Ok((func, receiver))
             }
             _ => {
@@ -4976,7 +5264,7 @@ impl Interpreter {
                 let current = if matches!(op, AssignOp::Assign) {
                     JsValue::Undefined
                 } else {
-                    self.get_property(&base, &key)?
+                    self.get_property_key(&base, &key)?
                 };
                 let rhs = self.eval_expr(value_expr)?;
                 let value = if matches!(op, AssignOp::Assign) {
@@ -4984,7 +5272,7 @@ impl Interpreter {
                 } else {
                     self.apply_compound(op, current, rhs)?
                 };
-                self.set_property(&base, &key, value.clone())?;
+                self.set_property_key(&base, &key, value.clone())?;
                 Ok(value)
             }
             ExprKind::Identifier(name) => {
@@ -5020,10 +5308,10 @@ impl Interpreter {
             ExprKind::Member(mop, object, property) => {
                 let base = self.eval_expr(object)?;
                 let key = self.member_key(*mop, property)?;
-                let current = self.get_property(&base, &key)?;
+                let current = self.get_property_key(&base, &key)?;
                 let old = self.to_number_value(&current)?;
                 let new = old + delta;
-                self.set_property(&base, &key, JsValue::Number(new))?;
+                self.set_property_key(&base, &key, JsValue::Number(new))?;
                 Ok(JsValue::Number(if prefix { new } else { old }))
             }
             _ => {
@@ -5090,9 +5378,9 @@ impl Interpreter {
                 if source.is_nullish() {
                     continue;
                 }
-                for key in self.enumerable_own_keys(&source)? {
-                    let value = self.get_property(&source, &key)?;
-                    self.set_property(&obj_value, &key, value)?;
+                for key in self.enumerable_own_keys_all(&source)? {
+                    let value = self.get_property_key(&source, &key)?;
+                    self.set_property_key(&obj_value, &key, value)?;
                 }
                 continue;
             }
@@ -5100,7 +5388,7 @@ impl Interpreter {
             match property.kind {
                 PropertyKind::Init => {
                     let value = self.eval_expr(&property.value)?;
-                    obj.define_descriptor(&key, PropDesc::data_attrs(value, true, true, true));
+                    obj.define_descriptor_key(&key, PropDesc::data_attrs(value, true, true, true));
                 }
                 PropertyKind::Method => {
                     let Some((params, body, is_async)) = self.function_expr_parts(&property.value)
@@ -5110,7 +5398,12 @@ impl Interpreter {
                         )));
                     };
                     let uf = UserFunction {
-                        name: Some(key.clone()),
+                        // Inferred method name applies to
+                        // string keys only.
+                        name: Some(match &key {
+                            PropKey::Str(s) => s.clone(),
+                            PropKey::Sym(_) => String::new(),
+                        }),
                         params,
                         body: UserBody::Block(body),
                         env: self.env.clone(),
@@ -5123,7 +5416,10 @@ impl Interpreter {
                         compiled: None,
                     };
                     let fn_value = self.make_function_value(uf, false);
-                    obj.define_descriptor(&key, PropDesc::data_attrs(fn_value, true, true, true));
+                    obj.define_descriptor_key(
+                        &key,
+                        PropDesc::data_attrs(fn_value, true, true, true),
+                    );
                 }
                 PropertyKind::Get | PropertyKind::Set => {
                     let Some((params, body, is_async)) = self.function_expr_parts(&property.value)
@@ -5132,10 +5428,10 @@ impl Interpreter {
                             "accessor without function body".to_string(),
                         )));
                     };
-                    let uf_name = if matches!(property.kind, PropertyKind::Get) {
-                        format!("get {key}")
-                    } else {
-                        format!("set {key}")
+                    let uf_name = match (&property.kind, &key) {
+                        (PropertyKind::Get, PropKey::Str(s)) => format!("get {s}"),
+                        (PropertyKind::Set, PropKey::Str(s)) => format!("set {s}"),
+                        _ => String::new(),
                     };
                     let uf = UserFunction {
                         name: Some(uf_name),
@@ -5151,7 +5447,7 @@ impl Interpreter {
                         compiled: None,
                     };
                     let fn_value = self.make_function_value(uf, false);
-                    let existing = obj.own_descriptor(&key);
+                    let existing = obj.own_descriptor_key(&key);
                     let (mut get, mut set) = match &existing {
                         Some(desc) if desc.is_accessor() => (desc.getter(), desc.setter()),
                         _ => (None, None),
@@ -5161,7 +5457,7 @@ impl Interpreter {
                     } else {
                         set = Some(fn_value);
                     }
-                    obj.define_descriptor(&key, PropDesc::accessor(get, set, true, true));
+                    obj.define_descriptor_key(&key, PropDesc::accessor(get, set, true, true));
                 }
                 PropertyKind::Spread => {}
             }
@@ -5280,7 +5576,7 @@ impl Interpreter {
                     )));
                 }
                 let key = self.to_property_key(left)?;
-                Ok(JsValue::Bool(self.has_property(right, &key)?))
+                Ok(JsValue::Bool(self.has_property_key(right, &key)?))
             }
             BinaryOp::Instanceof => Ok(JsValue::Bool(self.instanceof_value(left, right)?)),
         }
@@ -5639,5 +5935,25 @@ mod tests {
             "var p = new Proxy({ n: 20 }, { get: function (t, k) { return t[k] + 22; } }); p.n",
         );
         assert!(matches!(result, JsValue::Number(v) if v == 42.0));
+    }
+
+    #[test]
+    fn test_caught_engine_error_has_error_data_tag() {
+        // Engine-raised errors are built by `make_error`, which
+        // must mark them with [[ErrorData]] so the tag lookup
+        // reports "Error" (native error instances already do).
+        let result = eval("try { null.x; } catch (e) { Object.prototype.toString.call(e); }");
+        assert_eq!(result, JsValue::String("[object Error]".to_string()));
+        let result = eval("try { null.x; } catch (e) { e instanceof TypeError; }");
+        assert_eq!(result, JsValue::Bool(true));
+    }
+
+    #[test]
+    fn test_symbol_primitive_sloppy_write_yields_rhs() {
+        // Sloppy-mode writes to a Symbol primitive are ignored
+        // (like number/string/boolean primitives) and the
+        // assignment expression yields the RHS, not a TypeError.
+        let result = eval("var s = Symbol(); s.foo = 1");
+        assert!(matches!(result, JsValue::Number(v) if v == 1.0));
     }
 }

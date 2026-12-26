@@ -18,3 +18,5 @@ log.workspace = true
 thiserror.workspace = true
 # M2-16: interim Wasm interpreter behind `crate::wasm` (ADR 0015).
 wasmi.workspace = true
+# TextDecoder label table + decoding (M3-09, Encoding Standard).
+encoding_rs.workspace = true

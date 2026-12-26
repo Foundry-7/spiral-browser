@@ -5,6 +5,8 @@ use crate::error::VortexError;
 use crate::value::object::{JsObject, PropDesc};
 use crate::value::JsValue;
 use crate::vm::interpreter::{first_arg, FlowError, Interpreter};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn type_error(message: impl Into<String>) -> FlowError {
     FlowError::Engine(VortexError::TypeError(message.into()))
@@ -30,6 +32,39 @@ fn this_string(interp: &mut Interpreter, this: &JsValue, what: &str) -> Result<S
             "{what} called on incompatible receiver"
         ))),
     }
+}
+
+/// RequireObjectCoercible + ToString for most
+/// `String.prototype` methods: any non-nullish `this` converts
+/// (objects through `@@toPrimitive`/`toString`), unlike
+/// `String.prototype.toString`/`valueOf`, which stay strict
+/// via [`this_string`].
+fn this_to_string(
+    interp: &mut Interpreter,
+    this: &JsValue,
+    what: &str,
+) -> Result<String, FlowError> {
+    if matches!(this, JsValue::Undefined | JsValue::Null) {
+        return Err(type_error(format!("{what} called on null or undefined")));
+    }
+    interp.to_js_string(this)
+}
+
+/// The ECMAScript WhiteSpace + LineTerminator set (trim
+/// operations): TAB/VT/FF/SP/NBSP/ZWNBSP, the Unicode space
+/// separators, and the line terminators LF/CR/LS/PS.
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 fn this_number(interp: &mut Interpreter, this: &JsValue, what: &str) -> Result<f64, FlowError> {
@@ -76,7 +111,17 @@ fn install_string(interp: &mut Interpreter) {
 
     let ctor = interp.make_native("String", 1, |interp, _this, args, is_new| {
         let arg = first_arg(&args);
-        let text = interp.to_js_string(&arg)?;
+        // `new String(sym)` throws: the constructor path does
+        // not take the plain-call Symbol rendering below.
+        if is_new && matches!(arg, JsValue::Symbol(_)) {
+            return Err(type_error("Cannot convert a Symbol value to a string"));
+        }
+        // `String(sym)` is the one implicit conversion that
+        // renders a Symbol instead of throwing (§20.1.1.1).
+        let text = match &arg {
+            JsValue::Symbol(data) => data.to_display_string(),
+            other => interp.to_js_string(other)?,
+        };
         if is_new {
             let obj = JsObject::with_prototype("String", Some(interp.ctor_prototype("String")));
             obj.set_primitive_value(JsValue::String(text));
@@ -133,7 +178,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "valueOf", value_of);
 
     let char_at = interp.make_native("charAt", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.charAt")?;
+        let text = this_to_string(interp, &this, "String.prototype.charAt")?;
         let index = to_integer(interp, &first_arg(&args))?;
         if index < 0.0 {
             return Ok(JsValue::String(String::new()));
@@ -147,7 +192,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "charAt", char_at);
 
     let char_code_at = interp.make_native("charCodeAt", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.charCodeAt")?;
+        let text = this_to_string(interp, &this, "String.prototype.charCodeAt")?;
         let index = to_integer(interp, &first_arg(&args))?;
         if index < 0.0 {
             return Ok(JsValue::Number(f64::NAN));
@@ -160,7 +205,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "charCodeAt", char_code_at);
 
     let includes = interp.make_native("includes", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.includes")?;
+        let text = this_to_string(interp, &this, "String.prototype.includes")?;
         let needle_value = first_arg(&args);
         let needle = interp.to_js_string(&needle_value)?;
         Ok(JsValue::Bool(text.contains(&needle)))
@@ -168,7 +213,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "includes", includes);
 
     let index_of = interp.make_native("indexOf", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.indexOf")?;
+        let text = this_to_string(interp, &this, "String.prototype.indexOf")?;
         let needle_value = first_arg(&args);
         let needle = interp.to_js_string(&needle_value)?;
         let units = utf16_units(&text);
@@ -186,7 +231,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "indexOf", index_of);
 
     let slice = interp.make_native("slice", 2, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.slice")?;
+        let text = this_to_string(interp, &this, "String.prototype.slice")?;
         let units = utf16_units(&text);
         let len = units.len() as f64;
         let relative = |number: f64| -> usize {
@@ -216,7 +261,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "slice", slice);
 
     let substring = interp.make_native("substring", 2, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.substring")?;
+        let text = this_to_string(interp, &this, "String.prototype.substring")?;
         let units = utf16_units(&text);
         let len = units.len() as f64;
         let clamp = |number: f64| -> usize {
@@ -239,7 +284,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "substring", substring);
 
     let concat = interp.make_native("concat", 1, |interp, this, args, _n| {
-        let mut out = this_string(interp, &this, "String.prototype.concat")?;
+        let mut out = this_to_string(interp, &this, "String.prototype.concat")?;
         for arg in &args {
             out.push_str(&interp.to_js_string(arg)?);
         }
@@ -248,7 +293,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "concat", concat);
 
     let repeat = interp.make_native("repeat", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.repeat")?;
+        let text = this_to_string(interp, &this, "String.prototype.repeat")?;
         let count = to_integer(interp, &first_arg(&args))?;
         if count < 0.0 {
             return Err(FlowError::Engine(VortexError::RangeError(
@@ -265,39 +310,57 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "repeat", repeat);
 
     let trim = interp.make_native("trim", 0, |interp, this, _a, _n| {
-        let text = this_string(interp, &this, "String.prototype.trim")?;
-        Ok(JsValue::String(text.trim().to_string()))
+        let text = this_to_string(interp, &this, "String.prototype.trim")?;
+        Ok(JsValue::String(
+            text.trim_matches(is_js_whitespace).to_string(),
+        ))
     });
     define_method(&prototype_obj, "trim", trim);
 
+    let trim_start = interp.make_native("trimStart", 0, |interp, this, _a, _n| {
+        let text = this_to_string(interp, &this, "String.prototype.trimStart")?;
+        Ok(JsValue::String(
+            text.trim_start_matches(is_js_whitespace).to_string(),
+        ))
+    });
+    define_method(&prototype_obj, "trimStart", trim_start);
+
+    let trim_end = interp.make_native("trimEnd", 0, |interp, this, _a, _n| {
+        let text = this_to_string(interp, &this, "String.prototype.trimEnd")?;
+        Ok(JsValue::String(
+            text.trim_end_matches(is_js_whitespace).to_string(),
+        ))
+    });
+    define_method(&prototype_obj, "trimEnd", trim_end);
+
     let to_lower = interp.make_native("toLowerCase", 0, |interp, this, _a, _n| {
-        let text = this_string(interp, &this, "String.prototype.toLowerCase")?;
+        let text = this_to_string(interp, &this, "String.prototype.toLowerCase")?;
         Ok(JsValue::String(text.to_lowercase()))
     });
     define_method(&prototype_obj, "toLowerCase", to_lower);
 
     let to_upper = interp.make_native("toUpperCase", 0, |interp, this, _a, _n| {
-        let text = this_string(interp, &this, "String.prototype.toUpperCase")?;
+        let text = this_to_string(interp, &this, "String.prototype.toUpperCase")?;
         Ok(JsValue::String(text.to_uppercase()))
     });
     define_method(&prototype_obj, "toUpperCase", to_upper);
 
     let starts_with = interp.make_native("startsWith", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.startsWith")?;
+        let text = this_to_string(interp, &this, "String.prototype.startsWith")?;
         let needle = interp.to_js_string(&first_arg(&args))?;
         Ok(JsValue::Bool(text.starts_with(&needle)))
     });
     define_method(&prototype_obj, "startsWith", starts_with);
 
     let ends_with = interp.make_native("endsWith", 1, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.endsWith")?;
+        let text = this_to_string(interp, &this, "String.prototype.endsWith")?;
         let needle = interp.to_js_string(&first_arg(&args))?;
         Ok(JsValue::Bool(text.ends_with(&needle)))
     });
     define_method(&prototype_obj, "endsWith", ends_with);
 
     let split = interp.make_native("split", 2, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.split")?;
+        let text = this_to_string(interp, &this, "String.prototype.split")?;
         let separator_value = first_arg(&args);
         if matches!(separator_value, JsValue::Undefined) {
             return Ok(interp.create_array(vec![JsValue::String(text)]));
@@ -338,7 +401,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "split", split);
 
     let replace = interp.make_native("replace", 2, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.replace")?;
+        let text = this_to_string(interp, &this, "String.prototype.replace")?;
         let search = interp.to_js_string(&first_arg(&args))?;
         let replacement_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         if interp.is_callable(&replacement_value) {
@@ -382,7 +445,7 @@ fn install_string(interp: &mut Interpreter) {
     define_method(&prototype_obj, "replace", replace);
 
     let replace_all = interp.make_native("replaceAll", 2, |interp, this, args, _n| {
-        let text = this_string(interp, &this, "String.prototype.replaceAll")?;
+        let text = this_to_string(interp, &this, "String.prototype.replaceAll")?;
         let search = interp.to_js_string(&first_arg(&args))?;
         let replacement_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         if interp.is_callable(&replacement_value) {
@@ -469,6 +532,49 @@ fn install_string(interp: &mut Interpreter) {
         Ok(JsValue::String(out))
     });
     define_method(&prototype_obj, "replaceAll", replace_all);
+
+    // `String.prototype[Symbol.iterator]`: iterate Unicode
+    // code points (the engine's `for...of` over strings uses
+    // the same unit).
+    if let Some(iterator_key) = interp.well_known_key("iterator") {
+        let string_iterator = interp.make_native("[Symbol.iterator]", 0, |interp, this, _a, _n| {
+            let text = this_to_string(interp, &this, "String.prototype[Symbol.iterator]")?;
+            let values: Vec<JsValue> = text
+                .chars()
+                .map(|c| JsValue::String(c.to_string()))
+                .collect();
+            let state = Rc::new(RefCell::new(0usize));
+            let values_rc = Rc::new(values);
+            let iter_obj =
+                interp.create_object("String Iterator", Some(interp.object_prototype_value()));
+            let next_state = state.clone();
+            let next_values = values_rc.clone();
+            let next = interp.make_native("next", 0, move |_interp, _this, _a, _n| {
+                let mut index = next_state.borrow_mut();
+                let (value, done) = match next_values.get(*index) {
+                    Some(value) => {
+                        *index += 1;
+                        (value.clone(), false)
+                    }
+                    None => (JsValue::Undefined, true),
+                };
+                let result = JsValue::Object(JsObject::new("Object"));
+                if let Some(result_obj) = result.as_object() {
+                    result_obj.set("value", value);
+                    result_obj.set("done", JsValue::Bool(done));
+                }
+                Ok(result)
+            });
+            if let Some(obj) = iter_obj.as_object() {
+                obj.define_descriptor("next", PropDesc::data_attrs(next, true, false, true));
+            }
+            Ok(iter_obj)
+        });
+        prototype_obj.define_descriptor_key(
+            &iterator_key,
+            PropDesc::data_attrs(string_iterator, true, false, true),
+        );
+    }
 }
 
 fn expand_replacement(template: &str, matched: &str, prefix: &str, suffix: &str) -> String {
@@ -496,6 +602,8 @@ fn expand_replacement(template: &str, matched: &str, prefix: &str, suffix: &str)
 
 fn install_number(interp: &mut Interpreter) {
     let prototype_obj = JsObject::with_prototype("Number", Some(interp.object_prototype_value()));
+    // %Number.prototype% is itself a Number wrapper over +0.
+    prototype_obj.set_primitive_value(JsValue::Number(0.0));
     let prototype = JsValue::Object(prototype_obj.clone());
 
     let ctor = interp.make_native("Number", 1, |interp, _this, args, is_new| {
@@ -619,13 +727,13 @@ fn install_number(interp: &mut Interpreter) {
 
 fn format_number_radix(number: f64, radix: u32) -> String {
     if radix == 10 {
-        return number.to_string();
+        return crate::value::number::format_number(number);
     }
     // Integer radix conversion for values within the safe
     // integer range; other magnitudes fall back to decimal
     // formatting (fractional radix conversion is out of scope).
     if !number.is_finite() || number.is_nan() {
-        return number.to_string();
+        return crate::value::number::format_number(number);
     }
     if number == number.trunc() && number.abs() <= 9_007_199_254_740_991.0 {
         let negative = number.is_sign_negative() && number != 0.0;
@@ -647,11 +755,13 @@ fn format_number_radix(number: f64, radix: u32) -> String {
         }
         return digits.iter().rev().collect();
     }
-    number.to_string()
+    crate::value::number::format_number(number)
 }
 
 fn install_boolean(interp: &mut Interpreter) {
     let prototype_obj = JsObject::with_prototype("Boolean", Some(interp.object_prototype_value()));
+    // %Boolean.prototype% is itself a Boolean wrapper over false.
+    prototype_obj.set_primitive_value(JsValue::Bool(false));
     let prototype = JsValue::Object(prototype_obj.clone());
 
     let ctor = interp.make_native("Boolean", 1, |interp, _this, args, is_new| {
@@ -861,5 +971,18 @@ mod tests {
         let result = crate::vortex_eval("'hello'.charAt(1) + ':' + 'a,b'.split(',').length")
             .expect("string methods");
         assert_eq!(result, JsValue::String("e:2".to_string()));
+    }
+
+    #[test]
+    fn test_new_string_symbol_throws() {
+        // Plain `String(sym)` renders the symbol…
+        let result = crate::vortex_eval("String(Symbol('x'))").expect("String(Symbol)");
+        assert_eq!(result, JsValue::String("Symbol(x)".to_string()));
+        // …but `new String(sym)` is a TypeError.
+        let result = crate::vortex_eval("new String(Symbol('x'))");
+        assert!(
+            matches!(result, Err(VortexError::TypeError(_))),
+            "new String(Symbol) must throw TypeError, got {result:?}"
+        );
     }
 }

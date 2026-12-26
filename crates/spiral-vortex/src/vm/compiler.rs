@@ -945,7 +945,7 @@ impl Compiler {
             keys.push(match &property.key {
                 PropertyKey::Ident(name) => name.clone(),
                 PropertyKey::String(s) => s.clone(),
-                PropertyKey::Number(n) => n.to_string(),
+                PropertyKey::Number(n) => crate::value::number::format_number(*n),
                 PropertyKey::Computed(_) => return unsupported("computed object key"),
             });
         }

@@ -59,7 +59,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | — | M3-05 |
 | Measurement closure (corpus, layout WPT, Speedometer) | M3-06 | M3-46 |
-| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-13 | M3-47, M3-62, M3-10, M3-09, M3-78, M3-79, M3-12 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13 | M3-47, M3-62, M3-10, M3-78, M3-79, M3-12 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | — | M3-31 |
 

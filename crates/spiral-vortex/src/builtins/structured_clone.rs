@@ -37,7 +37,7 @@ fn clone_inner(
         | JsValue::Bool(_)
         | JsValue::Number(_)
         | JsValue::String(_) => Ok(value.clone()),
-        JsValue::Symbol => Err(data_clone_error("Symbol could not be cloned")),
+        JsValue::Symbol(_) => Err(data_clone_error("Symbol could not be cloned")),
         JsValue::BigInt => Err(data_clone_error("BigInt could not be cloned")),
         JsValue::Object(obj) | JsValue::Function(obj) => clone_object(interp, obj, value, memo),
     }
@@ -63,7 +63,7 @@ fn clone_object(
         return Ok(existing.clone());
     }
     let prototype = obj.prototype_value();
-    let clone = JsObject::with_prototype(obj.class, prototype);
+    let clone = JsObject::with_prototype(obj.class(), prototype);
     if let Some(primitive) = obj.primitive_value() {
         clone.set_primitive_value(primitive);
     }
@@ -73,7 +73,7 @@ fn clone_object(
     };
     memo.insert(id, clone_value.clone());
 
-    if obj.class == "Array" {
+    if obj.class() == "Array" {
         let length = match obj.get_own("length") {
             Some(JsValue::Number(n)) => n as usize,
             _ => 0,
