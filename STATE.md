@@ -38,7 +38,8 @@ Last wave: 2026-12-26 (I-10 completed: #189 M3-09 JS engine depth merged (Symbol
   destination site's own renderer (M3-37); the JS engine
   covers Symbol keys, full TextDecoder labels and spec
   number formatting (M3-09).
-  Harness numbers (re-measured 2026-12-25, release):
+  Harness numbers (parser-wpt and layout-wpt re-measured
+  2026-12-25, Test262 smoke 2026-12-26, release):
   WPT parser 851/1513 (56.2%), Test262 smoke 164/326 (50.3%),
   layout reftests 32/32, real-site corpus 8/8 (snapshot
   corpus; live fetching deferred to M3-46). Speedometer
