@@ -16,6 +16,7 @@ owns:
   - CHANGELOG.md
 accept:
   - "cargo test -p spiral-browser find_skips_hidden_text"
+  - "cargo test -p spiral-browser --test find_hidden_text"
   - "just check"
 ---
 
