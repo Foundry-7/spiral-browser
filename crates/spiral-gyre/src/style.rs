@@ -545,7 +545,8 @@ fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
              {{ margin-top: 16px; margin-bottom: 16px; }}\n\
              blockquote, figure {{ margin-left: 40px; margin-right: 40px; }}\n\
              dir, dl, menu, ol, ul \
-             {{ margin-top: 16px; margin-bottom: 16px; padding-left: 40px; }}\n\
+             {{ margin-top: 16px; margin-bottom: 16px; }}\n\
+             dir, menu, ol, ul {{ padding-left: 40px; }}\n\
              :is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) \
              {{ margin-top: 0px; margin-bottom: 0px; }}\n\
              dd {{ margin-left: 40px; }}\n\
@@ -5451,12 +5452,19 @@ mod tests {
         for tag in ["ul", "ol", "dl", "menu", "dir"] {
             let style = style_for(tag, "");
             assert_eq!(style.margin_top, Value::Length(16.0), "<{tag}> margin-top");
+        }
+        for tag in ["ul", "ol", "menu", "dir"] {
             assert_eq!(
-                style.padding_left,
+                style_for(tag, "").padding_left,
                 Value::Length(40.0),
                 "<{tag}> padding-left"
             );
         }
+        assert_eq!(
+            style_for("dl", "").padding_left,
+            Value::Length(0.0),
+            "<dl> padding-left"
+        );
         assert_eq!(style_for("dd", "").margin_left, Value::Length(40.0));
         // A list nested in a list loses its block margins.
         let mut dom = Dom::new();
@@ -5614,6 +5622,14 @@ mod tests {
         let blank = lines_of(&page("<pre>a\n\nb</pre>"), 800.0);
         assert_eq!(blank.len(), 3, "blank-line pre lines: {blank:?}");
         assert_eq!(blank[1].0, "");
+        assert_eq!(
+            lines_of(&page("<pre>a\n<span>\n</span>b</pre>"), 800.0)
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "", "b"],
+            "break split across text nodes"
+        );
         let tabs = lines_of(&page("<pre>a\tb</pre>"), 800.0);
         assert_eq!(tabs.len(), 1, "tab pre lines: {tabs:?}");
         assert_eq!(tabs[0].0, "a       b");

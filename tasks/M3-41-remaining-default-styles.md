@@ -126,6 +126,40 @@ Checks run:
   the workspace build and test suites, both
   orphan-export audits and the doc-drift audit.
 
+Review round 1 fixes (PR #202):
+
+- `dl` no longer gets the HTML Standard's 40px
+  start padding: `dir, menu, ol, ul` carry
+  `padding-left: 40px` only, while `dl` keeps its
+  1em block margins and `dd` keeps its 40px start
+  margin (`style.rs` UA sheet; `html_default_styles`
+  now asserts `dl` padding-left 0).
+- Consecutive preserved-mode segment breaks split
+  across text nodes are no longer lost: the inline
+  collector counts pending breaks, and a
+  newline-only text node after an unconsumed break
+  emits the blank line (`push_blank_leaf`);
+  `pre_preserves_whitespace_in_layout` covers
+  `<pre>a\n<span>\n</span>b</pre>` as lines
+  `["a", "", "b"]`.
+
+Checks run for the fix round:
+
+- `cargo test -p spiral-gyre html_default_styles`:
+  passes (1 test).
+- `cargo test -p spiral-gyre
+  pre_preserves_whitespace_in_layout`: passes.
+- `cargo test -p spiral-gyre`: all pass (88 unit
+  tests, 38 layout_completeness, 6 layout_tests,
+  surface tests).
+- `cargo test -p spiral-browser --test text_layout`,
+  `--test window_forms tab_password_post_and_submit_button`
+  and `--test window_scroll`: all pass.
+- `just check`: ALL GREEN after `cargo fmt --all`
+  (fmt, clippy `-D warnings`, workspace build and
+  test suites, both orphan-export audits, doc-drift
+  audit 0 findings).
+
 Left over:
 
 - Plain-text pages still fake indentation with padding

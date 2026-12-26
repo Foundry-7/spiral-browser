@@ -157,10 +157,15 @@ struct Collector<'a> {
     pending: Vec<PendingAbspos>,
     inline_elements: Vec<(NodeId, ResolvedStyle)>,
     pending_space: bool,
-    /// A preserved segment break at the end of the last
-    /// text node processed: the next leaf pushed starts a
-    /// new line (see `measure::ends_with_segment_break`).
-    pending_break: bool,
+    /// Count of preserved segment breaks at the end of
+    /// the last text nodes processed that no leaf has
+    /// consumed yet: the next leaf pushed starts a new
+    /// line (one break), and each further pending break
+    /// is a blank line in between (see
+    /// `measure::ends_with_segment_break`). A count, not
+    /// a flag, so a newline-only text node following an
+    /// unconsumed break is not lost.
+    pending_breaks: usize,
     /// Display columns emitted on the current hard line,
     /// for tab-stop expansion of later preserved text in
     /// the same run. Atomic leaves reset it (their width
@@ -182,6 +187,40 @@ impl<'a> Collector<'a> {
             .chars()
             .map(|ch| crate::text::east_asian_width_units(ch) as usize)
             .sum::<usize>();
+    }
+
+    /// Push the empty leaf a preserved break leaves behind
+    /// when the next leaf starts its line: an empty word
+    /// with `break_before`, which line breaking lays out
+    /// as a blank line. Used when a newline-only text
+    /// node follows an unconsumed pending break, so the
+    /// second break is not lost.
+    fn push_blank_leaf(
+        &mut self,
+        owner: NodeId,
+        ancestors: &[NodeId],
+        inherited_align: &str,
+        metrics: TextMetrics,
+    ) {
+        self.note_text_leaf("", false, true);
+        self.leaves.push(Leaf {
+            owner,
+            border_box_width: 0.0,
+            kind: LeafKind::Word(String::new()),
+            ancestors: ancestors.to_vec(),
+            height: metrics.line_height,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            margin_top: 0.0,
+            vertical_align: inherited_align.to_string(),
+            space_before: false,
+            break_before: true,
+            space_width: metrics.char_width,
+            prefix: 0.0,
+            suffix: 0.0,
+            origin_x: self.content_x,
+            origin_y: self.start_y,
+        });
     }
 
     fn collect(
@@ -218,7 +257,7 @@ impl<'a> Collector<'a> {
                         let entry_space = self.pending_space || leading_ws;
                         let space_before = word.space_before
                             || (index == 0 && entry_space && !self.leaves.is_empty());
-                        let break_before = index == 0 && self.pending_break;
+                        let break_before = index == 0 && self.pending_breaks > 0;
                         self.note_text_leaf(&word.text, space_before, break_before);
                         self.leaves.push(Leaf {
                             owner: node_id,
@@ -238,7 +277,7 @@ impl<'a> Collector<'a> {
                             origin_x: self.content_x,
                             origin_y: self.start_y,
                         });
-                        self.pending_break = false;
+                        self.pending_breaks = 0;
                     }
                     self.pending_space = trailing_ws;
                 } else {
@@ -253,13 +292,21 @@ impl<'a> Collector<'a> {
                     let single = segments.len() == 1;
                     let mut first = true;
                     for seg in segments {
-                        let break_before = seg.break_before || (first && self.pending_break);
+                        let break_before = seg.break_before || (first && self.pending_breaks > 0);
                         // A lone empty segment is just
                         // collapsed-away whitespace, not a
                         // blank line: no leaf, but the
                         // pending-space/break state below
                         // still applies.
                         if single && seg.text.is_empty() && !seg.break_before {
+                            if self.pending_breaks > 0 && ends_with_segment_break(&text.content) {
+                                // A newline-only text node
+                                // after an unconsumed break:
+                                // this break is a blank
+                                // line between the two.
+                                self.push_blank_leaf(node_id, ancestors, inherited_align, metrics);
+                                self.pending_breaks = 0;
+                            }
                             first = false;
                             continue;
                         }
@@ -287,7 +334,7 @@ impl<'a> Collector<'a> {
                             origin_x: self.content_x,
                             origin_y: self.start_y,
                         });
-                        self.pending_break = false;
+                        self.pending_breaks = 0;
                         first = false;
                     }
                     self.pending_space = mode == WhiteSpaceMode::PreLine
@@ -295,7 +342,7 @@ impl<'a> Collector<'a> {
                             .content
                             .ends_with(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
                     if ends_with_segment_break(&text.content) {
-                        self.pending_break = true;
+                        self.pending_breaks += 1;
                     }
                 }
                 Ok(())
@@ -369,7 +416,7 @@ impl<'a> Collector<'a> {
                     margin_top: bm.margin.top,
                     vertical_align: style.vertical_align.clone(),
                     space_before: self.pending_space,
-                    break_before: self.pending_break,
+                    break_before: self.pending_breaks > 0,
                     space_width: self.container_metrics.char_width,
                     prefix: 0.0,
                     suffix: 0.0,
@@ -377,7 +424,7 @@ impl<'a> Collector<'a> {
                     origin_y: self.start_y,
                 });
                 self.pending_space = false;
-                self.pending_break = false;
+                self.pending_breaks = 0;
                 self.run_column = 0;
                 Ok(())
             }
@@ -458,7 +505,7 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
         pending: Vec::new(),
         inline_elements: Vec::new(),
         pending_space: false,
-        pending_break: false,
+        pending_breaks: 0,
         run_column: 0,
     };
     for child_id in &child_ids {
