@@ -12,7 +12,7 @@ Last wave: 2026-12-26 (I-10 completed: #189 M3-09 JS engine depth merged (Symbol
   no deploy keys. One dead Codacy webhook came along and is retired with
   the bot infrastructure (see M0-03).
 - **Code inventory (2026-12-26, `main` after #189):** about
-  132,900 lines of Rust under `crates/*/src` in 23 crates; 1,851 test
+  132,900 lines of Rust under `crates/*/src` in 23 crates; 1,872 test
   functions. `unsafe` appears only in `spiral-sandbox-winlaunch` and
   the Windows half of `spiral-socket-handoff` (ADRs 0028, 0039).
 - **Honest capability status:** the window loads HTTPS pages and draws
