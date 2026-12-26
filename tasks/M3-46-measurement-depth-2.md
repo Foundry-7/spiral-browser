@@ -1,9 +1,9 @@
 ---
 id: M3-46
 title: Measurement depth 2 — Speedometer run, Test262 tiers, remaining WPT areas
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-46
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-05
   - M3-06
