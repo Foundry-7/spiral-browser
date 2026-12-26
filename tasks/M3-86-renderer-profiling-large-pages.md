@@ -10,11 +10,12 @@ owns:
   - crates/spiral-gyre/
   - crates/spiral-paint/
   - crates/spiral-render/
+  - tests/large-page-profile/
   - docs/research/
   - tasks/M3-86-renderer-profiling-large-pages.md
   - CHANGELOG.md
 accept:
-  - "test -f docs/research/2026-12-renderer-profile.md"
+  - "cargo run --release --manifest-path tests/large-page-profile/Cargo.toml"
   - "cargo run --release --manifest-path tests/layout-wpt/Cargo.toml"
   - "just check"
 ---
@@ -44,7 +45,7 @@ clear with measurement (not intuition):
 - Cascade selector matching over MediaWiki's large
   author sheets.
 - Layout passes over a multi-thousand-node DOM, and
-  harfbuzz shaping volume in paint preparation.
+  harfrust shaping volume in paint preparation.
 
 ## Goal
 

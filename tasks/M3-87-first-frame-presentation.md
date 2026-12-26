@@ -9,6 +9,7 @@ depends_on:
 owns:
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/src/renderer_host.rs
+  - crates/spiral-browser/src/mcp.rs
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-core/src/lib.rs
   - crates/spiral-browser/tests/window_first_frame.rs
@@ -28,11 +29,11 @@ whole load — document, scripts, stylesheets and images —
 because the shell waits for the first `Frame` only after
 the navigation completes in the renderer, bounded by a
 hard 30-second wait (`window.rs` navigation wait). A slow
-or never-settling subresource therefore blanks the page
-existence of content the user could already read, and on
-Wikipedia-scale pages the wait expires first. Browsers
-present first paint as soon as parse + first layout +
-paint are ready and stream the rest in.
+or never-settling subresource therefore hides content
+the user could already read, and on Wikipedia-scale
+pages the wait expires first. Browsers present first
+paint as soon as parse + first layout + paint are ready
+and stream the rest in.
 
 ## Goal
 
@@ -56,16 +57,40 @@ paint are ready and stream the rest in.
 
 ## Integration sketch
 
-`spiral-renderer.rs` navigation: parse → layout → paint
-→ send first `Frame` → continue subresource load →
-`NavigateComplete`. `window.rs` `drive_navigation` /
-`await_navigation_frame` presents on the first `Frame`
-and keeps awaiting completion only where the caller
-needs it (agent/MCP paths in `mcp.rs` already wait for
-completion explicitly). Boundary crossed: renderer →
-browser IPC timing only — no new message shapes unless
-the ADR records one; the browser still trusts no
-renderer content beyond the existing frame contract.
+Current shape (verified against the code): the renderer
+loop awaits `serve_navigation` inline
+(`spiral-renderer.rs`), so it cannot push a late frame
+after first paint today; `send_view_frame` is
+request-driven (Scroll/Resize/Find only). On the browser
+side, `host_command_loop` (`window.rs`) reads renderer
+messages only inside a pending request, and `mcp.rs`
+`drive_to_report` returns on the first `Frame`, treats a
+bare `NavigateComplete` as failure, and drains the
+trailing completion with a 1s timeout — it does not wait
+for completion today. Grant completion lives in
+`renderer_host.rs` and must stay tied to
+`NavigateComplete`, not to first frame.
+
+Required design (this task, ADR in `docs/decisions/` in
+this PR): the renderer sends an early `Frame` after
+first layout/paint, keeps loading subresources, and
+finishes with `NavigateComplete`; any later repaint is
+either pushed as a generation-tagged `Frame` (the M3-53
+tagging exists) or re-requested by the browser
+(`send_view_frame` on the next user-driven repaint with
+arrived images). Browser waits match late
+`Frame`/`NavigateComplete` messages by generation/tag so
+an unsolicited completion can never be consumed by the
+next navigation/scroll/find wait, and grant completion
+fires at `NavigateComplete` only. `drive_to_report`
+(`mcp.rs`, now in `owns:`) is updated to await
+`NavigateComplete` after the early `Frame` (bare
+completion stops being an automatic failure only where
+an early frame preceded it). Boundary crossed: renderer
+→ browser IPC timing/ordering only — no new message
+shapes unless the ADR records one; the browser still
+trusts no renderer content beyond the existing frame
+contract.
 
 ## Reachability
 
