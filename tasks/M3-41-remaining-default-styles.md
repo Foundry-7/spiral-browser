@@ -1,9 +1,9 @@
 ---
 id: M3-41
 title: Headings look like body text, and some block elements are inline
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-41
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-40
 owns:
