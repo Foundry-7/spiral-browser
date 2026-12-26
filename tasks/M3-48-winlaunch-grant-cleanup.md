@@ -1,9 +1,9 @@
 ---
 id: M3-48
 title: Remove the access entries each confined Windows launch leaves behind
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-48
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-35
 owns:
