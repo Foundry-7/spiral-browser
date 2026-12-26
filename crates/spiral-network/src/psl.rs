@@ -244,6 +244,44 @@ mod tests {
     }
 
     #[test]
+    fn registrable_domain_punycode_hosts() {
+        // M3-47: hosts reach this module from `Url`/`Origin`
+        // already in punycode (the parser's IDNA step): suffix
+        // matching must work on the encoded form, and the
+        // encoded and decoded spellings of one name must land
+        // on the same site.
+        assert_eq!(
+            registrable_domain("www.xn--bcher-kva.de").as_deref(),
+            Some("xn--bcher-kva.de")
+        );
+        assert_eq!(
+            registrable_domain("xn--bcher-kva.de").as_deref(),
+            Some("xn--bcher-kva.de")
+        );
+        assert!(hosts_same_site("www.xn--bcher-kva.de", "xn--bcher-kva.de"));
+        assert!(hosts_same_site("a.xn--bcher-kva.de", "b.xn--bcher-kva.de"));
+        assert!(!hosts_same_site(
+            "www.xn--bcher-kva.de",
+            "www.xn--mnchen-3ya.de"
+        ));
+        // The real entry path: a Unicode URL parses to the
+        // punycode host, and its site reduction is the encoded
+        // registrable domain.
+        let origin = Origin::parse("https://www.bücher.de/page").expect("idna origin");
+        assert_eq!(origin.host(), "www.xn--bcher-kva.de");
+        let site = site_for_origin(&origin);
+        assert_eq!(site.host(), "xn--bcher-kva.de");
+        assert_eq!(site.serialise(), "https://xn--bcher-kva.de");
+        // A punycode public-suffix TLD stays a suffix: the
+        // registrable domain keeps the full encoded name.
+        assert_eq!(
+            registrable_domain("www.example.xn--p1ai").as_deref(),
+            Some("example.xn--p1ai")
+        );
+        assert!(is_public_suffix("xn--p1ai"));
+    }
+
+    #[test]
     fn site_host_fallbacks() {
         assert_eq!(site_host("www.example.com"), "example.com");
         assert_eq!(site_host("a.github.io"), "a.github.io");

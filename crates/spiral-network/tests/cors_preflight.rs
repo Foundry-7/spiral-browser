@@ -35,7 +35,8 @@ fn raw_response(status_line: &str, headers: &[(&str, &str)], body: &str) -> Stri
 }
 
 /// A server authorising PUT preflights from
-/// `http://example.com` and answering the actual request.
+/// `http://example.com` and answering the actual request (with
+/// the actual-response grant the M3-47 CORS check demands).
 fn authorising_server() -> common::TestServer {
     start(|req: &RecordedRequest| {
         if req.method == "OPTIONS" {
@@ -49,7 +50,11 @@ fn authorising_server() -> common::TestServer {
                 "",
             )
         } else {
-            raw_response("200 OK", &[], "actual-ok")
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", "http://example.com")],
+                "actual-ok",
+            )
         }
     })
 }
@@ -89,6 +94,12 @@ async fn cross_origin_non_simple_fetch_preflights_first() {
     );
     assert_eq!(recorded[1].method, "PUT");
     assert_eq!(recorded[1].body, b"payload");
+    // M3-47: the actual request carries Origin too.
+    assert_eq!(
+        recorded[1].header("origin"),
+        Some("http://example.com"),
+        "actual request carries the document origin"
+    );
 }
 
 #[tokio::test]
@@ -137,6 +148,13 @@ async fn simple_cross_origin_fetch_skips_preflight() {
     let recorded = server.requests();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].method, "GET");
+    // M3-47: a CORS-mode simple request carries Origin even
+    // though it skips the preflight.
+    assert_eq!(
+        recorded[0].header("origin"),
+        Some("http://example.com"),
+        "simple CORS-mode GET carries Origin"
+    );
 }
 
 #[tokio::test]
@@ -257,10 +275,17 @@ fn credentialed_server(allow_credentials: bool) -> common::TestServer {
             }
             raw_response("204 No Content", &headers, "")
         } else if req.path == "/set-chip" {
-            "HTTP/1.1 200 OK\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
+            "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: http://example.com\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
                 .to_string()
         } else {
-            raw_response("200 OK", &[], "actual-ok")
+            raw_response(
+                "200 OK",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+                "actual-ok",
+            )
         }
     })
 }
@@ -349,6 +374,14 @@ async fn form_context_never_preflights() {
     let recorded = server.requests();
     assert_eq!(recorded.len(), 1, "no OPTIONS may be sent: {recorded:?}");
     assert_eq!(recorded[0].method, "POST");
+    // M3-47: a form POST is a POST request, so it carries
+    // Origin like browsers send (no preflight, no
+    // actual-response check — it stays a no-cors navigation).
+    assert_eq!(
+        recorded[0].header("origin"),
+        Some("http://example.com"),
+        "form POST carries Origin"
+    );
 }
 
 #[tokio::test]
@@ -393,7 +426,16 @@ async fn redirect_dropping_body_also_drops_content_type() {
     // request's octet-stream Content-Type into a cross-origin
     // hop, where it would read as non-simple and draw a
     // preflight the target never answers.
-    let target = start(|_req: &RecordedRequest| raw_response("200 OK", &[], "final-ok"));
+    // The redirect crosses origin, so the final hop's
+    // effective origin is opaque (`null`, M3-47) and its
+    // response must grant exactly that.
+    let target = start(|_req: &RecordedRequest| {
+        raw_response(
+            "200 OK",
+            &[("Access-Control-Allow-Origin", "null")],
+            "final-ok",
+        )
+    });
     let target_base = target.base();
     let origin_server = start(move |req: &RecordedRequest| {
         if req.method == "OPTIONS" {
@@ -451,4 +493,301 @@ async fn navigation_context_never_preflights() {
     let recorded = server.requests();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].method, "PUT");
+    // M3-47: navigations keep carrying no Origin.
+    assert_eq!(recorded[0].header("origin"), None);
+}
+
+// --- M3-47: preflight cache, actual-request Origin, actual-response check ---
+
+/// A server whose preflights advertise `max_age` and whose
+/// actual responses grant `http://example.com`.
+fn caching_server(max_age: &str) -> common::TestServer {
+    let max_age = max_age.to_string();
+    start(move |req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                    ("Access-Control-Max-Age", &max_age),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", "http://example.com")],
+                "actual-ok",
+            )
+        }
+    })
+}
+
+#[tokio::test]
+async fn successful_preflight_is_cached_within_max_age() {
+    let server = caching_server("600");
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    for _ in 0..2 {
+        let response = client
+            .request("PUT", &url, b"payload")
+            .await
+            .expect("authorised PUT proceeds");
+        assert_eq!(response.status, 200);
+    }
+
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "OPTIONS").count(),
+        1,
+        "second identical fetch reuses the cached grant: {recorded:?}"
+    );
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "PUT").count(),
+        2,
+        "both actual requests arrive: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn preflight_cache_misses_for_a_different_url() {
+    let server = caching_server("600");
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    client
+        .request("PUT", &format!("{}/one", server.base()), b"payload")
+        .await
+        .expect("first PUT");
+    client
+        .request("PUT", &format!("{}/two", server.base()), b"payload")
+        .await
+        .expect("second PUT, different URL");
+
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "OPTIONS").count(),
+        2,
+        "the cache key includes the URL: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn zero_max_age_preflights_every_time() {
+    let server = caching_server("0");
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    for _ in 0..2 {
+        client
+            .request("PUT", &url, b"payload")
+            .await
+            .expect("authorised PUT proceeds");
+    }
+
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "OPTIONS").count(),
+        2,
+        "max-age 0 caches nothing: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn actual_response_without_origin_grant_is_refused() {
+    // M3-47 item 5: the preflight authorises, but the actual
+    // response carries no Access-Control-Allow-Origin — page
+    // script must not consume it, so the fetch fails.
+    let server = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response("200 OK", &[], "actual-ok")
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    let err = match client.request("PUT", &url, b"payload").await {
+        Ok(_) => panic!("ungranted actual response must fail the fetch"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS actual response refused"),
+        "got: {err}"
+    );
+    assert!(
+        err.to_string().contains("Access-Control-Allow-Origin"),
+        "got: {err}"
+    );
+    // The actual request was sent (the gate is on consuming
+    // the response, not sending it).
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2, "preflight then actual: {recorded:?}");
+}
+
+#[tokio::test]
+async fn simple_cors_mode_response_without_grant_is_refused() {
+    // A simple CORS-mode GET skips the preflight but its
+    // response is still CORS-checked (M3-47 item 5).
+    let server = start(|_req: &RecordedRequest| raw_response("200 OK", &[], "data"));
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/data", server.base());
+    let err = match client.get(&url).await {
+        Ok(_) => panic!("ungranted simple response must fail the fetch"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS actual response refused"),
+        "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn actual_origin_header_rules_by_context_and_method() {
+    // M3-47 item 2: CORS-mode requests and POSTs carry Origin
+    // under a document context; navigations and no-context
+    // fetches never do.
+    let server = start(|_req: &RecordedRequest| {
+        raw_response("200 OK", &[("Access-Control-Allow-Origin", "*")], "ok")
+    });
+
+    // No context: no Origin on GET or POST.
+    let bare = loopback_client();
+    bare.get(&format!("{}/a", server.base()))
+        .await
+        .expect("no-context GET");
+    bare.request("POST", &format!("{}/b", server.base()), b"")
+        .await
+        .expect("no-context POST");
+
+    // Document context (CORS-mode Connect): Origin on both.
+    let documented = loopback_client();
+    documented.set_security_context(Some(doc_context("http://example.com/page")));
+    documented
+        .get(&format!("{}/c", server.base()))
+        .await
+        .expect("documented GET");
+    documented
+        .request("POST", &format!("{}/d", server.base()), b"")
+        .await
+        .expect("documented POST");
+
+    // Navigation context: no Origin even for a POST.
+    let navigating = loopback_client();
+    let mut nav = doc_context("http://example.com/page");
+    nav.is_navigation = true;
+    navigating.set_security_context(Some(nav));
+    navigating
+        .request("POST", &format!("{}/e", server.base()), b"")
+        .await
+        .expect("navigation POST");
+
+    let recorded = server.requests();
+    let by_path: std::collections::HashMap<&str, Option<&str>> = recorded
+        .iter()
+        .map(|r| (r.path.as_str(), r.header("origin")))
+        .collect();
+    assert_eq!(by_path["/a"], None, "no-context GET carries no Origin");
+    assert_eq!(by_path["/b"], None, "no-context POST carries no Origin");
+    assert_eq!(
+        by_path["/c"],
+        Some("http://example.com"),
+        "CORS-mode GET carries Origin"
+    );
+    assert_eq!(
+        by_path["/d"],
+        Some("http://example.com"),
+        "CORS-mode POST carries Origin"
+    );
+    assert_eq!(by_path["/e"], None, "navigation POST carries no Origin");
+}
+
+#[tokio::test]
+async fn preflight_after_cross_origin_redirect_sends_null_origin() {
+    // M3-47 item 6: a 307 cross-origin redirect replays the
+    // non-simple PUT at the second origin, whose preflight
+    // carries `Origin: null` (the request's origin went opaque
+    // at the redirect) and whose grants must echo `null`.
+    let target = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "null"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", "null")],
+                "final-ok",
+            )
+        }
+    });
+    let target_base = target.base();
+    let origin_server = start(move |req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "307 Temporary Redirect",
+                &[("Location", &format!("{target_base}/final"))],
+                "",
+            )
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/start", origin_server.base());
+    let response = client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("redirected PUT is re-preflighted as null and proceeds");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"final-ok");
+
+    let target_requests = target.requests();
+    assert_eq!(target_requests.len(), 2, "{target_requests:?}");
+    assert_eq!(target_requests[0].method, "OPTIONS");
+    assert_eq!(
+        target_requests[0].header("origin"),
+        Some("null"),
+        "post-redirect preflight sends Origin: null"
+    );
+    assert_eq!(target_requests[1].method, "PUT");
+    assert_eq!(
+        target_requests[1].header("origin"),
+        Some("null"),
+        "post-redirect actual request sends Origin: null"
+    );
+    assert_eq!(target_requests[1].body, b"payload");
 }

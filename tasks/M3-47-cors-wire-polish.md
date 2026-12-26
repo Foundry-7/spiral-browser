@@ -1,7 +1,7 @@
 ---
 id: M3-47
 title: CORS/HSTS wire polish — preflight cache, actual-request Origin, wss STS recording
-status: claimed
+status: done
 branch: task/M3-47
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -65,4 +65,99 @@ no new process boundary, no caller-supplied policy data.
 ## Reachability
 
 Renderer `Client` (M3-07 CORS gate in the request engines,
-ADR 0043) — same call path, no new wiring.
+ADR 0043) — same call path, no new wiring. Both engines
+(`request_inner`, `get_streaming_inner_kind`) and
+`connect_websocket` carry the new surfaces per hop; the
+browser binary reaches them unchanged through its existing
+client calls.
+
+## Result
+
+All six items landed in `crates/spiral-network/`:
+
+1. **Preflight response caching.** Successful preflights are
+   cached in `SecurityState` keyed by (origin, URL,
+   credentials, method, caller headers), expiring after the
+   response's `Access-Control-Max-Age` via the new
+   `policy::cors_preflight_cache_duration` (default 5 s when
+   absent/unparseable, capped at the Fetch 7200 s cap). The
+   cache is bounded (256 live entries, earliest-expiring
+   evicted, expired pruned on consult) so a hostile server
+   cannot grow it without bound. A hit skips the wire
+   preflight and still counts as gated for the
+   actual-response check.
+2. **Actual-request `Origin`.** Both engines send `Origin`
+   on actual requests under a document context for
+   CORS-mode requests (`fetch_kind == Connect`, the
+   `fetch()`/XHR model in this client; every other kind is a
+   no-cors embed) and for non-GET/HEAD requests — form POSTs
+   included, as browsers send. Navigations and no-context
+   fetches send none (pinned by test). The WebSocket
+   handshake likewise carries the document's `Origin` under
+   a (non-navigation) document context.
+3. **HSTS from `wss`.** `websocket::perform_handshake` now
+   collects the 101 response headers onto the socket
+   (`WebSocket::handshake_headers`), and `websocket_over`
+   records them through `Client::record_hsts`, which now
+   accepts `wss` as well as `https` (both direct and
+   connector routes, since both funnel through
+   `websocket_over`).
+4. **TLS-failure fallback across addresses.** `dial_any`
+   and the direct WebSocket dial now fall through to each
+   remaining address (one TCP connect plus TLS/handshake
+   attempt each) when the race winner's TLS/handshake fails;
+   the first failure is surfaced only when every address
+   fails. The brokered-connector route returns a single
+   stream by design (the broker owns address choice), so no
+   client-side address list exists there to fall through.
+5. **Actual-response CORS check.** The new
+   `policy::check_cors_actual_response` (exact-origin or
+   non-credentialed `*`, plus the credentials grant when
+   credentialed) runs per hop, before `Set-Cookie` storage,
+   on final responses of preflighted or CORS-mode requests;
+   a chain gated at any hop stays gated after redirects.
+   Followed redirect responses are checked at their final
+   hop instead (browsers follow cross-origin redirects whose
+   302 carries no grant). No-cors embeds (script/style/image
+   kinds) and form navigations stay exempt.
+6. **Review notes.** (a) After a cross-origin redirect the
+   effective origin is the literal `null`: later preflights,
+   actual `Origin` headers and actual-response grants all
+   use it (307 replay test pins the wire `Origin: null` on
+   both). (b) `Client::prepare` now judges a form submission
+   against the submitting page even when an explicit top
+   site is installed (regression test in `cookies_client`:
+   a Strict cookie rides the follow-up form POST that the
+   explicit-site reading would have withheld). (c) PSL
+   punycode coverage added in `psl.rs`: encoded hosts
+   (`www.xn--bcher-kva.de`), a Unicode URL's site reduction,
+   and a punycode suffix (`.xn--p1ai`) all match correctly —
+   asked-for test evidence; no behaviour change was needed.
+
+Existing `cors_preflight.rs` fixtures that returned actual
+responses without `Access-Control-Allow-Origin` now grant it
+(the responses the new check refuses), including `null` for
+the post-redirect final hop.
+
+Commands run (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-network --lib` — 123 passed
+  (new `policy` unit tests for the max-age parse and the
+  actual-response verdict; `websocket` handshake-headers
+  test; `psl` punycode test).
+- `cargo test -p spiral-network --test cors_preflight` —
+  19 passed: the 12 pre-existing cases (fixtures updated)
+  plus cache hit, cache URL-miss, zero max-age, actual-refusal
+  (preflighted and simple), Origin-by-context/method, and
+  the post-redirect `null` preflight.
+- `cargo test -p spiral-network` — every suite green,
+  including new `cookies_client` form/top-site test and
+  `tls_client` tests: https and wss TLS-failure fallback to
+  the second address, and wss STS recorded as an HSTS
+  upgrade for the host.
+- `just check` — ALL GREEN (fmt, clippy, workspace tests,
+  build, orphan-exports and doc-drift audits).
+
+No leftovers: every item above is wired through the
+existing renderer `Client` call paths.

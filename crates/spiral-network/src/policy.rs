@@ -1427,6 +1427,78 @@ pub fn exposed_headers(
     exposed
 }
 
+/// The preflight cache duration a preflight response advertises
+/// (Fetch §3.2.5 `Access-Control-Max-Age`): the header's
+/// integer-seconds value, defaulting to 5 seconds when absent
+/// or unparseable and capped at 7200 seconds (2 hours), the
+/// Fetch cap — a hostile or broken server must not pin a grant
+/// open indefinitely.
+#[must_use]
+pub fn cors_preflight_cache_duration(response_headers: &[(String, String)]) -> Duration {
+    const DEFAULT_MAX_AGE_SECS: u64 = 5;
+    const MAX_CACHE_DURATION_SECS: u64 = 7200;
+    let raw = header_value(response_headers, "access-control-max-age")
+        .map(str::trim)
+        .unwrap_or("");
+    // Digits only (a leading `+`/`-` or decimal point is not an
+    // integer-seconds value); anything else takes the default.
+    let seconds: u64 = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse().unwrap_or(DEFAULT_MAX_AGE_SECS)
+    } else {
+        DEFAULT_MAX_AGE_SECS
+    };
+    Duration::from_secs(seconds.min(MAX_CACHE_DURATION_SECS))
+}
+
+/// The actual-response CORS verdict for a cross-origin response
+/// to a CORS-mode (or preflighted) request (Fetch §3.2.5 CORS
+/// check): the response must authorise the request's origin
+/// before script may read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CorsActualResponseVerdict {
+    /// The response authorises the origin.
+    Allowed,
+    /// Refused, with the reason the response did not authorise.
+    Refused(String),
+}
+
+/// Check an actual (post-preflight, or simple CORS-mode)
+/// response against the request's `origin` (Fetch §3.2.5):
+/// `Access-Control-Allow-Origin` must be the exact origin or
+/// `*` (with credentials, `*` is refused); a credentialed
+/// request additionally requires
+/// `Access-Control-Allow-Credentials: true`.
+#[must_use]
+pub fn check_cors_actual_response(
+    response_headers: &[(String, String)],
+    origin: &str,
+    credentials: bool,
+) -> CorsActualResponseVerdict {
+    let Some(acao) = header_value(response_headers, "access-control-allow-origin") else {
+        return CorsActualResponseVerdict::Refused(
+            "missing Access-Control-Allow-Origin on actual response".to_string(),
+        );
+    };
+    if !cors_origin_allowed(acao, origin, credentials) {
+        return CorsActualResponseVerdict::Refused(format!(
+            "Access-Control-Allow-Origin {acao:?} does not authorise origin {origin:?}"
+        ));
+    }
+    if credentials {
+        let acac = header_value(response_headers, "access-control-allow-credentials")
+            .unwrap_or("")
+            .trim();
+        if !acac.eq_ignore_ascii_case("true") {
+            return CorsActualResponseVerdict::Refused(
+                "credentialed response without \
+                 Access-Control-Allow-Credentials: true"
+                    .to_string(),
+            );
+        }
+    }
+    CorsActualResponseVerdict::Allowed
+}
+
 // ---------------------------------------------------------------------------
 // Content Security Policy (CSP Level 3)
 // ---------------------------------------------------------------------------
@@ -3183,6 +3255,107 @@ mod tests {
         assert!(all.contains(&"x-secret".to_string()));
         let none_star = exposed_headers(&headers, Some("*"), true);
         assert!(!none_star.contains(&"x-secret".to_string()));
+    }
+
+    #[test]
+    fn cors_preflight_cache_duration_defaults_and_caps() {
+        let with = |value: &str| vec![("access-control-max-age".to_string(), value.to_string())];
+        // Absent and malformed values take the 5-second default.
+        assert_eq!(cors_preflight_cache_duration(&[]), Duration::from_secs(5));
+        assert_eq!(
+            cors_preflight_cache_duration(&with("soon")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            cors_preflight_cache_duration(&with("-30")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            cors_preflight_cache_duration(&with("1.5")),
+            Duration::from_secs(5)
+        );
+        // A sane advertised value is honoured verbatim, zero
+        // included (no caching).
+        assert_eq!(
+            cors_preflight_cache_duration(&with("600")),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            cors_preflight_cache_duration(&with("0")),
+            Duration::from_secs(0)
+        );
+        // The Fetch cap applies above 7200 seconds; the header
+        // name is matched case-insensitively.
+        assert_eq!(
+            cors_preflight_cache_duration(&with("999999")),
+            Duration::from_secs(7200)
+        );
+        let upper = vec![("Access-Control-Max-Age".to_string(), "42".to_string())];
+        assert_eq!(
+            cors_preflight_cache_duration(&upper),
+            Duration::from_secs(42)
+        );
+    }
+
+    #[test]
+    fn cors_actual_response_requires_authorising_origin() {
+        let exact = vec![(
+            "access-control-allow-origin".to_string(),
+            "https://example.com".to_string(),
+        )];
+        assert_eq!(
+            check_cors_actual_response(&exact, "https://example.com", false),
+            CorsActualResponseVerdict::Allowed
+        );
+        // Missing grant refuses.
+        assert!(matches!(
+            check_cors_actual_response(&[], "https://example.com", false),
+            CorsActualResponseVerdict::Refused(_)
+        ));
+        // Wrong origin refuses.
+        assert!(matches!(
+            check_cors_actual_response(&exact, "https://evil.example", false),
+            CorsActualResponseVerdict::Refused(_)
+        ));
+        // Wildcard: fine without credentials, refused with.
+        let star = vec![("access-control-allow-origin".to_string(), "*".to_string())];
+        assert_eq!(
+            check_cors_actual_response(&star, "https://example.com", false),
+            CorsActualResponseVerdict::Allowed
+        );
+        assert!(matches!(
+            check_cors_actual_response(&star, "https://example.com", true),
+            CorsActualResponseVerdict::Refused(_)
+        ));
+        // Credentialed exact-origin responses still need the
+        // explicit credentials grant.
+        assert!(matches!(
+            check_cors_actual_response(&exact, "https://example.com", true),
+            CorsActualResponseVerdict::Refused(_)
+        ));
+        let mut credentialed = exact.clone();
+        credentialed.push((
+            "access-control-allow-credentials".to_string(),
+            "TRUE".to_string(),
+        ));
+        assert_eq!(
+            check_cors_actual_response(&credentialed, "https://example.com", true),
+            CorsActualResponseVerdict::Allowed
+        );
+        // An opaque (`null`) origin matches only an explicit
+        // `null` grant (the cross-origin-redirect case).
+        let null_grant = vec![(
+            "access-control-allow-origin".to_string(),
+            "null".to_string(),
+        )];
+        assert_eq!(
+            check_cors_actual_response(&null_grant, "null", false),
+            CorsActualResponseVerdict::Allowed
+        );
+        assert!(matches!(
+            check_cors_actual_response(&exact, "null", false),
+            CorsActualResponseVerdict::Refused(_)
+        ));
     }
 
     // -- CSP parsing -----------------------------------------------------
