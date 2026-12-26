@@ -8,9 +8,11 @@ depends_on:
   - M3-47
 owns:
   - crates/spiral-vortex/
+  - crates/spiral-core/
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/broker.rs
   - crates/spiral-network/
+  - docs/decisions/
   - crates/spiral-browser/tests/page_fetch_connect.rs
   - docs/product-feature-map.md
   - tasks/M3-90-page-fetch-websocket-wiring.md
@@ -60,30 +62,44 @@ under an installed `Connect` context in
 
 ## Integration sketch
 
-Vortex `install_globals` gains `fetch`/`WebSocket`
-builtins → renderer request over IPC to the browser →
-broker dials via `spiral-network` `Client` under a
-`Connect` `SecurityContext` built from the document
-(the browser-derived context, never renderer-claimed:
-spawn/target/initiator records as in M3-56) → preflight,
-CORS-mode `Origin`, actual-response check and STS
-recording happen per hop in the client before dialling
-→ response body/events stream back over the existing
-broker socket path. Boundary crossed: renderer →
-browser IPC (new fetch/WebSocket request shapes in
-`spiral-core` if the ADR-worthy protocol change is
-needed — record it in `docs/decisions/` in this PR),
-then browser → network. The renderer never dials and
-never supplies its own policy inputs beyond the
-document URL the browser already recorded.
+Current architecture (verified): the renderer runs its
+own `spiral-network::Client` with a `SecurityContext`
+installed at navigation/session bind
+(`navigation_security_context`/`document_security_context`
+in `spiral-network`, applied via `set_security_context`
+in `spiral-renderer.rs`); documents default to
+`ScriptElem`. The broker never speaks HTTP — it only
+resolves and dials raw TCP (`BrokeredConnector` →
+`BrokerClient::connect`) and hands the connected socket
+to the renderer, which then runs the full client
+(including CORS/preflight/STS policy) over it per hop.
+
+Required design: Vortex `install_globals` gains
+`fetch`/`WebSocket` builtins that call into the renderer
+session, which executes them through its existing
+client under a `Connect` context installed alongside
+the document context (browser-derived from the recorded
+navigation/document headers — never renderer-claimed).
+Per hop: the renderer client runs preflight (cache),
+CORS-mode `Origin` and actual-response checks and STS
+recording *before* the broker dials that hop's socket;
+redirect taint and hop counting follow the M3-47 rules.
+WebSocket completes `connect_websocket` under the same
+`Connect` context through the same connector. Boundary
+crossed: renderer → browser IPC only if context
+installation needs a new shape (record the decision in
+an ADR under `docs/decisions/` in this PR); bodies and
+events never transit the browser. The renderer still
+never dials or resolves directly.
 
 ## Reachability
 
 `main.rs --window` → page `fetch()`/WebSocket in
-renderer → broker `Connect` dial → `spiral-network`
-policy (preflight/CORS/STS) → response. Covered by
-`page_fetch_connect.rs` through the user-driven window
-path.
+renderer → renderer `spiral-network` policy under the
+installed `Connect` context (preflight/CORS/STS per
+hop) → broker raw-TCP dial per hop → response in the
+renderer. Covered by `page_fetch_connect.rs` through
+the user-driven window path.
 
 ## Result
 
