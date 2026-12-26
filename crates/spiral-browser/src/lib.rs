@@ -5,6 +5,7 @@
 //! initialises logging and runs the slice against a fixture URL.
 
 pub mod agent;
+pub mod bidi;
 pub mod broker;
 pub mod cookies;
 pub mod display_list;
@@ -24,6 +25,7 @@ pub mod theme;
 pub mod window;
 
 pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError, DEFAULT_ASK_BUDGET};
+pub use bidi::BidiServer;
 pub use display_list::{build_hello_display_list, HELLO_HEADLINE};
 pub use downloads::{
     default_downloads_dir, suggested_filename, DownloadError, DownloadManager, DownloadRecord,

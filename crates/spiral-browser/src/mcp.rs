@@ -33,6 +33,12 @@
 //! HTTP transport (M2-29, ADR 0023) additionally requires the
 //! per-launch bearer token minted at startup (M3-20); stdio
 //! is unchanged — the spawning process is its trust boundary.
+//!
+//! The gate path is shared with the WebDriver BiDi server
+//! (`crate::bidi`, M3-05, ADR 0048): [`McpBridge::call_tool_gated`]
+//! returns a transport-neutral outcome that MCP formats as
+//! above and BiDi formats as a success/error response — one
+//! enforcement path behind both local automation surfaces.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1674,6 +1680,40 @@ impl Default for HttpListenConfig {
     }
 }
 
+/// The outcome of one gated tool call, transport-neutral
+/// (M3-05): the MCP handler formats it as an MCP tool
+/// result and the WebDriver BiDi server (`crate::bidi`)
+/// formats it as a BiDi success/error response. Both
+/// transports share this single authorisation path — the
+/// gate, per-call trust derivation and the ledger — so
+/// neither can bypass the other one's posture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatedCallOutcome {
+    /// The gate allowed the call, it executed, and the
+    /// execution was ledgered. Carries the session's
+    /// result message.
+    Executed(String),
+    /// The gate denied the call; nothing executed. Carries
+    /// the gate's reason (without any transport prefix).
+    Denied(String),
+    /// The gate requires operator approval; nothing executed.
+    /// `reference` is the opaque approval reference an
+    /// operator grant releases (browser process only);
+    /// `summary` is the plain-language rendering and
+    /// `reason` the gate's reason.
+    ApprovalRequired {
+        reference: String,
+        summary: String,
+        reason: String,
+    },
+    /// The call failed after authorisation was consulted
+    /// (or, for an unknown tool, before it): execution,
+    /// ledger-append-after-effect, approval-token mismatch
+    /// and similar failures. Carries the full caller-visible
+    /// text exactly as the MCP handler has always shown it.
+    Failed(String),
+}
+
 /// The bridge between the MCP transport and the browser
 /// process: owns the gate authorisations and pending approval
 /// references; an operator grant (browser process only) is
@@ -1811,20 +1851,28 @@ impl McpBridge {
         }
     }
 
-    async fn call_tool_inner(
+    /// Authorise and (when allowed) execute one tool call
+    /// through the gate, returning the transport-neutral
+    /// [`GatedCallOutcome`] (M3-05). This is the single
+    /// enforcement path every local automation transport
+    /// shares: MCP (`call_tool_inner` below formats the
+    /// outcome as an MCP result) and WebDriver BiDi
+    /// (`crate::bidi`) alike. A transport holds no
+    /// enforcement state beyond the bridge's pending
+    /// approvals and operator releases.
+    pub async fn call_tool_gated(
         &self,
         name: &str,
         params: Value,
         approval_ref: Option<String>,
-    ) -> CallToolResult {
+    ) -> GatedCallOutcome {
         let gate = self.runtime.gate();
         if !gate.registry().contains(name) {
-            // Unknown tools are a protocol error: the caller
-            // learns the tool does not exist, and nothing else
-            // is evaluated (fail-closed by construction).
-            return CallToolResult::error(vec![ContentBlock::text(format!(
-                "unknown tool {name:?}"
-            ))]);
+            // Unknown tools fail closed: the caller learns
+            // the tool does not exist (the MCP handler
+            // routes this case as a protocol error before
+            // reaching here), and nothing else is evaluated.
+            return GatedCallOutcome::Failed(format!("unknown tool {name:?}"));
         }
         // One guard for the whole call: origin read, trust
         // classification, authorisation, and execution all act
@@ -1876,10 +1924,11 @@ impl McpBridge {
                 // release stay intact, so navigating back to an
                 // enrolled origin and retrying still executes.
                 if trust == OriginTrust::Untrusted {
-                    return CallToolResult::error(vec![ContentBlock::text(
-                        "denied by policy: a held approval cannot execute on an \
-                         untrusted origin; navigate to an enrolled origin and retry",
-                    )]);
+                    return GatedCallOutcome::Denied(
+                        "a held approval cannot execute on an \
+                         untrusted origin; navigate to an enrolled origin and retry"
+                            .to_string(),
+                    );
                 }
                 // The approval names one tool (PR #85 review
                 // blocker 1: presenting a click approval for
@@ -1914,9 +1963,9 @@ impl McpBridge {
                             .lock()
                             .expect("released lock")
                             .remove(reference);
-                        return CallToolResult::error(vec![ContentBlock::text(format!(
+                        return GatedCallOutcome::Failed(format!(
                             "approval reference was issued for tool {issued:?}, not {name:?}; operator re-grant required"
-                        ))]);
+                        ));
                     }
                     ReleasedOutcome::Token(token) => {
                         self.released
@@ -1931,30 +1980,17 @@ impl McpBridge {
                             Ok(()) => match self.execute_tool(&mut session, name, &params).await {
                                 Ok(message) => {
                                     match gate.record_approved_execution_with_trust(
-                                        name,
-                                        &params,
-                                        trust,
-                                        now,
+                                        name, &params, trust, now,
                                     ) {
-                                        Ok(()) => {
-                                            CallToolResult::success(vec![ContentBlock::text(
-                                                message,
-                                            )])
-                                        }
-                                        Err(err) => CallToolResult::error(vec![
-                                            ContentBlock::text(format!(
-                                                "executed ({message}) but ledger append failed: {err}"
-                                            )),
-                                        ]),
+                                        Ok(()) => GatedCallOutcome::Executed(message),
+                                        Err(err) => GatedCallOutcome::Failed(format!(
+                                            "executed ({message}) but ledger append failed: {err}"
+                                        )),
                                     }
                                 }
-                                Err(err) => {
-                                    CallToolResult::error(vec![ContentBlock::text(err.to_string())])
-                                }
+                                Err(err) => GatedCallOutcome::Failed(err.to_string()),
                             },
-                            Err(err) => {
-                                CallToolResult::error(vec![ContentBlock::text(err.to_string())])
-                            }
+                            Err(err) => GatedCallOutcome::Failed(err.to_string()),
                         };
                     }
                     ReleasedOutcome::Absent => {}
@@ -1975,16 +2011,14 @@ impl McpBridge {
         match decision {
             GateDecision::Allow => match self.execute_tool(&mut session, name, &params).await {
                 Ok(message) => match gate.record_allowed_with_trust(name, &params, trust, now) {
-                    Ok(()) => CallToolResult::success(vec![ContentBlock::text(message)]),
-                    Err(err) => CallToolResult::error(vec![ContentBlock::text(format!(
+                    Ok(()) => GatedCallOutcome::Executed(message),
+                    Err(err) => GatedCallOutcome::Failed(format!(
                         "executed ({message}) but ledger append failed: {err}"
-                    ))]),
+                    )),
                 },
-                Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+                Err(err) => GatedCallOutcome::Failed(err.to_string()),
             },
-            GateDecision::Deny { reason } => CallToolResult::error(vec![ContentBlock::text(
-                format!("denied by policy: {reason}"),
-            )]),
+            GateDecision::Deny { reason } => GatedCallOutcome::Denied(reason),
             GateDecision::Ask {
                 token,
                 summary,
@@ -1994,21 +2028,55 @@ impl McpBridge {
                 {
                     let mut pending = self.pending.lock().expect("pending lock");
                     if pending.len() >= MAX_PENDING_APPROVALS {
-                        return CallToolResult::error(vec![ContentBlock::text(
-                            "approval queue full: too many pending approvals; denied fail-closed",
-                        )]);
+                        return GatedCallOutcome::Failed(
+                            "approval queue full: too many pending approvals; denied fail-closed"
+                                .to_string(),
+                        );
                     }
                     pending.insert(reference.clone(), token);
                 }
+                GatedCallOutcome::ApprovalRequired {
+                    reference,
+                    summary: summary.render(),
+                    reason,
+                }
+            }
+        }
+    }
+
+    /// Format one gated outcome as the MCP tool result the
+    /// handler has always returned (M3-05 refactor: the
+    /// authorisation core above is transport-neutral; this
+    /// mapping is the MCP face of it, byte-identical in
+    /// its caller-visible texts).
+    async fn call_tool_inner(
+        &self,
+        name: &str,
+        params: Value,
+        approval_ref: Option<String>,
+    ) -> CallToolResult {
+        match self.call_tool_gated(name, params, approval_ref).await {
+            GatedCallOutcome::Executed(message) => {
+                CallToolResult::success(vec![ContentBlock::text(message)])
+            }
+            GatedCallOutcome::Denied(reason) => CallToolResult::error(vec![ContentBlock::text(
+                format!("denied by policy: {reason}"),
+            )]),
+            GatedCallOutcome::ApprovalRequired {
+                reference,
+                summary,
+                reason,
+            } => {
                 let payload = json!({
                     "approval_required": true,
                     "approval_ref": reference,
-                    "summary": summary.render(),
+                    "summary": summary,
                     "reason": reason,
                     "detail": "execute only after the browser-process operator grants this reference; presenting it alone executes nothing",
                 });
                 CallToolResult::error(vec![ContentBlock::text(payload.to_string())])
             }
+            GatedCallOutcome::Failed(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         }
     }
 
@@ -2131,7 +2199,7 @@ impl McpBridge {
 /// (RFC 9110 §11.2); surrounding whitespace is not part of the
 /// token. Anything else — a missing scheme, a different scheme,
 /// an empty token — is no credential at all.
-fn parse_bearer_token(header: &str) -> Option<&str> {
+pub(crate) fn parse_bearer_token(header: &str) -> Option<&str> {
     let (scheme, token) = header.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
