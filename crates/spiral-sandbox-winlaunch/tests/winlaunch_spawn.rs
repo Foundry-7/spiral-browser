@@ -233,6 +233,47 @@ fn sddl(path: &Path, scratch: &Scratch) -> String {
     text.lines().nth(1).expect("SDDL line").to_string()
 }
 
+/// `sddl` reduced to its entry set: the DACL auto-inherit control
+/// letters (`AI`/`AR` after `D:`) and the inherited (`ID`) ACE
+/// flag are dropped. The by-name grant/revoke calls
+/// (`SetNamedSecurityInfoW`) make the kernel re-derive the root's
+/// DACL as auto-inherited, flipping originally explicit entries
+/// to inherited ones — the same trustees, rights and inherit
+/// flags, a different provenance mark. Comparing entry sets
+/// still proves no launch entry remains and none was added,
+/// without asserting on that representation. Object-only
+/// grants preserve the control flags (see
+/// `set_dacl_keeping_control`), so non-root objects keep exact
+/// string comparison.
+fn entry_set_sddl(sddl: &str) -> String {
+    let (header, rest) = match sddl.find('(') {
+        Some(i) => (&sddl[..i], &sddl[i..]),
+        None => (sddl, ""),
+    };
+    let header = header.replace("AI", "").replace("AR", "");
+    let mut out = header;
+    // ACEs are parenthesised segments joined by ")(": strip the
+    // ID flag from the flags field (the second `;`-field).
+    let bodies: Vec<&str> = rest
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .split(")(")
+        .collect();
+    if rest.is_empty() {
+        return out;
+    }
+    for body in bodies {
+        let mut fields: Vec<String> = body.split(';').map(str::to_string).collect();
+        if fields.len() > 1 {
+            fields[1] = fields[1].replace("ID", "");
+        }
+        out.push('(');
+        out.push_str(&fields.join(";"));
+        out.push(')');
+    }
+    out
+}
+
 /// Granting traverse on an ancestor must touch that folder alone
 /// (M3-35), and the grant must be gone again once the child exits
 /// (M3-48). The by-name ACL API re-derives inherited entries for the
@@ -278,14 +319,20 @@ fn ancestor_grants_do_not_walk_the_subtree() {
     );
     // M3-48: the traverse grant the launch made on the ancestor,
     // and the full grant on the writable root, were revoked when
-    // the child exited — both objects read exactly as they did
-    // before the launch, inheritance flags included. (Before
-    // M3-48 the ancestor kept its grant permanently.)
+    // the child exited — the ancestor reads exactly as it did
+    // before the launch, and the root's entry set does too (its
+    // by-name API re-derives the auto-inherited representation;
+    // see `entry_set_sddl`). (Before M3-48 the ancestor kept its
+    // grant permanently.)
     let tree_after = sddl(&tree, &scratch);
     assert_eq!(tree_after, tree_before, "ancestor grant was not revoked");
+    // The writable root goes through the by-name API, which
+    // re-derives it as auto-inherited: compare entry sets (see
+    // `entry_set_sddl`); the ancestor above is object-only and
+    // keeps exact comparison.
     assert_eq!(
-        sddl(&writable, &scratch),
-        writable_before,
+        entry_set_sddl(&sddl(&writable, &scratch)),
+        entry_set_sddl(&writable_before),
         "writable-root grant was not revoked"
     );
 }
@@ -372,8 +419,8 @@ fn repeated_launches_leave_access_lists_as_they_were() {
         "ancestor access list changed across launches"
     );
     assert_eq!(
-        sddl(&layout.writable, &layout.scratch),
-        writable_before,
+        entry_set_sddl(&sddl(&layout.writable, &layout.scratch)),
+        entry_set_sddl(&writable_before),
         "writable-root access list changed across launches"
     );
     assert_eq!(
@@ -412,6 +459,7 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
     let layout = CleanupLayout::new("killed");
     let program = probe_path();
     let tree_before = sddl(&layout.tree, &layout.scratch);
+    let writable_before = sddl(&layout.writable, &layout.scratch);
     let program_before = sddl(&program, &layout.scratch);
     let profile = layout.profile();
     let probe = probe_str();
@@ -460,6 +508,11 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
         sddl(&layout.tree, &layout.scratch),
         tree_before,
         "sweep did not remove the killed helper's ancestor grant"
+    );
+    assert_eq!(
+        entry_set_sddl(&sddl(&layout.writable, &layout.scratch)),
+        entry_set_sddl(&writable_before),
+        "sweep did not remove the killed helper's writable-root grant"
     );
     assert!(
         live_files_for(helper_pid).is_empty(),
@@ -517,7 +570,12 @@ fn concurrent_launches_keep_each_others_grants() {
     );
 
     assert_eq!(sddl(&layout.tree, &layout.scratch), tree_before);
-    assert_eq!(sddl(&layout.writable, &layout.scratch), writable_before);
+    // The writable root is a by-name target: compare entry sets
+    // (see `entry_set_sddl`).
+    assert_eq!(
+        entry_set_sddl(&sddl(&layout.writable, &layout.scratch)),
+        entry_set_sddl(&writable_before)
+    );
     assert_eq!(sddl(&program, &layout.scratch), program_before);
 }
 
@@ -532,10 +590,15 @@ fn fake_sid(sub_auths: &[u32]) -> Vec<u8> {
     sid
 }
 
-/// Fill `path`'s DACL with foreign ALLOW entries until it is
-/// near the format's 64 KB ceiling (the `AclSize` field is a
-/// `u16`); returns the final DACL size in bytes. Batches of 128
-/// entries keep this to a handful of native edits.
+/// Fill `path`'s DACL with foreign ALLOW entries until not one
+/// more fits under the format's 64 KB ceiling (the `AclSize`
+/// field is a `u16`); returns the final DACL size in bytes.
+/// Batches start at 128 entries, and halve on every refusal
+/// (128, 64, …, 1): a refused batch leaves the DACL untouched,
+/// so retrying smaller converges on a list with less than one
+/// entry of headroom instead of stopping a batch short of the
+/// ceiling — where the launch under test could still squeeze
+/// its own entry in.
 fn fill_acl(path: &Path) -> u32 {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
@@ -593,11 +656,10 @@ fn fill_acl(path: &Path) -> u32 {
     unsafe {
         let wide_name = wide_path(path);
         let mut added: u32 = 0;
+        let mut batch: u32 = 128;
         loop {
-            if dacl_size(path) > 60_000 {
-                break;
-            }
-            let sid_bufs: Vec<Vec<u8>> = (0..128)
+            assert!(added < 8192, "fill loop unbounded at {added} entries");
+            let sid_bufs: Vec<Vec<u8>> = (0..batch)
                 .map(|i| fake_sid(&[21, 1_000_100, 2_000_200, 3_000_300, added + i]))
                 .collect();
             let mut dacl_before: *mut ACL = std::ptr::null_mut();
@@ -632,7 +694,11 @@ fn fill_acl(path: &Path) -> u32 {
             let err = SetEntriesInAclW(Some(&eas), Some(dacl_before), &mut new_dacl);
             local_free(sd.0);
             if err != ERROR_SUCCESS {
-                break;
+                if batch == 1 {
+                    break;
+                }
+                batch /= 2;
+                continue;
             }
             let err2 = SetNamedSecurityInfoW(
                 PCWSTR(wide_name.as_ptr()),
@@ -645,24 +711,30 @@ fn fill_acl(path: &Path) -> u32 {
             );
             local_free(new_dacl as *mut std::ffi::c_void);
             if err2 != ERROR_SUCCESS {
-                break;
+                if batch == 1 {
+                    break;
+                }
+                batch /= 2;
+                continue;
             }
-            added += 128;
-            assert!(added < 8192, "fill loop unbounded at {added} entries");
+            added += batch;
         }
     }
     dacl_size(path)
 }
 
 /// Goal 1 reproduction (M3-48): fill a throwaway copy of the
-/// probe binary's access list to near the 64 KB ceiling with
-/// entries no launch owns, then record what a confined launch
-/// does. The read+execute grant for the AppContainer SID cannot
-/// be added (the list is full), and the copy carries no default
-/// grant an AppContainer token can execute through, so process
-/// creation is refused and the launch fails closed with a typed
-/// error — never an unconfined fallback. A control launch of
-/// the unfilled copy proves the path itself works. This is why
+/// probe binary's access list to the 64 KB ceiling with entries
+/// no launch owns, then record what a confined launch does. The
+/// read+execute grant for the AppContainer SID cannot be added
+/// (the list is full), and the copy carries no default grant an
+/// AppContainer token can execute through, so process creation
+/// is refused and the launch fails closed with a typed error —
+/// never an unconfined fallback. A control launch of the
+/// unfilled copy proves the path itself works. The copy lives
+/// outside every granted root, so no inheriting root grant can
+/// reach it (a filled list under a writable root would fail the
+/// fatal root grant instead of the program grant). This is why
 /// launches must not accumulate entries: past the ceiling,
 /// confinement setup fails for a reason no caller can fix.
 #[test]
@@ -670,7 +742,7 @@ fn full_access_list_fails_closed() {
     let _guard = hold_spawn_lock();
     init();
     let scratch = Scratch::new("full-acl");
-    let copy = scratch.inside.join("probe-copy.exe");
+    let copy = scratch.outside.join("probe-copy.exe");
     std::fs::copy(probe_path(), &copy).unwrap();
     let copy_str = copy.to_string_lossy().into_owned();
     let profile = ConfinementProfile::new()
@@ -687,7 +759,7 @@ fn full_access_list_fails_closed() {
 
     let size = fill_acl(&copy);
     assert!(
-        size > 60_000,
+        size > 65_000,
         "fill stopped short of the ceiling: {size} bytes"
     );
 

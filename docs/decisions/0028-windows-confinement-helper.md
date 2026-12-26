@@ -209,33 +209,46 @@ no entry remains afterwards.
 
 A killed helper can do none of this. It leaves a registry entry
 (`%TEMP%\spiral-winlaunch-live\<helper-pid>-<profile>.txt`,
-written at profile creation, removed only after revocation and
-profile deletion) naming its profile, so the next launch can
-derive the dead SID and revoke it from the objects that launch
-touches, then retire the profile and entry. The bound: an
+written at profile creation — with the full grant plan, so a
+helper killed mid-grant is still sweepable — and removed only
+after revocation and profile deletion) naming its profile, so
+the next launch can derive the dead SID and revoke it from the
+recorded objects that launch also touches, then retire the
+profile and entry once every recorded object has been covered.
+A launch touching only disjoint objects revokes nothing and
+retains the entry and profile for a launch that touches the
+recorded objects, instead of deleting the only record of them.
+Entries written before recording existed carry no objects and
+are swept from the sweeping launch's targets but retained,
+since their remaining objects are unknowable. The bound: an
 object's stale entries come only from dead launches since the
 last launch against that object, and every launch sweeps its
 targets before granting — so after any launch, an object it
 touched carries only live launches' entries. Entries naming a
-live helper pid are never swept; only a proven-dead pid
-(`ERROR_INVALID_PARAMETER` from `OpenProcess`, or the sweeping
-helper's own pid reused) counts as stale. Residual risk, stated
-plainly: an object no later launch touches keeps a killed
-helper's entries until one does, and forced termination of the
-helper between revocation and profile deletion leaves the
-profile for the sweep to retire (the entries themselves are
-already gone). The `winlaunch_spawn` suite proves the sweep by
-killing a supervisor mid-sleep and asserting the next launch
-restores both access lists.
+live helper pid are never swept; only a proven-dead pid counts
+as stale (the sweeping helper's own pid reused, `OpenProcess`
+failing with `ERROR_INVALID_PARAMETER` as the HRESULT
+0x8007_0057, or the opened process already signalled exit —
+a terminated process still opens while another process holds
+a handle to it). Residual risk, stated plainly: an object no
+later launch touches keeps a killed helper's entries until one
+does (and its registry entry and profile with them), and forced
+termination of the helper between revocation and profile
+deletion leaves the profile for the sweep to retire (the entries
+themselves are already gone). The `winlaunch_spawn` suite proves
+the sweep by killing a supervisor mid-sleep and asserting the
+next launch restores the ancestor, writable-root and program
+access lists.
 
 Goal 1's reproduction (the ceiling itself reasoned from the
 format, not re-measured at full size on a developer machine) is
 the suite's `full_access_list_fails_closed`: a throwaway copy of
-the probe binary is filled natively to over 60,000 bytes of
-foreign entries, and a confined launch of it must then fail
-closed with a typed error — the program grant cannot be added
-and process creation is refused — while the same copy unfilled
-launches normally. That failure mode is what unbounded
+the probe binary, outside every granted root, is filled natively
+until not one more entry fits under the ceiling (the suite
+asserts over 65,000 bytes), and a confined launch of it must then
+fail closed with a typed error — the program grant cannot be
+added and process creation is refused — while the same copy
+unfilled launches normally. That failure mode is what unbounded
 accumulation would eventually have caused on the real binary.
 
 The earlier consequence bullet ("Traverse ACEs granted on

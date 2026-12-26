@@ -40,12 +40,7 @@ windows = { version = "0.62", features = [
 # declaration to use it.
 spiral-sandbox.workspace = true
 
-# The full-access-list reproduction in `winlaunch_spawn` fills a
-# throwaway copy of the probe binary with ACEs natively (M3-48);
-# `icacls` per entry would take tens of seconds.
-[target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-] }
+# No second `windows` declaration here: integration tests in
+# `tests/*.rs` already link the `[target.'cfg(windows)'.dependencies]`
+# `windows` crate above, and a duplicate declaration trips
+# cargo-deny's workspace-duplicate ban (M3-48 fix round).
