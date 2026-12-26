@@ -1,0 +1,375 @@
+//! Integration test: the retained post-first-paint event
+//! loop (M3-71).
+//!
+//! Drives the shell's own navigate path headless against a
+//! loopback server, then pumps the presented page's retained
+//! loop the way the window's frame loop does (`pump_retained_loop`
+//! + `poll_renderer`). Covered:
+//!
+//! - a post-paint `setTimeout` fires after presentation and
+//!   mutates the presented frame;
+//! - a click listener registered after load (from a timer
+//!   that itself fires only post-paint) runs on a window
+//!   click;
+//! - navigating retires the old loop: its interval never
+//!   fires again on the new page;
+//! - an infinite post-paint timer is budget-aborted without
+//!   wedging the window.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+
+use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
+
+/// Expected presented frame (M3-54): remote pages paint the
+/// strip-subtracted viewport (1024x740 of the default
+/// 1024x768 window), so expectations render at that size.
+fn expected_frame(html: impl AsRef<str>) -> spiral_render::SoftwareRenderer {
+    let dom = spiral_fmt::parse_html(html.as_ref()).expect("parse expected page");
+    spiral_browser::slice::render_dom_frame_view(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &spiral_browser::slice::RenderImages::default(),
+        &spiral_browser::slice::PageView {
+            width: 1024.0,
+            height: 740.0,
+            scroll_y: 0.0,
+            scale: 1.0,
+            fragment: None,
+        },
+    )
+    .expect("render expected page")
+    .renderer
+}
+
+/// A page whose only script schedules a 2.5s timer — past
+/// the load-phase pump budget (1s stages), so it can only
+/// fire post-paint.
+fn late_timer_page(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Late Timer</title></head>\
+         <body><div id=\"app\">{app_text}</div>\
+         <script>setTimeout(() => {{ \
+         document.getElementById('app').textContent = 'Late'; }}, 2500);</script>\
+         </body></html>"
+    )
+}
+
+/// A page whose click listener is itself registered by a
+/// 2s timer — registered only after load, once a post-paint
+/// pump has run.
+fn late_click_page(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Late Click</title></head>\
+         <body><div id=\"band\" style=\"height:60px;background-color:#336699\">band</div>\
+         <div id=\"app\">{app_text}</div>\
+         <script>setTimeout(() => {{ \
+         window.addEventListener('click', () => {{ \
+         document.getElementById('app').textContent = 'Clicked'; }}); }}, 2000);</script>\
+         </body></html>"
+    )
+}
+
+/// A page with a 100ms interval counting into `#app`, and a
+/// plain successor page with no scripts.
+fn tick_page() -> String {
+    "<html><head><title>Tick</title></head>\
+     <body><div id=\"app\">Tick 0</div>\
+     <script>let n = 0; setInterval(() => { \
+     n += 1; document.getElementById('app').textContent = 'Tick ' + n; }, 100);</script>\
+     </body></html>"
+        .to_string()
+}
+
+fn plain_page() -> String {
+    "<html><head><title>Plain</title></head>\
+     <body><div id=\"app\">PlainPage</div></body></html>"
+        .to_string()
+}
+
+/// A page scheduling an infinite loop 2s out — past the
+/// load-phase budgets, so it runs (and must abort) only
+/// under a post-paint pump.
+fn runaway_page() -> String {
+    "<html><head><title>Runaway</title></head>\
+     <body><div id=\"app\">Original</div>\
+     <script>setTimeout(() => { while (true) {} }, 2000);</script>\
+     </body></html>"
+        .to_string()
+}
+
+fn start_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+    let port = listener.local_addr().expect("server addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            let mut header_done = false;
+            while !header_done {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        header_done = received.windows(4).any(|w| w == b"\r\n\r\n");
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&received).into_owned();
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/")
+                .to_string();
+            let body = match path.as_str() {
+                "/late-timer" => late_timer_page("Original"),
+                "/late-click" => late_click_page("Waiting"),
+                "/tick" => tick_page(),
+                "/plain" => plain_page(),
+                "/runaway" => runaway_page(),
+                _ => String::new(),
+            };
+            let status = if body.is_empty() {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+fn url(port: u16, path: &str) -> String {
+    format!("http://127.0.0.1:{port}{path}")
+}
+
+fn shell() -> ShellApp {
+    ShellApp::new(
+        WindowConfig {
+            ephemeral: true,
+            ..WindowConfig::default()
+        },
+        fixture_by_name("alpha").expect("alpha fixture"),
+    )
+    .expect("shell app")
+}
+
+/// Poll until the remote frame is presented (or the deadline
+/// passes, which fails the test with the shell's state).
+fn drive_until_presented(app: &mut ShellApp) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.poll_renderer() {
+        assert!(
+            app.navigation_error().is_none(),
+            "navigation failed: {:?}",
+            app.navigation_error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for renderer frame (pending: {:?})",
+            app.current_url()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn open(app: &mut ShellApp, url: &str) {
+    app.navigate_to(url).expect("navigate");
+    drive_until_presented(app);
+    assert_eq!(app.navigation_error(), None, "{url}");
+}
+
+/// Drive retained-loop pumps (the window frame loop's
+/// post-paint cadence) until `ready` holds or the deadline
+/// passes (which fails the test).
+fn pump_until(app: &mut ShellApp, ready: impl Fn(&mut ShellApp) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        app.pump_retained_loop();
+        let _ = app.poll_renderer();
+        if ready(app) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out pumping retained loop for {what} (url: {:?}, error: {:?})",
+            app.current_url(),
+            app.navigation_error()
+        );
+        assert!(
+            app.navigation_error().is_none(),
+            "navigation failed while pumping for {what}: {:?}",
+            app.navigation_error()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn settle_nav(app: &mut ShellApp) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.navigation_in_flight() {
+        let _ = app.poll_renderer();
+        assert!(Instant::now() < deadline, "navigation did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn post_paint_timer_fires_and_mutates_the_presented_frame() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/late-timer"));
+
+    // At presentation the timer has not fired: the frame is
+    // the unmutated page.
+    let original = expected_frame(late_timer_page("Original"));
+    assert_eq!(
+        app.frame().pixels(),
+        original.pixels(),
+        "first presented frame must not yet show the late timer's mutation"
+    );
+
+    pump_until(&mut app, |app| app.find_text("Late").1 == 1, "late timer");
+
+    // The repaint frame may still be in flight when find
+    // first sees the mutation; poll until the presented
+    // pixels are the mutated page.
+    let late = expected_frame(late_timer_page("Late"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.frame().pixels() != late.pixels() {
+        let _ = app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "presented frame never showed the late mutation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.frame().pixels(),
+        late.pixels(),
+        "post-paint timer mutation must be what the shell presents"
+    );
+    assert_ne!(
+        app.frame().pixels(),
+        original.pixels(),
+        "control: the late mutation differs from the presented-at-load page"
+    );
+}
+
+#[test]
+fn listener_registered_after_load_runs_on_a_window_click() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/late-click"));
+
+    // Pump (letting the registering timer fire post-paint)
+    // and click the band; clicks before registration are
+    // harmless misses, so retry until the listener lands.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        app.pump_retained_loop();
+        let _ = app.poll_renderer();
+        if app.find_text("Clicked").1 == 1 {
+            break;
+        }
+        app.click_at(20.0, 30.0);
+        settle_nav(&mut app);
+        let _ = app.poll_renderer();
+        if app.find_text("Clicked").1 == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "click listener never ran (error: {:?})",
+            app.navigation_error()
+        );
+        assert_eq!(app.navigation_error(), None);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.navigation_error(), None, "click listener must not fail");
+}
+
+#[test]
+fn navigation_retires_the_old_loop() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/tick"));
+
+    // The interval runs post-paint: find sees a ticked value.
+    pump_until(&mut app, |app| app.find_text("Tick 1").1 == 1, "first tick");
+
+    // Navigate away (same origin, script-free page): the old
+    // loop is retired with the old document.
+    open(&mut app, &url(port, "/plain"));
+    assert_eq!(app.find_text("PlainPage").1, 1);
+
+    // Pump well past several old-interval periods: nothing
+    // from the retired page may fire or mutate the new one.
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        app.pump_retained_loop();
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.find_text("Tick").1,
+        0,
+        "retired loop's interval must never fire on the new page"
+    );
+    assert_eq!(app.find_text("PlainPage").1, 1);
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn runaway_post_paint_timer_is_budget_aborted_without_wedging_the_window() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/runaway"));
+    assert_eq!(app.find_text("Original").1, 1);
+
+    // Drive pumps (a no-op while one is outstanding). The
+    // 2s timer fires under a pump's execution deadline and
+    // aborts there; that pump then resolves with a repaint —
+    // while the shell thread itself never blocks (polls keep
+    // returning promptly until the frame lands). Pumps that
+    // ran nothing resolve silently, so the first presented
+    // pump frame is the runaway's resolution, at least the
+    // 2s delay plus the ~2s budget after pumping started.
+    let pumping_started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        app.pump_retained_loop();
+        if app.poll_renderer() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "runaway post-paint pump never resolved (error: {:?})",
+            app.navigation_error()
+        );
+        assert_eq!(app.navigation_error(), None);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let elapsed = pumping_started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "the firing pump must have waited out its deadline budget, resolved after {elapsed:?}"
+    );
+    assert_eq!(app.navigation_error(), None);
+    assert_eq!(app.find_text("Original").1, 1);
+
+    // The window is still navigable afterwards.
+    open(&mut app, &url(port, "/plain"));
+    assert_eq!(app.find_text("PlainPage").1, 1);
+}

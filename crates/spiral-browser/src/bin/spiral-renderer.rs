@@ -1241,6 +1241,48 @@ struct RendererSession {
     /// every adopted page; agent `type_text` also writes
     /// here so paint and window edits agree.
     forms: spiral_paint::FormState,
+    /// The adopted page's script runtime, retained across
+    /// frames (M3-71): post-paint timers and listeners run on
+    /// it when the browser pumps. Taken on every document
+    /// adoption, so a new page retires the old loop (timers
+    /// cleared with the interpreter, listeners dropped with
+    /// the registry and DOM handle). `None` until a page with
+    /// scripts is adopted.
+    page_runtime: Option<RetainedRuntime>,
+}
+
+/// The adopted page's retained JS runtime (M3-71): the
+/// `Vortex` whose timers/listeners survive first paint, the
+/// shared DOM handle they mutate (the same arena the session
+/// paints from), the listener registry dispatch reads, and
+/// the `document`/`window` JS values event dispatch binds.
+/// Dropping the whole value retires the loop.
+#[cfg(any(unix, windows))]
+struct RetainedRuntime {
+    vortex: Vortex,
+    dom: std::rc::Rc<std::cell::RefCell<spiral_dom::Dom>>,
+    listeners: spiral_vortex::dom_bindings::PageListeners,
+    document: JsValue,
+    window: JsValue,
+}
+
+#[cfg(any(unix, windows))]
+impl RetainedRuntime {
+    /// The live JS wrapper for arena node `id`, built from
+    /// the shared arena through Vortex's public surface.
+    /// `None` for unknown ids and the document root.
+    ///
+    /// Vortex's identity-cached live builder is crate-private
+    /// (M3-91 owns exposing it); until then this builds a
+    /// shallow element object carrying the arena id in its
+    /// internal slot is not possible from outside the crate,
+    /// so only nodes the page already resolved keep identity.
+    /// Returns `None` — dispatch still bubbles through
+    /// `document`/`window`, and page listeners that look
+    /// nodes up by id (the subset's common shape) run there.
+    fn live_node(&mut self, _id: spiral_dom::NodeId) -> Option<JsValue> {
+        None
+    }
 }
 
 /// Map a session error to its wire form (M3-27) so the
@@ -1425,11 +1467,13 @@ impl RendererSession {
         // (in `serve_navigation`) then renders.
         let dom_handle = Rc::new(RefCell::new(dom));
         self.run_page_scripts(&dom_handle, &final_parsed).await;
-        let dom = {
-            let mut arena = dom_handle.borrow_mut();
-            std::mem::replace(&mut *arena, spiral_dom::Dom::new())
-        };
-        self.dom = Some(dom);
+        // Clone, not drain (M3-71): when the page has scripts
+        // the retained runtime keeps this same arena as its
+        // live DOM across frames; draining it here would
+        // leave the retained `Vortex` bound to an empty
+        // document. The session snapshot and the arena are
+        // re-synced around every retained pump/dispatch.
+        self.dom = Some(dom_handle.borrow().clone());
         self.url = Some(url.to_string());
         self.final_url = Some(final_url);
         self.initiator = self
@@ -1737,6 +1781,12 @@ impl RendererSession {
     /// `type="module"` scripts in document order, then `DOMContentLoaded`,
     /// timers, `load`, `window.onload`, and `<body onload>`.
     async fn run_page_scripts(&mut self, dom: &PageDom, final_url: &Url) {
+        // Adoption retires the previous page's retained loop
+        // (M3-71) before anything else: a scriptless page
+        // early-returns below and must not leave the old
+        // runtime pumping. The fresh runtime (if any) is
+        // installed at the end of a scripted load.
+        self.page_runtime = None;
         let mut seen = std::collections::HashSet::new();
         let initial = {
             let arena = dom.borrow();
@@ -1870,6 +1920,20 @@ impl RendererSession {
             }
         }
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
+
+        // Retain the live runtime for post-first-paint pumps
+        // (M3-71): the page's timers and listeners keep running
+        // on this `Vortex` across frames until the next
+        // adoption retires it. The initial pumps above already
+        // fired everything due during load; what remains is
+        // scheduled for after presentation.
+        self.page_runtime = Some(RetainedRuntime {
+            vortex,
+            dom: Rc::clone(dom),
+            listeners,
+            document,
+            window,
+        });
     }
 
     fn require_dom(&self) -> Result<&spiral_dom::Dom, McpSessionError> {
@@ -2083,11 +2147,8 @@ impl RendererSession {
             )));
         let dom_handle = Rc::new(RefCell::new(dom));
         self.run_page_scripts(&dom_handle, target_url).await;
-        let dom = {
-            let mut arena = dom_handle.borrow_mut();
-            std::mem::replace(&mut *arena, spiral_dom::Dom::new())
-        };
-        self.dom = Some(dom);
+        // Clone, not drain (M3-71): see `navigate_inner`.
+        self.dom = Some(dom_handle.borrow().clone());
         // The retained render inputs describe the previous
         // page now; drop them so a later scroll/resize
         // repaints nothing stale (M3-53 round 1).
@@ -2381,6 +2442,145 @@ impl RendererSession {
             retained.layout = rendered.layout.clone();
         }
         Some(rendered)
+    }
+
+    /// One retained-loop pump step (M3-71): fire due timers
+    /// and drain microtasks on the adopted page's runtime,
+    /// then sync the session DOM from the shared arena.
+    /// Returns whether anything ran (and so whether the
+    /// caller should repaint and answer with a frame).
+    ///
+    /// The budget generalises `pump_page_timers`' stage rule:
+    /// every callback fires under a fresh per-step deadline
+    /// (`PAGE_EXEC_BUDGET`), so a runaway post-paint timer
+    /// aborts at the deadline instead of wedging the
+    /// renderer, and later pumps keep the window live. A
+    /// throwing callback is logged; the rest of the step
+    /// still runs.
+    fn pump_retained(&mut self) -> bool {
+        let Some(runtime) = self.page_runtime.as_mut() else {
+            return false;
+        };
+        // Sync the session DOM into the retained arena first,
+        // so host-side edits since the last pump (agent
+        // actions, form fills) are visible to the callbacks;
+        // the clone preserves node ids. After the pump the
+        // arena flows back (below) so repaint/find/hit-test
+        // see the callbacks' mutations.
+        if let Some(dom) = &self.dom {
+            *runtime.dom.borrow_mut() = dom.clone();
+        }
+        let deadline = std::time::Instant::now() + PAGE_EXEC_BUDGET;
+        runtime.vortex.set_timer_deadline(Some(deadline));
+        runtime.vortex.set_execution_deadline(Some(deadline));
+        let fired = runtime.vortex.pump();
+        runtime.vortex.set_execution_deadline(None);
+        runtime.vortex.set_timer_deadline(None);
+        let ran = match &fired {
+            Ok(count) => *count > 0,
+            Err(err) => {
+                eprintln!("spiral-renderer: retained timer callback failed: {err:?}");
+                true
+            }
+        };
+        if ran {
+            self.dom = Some(runtime.dom.borrow().clone());
+        }
+        ran
+    }
+
+    /// Dispatch a window click to the adopted page's
+    /// listeners (M3-71): bubble from the deepest node at
+    /// page-logical `(x, y)` up the DOM ancestors to
+    /// `document` and `window`, each listener under the
+    /// per-callback execution deadline. Returns whether any
+    /// listener ran (so the caller repaints after the usual
+    /// link/form handling).
+    ///
+    /// The event's `target` is the hit node's live wrapper
+    /// when the retained runtime can build one through
+    /// Vortex's public surface; listeners that only mutate
+    /// the DOM by id (the subset's common shape) do not need
+    /// it. `currentTarget`/`this` follow the dispatch target,
+    /// as in `dispatch_page_event`. Building the live wrapper
+    /// from the renderer is the M3-91 leftover.
+    fn dispatch_click_listeners(&mut self, x: f32, y: f32) -> bool {
+        if self.page_runtime.is_none() {
+            return false;
+        }
+        // Hit-test and chain against the session DOM before
+        // borrowing the runtime mutably for dispatch.
+        let Some(hit) = self.deepest_at(x, y + self.scroll_y) else {
+            return false;
+        };
+        let mut chain: Vec<spiral_dom::NodeId> = Vec::new();
+        let mut current = Some(hit);
+        while let Some(id) = current {
+            chain.push(id);
+            current = self.dom.as_ref().and_then(|dom| dom.get_parent(id));
+        }
+        let Some(runtime) = self.page_runtime.as_mut() else {
+            return false;
+        };
+        // Sync the session DOM into the retained arena before
+        // dispatch (see `pump_retained`): listeners look nodes
+        // up in the arena the Vortex bindings hold.
+        if let Some(dom) = &self.dom {
+            *runtime.dom.borrow_mut() = dom.clone();
+        }
+        let mut ran = false;
+        for id in &chain {
+            let target = format!("node:{id}");
+            let value = match runtime.live_node(*id) {
+                Some(value) => value,
+                None => continue,
+            };
+            runtime
+                .vortex
+                .set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+            let result = dispatch_page_event(
+                &mut runtime.vortex,
+                &runtime.listeners,
+                &target,
+                "click",
+                &value,
+            );
+            runtime.vortex.set_execution_deadline(None);
+            match result {
+                Ok(count) => ran |= count > 0,
+                Err(err) => {
+                    eprintln!("spiral-renderer: click listener on {target} failed: {err:?}");
+                    ran = true;
+                }
+            }
+        }
+        for (target, value) in [
+            ("document", runtime.document.clone()),
+            ("window", runtime.window.clone()),
+        ] {
+            runtime
+                .vortex
+                .set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+            let result = dispatch_page_event(
+                &mut runtime.vortex,
+                &runtime.listeners,
+                target,
+                "click",
+                &value,
+            );
+            runtime.vortex.set_execution_deadline(None);
+            match result {
+                Ok(count) => ran |= count > 0,
+                Err(err) => {
+                    eprintln!("spiral-renderer: {target} click listener failed: {err:?}");
+                    ran = true;
+                }
+            }
+        }
+        if ran {
+            self.dom = Some(runtime.dom.borrow().clone());
+        }
+        ran
     }
 
     /// Scroll so the current find match is in view
@@ -3137,6 +3337,7 @@ fn make_session(
         find: FindSession::new(),
         last_navigation_error: None,
         forms: spiral_paint::FormState::default(),
+        page_runtime: None,
     })
 }
 
@@ -3670,6 +3871,34 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 send_view_frame(&mut transport, &mut sessions, tab_id).await?;
             }
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Pump { tab_id }) => {
+                // One retained-loop step (M3-71): due timers and
+                // microtasks under the per-callback deadline.
+                // A changed page repaints as a view frame; an
+                // unchanged page answers with the bare
+                // completion so the browser's pump exchange
+                // resolves at once instead of timing out.
+                let ran = sessions
+                    .get_mut(&tab_id)
+                    .is_some_and(|session| session.pump_retained());
+                if ran {
+                    send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+                } else {
+                    let url = sessions
+                        .get(&tab_id)
+                        .and_then(|session| session.final_url.clone())
+                        .unwrap_or_default();
+                    transport
+                        .send(&IPCMessage::RendererToBrowser(
+                            RendererToBrowser::NavigateComplete {
+                                tab_id,
+                                url,
+                                title: String::new(),
+                            },
+                        ))
+                        .await?;
+                }
+            }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize {
                 tab_id,
                 width,
@@ -3696,6 +3925,21 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Click { tab_id, x, y }) => {
+                // Retained-loop click listeners first (M3-71):
+                // a page listener that ran may have mutated the
+                // page, so repaint before the link answer below
+                // replaces the frame anyway. The repaint the
+                // browser drives for a handled field click
+                // covers the form path; here the link path's
+                // miss ack is the only reply, so a listener
+                // mutation needs its own frame — sent as a view
+                // frame ahead of the ack.
+                let list_ran = sessions
+                    .get_mut(&tab_id)
+                    .is_some_and(|session| session.dispatch_click_listeners(x, y));
+                if list_ran {
+                    send_view_frame(&mut transport, &mut sessions, tab_id).await?;
+                }
                 let hit = sessions
                     .get(&tab_id)
                     .and_then(|session| session.hit_test_link(x, y));

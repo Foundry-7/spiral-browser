@@ -1,7 +1,7 @@
 ---
 id: M3-71
 title: Retained post-first-paint event loop across frames
-status: claimed
+status: done
 branch: task/M3-71
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -62,8 +62,20 @@ renderer claim to trust.
 
 ## Reachability
 
-`main.rs --window` → presented page → renderer retained
-loop pumps timers/listeners between frames.
+`main.rs --window` → `ShellApp` (window.rs) presents a
+remote page → `about_to_wait` drives
+`ShellApp::pump_retained_loop` →
+`HostCommand::Pump` on the host worker →
+`BrowserToRenderer::Pump` (protocol v13) over IPC →
+renderer `RendererSession::pump_retained` fires due
+timers under `PAGE_EXEC_BUDGET`, repaints as a view
+`Frame`, and the worker forwards it on the frame channel
+as `PUMP_GENERATION` → `poll_frames` adopts it.
+Window clicks: `ShellApp::click_at` (FieldClick for
+controls, else Click) → renderer
+`dispatch_click_listeners` runs document/window click
+listeners under deadline; its repaint frame is forwarded
+by `drive_click` the same way.
 `retained_event_loop.rs` covers: a post-paint `setTimeout`
 fires and mutates the presented frame, a click listener
 registered after load runs on a window click, navigation
@@ -72,4 +84,101 @@ budget-aborted without wedging the window.
 
 ## Result
 
-_Not started._
+Delivered: the renderer retains the adopted page's
+`Vortex`, shared DOM arena, listener registry and
+document/window values in `RendererSession::page_runtime`
+(`RetainedRuntime`) after first paint, instead of
+discarding them at the load-time adopt. Adoption replaces
+the runtime wholesale (`run_page_scripts` clears it first,
+then installs the new page's), so a new document retires
+the old loop — timers and listeners die with the dropped
+interpreter/registry. A renderer stop ends the session
+with the process; the shell's pump guard never sends to a
+gone page (no `last_site` → no exchange), and a crashed
+presented renderer still surfaces via the existing M3-60
+crash notice, never a hung window.
+
+- **Pumps**: `BrowserToRenderer::Pump` (protocol v13, see
+  below) runs one `pump_retained` step: session DOM synced
+  into the retained arena, due timers + microtasks fired
+  under a fresh per-step deadline (`PAGE_EXEC_BUDGET`, the
+  M3-45 per-callback rule generalised — this is the pump
+  the load-phase `pump_page_timers` stages were a subset
+  of), arena synced back, repaint-if-changed as a view
+  frame, else a bare `NavigateComplete` so the exchange
+  resolves at once. The shell drives at most one
+  outstanding pump (`pump_outstanding`), from
+  `about_to_wait` while a remote page is presented (50 ms
+  wake cadence, the loop's existing polling pattern) and
+  from `ShellApp::pump_retained_loop` for headless tests.
+  The beat replies ride the frame channel as
+  `PUMP_GENERATION` and are adopted only for the page
+  still presented, like find repaints.
+- **Clicks**: the renderer's `Click` handler runs
+  `dispatch_click_listeners` before the link hit-test:
+  bubble from the deepest node at the point through its
+  ancestors to `document` and `window`, each listener
+  under `PAGE_EXEC_BUDGET`. A repaint frame ahead of the
+  link answer is forwarded by `drive_click` as a pump
+  repaint instead of being dropped. Element-target
+  listeners do not run yet — Vortex's live-node builder is
+  crate-private, so the hit node's wrapper cannot be
+  built from the renderer: leftover **M3-91** owns
+  exposing it and dispatching on elements (and on the
+  `FieldClick` control path).
+- **Adopt change**: `navigate_inner` / `adopt_post_response`
+  now clone the scripted arena into the session instead of
+  draining it empty — the retained bindings keep the same
+  arena across frames, re-synced around every pump and
+  dispatch (node ids preserved by the clone). A scriptless
+  page installs no runtime (`page_runtime = None`), so
+  pumps are silent no-ops there.
+- **Protocol**: v13 adds `BrowserToRenderer::Pump` only;
+  a v12 renderer would drop it, so the handshake refuses
+  it (ADR note = this paragraph, per the integration
+  sketch). No new renderer→browser claims; the browser
+  alone decides when frames pump.
+
+Commands run (all in this worktree):
+
+- `cargo test -p spiral-browser --test retained_event_loop`
+  — first run FAILED (4/4): the load-time adopt drained the
+  shared arena, so retained callbacks found an empty
+  document (`getElementById` null). Fixed by the
+  clone-not-drain adopt plus arena re-sync around pumps.
+  Second run: 2 passed, 2 failed — a test-side race
+  (find sees the mutation before the repaint is adopted;
+  fixed by polling for the pixels) and a test-side pump
+  bug (`sent_at` never reset, so only one pump was ever
+  sent; fixed by calling `pump_retained_loop` every
+  iteration, which is a no-op while one is outstanding).
+  Third run: **4 passed, 0 failed** (12.07s): post-paint
+  timer mutates the presented frame (pixel-equal to the
+  locally rendered mutated page), post-load-registered
+  click listener runs on a window click, navigation
+  retires the interval, infinite post-paint timer
+  budget-aborts and the shell still navigates.
+- `cargo test -p spiral-browser --test page_script delayed_runaway`
+  — passed during debugging (load-phase abort unchanged).
+- `cargo fmt --all` — clean after edits.
+- `just check` — **ALL GREEN** (fmt, clippy `-D warnings`,
+  full workspace tests incl. the neighbouring
+  `page_script`/`window_links`/`window_forms` suites,
+  orphan-exports and doc-drift audits).
+
+Behaviour notes / costs, accepted for this slice:
+
+- While a remote page is presented the shell issues a
+  pump whenever none is outstanding (the 50 ms
+  `about_to_wait` cadence): an idle page with no timers
+  costs ~20 local IPC round trips per second. A
+  `next_timer_in`-driven wake schedule would need the
+  renderer to report its next deadline; not built here.
+- `FieldClick` (controls) does not dispatch click
+  listeners yet; only the plain `Click` path does
+  (M3-91 goal 3).
+
+Leftovers: element-target listener dispatch and
+control-path click dispatch → **M3-91** (created in this
+PR).
+
