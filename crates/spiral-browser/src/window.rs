@@ -462,6 +462,21 @@ const VIEW_TAG: u64 = 1 << 63;
 const FIND_GENERATION: u64 = u64::MAX - 1;
 /// Frame-channel tag for background renderer-crash notices (M3-60).
 const CRASH_GENERATION: u64 = u64::MAX - 2;
+/// Frame-channel tag for retained-loop pump repaints
+/// (M3-71): adopted like find repaints (never counted
+/// against outstanding view requests) under the
+/// presented-page guards, and — like click repaints —
+/// during a click exchange that started after the pump
+/// was queued (see the `PUMP_GENERATION` arm in
+/// `poll_frames`).
+const PUMP_GENERATION: u64 = u64::MAX - 3;
+/// Frame-channel tag for click-listener repaints forwarded
+/// ahead of a click's own generation result (M3-71):
+/// tagged separately from pump replies because the click
+/// exchange still holds `navigation_in_flight` when the
+/// repaint lands, and gating it on that flag would discard
+/// the listener's mutation with no later pump to recover it.
+const CLICK_REPAINT_GENERATION: u64 = u64::MAX - 4;
 
 /// Commands from the shell to its renderer-host worker thread.
 enum HostCommand {
@@ -485,6 +500,12 @@ enum HostCommand {
         y: f32,
         viewport: (f32, f32, f32),
     },
+    /// One retained-event-loop pump step for the presented
+    /// page (M3-71): the renderer fires due timers under its
+    /// deadline and answers with a repainted frame when the
+    /// page changed (posted on the frame channel), or a bare
+    /// completion when nothing ran.
+    Pump,
     /// Pointer hover at viewport-logical `(x, y)` (M3-54);
     /// the answer rides the hover channel, not frames.
     Hover { x: f32, y: f32 },
@@ -855,6 +876,63 @@ async fn host_command_loop(
                     );
                 }
             }
+            HostCommand::Pump => {
+                // One retained-loop step (M3-71): the renderer
+                // fires due timers under its deadline and
+                // answers with a repainted frame when the page
+                // changed, or a bare completion when nothing
+                // ran. A bare completion here is "no change",
+                // never a navigation failure — it resolves the
+                // pump exchange silently.
+                let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Pump {
+                    tab_id: SHELL_TAB_ID,
+                });
+                match drive_view_frame(&mut host, &last_site, msg).await {
+                    Ok(frame) => {
+                        let _ = frame_tx.send((PUMP_GENERATION, Ok(frame)));
+                        notify_if_presented_crashed(
+                            &mut host,
+                            &mut last_site,
+                            &mut presented_url,
+                            &frame_tx,
+                        );
+                    }
+                    Err(_) => {
+                        // No change (bare completion), no
+                        // retained page, or the renderer is
+                        // gone: the pump simply ends — but the
+                        // exchange still resolves on the frame
+                        // channel so the shell clears its
+                        // outstanding flag and can pump again.
+                        // A dead presented renderer is reaped
+                        // here: `notify_if_presented_crashed`
+                        // drains the host's dead-renderer list
+                        // and surfaces the crash, and the
+                        // periodic prune removes the handle.
+                        // Clearing `last_site` afterwards (as
+                        // the Scroll/Resize arms do, and only
+                        // once that crash check has matched the
+                        // dead site if it can) stops a gone
+                        // renderer being retried on every pump
+                        // until the tick reaps it.
+                        let _ = frame_tx.send((
+                            PUMP_GENERATION,
+                            Err(FrameFailure::Navigation(McpSessionError::NoMatch(
+                                "pump: nothing ran".to_string(),
+                            ))),
+                        ));
+                        notify_if_presented_crashed(
+                            &mut host,
+                            &mut last_site,
+                            &mut presented_url,
+                            &frame_tx,
+                        );
+                        if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                            last_site = None;
+                        }
+                    }
+                }
+            }
             HostCommand::Resize {
                 width,
                 height,
@@ -901,6 +979,7 @@ async fn host_command_loop(
                         x,
                         y,
                         viewport,
+                        &frame_tx,
                     ),
                     &mut cmd_rx,
                     &mut buffered,
@@ -1366,7 +1445,11 @@ fn click_initiator(
 /// hit-test the point; a link answer is checked here and
 /// navigated with the presented page recorded as its
 /// initiator (the renderer never supplies that), a miss
-/// answers `NoMatch` so the shell simply stays put.
+/// answers `NoMatch` so the shell simply stays put. A
+/// click-listener repaint frame (M3-71) arriving ahead of
+/// the link answer is forwarded under
+/// `CLICK_REPAINT_GENERATION` so the shell adopts it during
+/// the click exchange instead of dropping it as stale.
 async fn drive_click(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
@@ -1374,6 +1457,7 @@ async fn drive_click(
     x: f32,
     y: f32,
     viewport: (f32, f32, f32),
+    frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
 ) -> FrameResult {
     let miss = |error: McpSessionError| FrameFailure::Click {
         error,
@@ -1485,6 +1569,39 @@ async fn drive_click(
                     return Err(miss(McpSessionError::NoMatch(
                         "no link at click point".to_string(),
                     )));
+                }
+                // Retained-loop click-listener repaint
+                // (M3-71): a listener mutated the page ahead
+                // of the link answer. Forward it under the
+                // click-repaint tag (adopted for the page
+                // still presented, even though this click
+                // exchange still holds the in-flight flag)
+                // and keep awaiting the answer.
+                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                    url,
+                    title,
+                    width,
+                    height,
+                    rgba,
+                    page_height,
+                    scroll_y,
+                    ..
+                }) => {
+                    let _ = frame_tx.send((
+                        CLICK_REPAINT_GENERATION,
+                        Ok(PresentedFrame {
+                            url,
+                            title,
+                            width,
+                            height,
+                            rgba,
+                            page_height,
+                            scroll_y,
+                            initiator: None,
+                            requested_url: None,
+                        }),
+                    ));
+                    continue;
                 }
                 _ => continue,
             }
@@ -2173,7 +2290,11 @@ pub struct ShellApp {
     status_line: String,
     /// A hover exchange is outstanding with the worker.
     hover_outstanding: bool,
-    /// A page form field holds focus in the renderer
+    /// A retained-loop pump exchange is outstanding with the
+    /// worker (M3-71): at most one at a time, like view
+    /// requests, so the frame loop never queues pumps.
+    pump_outstanding: bool,
+    /// Page form field holds focus in the renderer
     /// (M3-55): text keys route there instead of the
     /// chrome editors while set.
     field_focused: bool,
@@ -2437,6 +2558,7 @@ impl ShellApp {
             pending_entry_url: None,
             status_line: String::new(),
             hover_outstanding: false,
+            pump_outstanding: false,
             field_focused: false,
             pending_hover: None,
             hover_reply_point: None,
@@ -3509,6 +3631,58 @@ impl ShellApp {
                         }
                     }
                 }
+                Ok((generation, result)) if generation == CLICK_REPAINT_GENERATION => {
+                    // Click-listener repaint (M3-71): forwarded
+                    // ahead of the click's own generation result,
+                    // while the click exchange still holds
+                    // `navigation_in_flight`. Adopting it must not
+                    // wait for that flag to clear (the click
+                    // result is processed next, and no later pump
+                    // recovers the paint: the mutation already
+                    // synced renderer-side, so a pump runs
+                    // nothing). Adopt only for the page still
+                    // presented; a repaint whose URL has been
+                    // superseded is dropped. This tag never
+                    // clears `pump_outstanding`: it is not a pump
+                    // reply.
+                    if self.kind == PageKind::Remote && !self.failure_shown {
+                        if let Ok(frame) = result {
+                            if self.remote_url.as_deref() == Some(frame.url.as_str()) {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                        }
+                    }
+                }
+                Ok((generation, result)) if generation == PUMP_GENERATION => {
+                    // Retained-loop repaint (M3-71): adopt for
+                    // the page still presented, clearing the
+                    // outstanding flag either way. Deliberately
+                    // not gated on `navigation_in_flight`: a
+                    // pump queued just before a click exchange
+                    // posts its frame ahead of the click
+                    // result, while the click still holds the
+                    // flag (the field probe blocks the shell
+                    // thread while the single-threaded worker
+                    // finishes the pump first). Dropping that
+                    // frame loses the paint for good — the
+                    // renderer already synced the mutated DOM
+                    // back, so later pumps run nothing and
+                    // report no change. The URL guard still
+                    // drops a pump repaint for a superseded
+                    // page (a different URL than the presented
+                    // one), and the worker posts replies in
+                    // command order, so an older pump frame is
+                    // never queued behind the newer page's
+                    // frame.
+                    self.pump_outstanding = false;
+                    if self.kind == PageKind::Remote && !self.failure_shown {
+                        if let Ok(frame) = result {
+                            if self.remote_url.as_deref() == Some(frame.url.as_str()) {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                        }
+                    }
+                }
                 Ok((generation, result)) if generation == CRASH_GENERATION => {
                     if self.kind == PageKind::Remote
                         && !self.navigation_in_flight
@@ -3769,6 +3943,31 @@ impl ShellApp {
     /// whether a new frame was presented.
     pub fn poll_renderer(&mut self) -> bool {
         self.poll_frames()
+    }
+
+    /// Drive one retained-loop pump step for the presented
+    /// remote page (M3-71): ask the host worker to run due
+    /// timers in the renderer under its deadline and repaint
+    /// if anything changed. At most one pump is outstanding;
+    /// a second call while one flies is a no-op. The repaint,
+    /// when it lands, is adopted by [`Self::poll_renderer`].
+    /// Exposed for the headless integration tests; the window
+    /// loop drives it from `about_to_wait` while a remote
+    /// page is presented.
+    pub fn pump_retained_loop(&mut self) {
+        if self.pump_outstanding
+            || self.kind != PageKind::Remote
+            || self.navigation_in_flight
+            || self.failure_shown
+        {
+            return;
+        }
+        let Some(cmd) = &self.host_cmd else {
+            return;
+        };
+        if cmd.send(HostCommand::Pump).is_ok() {
+            self.pump_outstanding = true;
+        }
     }
 
     fn record_history_for(&mut self, url: &str, title: &str) {
@@ -4537,11 +4736,25 @@ impl ApplicationHandler for ShellApp {
         if self.poll_frames() {
             self.request_redraw();
         }
+        // Retained-loop pumps (M3-71): while a remote page is
+        // presented, ask the renderer for one due-timer step
+        // whenever nothing else is outstanding — the browser's
+        // frame cadence decides when timers fire, never the
+        // renderer's own clocks.
+        self.pump_retained_loop();
         // Nothing wakes the loop when the host worker posts a
         // frame, so poll on a short wait-until deadline while a
-        // navigation or view repaint is in flight and block
-        // indefinitely otherwise (no busy-wait at idle).
-        if self.navigation_in_flight || self.view_outstanding > 0 || self.hover_outstanding {
+        // navigation, view repaint, hover, or pump is in flight
+        // — and while a remote page is presented, so its next
+        // pump issues promptly — and block indefinitely
+        // otherwise (no busy-wait at idle).
+        let pumping = self.pump_outstanding
+            || (self.kind == PageKind::Remote && !self.navigation_in_flight && !self.failure_shown);
+        if self.navigation_in_flight
+            || self.view_outstanding > 0
+            || self.hover_outstanding
+            || pumping
+        {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
             ));

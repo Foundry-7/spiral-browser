@@ -54,7 +54,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Agent trust from origin, MCP token | M3-20, M3-27, M3-45 | M3-73 |
 | Readable page text | M3-38, M3-39, M3-57 | M3-41, M3-69 |
 | Agent (MCP) server started from the browser | — | M3-61 |
-| Page JavaScript execution | M3-24, M3-45 | M3-71, M3-72, M3-74, M3-75 |
+| Page JavaScript execution | M3-24, M3-45, M3-71 | M3-72, M3-74, M3-75, M3-91 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | M3-05 | M3-88, M3-89 |
