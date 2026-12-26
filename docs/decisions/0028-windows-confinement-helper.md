@@ -220,9 +220,15 @@ profile and entry once every recorded object has been covered.
 A launch touching only disjoint objects revokes nothing and
 retains the entry and profile for a launch that touches the
 recorded objects, instead of deleting the only record of them;
-it rewrites the retained record to only the still-uncovered
-objects, so covered objects stop costing work on later
-launches. A recorded object that no longer exists on disk
+it rewrites the retained record in place at the dead helper's
+own entry file — never under the sweeping helper's pid, which
+would leave the dead record at full width and leak a stray
+entry per sweep — to only the still-uncovered objects plus any
+target whose revocation failed, so covered objects stop
+costing work on later launches and the backlog drains
+monotonically. A sweep that revokes most of a dead launch
+therefore leaves a narrowed record naming only what remains,
+not the whole original list. A recorded object that no longer exists on disk
 counts as covered — its entries died with it, as the revoke
 paths already treat a missing object — which is what stops a
 `RendererHost` teardown (kill the helper, delete the per-renderer
@@ -245,7 +251,15 @@ precedent of reading before writing: an object-only revocation
 asks for `WRITE_DAC` only when the DACL actually carries the
 SID, so an unwritable system ancestor (`C:\Users`) that never
 received the tuning grant revokes cleanly instead of blocking
-retirement of the dead launch. Residual risk, stated plainly: an
+retirement of the dead launch. The same reading-first rule
+bounds the sweep's cost before readiness (the parent does not
+drain the helper's stderr until the child is running): a
+revocation whose SID is already absent takes no lock, and the
+sweep emits one summary trace after its scan rather than one
+per entry, so a large retained backlog cannot stall the helper
+inside a stderr write past the parent's readiness deadline —
+both measured on `test-windows`, where helpers timed out
+mid-sweep with the backlog still at full width. Residual risk, stated plainly: an
 object no
 later launch touches keeps a killed helper's entries until one
 does (and its registry entry and profile with them), and forced

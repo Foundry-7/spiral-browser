@@ -242,6 +242,69 @@ no Windows host here, and no Windows run is claimed):
   0-test macOS `winlaunch_spawn`, build, orphan-exports and
   doc-drift audits: 0 findings).
 
+Fix round 3 (review REQUEST CHANGES on head `b76c1c39` plus the
+failed `test-windows` run 51919820649 — all nine
+`winlaunch_spawn` tests timed out at the parent's 120-second
+ready deadline):
+
+- **Retained-entry rewrite in place.** The sweep's retained
+  rewrite called `write_live_entry`, which names the file with
+  the sweeping helper's own pid: the dead helper's entry kept
+  its full target list, a stray `<sweeping-pid>-<profile>.txt`
+  leaked per sweep, and covered objects were re-swept on every
+  launch (the CI log shows every helper re-sweeping the same
+  `1240-…` entries, `revoked-all: true, fully-covered: false`).
+  The sweep now rewrites the dead entry in place at
+  `dir.join(&name)` via `write_live_entry_at`, narrowed by
+  `sweep_retained_after` to the uncovered objects plus any
+  target whose revocation failed — a partial sweep keeps only
+  its failed target for the next launch instead of restoring
+  the whole record (`sweep_partial_failure_keeps_failed_target_
+  in_dead_entry`, colocated: one target revokes, one fails, the
+  narrowed record sits under the dead helper's file name and
+  nowhere else).
+- **Sweep cost before readiness.** The sweep runs before the
+  ready file while the parent is not yet draining the helper's
+  stderr, and it traced per entry (plus per already-revoked
+  object): over the never-draining backlog that fills the pipe
+  and blocks the helper inside a trace write — every failing
+  helper's last trace is mid-sweep at +32 ms — then the parent
+  kills it at 120 seconds, leaving its entry to the next sweep.
+  The sweep now emits one summary trace after the scan
+  (per-target revocation failures still report on stderr) and
+  traces object-only revocations only when write work is
+  actually needed. By-name revocation also reads before taking
+  the DACL lock (`named_dacl_carries_sid`, mirroring the
+  object-only path): an already-absent SID revokes with no lock
+  wait instead of queueing on the 30-second mutex per dead
+  entry per shared object. The concurrent-launch panic
+  (`[false, false, false, false]`) was four timed-out spawns
+  under the same backlog, not grants revoked from live
+  launches. The `DaclLock::acquire` timeout semantics are
+  unchanged (verify-and-retry covers a timed-out wait); the
+  derive-failure branch now also deletes the profile
+  best-effort before dropping the entry. ADR 0028's amendment
+  updated to match.
+
+Fix-round-3 commands run (this Mac; the `cfg(windows)`
+integration tests themselves only execute on Windows CI — no
+Windows host here, and no Windows run is claimed):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 11 passed (incl. the new partial-sweep test).
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (`cfg(windows)`).
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean.
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean.
+- `just check` — ALL GREEN on the final tree (fmt, clippy,
+  workspace tests incl. the 11 winlaunch unit tests and the
+  0-test macOS `winlaunch_spawn`, build, orphan-exports and
+  doc-drift audits: 0 findings).
+
 Not run here: the Windows integration tests themselves (no
 Windows host available in this worktree). They are
 cross-checked for compilation above and are the `test-windows`

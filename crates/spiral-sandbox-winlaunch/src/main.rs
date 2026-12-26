@@ -409,7 +409,9 @@ mod grant_logic {
     /// `missing` says no longer exists counts as covered without
     /// a revocation. The retained list is what the caller keeps
     /// in the dead launch's registry entry, so objects already
-    /// covered stop costing work on later launches. Retaining
+    /// covered stop costing work on later launches (the caller
+    /// adds any target whose revocation then fails — see
+    /// [`sweep_retained_after`]). Retaining
     /// the entry and profile until coverage is full is what
     /// keeps a disjoint launch from stranding the dead launch's
     /// grants on objects it never touched.
@@ -449,6 +451,54 @@ mod grant_logic {
             }
         }
         (revoke, fully_covered, retained)
+    }
+
+    /// Write one registry entry file at `path`: the exact profile
+    /// name plus one line per recorded object. The caller picks
+    /// the path — a launch writes its own entry under its own pid,
+    /// and a sweep rewrites a dead launch's entry in place at the
+    /// dead helper's own file name, never under the sweeping
+    /// helper's pid (M3-48 fix round 3: writing the retained
+    /// record under the sweeper's pid left the dead entry's full
+    /// record untouched and leaked a stray entry per sweep, so
+    /// the backlog never drained).
+    pub(crate) fn write_live_entry_at(
+        path: &Path,
+        profile_name: &str,
+        targets: &[LiveEntryTarget],
+    ) -> std::io::Result<()> {
+        std::fs::write(path, format_live_entry(profile_name, targets))
+    }
+
+    /// The retained record after a sweep that revoked some or all
+    /// of [`sweep_plan`]'s revoke list (M3-48 fix round 3): a
+    /// recorded object stays in the dead launch's entry when this
+    /// launch did not cover it (`uncovered`, the retained list
+    /// from the plan) or when its revocation failed (the matching
+    /// entry of `revoke_ok` is false). Objects covered and
+    /// successfully revoked drop out, so the record narrows
+    /// monotonically; a failed revocation keeps only its own
+    /// target for the next sweep instead of forcing the whole
+    /// original record to be re-fought. `revoke_ok` is parallel
+    /// to `revoke`.
+    pub(crate) fn sweep_retained_after(
+        recorded: &[LiveEntryTarget],
+        uncovered: &[LiveEntryTarget],
+        revoke: &[GrantTarget],
+        revoke_ok: &[bool],
+    ) -> Vec<LiveEntryTarget> {
+        debug_assert_eq!(revoke.len(), revoke_ok.len());
+        recorded
+            .iter()
+            .filter(|rec| {
+                uncovered.contains(rec)
+                    || revoke
+                        .iter()
+                        .zip(revoke_ok.iter())
+                        .any(|(t, ok)| !ok && t.path == rec.path && t.kind == rec.kind)
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -795,6 +845,81 @@ mod grant_logic_tests {
         assert!(recorded_path_is_missing(&dir.join("gone")));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sweep_partial_failure_keeps_failed_target_in_dead_entry() {
+        // Partial sweep (M3-48 fix round 3): one shared target
+        // revokes, one fails. The record written back — in place,
+        // at the dead helper's own file name — must keep the
+        // failed target and drop the revoked one, and must not
+        // appear under the sweeping helper's pid.
+        let recorded = vec![
+            live_target("w/root", GrantKind::ByName),
+            live_target("w", GrantKind::ObjectOnly),
+        ];
+        let dummy = |path: &str, kind: GrantKind| GrantTarget {
+            path: PathBuf::from(path),
+            kind,
+            rights: 0,
+            inheritance: 0,
+            fatal: false,
+        };
+        let nothing_missing = |_path: &Path| false;
+        let (revoke, fully, uncovered) = sweep_plan(
+            &recorded,
+            &[
+                dummy("w/root", GrantKind::ByName),
+                dummy("w", GrantKind::ObjectOnly),
+            ],
+            &nothing_missing,
+        );
+        assert!(fully);
+        assert!(uncovered.is_empty());
+        // The by-name root revokes; the ancestor revocation fails.
+        let kept = sweep_retained_after(&recorded, &uncovered, &revoke, &[true, false]);
+        assert_eq!(kept, vec![live_target("w", GrantKind::ObjectOnly)]);
+        // Every revocation succeeding drops both.
+        assert!(sweep_retained_after(&recorded, &uncovered, &revoke, &[true, true]).is_empty());
+        // A failed revocation also keeps its target when the rest
+        // stayed uncovered (object-only touch on the by-name
+        // root): uncovered and failed targets both survive, in
+        // recorded order, without duplicates.
+        let (revoke2, _, uncovered2) = sweep_plan(
+            &recorded,
+            &[
+                dummy("w/root", GrantKind::ObjectOnly),
+                dummy("w", GrantKind::ObjectOnly),
+            ],
+            &nothing_missing,
+        );
+        let kept2 = sweep_retained_after(&recorded, &uncovered2, &revoke2, &[false, false]);
+        assert_eq!(kept2, recorded);
+
+        // The rewrite lands at the dead helper's file name: the
+        // directory holds exactly that one entry afterwards, its
+        // contents are the narrowed record, and no entry named
+        // for a sweeping helper's pid was created.
+        let dir = std::env::temp_dir().join(format!(
+            "spiral-winlaunch-sweep-partial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead_name = live_entry_file_name(4242, "spiral.browser-renderer-1");
+        let dead_path = dir.join(&dead_name);
+        write_live_entry_at(&dead_path, "spiral.browser-renderer-1", &recorded).unwrap();
+        write_live_entry_at(&dead_path, "spiral.browser-renderer-1", &kept).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![dead_name]);
+        let (profile, parsed) = parse_live_entry(&std::fs::read_to_string(&dead_path).unwrap());
+        assert_eq!(profile, "spiral.browser-renderer-1");
+        assert_eq!(parsed, vec![live_target("w", GrantKind::ObjectOnly)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(windows)]
@@ -805,9 +930,10 @@ mod win {
     use std::process::ExitCode;
 
     use crate::grant_logic::{
-        ace_is_allow_for_sid, format_live_entry, grant_targets, live_entry_file_name,
-        live_entry_is_stale, parse_live_entry, parse_live_entry_file_name,
-        recorded_path_is_missing, sweep_plan, GrantKind, GrantRights, GrantTarget, LiveEntryTarget,
+        ace_is_allow_for_sid, grant_targets, live_entry_file_name, live_entry_is_stale,
+        parse_live_entry, parse_live_entry_file_name, recorded_path_is_missing, sweep_plan,
+        sweep_retained_after, write_live_entry_at, GrantKind, GrantRights, GrantTarget,
+        LiveEntryTarget,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
@@ -1606,6 +1732,18 @@ mod win {
         use windows::Win32::Foundation::{
             ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
         };
+        // Absent entry: already revoked, and no lock is taken
+        // (M3-48 fix round 3, mirroring `revoke_object_only`):
+        // a sweep re-checking many dead launches against the
+        // shared objects must not queue on the DACL mutex for
+        // objects that carry nothing of the dead SID. The locked
+        // pass below re-reads under the lock, so a writer racing
+        // this check is still caught by the verify step.
+        match named_dacl_carries_sid(dir, sid) {
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(true) => {}
+        }
         let mut last_err = String::new();
         for attempt in 0..MAX_DACL_ATTEMPTS {
             let once = {
@@ -1658,6 +1796,47 @@ mod win {
             }
         }
         Err(last_err)
+    }
+
+    /// Whether `dir`'s DACL carries an ALLOW entry for `sid`,
+    /// read by name without the DACL lock (M3-48 fix round 3):
+    /// the pre-check that lets [`revoke_acl`] skip the lock when
+    /// the revocation goal is already reached. A missing path
+    /// reads as `Ok(false)`: its entries died with it. Other read
+    /// failures are errors — only a proven absence (or a proven
+    /// nothing-to-remove) is success.
+    unsafe fn named_dacl_carries_sid(path: &Path, sid: PSID) -> WinResult<bool> {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        };
+        let wide_name = wide(path.as_os_str());
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(wide_name.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(false);
+        }
+        if err != ERROR_SUCCESS {
+            return Err(format!(
+                "GetNamedSecurityInfoW({}): WIN32_ERROR({})",
+                path.display(),
+                err.0
+            ));
+        }
+        // A null DACL allows everyone: nothing of ours to
+        // remove, matching `revoke_acl_once`.
+        let present = !dacl.is_null() && acl_has_allow_for_sid(dacl, sid);
+        local_free(sd.0);
+        Ok(present)
     }
 
     /// One by-name revocation attempt; the caller holds the lock.
@@ -1940,7 +2119,6 @@ mod win {
     /// when the write truly cannot be made.
     unsafe fn revoke_object_only(path: &Path, sid: PSID) -> WinResult<()> {
         use windows::Win32::Foundation::ERROR_SUCCESS;
-        trace(&format!("revoke_object_only {}", path.display()));
         // Absent entry: already revoked (mirrors `revoke_acl_once`,
         // which reads first and only writes when the SID is
         // present). The read needs only `READ_CONTROL`, so an
@@ -1951,6 +2129,14 @@ mod win {
             Err(e) => return Err(e),
             Ok(true) => {}
         }
+        // Traced only once write work is actually needed
+        // (M3-48 fix round 3): the sweep re-checks every dead
+        // launch against the shared objects before readiness,
+        // while the parent is not yet draining this helper's
+        // stderr, so a trace per already-revoked object could
+        // fill the pipe and block the helper past the parent's
+        // readiness deadline.
+        trace(&format!("revoke_object_only {}", path.display()));
         let mut last_err = String::new();
         for attempt in 0..MAX_DACL_ATTEMPTS {
             let wide_name = wide(path.as_os_str());
@@ -2177,7 +2363,7 @@ mod win {
     /// this machine (traced, never fatal to the launch).
     fn write_live_entry(profile_name: &str, targets: &[LiveEntryTarget]) {
         let path = live_registry_dir().join(live_entry_file_name(std::process::id(), profile_name));
-        if let Err(e) = std::fs::write(&path, format_live_entry(profile_name, targets)) {
+        if let Err(e) = write_live_entry_at(&path, profile_name, targets) {
             trace(&format!("live registry write skipped: {e}"));
         }
     }
@@ -2294,7 +2480,7 @@ mod win {
     /// still attempted afterwards, under the lock, one object at
     /// a time.
     ///
-    /// Bounded work (M3-48 fix round 2): the sweep runs before
+    /// Bounded work (M3-48 fix rounds 2–3): the sweep runs before
     /// the ready file, while the parent is not yet draining
     /// this helper's stderr, so an unbounded scan over every
     /// stale entry ever left behind can push readiness past the
@@ -2303,10 +2489,23 @@ mod win {
     /// invocations re-swept the whole retained backlog). The
     /// design keeps it bounded: an entry sharing no object
     /// with this launch costs one file read and no DACL work,
-    /// and the retained record is rewritten to only the
-    /// uncovered objects, so covered objects stop costing work
-    /// on later launches — the backlog drains monotonically
-    /// instead of being re-fought in full by every launch.
+    /// a revocation whose SID is already absent costs one read
+    /// and takes no lock, and the retained record is rewritten
+    /// in place at the dead helper's own entry file — never
+    /// under the sweeping helper's pid — to only the uncovered
+    /// objects plus any target whose revocation failed (see
+    /// [`sweep_retained_after`]), so covered objects stop
+    /// costing work on later launches and the backlog drains
+    /// monotonically instead of being re-fought in full by
+    /// every launch. Sweep diagnostics are one summary trace
+    /// after the scan, not one per entry: the parent does not
+    /// drain this helper's stderr pipe before readiness, so
+    /// per-entry traces over a large backlog could fill the
+    /// pipe and block the helper inside a trace write,
+    /// deadlocking readiness (measured on `test-windows`:
+    /// every helper's last trace was mid-sweep at +32 ms).
+    /// Genuine per-target revocation failures still report on
+    /// stderr as they happen.
     unsafe fn sweep_stale_grants(targets: &[GrantTarget]) {
         let dir = live_registry_dir();
         let Ok(read) = std::fs::read_dir(&dir) else {
@@ -2318,6 +2517,9 @@ mod win {
             .collect();
         names.sort();
         let sweeping_pid = std::process::id();
+        let mut swept = 0u32;
+        let mut retired = 0u32;
+        let mut retained_count = 0u32;
         for name in names {
             let Some((helper_pid, profile)) = parse_live_entry_file_name(&name) else {
                 continue; // Not one of ours; leave it alone.
@@ -2335,9 +2537,7 @@ mod win {
             } else {
                 file_profile
             };
-            trace(&format!(
-                "sweeping dead helper {helper_pid} profile {profile}"
-            ));
+            swept += 1;
             // `DeriveAppContainerSidFromAppContainerName` derives
             // the SID deterministically from the name string
             // without consulting the profile store, so it also
@@ -2352,37 +2552,41 @@ mod win {
                     // The name cannot name a profile at all: no
                     // SID was ever derived from it, so no grants
                     // can be revoked for it — only the entry
-                    // remains to drop.
+                    // remains to drop, and any profile of that
+                    // name goes with it (best-effort).
                     trace(&format!("sweep derive for {profile} skipped: {e}"));
+                    delete_appcontainer_profile(&profile);
                     let _ = std::fs::remove_file(dir.join(&name));
                     continue;
                 }
             };
-            let (revoke_list, fully_covered, retained) = if recorded.is_empty() {
+            let (revoke_list, fully_covered, uncovered) = if recorded.is_empty() {
                 // Legacy entry with no recorded objects: clean
                 // this launch's targets, but retain the entry and
                 // profile — the objects it may also have granted
                 // are unknowable, so retiring it could strand
                 // grants no later launch can find.
-                trace(&format!(
-                    "sweep of {profile} has no recorded targets; sweeping this launch's targets and retaining the entry"
-                ));
                 (targets.to_vec(), false, recorded.clone())
             } else {
                 sweep_plan(&recorded, targets, &recorded_path_is_missing)
             };
-            let mut all = true;
+            let mut revoke_ok: Vec<bool> = Vec::with_capacity(revoke_list.len());
             for target in &revoke_list {
-                if let Err(e) = revoke_one(target, sid) {
-                    eprintln!(
-                        "spiral-sandbox-winlaunch: sweeping grant on {} for dead profile {profile} failed: {e}",
-                        target.path.display()
-                    );
-                    all = false;
+                match revoke_one(target, sid) {
+                    Ok(()) => revoke_ok.push(true),
+                    Err(e) => {
+                        eprintln!(
+                            "spiral-sandbox-winlaunch: sweeping grant on {} for dead profile {profile} failed: {e}",
+                            target.path.display()
+                        );
+                        revoke_ok.push(false);
+                    }
                 }
             }
+            let all = revoke_ok.iter().all(|ok| *ok);
             local_free(sid.0);
             if all && fully_covered {
+                retired += 1;
                 delete_appcontainer_profile(&profile);
                 match std::fs::remove_file(dir.join(&name)) {
                     Ok(()) => {}
@@ -2390,17 +2594,32 @@ mod win {
                     Err(e) => trace(&format!("swept registry remove skipped: {e}")),
                 }
             } else {
-                // Keep only what this launch did not cover, so
-                // later launches stop re-fighting covered
-                // objects (M3-48 fix round 2's bound). A legacy
+                retained_count += 1;
+                // Keep only what this launch did not cover, plus
+                // any target whose revocation failed, so later
+                // launches stop re-fighting covered objects
+                // (M3-48 fix rounds 2–3). The rewrite lands in
+                // place at the dead entry's own file — writing
+                // it under this helper's pid (the pre-fix-round-3
+                // behaviour) left the dead record at full width
+                // and leaked a new stray entry per sweep, so the
+                // backlog grew instead of draining. A legacy
                 // entry keeps its (empty) record untouched.
-                if !recorded.is_empty() && retained.len() != recorded.len() {
-                    write_live_entry(&profile, &retained);
+                if !recorded.is_empty() {
+                    let kept =
+                        sweep_retained_after(&recorded, &uncovered, &revoke_list, &revoke_ok);
+                    if kept != recorded {
+                        if let Err(e) = write_live_entry_at(&dir.join(&name), &profile, &kept) {
+                            trace(&format!("swept registry rewrite skipped: {e}"));
+                        }
+                    }
                 }
-                trace(&format!(
-                    "sweep of {profile} incomplete (revoked-all: {all}, fully-covered: {fully_covered}); entry and profile retained for a later launch"
-                ));
             }
+        }
+        if swept > 0 {
+            trace(&format!(
+                "sweep: {swept} stale entries scanned, {retired} retired, {retained_count} retained"
+            ));
         }
     }
 
