@@ -1,9 +1,9 @@
 ---
 id: M3-71
 title: Retained post-first-paint event loop across frames
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-71
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-45
 owns:
