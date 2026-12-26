@@ -289,6 +289,49 @@ async fn form_context_treats_target_as_first_party() {
 }
 
 #[tokio::test]
+async fn form_is_judged_against_submitting_page_not_explicit_top_site() {
+    // M3-47: even with a caller-supplied top-level site
+    // installed, a form submission adopts its response as the
+    // new top-level document — storage is first-party and the
+    // SameSite sending context is judged against the
+    // submitting page, never the supplied site.
+    let server = start(|req| {
+        match req.path.as_str() {
+        "/set-strict" => {
+            "HTTP/1.1 200 OK\r\nSet-Cookie: strict=1; Path=/; SameSite=Strict\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        }
+        "/echo" => cookie_echo(req),
+        _ => ok("unexpected"),
+    }
+    });
+    let base = server.base();
+    let mut client = loopback_client();
+    client.set_top_level_site(Some(
+        Origin::parse("https://unrelated.example/").expect("top site"),
+    ));
+    // The submitting page is same-site (same origin) with the
+    // target, so a Strict cookie must ride the follow-up form
+    // POST — were the explicit top site used instead, the
+    // submission would read cross-site and it would be withheld.
+    client.set_security_context(Some(document_context_with_kind(
+        &format!("{base}/page"),
+        CspFetchKind::Form,
+    )));
+
+    client
+        .post(&format!("{base}/set-strict"), b"user=x")
+        .await
+        .unwrap();
+    assert_eq!(client.cookie_count(), 1, "form cookie stored");
+    let echoed = client.post(&format!("{base}/echo"), b"ping").await.unwrap();
+    assert_eq!(
+        echoed.body, b"strict=1",
+        "Strict cookie sent: form judged against the submitting page"
+    );
+}
+
+#[tokio::test]
 async fn navigation_from_another_site_withholds_strict_cookies() {
     // M3-49: the page that started a navigation decides whether
     // Strict cookies go, on every hop; Lax ones always do.

@@ -113,6 +113,11 @@ pub struct WebSocket {
     stream: BufReader<Box<dyn WebSocketStream>>,
     fragmented: Option<(Opcode, Vec<u8>)>,
     close_sent: bool,
+    /// The 101 response's headers (lowercased name → value, in
+    /// wire order), surfaced so the client can record
+    /// `Strict-Transport-Security` from `wss` handshakes exactly
+    /// as it records it from `https` responses (M3-47).
+    handshake_headers: Vec<(String, String)>,
 }
 
 impl WebSocket {
@@ -124,6 +129,7 @@ impl WebSocket {
             stream: BufReader::new(Box::new(stream)),
             fragmented: None,
             close_sent: false,
+            handshake_headers: Vec::new(),
         }
     }
 
@@ -131,6 +137,16 @@ impl WebSocket {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.close_sent
+    }
+
+    /// The handshake response's headers, as `(lowercased name,
+    /// value)` pairs in wire order (duplicates preserved) —
+    /// e.g. a `strict-transport-security` entry on a `wss://`
+    /// handshake the client records into its HSTS store
+    /// (M3-47).
+    #[must_use]
+    pub fn handshake_headers(&self) -> &[(String, String)] {
+        &self.handshake_headers
     }
 
     /// Send a text message.
@@ -386,7 +402,9 @@ fn parse_close_payload(payload: &[u8]) -> Result<Option<(u16, String)>> {
 /// The 101 response is validated: status, `Upgrade: websocket`,
 /// `Connection: Upgrade`, and a `Sec-WebSocket-Accept` matching
 /// the generated key. Any mismatch is an error — a non-WebSocket
-/// endpoint is never treated as a successful upgrade.
+/// endpoint is never treated as a successful upgrade. The
+/// response headers ride along on the returned [`WebSocket`]
+/// ([`WebSocket::handshake_headers`], M3-47).
 ///
 /// # Errors
 ///
@@ -440,6 +458,11 @@ pub async fn perform_handshake<S: WebSocketStream + 'static>(
     let mut saw_upgrade = false;
     let mut saw_connection = false;
     let mut saw_accept = false;
+    // M3-47: collect every response header so the caller can
+    // act on `Strict-Transport-Security` (and anything else a
+    // future surface needs) instead of having the handshake
+    // swallow them.
+    let mut response_headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut line = String::new();
         read_header_line(&mut buffered, &mut line).await?;
@@ -453,6 +476,7 @@ pub async fn perform_handshake<S: WebSocketStream + 'static>(
         };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
+        response_headers.push((name.clone(), value.to_string()));
         match name.as_str() {
             "upgrade" => {
                 saw_upgrade = value
@@ -483,6 +507,7 @@ pub async fn perform_handshake<S: WebSocketStream + 'static>(
         stream: buffered,
         fragmented: None,
         close_sent: false,
+        handshake_headers: response_headers,
     })
 }
 
@@ -778,6 +803,115 @@ mod tests {
             ws.recv().await.unwrap(),
             Some(WebSocketMessage::Text("hi".into()))
         );
+        let _server_end = handle.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn handshake_surfaces_response_headers() {
+        // M3-47: the 101 headers (lowercased, wire order,
+        // duplicates kept) are available on the socket so the
+        // client can record Strict-Transport-Security from a
+        // wss handshake.
+        let (client_end, mut server_end) = tokio::io::duplex(8192);
+        let handle = tokio::spawn(async move {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while !raw.ends_with(b"\r\n\r\n") {
+                server_end.read_exact(&mut byte).await.expect("read req");
+                raw.push(byte[0]);
+            }
+            let text = String::from_utf8(raw).expect("utf8 request");
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("client key present");
+            let accept = compute_accept_key(&key);
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nX-Trace: one\r\nX-Trace: two\r\n\r\n"
+            );
+            server_end
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 101");
+            server_end
+        });
+        let ws = perform_handshake(client_end, "127.0.0.1", "/chat", None)
+            .await
+            .expect("handshake");
+        let headers = ws.handshake_headers();
+        assert!(
+            headers.contains(&(
+                "strict-transport-security".to_string(),
+                "max-age=31536000; includeSubDomains".to_string()
+            )),
+            "STS header surfaced: {headers:?}"
+        );
+        assert_eq!(
+            headers.iter().filter(|(name, _)| name == "x-trace").count(),
+            2,
+            "duplicate headers preserved: {headers:?}"
+        );
+        let _server_end = handle.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn handshake_sends_origin_when_supplied() {
+        // M3-47 review round: `perform_handshake` with
+        // `Some(origin)` puts that exact value on the wire;
+        // removing the emission must fail here even before the
+        // client-level `ws_origin` computation is exercised.
+        let (client_end, mut server_end) = tokio::io::duplex(8192);
+        let handle = tokio::spawn(async move {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while !raw.ends_with(b"\r\n\r\n") {
+                server_end.read_exact(&mut byte).await.expect("read req");
+                raw.push(byte[0]);
+            }
+            let text = String::from_utf8(raw).expect("utf8 request");
+            let origin = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("origin") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("Origin header present");
+            assert_eq!(origin, "http://example.com");
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("client key present");
+            let accept = compute_accept_key(&key);
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            server_end
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 101");
+            server_end
+        });
+        let _ws = perform_handshake(client_end, "127.0.0.1", "/chat", Some("http://example.com"))
+            .await
+            .expect("handshake");
         let _server_end = handle.await.expect("server task");
     }
 

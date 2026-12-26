@@ -362,15 +362,25 @@ struct HopOptions<'a> {
     send_cookies: bool,
 }
 
-impl<'a> HopOptions<'a> {
-    /// The ordinary exchange: cookies on, no extra headers.
-    fn standard(content_type: Option<&'a str>) -> Self {
-        Self {
-            content_type,
-            extra_headers: &[],
-            send_cookies: true,
-        }
-    }
+/// The per-hop CORS snapshot (M3-47): the effective origin
+/// serialisation (the document's, or the literal `null` once
+/// a redirect tainted it per Fetch's redirect-taint rule),
+/// the `Origin` header value for the actual request (Fetch
+/// §3.2, referrer-policy mediated for non-CORS requests),
+/// whether the hop is cross-origin with the document,
+/// whether it is CORS-mode (`fetch_kind == Connect` — the
+/// `fetch()`/XHR model; every other kind is a no-cors embed
+/// or navigation), and whether it is a form submission.
+/// Computed once per hop by [`Client::cors_hop_context`];
+/// `None` (no context, or a navigation context) means no CORS
+/// surface fires at all.
+#[derive(Debug, Clone)]
+struct CorsHopContext {
+    origin: String,
+    actual_origin: Option<String>,
+    cross_origin: bool,
+    cors_mode: bool,
+    is_form: bool,
 }
 
 /// A streamed response: headers are final (redirects already
@@ -628,17 +638,44 @@ pub fn document_security_context(
 struct SecurityState {
     context: Option<SecurityContext>,
     hsts: policy::HstsStore,
+    /// Successful CORS preflights awaiting reuse (M3-47:
+    /// `Access-Control-Max-Age` caching, Fetch §3.2.5), keyed
+    /// by the full request identity and expiring at the stored
+    /// instants on this state's monotonic clock. Like the HSTS
+    /// store it is long-lived client memory across documents —
+    /// the key carries the origin, so sharing across documents
+    /// on one origin is exactly the spec's cache.
+    preflight_cache: HashMap<PreflightCacheKey, Duration>,
     /// Monotonic-clock origin for HSTS ages: `std::time::Instant`
     /// readings converted to elapsed `Duration`s against this
     /// base at install time.
     clock_base: std::time::Instant,
 }
 
+/// One cached-preflight identity (M3-47): a cached grant covers
+/// exactly the request it was fetched for — same origin, URL,
+/// credentials mode, method and caller headers — and nothing
+/// broader.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreflightCacheKey {
+    origin: String,
+    url: String,
+    credentials: bool,
+    method: String,
+    headers: String,
+}
+
+/// Upper bound on cached preflights (M3-47): the earliest
+/// expiring entry is evicted past it, so a hostile server
+/// cannot grow the cache without bound by minting URLs.
+const MAX_CACHED_PREFLIGHTS: usize = 256;
+
 impl SecurityState {
     fn new() -> Self {
         Self {
             context: None,
             hsts: policy::HstsStore::new(),
+            preflight_cache: HashMap::new(),
             clock_base: std::time::Instant::now(),
         }
     }
@@ -646,6 +683,44 @@ impl SecurityState {
     /// Elapsed duration for the HSTS store's clock.
     fn now(&self) -> Duration {
         self.clock_base.elapsed()
+    }
+
+    /// Whether `key` holds a live cached preflight grant.
+    /// Expired entries are pruned on the way past, so the map
+    /// cannot accumulate dead grants.
+    fn preflight_cache_hit(&mut self, key: &PreflightCacheKey) -> bool {
+        let now = self.now();
+        self.preflight_cache.retain(|_, expiry| *expiry > now);
+        self.preflight_cache.contains_key(key)
+    }
+
+    /// Record a successful preflight grant for `key`, expiring
+    /// `max_age` from now (already defaulted and capped by
+    /// [`policy::cors_preflight_cache_duration`]). A zero
+    /// duration inserts nothing: it must neither evict a live
+    /// grant for the same key nor store an already-expired
+    /// entry (a server advertising `Access-Control-Max-Age: 0`
+    /// must not shorten a still-live grant).
+    fn store_preflight_cache(&mut self, key: PreflightCacheKey, max_age: Duration) {
+        if max_age.is_zero() {
+            return;
+        }
+        let now = self.now();
+        self.preflight_cache.retain(|_, expiry| *expiry > now);
+        while self.preflight_cache.len() >= MAX_CACHED_PREFLIGHTS {
+            let earliest = self
+                .preflight_cache
+                .iter()
+                .min_by_key(|(_, expiry)| **expiry)
+                .map(|(k, _)| k.clone());
+            match earliest {
+                Some(victim) => {
+                    self.preflight_cache.remove(&victim);
+                }
+                None => break,
+            }
+        }
+        self.preflight_cache.insert(key, now + max_age);
     }
 }
 
@@ -868,6 +943,25 @@ impl<R: Resolver> Client<R> {
         state.hsts.snapshot(state.now(), now_unix_secs)
     }
 
+    /// Whether `key` holds a live cached preflight grant
+    /// (M3-47; see [`SecurityState::preflight_cache`]).
+    fn preflight_cache_hit(&self, key: &PreflightCacheKey) -> bool {
+        let mut state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.preflight_cache_hit(key)
+    }
+
+    /// Record a successful preflight grant (M3-47).
+    fn store_preflight_cache(&self, key: PreflightCacheKey, max_age: Duration) {
+        let mut state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.store_preflight_cache(key, max_age);
+    }
+
     /// The installed security context, if any (cloned snapshot
     /// for inspection; mutation goes through
     /// [`Client::set_security_context`]).
@@ -903,14 +997,17 @@ impl<R: Resolver> Client<R> {
     }
 
     /// Record a response's `Strict-Transport-Security` header
-    /// in the HSTS store (M2-11). Only `https` responses record
-    /// (RFC 6797 §6.1: the header over plain http is ignored).
-    /// A malformed header records nothing (the parser's `None`
-    /// reading) — the failure is observable via [`parse_hsts`]
-    /// at the call site that parses it; here it is a no-op
-    /// logged at debug, never a swallowed transport error.
+    /// in the HSTS store (M2-11). Only secure responses record
+    /// (RFC 6797 §6.1: the header over plain http is ignored) —
+    /// `https` fetches and `wss` handshakes alike (M3-47: the
+    /// WebSocket handshake surfaces its response headers to
+    /// this call). A malformed header records nothing (the
+    /// parser's `None` reading) — the failure is observable via
+    /// [`parse_hsts`] at the call site that parses it; here it
+    /// is a no-op logged at debug, never a swallowed transport
+    /// error.
     fn record_hsts(&self, response_url: &Url, headers: &[(String, String)]) {
-        if response_url.scheme() != "https" {
+        if !matches!(response_url.scheme(), "https" | "wss") {
             return;
         }
         let Some(host) = response_url.host_str() else {
@@ -1037,7 +1134,7 @@ impl<R: Resolver> Client<R> {
         } else {
             parsed_url_from_url(&rewritten, &rewritten.to_string())?
         };
-        let (mixed_content_blocked, referer, derived_top_site, sending_page) = {
+        let (mixed_content_blocked, referer, derived_top_site, sending_page, is_form) = {
             let state = self
                 .security
                 .lock()
@@ -1082,10 +1179,16 @@ impl<R: Resolver> Client<R> {
                             .map(|document_origin| psl::site_for_origin(&document_origin))
                     };
                     let sending_page = is_form.then(|| context.document_url.clone());
-                    (blocked, referer, derived_top_site, sending_page)
+                    (blocked, referer, derived_top_site, sending_page, is_form)
                 }
-                Some(context) => (false, None, None, context.navigation_initiator.clone()),
-                None => (false, None, None, None),
+                Some(context) => (
+                    false,
+                    None,
+                    None,
+                    context.navigation_initiator.clone(),
+                    false,
+                ),
+                None => (false, None, None, None, false),
             }
         };
         if mixed_content_blocked {
@@ -1107,14 +1210,27 @@ impl<R: Resolver> Client<R> {
                 effective.canonical
             ))
         })?;
-        // The explicit top site wins; otherwise the site derived
-        // from the embedding document's security context (above).
-        // Both are already PSL-reduced to scheme + registrable
+        // The explicit top site wins over the site derived
+        // from the embedding document's security context
+        // (above), except for a form submission (next). Both
+        // are already PSL-reduced to scheme + registrable
         // domain, so the comparison is against the request
         // origin's own site: a same-site request (including a
         // sub-domain of the embedding registrable domain) is
         // first-party, anything else partitions by the top site.
-        let effective_top_site = self.top_site.clone().or(derived_top_site);
+        // A form submission is judged against the submitting
+        // page only (M3-47): it adopts its response as the new
+        // top-level document, so it is first-party storage with
+        // the SameSite sending context computed against the
+        // submitting document below — never against a
+        // caller-supplied top site. The browser never sets one;
+        // an embedder that does must not turn every form POST
+        // into a cross-site partitioned submission.
+        let effective_top_site = if is_form {
+            None
+        } else {
+            self.top_site.clone().or(derived_top_site)
+        };
         let origin_site = psl::site_for_origin(&origin);
         let (storage_key, same_site, top_level) = match &effective_top_site {
             Some(top) if *top != origin_site => (
@@ -1294,10 +1410,19 @@ impl<R: Resolver> Client<R> {
     /// Dial with address-family racing (M3-07): TCP connects
     /// to `addresses` race (see
     /// [`connector::race_tcp_connect`]); TLS upgrade and the
-    /// hyper handshake run once, on the winning stream. An
+    /// hyper handshake run on the winning stream. An
     /// unreachable first address (dead IPv6) no longer consumes
     /// the whole request timeout before the next family is
     /// tried — the M3-06 measurement this item exists for.
+    ///
+    /// M3-47: when the TLS upgrade (or the handshake over it)
+    /// fails on the race winner, the remaining addresses are
+    /// tried in turn — one broken node or IPv6 middlebox must
+    /// not fail a request another address would have served.
+    /// Each remaining address gets one TCP connect and one
+    /// TLS/handshake attempt; any success wins, and when every
+    /// address fails the race winner's error (the first TLS
+    /// failure) is the one surfaced.
     async fn dial_any(&self, prepared: &Prepared, addresses: &[IpAddr]) -> Result<pool::Sender> {
         let parsed = &prepared.parsed;
         if addresses.is_empty() {
@@ -1314,7 +1439,33 @@ impl<R: Resolver> Client<R> {
         )
         .await
         .map_err(|failure| ConnectError::from(failure).into_load_error(&parsed.host))?;
-        self.finish_dial(parsed, stream).await
+        let winner_ip = stream.peer_addr().map(|addr| addr.ip()).ok();
+        match self.finish_dial(parsed, stream).await {
+            Ok(sender) => Ok(sender),
+            Err(first_failure) => {
+                for addr in addresses.iter().filter(|ip| Some(**ip) != winner_ip) {
+                    let socket = SocketAddr::new(*addr, parsed.port);
+                    let stream = match timeout(REQUEST_TIMEOUT, TcpStream::connect(socket)).await {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            log::debug!("fallback connect to {socket} failed: {e}");
+                            continue;
+                        }
+                        Err(_) => {
+                            log::debug!("fallback connect to {socket} timed out");
+                            continue;
+                        }
+                    };
+                    match self.finish_dial(parsed, stream).await {
+                        Ok(sender) => return Ok(sender),
+                        Err(e) => {
+                            log::debug!("fallback TLS/handshake via {socket} failed: {e}");
+                        }
+                    }
+                }
+                Err(first_failure)
+            }
+        }
     }
 
     /// The `Cookie` header value for one hop (jar lookup under
@@ -1337,59 +1488,204 @@ impl<R: Resolver> Client<R> {
             .await
     }
 
+    /// The installed document URL (the request origin for
+    /// redirect-taint purposes), read once at the start of a
+    /// fetch chain.
+    fn installed_document_url(&self) -> Option<Url> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .context
+            .as_ref()
+            .map(|context| context.document_url.clone())
+    }
+
+    /// Fetch's redirect-taint for one hop: the request's
+    /// origin goes opaque (`Origin: null` from the next hop
+    /// on) only when the hop crosses origin *and* the URL
+    /// being redirected from is already cross-origin with the
+    /// request's (document) origin. A first redirect from the
+    /// document's own origin to another origin keeps the real
+    /// origin: that server is the document's own, so sharing
+    /// the origin with the target leaks nothing it did not
+    /// already know. With no document context there is no
+    /// request origin to taint.
+    fn redirect_taints_origin(document: Option<&Url>, current: &Url, next: &Url) -> bool {
+        let Some(document) = document else {
+            return false;
+        };
+        !policy::is_same_origin(current, next) && !policy::is_same_origin(document, current)
+    }
+
+    /// The CORS snapshot for one hop (M3-47): everything the
+    /// preflight gate, the actual-request `Origin` header and
+    /// the actual-response check need, read once from the
+    /// installed security context so the three surfaces cannot
+    /// disagree within a hop.
+    fn cors_hop_context(
+        &self,
+        prepared: &Prepared,
+        method: &Method,
+        kind_override: Option<policy::CspFetchKind>,
+        redirected_cross_origin: bool,
+    ) -> Option<CorsHopContext> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let context = state.context.as_ref()?;
+        // Navigations are untouched by every CORS surface
+        // (task item 2): no preflight, no `Origin`, no
+        // actual-response check.
+        if context.is_navigation {
+            return None;
+        }
+        let effective_kind = kind_override.unwrap_or(context.fetch_kind);
+        // Once a redirect tainted the request's origin (Fetch
+        // redirect-taint, computed by the engines), it is
+        // opaque: the literal `null`, whatever the document's
+        // origin was. Opaque document origins serialise as
+        // `null` too, and preflight like any other origin
+        // (`Origin: null`, ACAO must echo it): skipping them
+        // would send the actual request ungated (M3-07 review
+        // round 1).
+        let origin = if redirected_cross_origin {
+            "null".to_string()
+        } else {
+            context.document_url.serialised_origin()
+        };
+        let cross_origin = redirected_cross_origin
+            || !policy::is_same_origin(&context.document_url, &prepared.parsed.url);
+        let cors_mode = effective_kind == policy::CspFetchKind::Connect;
+        // Fetch §3.2: the actual request's `Origin` value. A
+        // CORS-mode request appends the (possibly tainted)
+        // origin unchanged; a non-CORS non-GET/HEAD request
+        // (a form POST above all) goes through the referrer
+        // policy switch, so `no-referrer` and its kin send
+        // `null` instead of identifying the page.
+        let actual_origin = policy::origin_header_value(
+            &context.document_url,
+            &prepared.parsed.url,
+            &origin,
+            context.document_headers.referrer_policy(),
+            cors_mode,
+            matches!(*method, Method::GET | Method::HEAD),
+        );
+        Some(CorsHopContext {
+            origin,
+            actual_origin,
+            cross_origin,
+            cors_mode,
+            is_form: effective_kind == policy::CspFetchKind::Form,
+        })
+    }
+
+    /// The `Origin` header value for an actual request,
+    /// precomputed per hop by [`Self::cors_hop_context`] under
+    /// Fetch §3.2 ("append an `Origin` header"): CORS-mode
+    /// requests and non-GET/HEAD requests under a document
+    /// context carry one (form POSTs included, with the
+    /// referrer policy able to reduce a non-CORS value to
+    /// `null`); plain no-cors subresource GETs carry none, and
+    /// neither do navigations or fetches with no installed
+    /// context (`cors_context` is `None` for both).
+    fn cors_actual_origin_header(cors_context: Option<&CorsHopContext>) -> Option<String> {
+        cors_context.and_then(|context| context.actual_origin.clone())
+    }
+
+    /// The actual-response CORS check for one hop (M3-47,
+    /// Fetch §3.2.5 CORS check, run by "HTTP fetch" before
+    /// redirect handling): a preflighted request's actual
+    /// response — and any CORS-mode request's response, simple
+    /// or not — must authorise the effective origin before its
+    /// body is consumed or followed. `preflighted` carries the
+    /// chain state: once any hop of a redirect chain was gated
+    /// by a preflight, later hops of that chain are checked too
+    /// (their effective origin may have gone opaque). Form
+    /// submissions are no-cors navigations and are exempt, as
+    /// are plain no-cors subresource fetches (an `Img`-kind
+    /// GET is a no-cors embed: its response is used, never
+    /// CORS-checked — redirects included). A response that
+    /// will be followed as a redirect is checked here too, at
+    /// the hop that produced it and against that hop's
+    /// effective origin, ahead of cookie storage: a redirect
+    /// without the grant refuses the fetch instead of being
+    /// followed ungated. Credentials are recomputed from the
+    /// jar *before* this hop's `Set-Cookie` storage (the caller
+    /// runs this check ahead of `store_cookies`), matching the
+    /// signal the preflight gate judged.
+    async fn check_cors_actual_response(
+        &self,
+        prepared: &Prepared,
+        method: &Method,
+        headers: &[(String, String)],
+        cors_context: Option<&CorsHopContext>,
+        preflighted: bool,
+    ) -> Result<()> {
+        let Some(context) = cors_context else {
+            return Ok(());
+        };
+        if context.is_form || !context.cross_origin {
+            return Ok(());
+        }
+        if !(preflighted || context.cors_mode) {
+            return Ok(());
+        }
+        let credentials = !self.cookie_header_for(prepared, method).await.is_empty();
+        match policy::check_cors_actual_response(headers, &context.origin, credentials) {
+            policy::CorsActualResponseVerdict::Allowed => Ok(()),
+            policy::CorsActualResponseVerdict::Refused(reason) => Err(Error::Network(format!(
+                "CORS actual response refused for {}: {reason}",
+                prepared.parsed.canonical
+            ))),
+        }
+    }
+
     /// Automatic CORS preflight for one hop (M3-07, Fetch
-    /// §3.2.5), now that a requester context exists: when a
-    /// non-navigation [`SecurityContext`] is installed and the
-    /// hop is cross-origin with the embedding document and
-    /// non-simple (non-safelisted method, or a non-safelisted
-    /// `Content-Type` — the only caller-controlled header this
-    /// client's API sends), an `OPTIONS` preflight goes through
-    /// the normal hop machinery first (egress, filter, TLS as
-    /// usual; no cookies, per spec) and
+    /// §3.2.5; cache M3-47), now that a requester context
+    /// exists: when a non-navigation [`SecurityContext`] is
+    /// installed and the hop is cross-origin with the embedding
+    /// document and non-simple (non-safelisted method, or a
+    /// non-safelisted `Content-Type` — the only caller-controlled
+    /// header this client's API sends), an `OPTIONS` preflight
+    /// goes through the normal hop machinery first (egress,
+    /// filter, TLS as usual; no cookies, per spec) and
     /// [`policy::check_preflight`] decides whether the actual
-    /// request may proceed. Simple and same-origin requests,
-    /// navigations, form submissions (`fetch_kind == Form`:
-    /// navigations in this client model, never preflighted),
-    /// and fetches with no context installed are untouched.
-    /// Credentials are modelled as "the jar would
-    /// send at least one cookie on this hop", the only
-    /// credentialed signal this layer has.
+    /// request may proceed. A live cached grant for the exact
+    /// (origin, URL, credentials, method, headers) identity
+    /// skips the wire preflight entirely (M3-47). Simple and
+    /// same-origin requests, navigations, form submissions
+    /// (`fetch_kind == Form`: navigations in this client model,
+    /// never preflighted), and fetches with no context installed
+    /// (`cors_context` is `None`) are untouched. Credentials are
+    /// modelled as "the jar would send at least one cookie on
+    /// this hop", the only credentialed signal this layer has.
+    ///
+    /// Returns `true` when the hop was gated — by a wire
+    /// preflight or a cache hit — so the caller applies the
+    /// actual-response check to its response.
     async fn maybe_cors_preflight(
         &self,
         prepared: &Prepared,
         method: &Method,
         content_type: Option<&str>,
         original: &str,
-    ) -> Result<()> {
-        let document_url = {
-            let state = self
-                .security
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(context) = &state.context else {
-                return Ok(());
-            };
-            if context.is_navigation {
-                return Ok(());
-            }
-            // Form submissions are navigations (no-cors): they
-            // are never preflighted, whatever the underlying
-            // method/content-type this client sends (the
-            // renderer's `agent_submit_post` marks them via
-            // fetch_kind; critical-review round 1).
-            if context.fetch_kind == policy::CspFetchKind::Form {
-                return Ok(());
-            }
-            context.document_url.clone()
+        cors_context: Option<&CorsHopContext>,
+    ) -> Result<bool> {
+        let Some(context) = cors_context else {
+            return Ok(false);
         };
-        if policy::is_same_origin(&document_url, &prepared.parsed.url) {
-            return Ok(());
+        // Form submissions are navigations (no-cors): they are
+        // never preflighted, whatever the underlying
+        // method/content-type this client sends (the renderer's
+        // `agent_submit_post` marks them via fetch_kind;
+        // critical-review round 1).
+        if context.is_form || !context.cross_origin {
+            return Ok(false);
         }
-        // Opaque document origins serialise as the literal
-        // `null` and preflight like any other origin (`Origin:
-        // null`, ACAO must echo it): skipping them would send
-        // the actual request ungated (M3-07 review round 1).
-        let origin = document_url.serialised_origin();
+        let origin = context.origin.clone();
         // The headers the actual request would carry that count
         // for CORS simplicity. Forbidden headers (Host, Cookie,
         // Referer, User-Agent) never do.
@@ -1399,7 +1695,7 @@ impl<R: Resolver> Client<R> {
         }
         let method_str = method.as_str();
         if policy::is_simple_request(method_str, &planned_headers) {
-            return Ok(());
+            return Ok(false);
         }
         let request_header_names: Vec<String> = planned_headers
             .iter()
@@ -1409,6 +1705,25 @@ impl<R: Resolver> Client<R> {
             .map(|(name, _)| name.clone())
             .collect();
         let credentials = !self.cookie_header_for(prepared, method).await.is_empty();
+
+        // M3-47: a live cached grant for this exact identity
+        // authorises the actual request with no wire preflight.
+        let mut cache_headers: Vec<String> = planned_headers
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}"))
+            .collect();
+        cache_headers.sort();
+        let cache_key = PreflightCacheKey {
+            origin: origin.clone(),
+            url: prepared.parsed.canonical.clone(),
+            credentials,
+            method: method_str.to_string(),
+            headers: cache_headers.join(","),
+        };
+        if self.preflight_cache_hit(&cache_key) {
+            log::debug!("CORS preflight cache hit for {}", prepared.parsed.canonical);
+            return Ok(true);
+        }
 
         let mut extra_headers = vec![
             ("origin".to_string(), origin.clone()),
@@ -1463,7 +1778,11 @@ impl<R: Resolver> Client<R> {
             &request_header_names,
             credentials,
         ) {
-            policy::CorsPreflightVerdict::Allowed => Ok(()),
+            policy::CorsPreflightVerdict::Allowed => {
+                let max_age = policy::cors_preflight_cache_duration(&headers);
+                self.store_preflight_cache(cache_key, max_age);
+                Ok(true)
+            }
             policy::CorsPreflightVerdict::Refused(reason) => Err(Error::Network(format!(
                 "CORS preflight refused for {}: {reason}",
                 prepared.parsed.canonical
@@ -1636,23 +1955,49 @@ impl<R: Resolver> Client<R> {
         let mut content_type = content_type;
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
+        // M3-47: the request origin (the installed document's)
+        // for the redirect-taint rule, and whether a redirect
+        // has already tainted it (`Origin: null` from then on).
+        let document_url = self.installed_document_url();
+        let mut redirected_cross_origin = false;
+        // M3-47: once any hop of the chain was preflight-gated,
+        // every later hop's actual response is checked too.
+        let mut chain_preflighted = false;
         loop {
             let prepared = self.prepare(&current)?;
             let original = current.canonical.clone();
-            self.maybe_cors_preflight(&prepared, &method, content_type, &original)
+            let cors_context =
+                self.cors_hop_context(&prepared, &method, None, redirected_cross_origin);
+            let preflighted = self
+                .maybe_cors_preflight(
+                    &prepared,
+                    &method,
+                    content_type,
+                    &original,
+                    cors_context.as_ref(),
+                )
                 .await?;
+            // M3-47: the actual request carries `Origin` for
+            // CORS-mode and non-GET/HEAD requests under a
+            // document context (navigations and no-context
+            // fetches carry none — `cors_context` is `None`).
+            let mut extra_headers: Vec<(String, String)> = Vec::new();
+            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
+                extra_headers.push(("origin".to_string(), origin));
+            }
             let hop = self
                 .hop(
                     &prepared,
                     &method,
                     &chunks,
                     &original,
-                    HopOptions::standard(content_type),
+                    HopOptions {
+                        content_type,
+                        extra_headers: &extra_headers,
+                        send_cookies: true,
+                    },
                 )
                 .await?;
-            self.store_cookies(&prepared, &hop.headers).await;
-            self.record_hsts_for_hop(&prepared, &hop.headers);
-            self.check_coep(&prepared, &hop.headers)?;
 
             let location = hop
                 .headers
@@ -1664,6 +2009,26 @@ impl<R: Resolver> Client<R> {
             // budget exceeded mid-chain is an error.
             let follow =
                 is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
+            // M3-47: the actual-response CORS check runs on
+            // every gated/CORS-mode response — a redirect that
+            // will be followed included, checked at the hop
+            // that produced it (Fetch "HTTP fetch" runs the
+            // CORS check before redirect handling) — ahead of
+            // cookie storage so a refused response's cookies
+            // are not stored either.
+            let gated = preflighted || chain_preflighted;
+            chain_preflighted = gated;
+            self.check_cors_actual_response(
+                &prepared,
+                &method,
+                &hop.headers,
+                cors_context.as_ref(),
+                gated,
+            )
+            .await?;
+            self.store_cookies(&prepared, &hop.headers).await;
+            self.record_hsts_for_hop(&prepared, &hop.headers);
+            self.check_coep(&prepared, &hop.headers)?;
             if follow {
                 if redirects_done >= self.max_redirects {
                     return Err(Error::Network(format!(
@@ -1704,6 +2069,14 @@ impl<R: Resolver> Client<R> {
                         "redirect to unsupported scheme {:?}",
                         next_url.scheme()
                     )));
+                }
+                // M3-47: a redirect taints the request's
+                // origin only per Fetch's rule (see
+                // `redirect_taints_origin`): later hops then
+                // carry `Origin: null` on their preflights
+                // and actual requests.
+                if Self::redirect_taints_origin(document_url.as_ref(), &current.url, &next_url) {
+                    redirected_cross_origin = true;
                 }
                 let (next_method, next_chunks) = redirect_rewrite(status, &method, &chunks);
                 method = next_method;
@@ -1863,26 +2236,49 @@ impl<R: Resolver> Client<R> {
     ) -> Result<StreamingResponse> {
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
+        // M3-47: see `request_inner` — the request origin for
+        // the redirect-taint rule, read once for the chain.
+        let document_url = self.installed_document_url();
+        let mut redirected_cross_origin = false;
+        let mut chain_preflighted = false;
         loop {
             let prepared = self.prepare_inner(&current, kind_override)?;
             let original = current.canonical.clone();
-            // GET is always simple, so this is a no-op today; it
-            // keeps the streaming entry point on the same
-            // per-hop CORS gate as the buffered one.
-            self.maybe_cors_preflight(&prepared, &Method::GET, None, &original)
+            let cors_context = self.cors_hop_context(
+                &prepared,
+                &Method::GET,
+                kind_override,
+                redirected_cross_origin,
+            );
+            // GET is always simple, so this preflights nothing
+            // today; it keeps the streaming entry point on the
+            // same per-hop CORS gate as the buffered one.
+            let preflighted = self
+                .maybe_cors_preflight(
+                    &prepared,
+                    &Method::GET,
+                    None,
+                    &original,
+                    cors_context.as_ref(),
+                )
                 .await?;
+            let mut extra_headers: Vec<(String, String)> = Vec::new();
+            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
+                extra_headers.push(("origin".to_string(), origin));
+            }
             let hop = self
                 .hop(
                     &prepared,
                     &Method::GET,
                     &[],
                     &original,
-                    HopOptions::standard(None),
+                    HopOptions {
+                        content_type: None,
+                        extra_headers: &extra_headers,
+                        send_cookies: true,
+                    },
                 )
                 .await?;
-            self.store_cookies(&prepared, &hop.headers).await;
-            self.record_hsts_for_hop(&prepared, &hop.headers);
-            self.check_coep(&prepared, &hop.headers)?;
             let location = hop
                 .headers
                 .iter()
@@ -1893,6 +2289,23 @@ impl<R: Resolver> Client<R> {
             // budget exceeded mid-chain is an error.
             let follow =
                 is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
+            // M3-47: check every gated/CORS-mode response
+            // before it is handed to the caller as a stream —
+            // a followed redirect included, at its own hop
+            // (see `request_inner`).
+            let gated = preflighted || chain_preflighted;
+            chain_preflighted = gated;
+            self.check_cors_actual_response(
+                &prepared,
+                &Method::GET,
+                &hop.headers,
+                cors_context.as_ref(),
+                gated,
+            )
+            .await?;
+            self.store_cookies(&prepared, &hop.headers).await;
+            self.record_hsts_for_hop(&prepared, &hop.headers);
+            self.check_coep(&prepared, &hop.headers)?;
             if follow {
                 if redirects_done >= self.max_redirects {
                     return Err(load_error(
@@ -1919,6 +2332,9 @@ impl<R: Resolver> Client<R> {
                         "redirect to unsupported scheme {:?}",
                         next_url.scheme()
                     )));
+                }
+                if Self::redirect_taints_origin(document_url.as_ref(), &current.url, &next_url) {
+                    redirected_cross_origin = true;
                 }
                 redirects_done += 1;
                 current = parsed_url_from_url(&next_url, &next_url.to_string())?;
@@ -1947,9 +2363,14 @@ impl<R: Resolver> Client<R> {
     /// requests. A stored HSTS policy upgrades `ws:` → `wss:`
     /// before any of those checks (M3-07), so an upgraded dial
     /// is neither mixed content nor plaintext. Direct dials
-    /// race addresses (M3-07, as in `dial_any`); `wss` TLS
-    /// advertises HTTP/1.1 only, because the RFC 6455 upgrade
-    /// is not an HTTP/2 exchange.
+    /// race addresses (M3-07, as in `dial_any`; TLS/handshake
+    /// failures fall through to the next address, M3-47);
+    /// `wss` TLS advertises HTTP/1.1 only, because the RFC 6455
+    /// upgrade is not an HTTP/2 exchange. Under a document
+    /// context the handshake carries that document's `Origin`
+    /// (Fetch WebSocket), and a `Strict-Transport-Security`
+    /// header on the `wss` handshake response is recorded like
+    /// an `https` one (M3-47).
     pub async fn connect_websocket(&self, url: &str) -> Result<websocket::WebSocket> {
         let parsed = parse_ws_url(url)?;
         let rewritten = self.hsts_rewrite_url(&parsed.url);
@@ -1977,6 +2398,20 @@ impl<R: Resolver> Client<R> {
             referer: None,
         };
         let host_header = host_header(&parsed.host, parsed.port, parsed.secure);
+        // M3-47: a page-initiated WebSocket handshake carries
+        // the page's `Origin` (Fetch); with no (or a navigation)
+        // context the handshake is unchanged.
+        let ws_origin = {
+            let state = self
+                .security
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .context
+                .as_ref()
+                .filter(|context| !context.is_navigation)
+                .map(|context| context.document_url.serialised_origin())
+        };
         if let Some(connector) = &self.connector {
             let request = ConnectRequest {
                 host: parsed.host.clone(),
@@ -1990,37 +2425,89 @@ impl<R: Resolver> Client<R> {
                 .map_err(|e| Error::Network(e.to_string()))?;
             return timeout(
                 REQUEST_TIMEOUT,
-                self.websocket_over(&parsed, &host_header, stream),
+                self.websocket_over(&parsed, &host_header, stream, ws_origin.as_deref()),
             )
             .await
             .map_err(|_| Error::Network(format!("WebSocket dial to {url} timed out")))?;
         }
         let addresses = self.resolve_addresses(&prepared_like, url).await?;
+        timeout(
+            REQUEST_TIMEOUT,
+            self.websocket_over_addresses(&parsed, &host_header, &addresses, ws_origin.as_deref()),
+        )
+        .await
+        .map_err(|_| Error::Network(format!("WebSocket dial to {url} timed out")))?
+    }
+
+    /// Direct WebSocket dial across `addresses` (M3-47): race
+    /// the TCP connects, run TLS + handshake on the winner, and
+    /// on failure fall through to each remaining address in
+    /// turn (mirroring [`Client::dial_any`]). When every address
+    /// fails, the race winner's error is surfaced.
+    async fn websocket_over_addresses(
+        &self,
+        parsed: &ParsedUrl,
+        host_header: &str,
+        addresses: &[IpAddr],
+        origin: Option<&str>,
+    ) -> Result<websocket::WebSocket> {
         let stream = connector::race_tcp_connect(
-            &addresses,
+            addresses,
             parsed.port,
             REQUEST_TIMEOUT,
             connector::ADDRESS_RACE_STAGGER,
         )
         .await
         .map_err(|failure| Error::Network(failure.to_string()))?;
-        timeout(
-            REQUEST_TIMEOUT,
-            self.websocket_over(&parsed, &host_header, stream),
-        )
-        .await
-        .map_err(|_| Error::Network(format!("WebSocket dial to {url} timed out")))?
+        let winner_ip = stream.peer_addr().map(|addr| addr.ip()).ok();
+        match self
+            .websocket_over(parsed, host_header, stream, origin)
+            .await
+        {
+            Ok(socket) => Ok(socket),
+            Err(first_failure) => {
+                for addr in addresses.iter().filter(|ip| Some(**ip) != winner_ip) {
+                    let socket_addr = SocketAddr::new(*addr, parsed.port);
+                    let stream =
+                        match timeout(REQUEST_TIMEOUT, TcpStream::connect(socket_addr)).await {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(e)) => {
+                                log::debug!("fallback connect to {socket_addr} failed: {e}");
+                                continue;
+                            }
+                            Err(_) => {
+                                log::debug!("fallback connect to {socket_addr} timed out");
+                                continue;
+                            }
+                        };
+                    match self
+                        .websocket_over(parsed, host_header, stream, origin)
+                        .await
+                    {
+                        Ok(socket) => return Ok(socket),
+                        Err(e) => {
+                            log::debug!("fallback WebSocket dial via {socket_addr} failed: {e}");
+                        }
+                    }
+                }
+                Err(first_failure)
+            }
+        }
     }
 
     /// WebSocket opening handshake over a connected stream (TLS
-    /// first for `wss`).
+    /// first for `wss`). A successful handshake's response
+    /// headers are recorded for HSTS (M3-47): `wss` responses
+    /// count exactly like `https` ones in
+    /// [`Client::record_hsts`].
     async fn websocket_over(
         &self,
         parsed: &ParsedUrl,
         host_header: &str,
         stream: TcpStream,
+        origin: Option<&str>,
     ) -> Result<websocket::WebSocket> {
-        if parsed.secure {
+        let socket = if parsed.secure {
             let connector = match &self.tls {
                 TlsState::Ready(connector) => connector,
                 TlsState::Failed(reason) => {
@@ -2035,10 +2522,12 @@ impl<R: Resolver> Client<R> {
                 .http11_only()
                 .connect(stream, &parsed.host)
                 .await?;
-            websocket::perform_handshake(tls_stream, host_header, &parsed.path, None).await
+            websocket::perform_handshake(tls_stream, host_header, &parsed.path, origin).await?
         } else {
-            websocket::perform_handshake(stream, host_header, &parsed.path, None).await
-        }
+            websocket::perform_handshake(stream, host_header, &parsed.path, origin).await?
+        };
+        self.record_hsts(&parsed.url, socket.handshake_headers());
+        Ok(socket)
     }
 }
 
@@ -2403,6 +2892,34 @@ mod tests {
     fn http_response_with_status() {
         let r = HttpResponse::with_status(404);
         assert_eq!(r.status, 404);
+    }
+
+    #[test]
+    fn zero_max_age_cache_store_neither_evicts_nor_inserts() {
+        fn cache_key() -> PreflightCacheKey {
+            PreflightCacheKey {
+                origin: "http://example.com".to_string(),
+                url: "http://127.0.0.1/resource".to_string(),
+                credentials: false,
+                method: "PUT".to_string(),
+                headers: "content-type:application/octet-stream".to_string(),
+            }
+        }
+        let key = cache_key();
+        let mut state = SecurityState::new();
+        state.store_preflight_cache(key.clone(), Duration::from_secs(600));
+        assert!(state.preflight_cache_hit(&key));
+        state.store_preflight_cache(cache_key(), Duration::ZERO);
+        assert!(
+            state.preflight_cache_hit(&key),
+            "a zero max-age must leave a live grant in place"
+        );
+        let mut empty = SecurityState::new();
+        empty.store_preflight_cache(cache_key(), Duration::ZERO);
+        assert!(
+            !empty.preflight_cache_hit(&cache_key()),
+            "a zero max-age stores no dead entry"
+        );
     }
 
     #[test]

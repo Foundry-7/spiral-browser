@@ -10,8 +10,10 @@ use std::time::Duration;
 use common::FixedResolver;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use spiral_net::TlsConnector;
+use spiral_network::websocket::compute_accept_key;
 use spiral_network::Client;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::net::IpAddr;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Build a loopback TLS server config from a fresh rcgen cert
 /// for `localhost`; returns (server config, cert DER).
@@ -35,7 +37,16 @@ fn test_certs() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
 }
 
 async fn spawn_tls_server(config: Arc<rustls::ServerConfig>, body: &'static str) -> u16 {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+    spawn_tls_server_on("127.0.0.1", 0, config, body).await
+}
+
+async fn spawn_tls_server_on(
+    bind_ip: &str,
+    bind_port: u16,
+    config: Arc<rustls::ServerConfig>,
+    body: &'static str,
+) -> u16 {
+    let listener = tokio::net::TcpListener::bind((bind_ip, bind_port))
         .await
         .expect("bind tls server");
     let port = listener.local_addr().expect("addr").port();
@@ -168,4 +179,200 @@ fn tls_helpers_from_consumer_crate() {
     assert!(server_name_for_host("127.0.0.1").is_ok());
     assert!(server_name_for_host("[::1]").is_ok());
     assert!(server_name_for_host("").is_err());
+}
+
+/// A resolver returning a fixed address list for every host
+/// (M3-47 fallback tests: a broken first address, a good
+/// second).
+struct MultiResolver(Vec<IpAddr>);
+
+impl spiral_net::Resolver for MultiResolver {
+    fn resolve(
+        &self,
+        _domain: &str,
+    ) -> impl std::future::Future<Output = spiral_core::Result<Vec<IpAddr>>> + Send {
+        let addresses = self.0.clone();
+        async move { Ok(addresses) }
+    }
+}
+
+/// A plaintext server on `ip:port`: accepts, reads a little,
+/// answers plaintext HTTP and closes — a TLS ClientHello sent
+/// here fails the handshake, as it would against a broken
+/// middlebox node.
+async fn spawn_garbage_server(bind_ip: &str, bind_port: u16) {
+    let listener = tokio::net::TcpListener::bind((bind_ip, bind_port))
+        .await
+        .expect("bind garbage server");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+}
+
+/// A TLS WebSocket server: completes the RFC 6455 handshake
+/// (optionally advertising HSTS), then discards frames until
+/// the client goes away.
+async fn spawn_tls_ws_server_on(
+    bind_ip: &str,
+    bind_port: u16,
+    config: Arc<rustls::ServerConfig>,
+    advertise_sts: bool,
+) -> u16 {
+    let listener = tokio::net::TcpListener::bind((bind_ip, bind_port))
+        .await
+        .expect("bind tls ws server");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut reader = BufReader::new(tls);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            head.push_str(&line);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let key = head.lines().find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let Some(key) = key else { return };
+                let accept = compute_accept_key(&key);
+                let sts = if advertise_sts {
+                    "Strict-Transport-Security: max-age=3600; includeSubDomains\r\n"
+                } else {
+                    ""
+                };
+                let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{sts}\r\n"
+                );
+                if reader.write_all(response.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = reader.flush().await;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn tls_client_for(resolver: MultiResolver, root_der: Vec<u8>) -> Client<MultiResolver> {
+    let connector = TlsConnector::with_root_certificates([root_der]).expect("client connector");
+    Client::with_tls_connector(resolver, connector)
+}
+
+#[tokio::test]
+async fn https_falls_back_to_next_address_after_tls_failure() {
+    // M3-47 item 4: the first address accepts TCP then fails
+    // TLS (plaintext garbage); the race winner is that address,
+    // and the dial must fall through to the second address
+    // instead of failing the request.
+    let (server_config, root_der) = test_certs();
+    let port = spawn_tls_server_on("::1", 0, server_config, "secure hello").await;
+    spawn_garbage_server("127.0.0.1", port).await;
+    let client = tls_client_for(
+        MultiResolver(vec![
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        ]),
+        root_der,
+    );
+    let url = format!("https://localhost:{port}/");
+    let response = tokio::time::timeout(Duration::from_secs(10), client.get(&url))
+        .await
+        .expect("within deadline")
+        .expect("second address serves after the first fails TLS");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"secure hello");
+}
+
+#[tokio::test]
+async fn wss_falls_back_to_next_address_after_tls_failure() {
+    // M3-47 item 4 for WebSocket dials: same broken-first
+    // shape over `wss`.
+    let (server_config, root_der) = test_certs();
+    let port = spawn_tls_ws_server_on("::1", 0, server_config, false).await;
+    spawn_garbage_server("127.0.0.1", port).await;
+    let client = tls_client_for(
+        MultiResolver(vec![
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        ]),
+        root_der,
+    );
+    let url = format!("wss://localhost:{port}/chat");
+    let mut socket = tokio::time::timeout(Duration::from_secs(10), client.connect_websocket(&url))
+        .await
+        .expect("within deadline")
+        .expect("second address serves after the first fails TLS");
+    socket.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn wss_handshake_records_hsts() {
+    // M3-47 item 3: a Strict-Transport-Security header on the
+    // wss handshake response is recorded exactly like one on
+    // an https response — a later http:// URL for the host
+    // upgrades.
+    let (server_config, root_der) = test_certs();
+    let port = spawn_tls_ws_server_on("127.0.0.1", 0, server_config, true).await;
+    let connector = TlsConnector::with_root_certificates([root_der]).expect("client connector");
+    let client = Client::with_tls_connector(FixedResolver(IpAddr::from([127, 0, 0, 1])), connector);
+    let url = format!("wss://localhost:{port}/chat");
+    let mut socket = tokio::time::timeout(Duration::from_secs(10), client.connect_websocket(&url))
+        .await
+        .expect("within deadline")
+        .expect("wss handshake");
+    assert!(
+        socket
+            .handshake_headers()
+            .iter()
+            .any(|(name, value)| name == "strict-transport-security"
+                && value.contains("max-age=3600")),
+        "handshake headers surfaced: {:?}",
+        socket.handshake_headers()
+    );
+    socket.close().await.expect("close");
+    assert_eq!(
+        client.hsts_upgrade_target(&format!("http://localhost:{port}/chat")),
+        Some(format!("https://localhost:{port}/chat")),
+        "wss STS recorded into the HSTS store"
+    );
 }
