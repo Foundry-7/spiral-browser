@@ -127,7 +127,10 @@ from browser records, HttpOnly transient-only in
 renderers; M3-56),
 0047 bundled outline fonts (subsetted DejaVu faces embedded
 via Gyre measure and draw, system fonts deferred to M3-69;
-M3-57).
+M3-57),
+0048 WebDriver BiDi subset (loopback WebSocket behind the
+same gated outcome as MCP, per-launch bearer token, named
+command subset with by-name refusals; M3-05).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

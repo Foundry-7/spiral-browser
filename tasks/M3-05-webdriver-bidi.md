@@ -1,7 +1,7 @@
 ---
 id: M3-05
 title: WebDriver BiDi subset
-status: claimed
+status: done
 branch: task/M3-05
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -26,8 +26,103 @@ WebDriver BiDi server subset (the M2-18 card's deferred packet): browse/navigate
 
 ## Reachability
 
-BiDi client → local BiDi server (off by default, loopback with the M3-20 client token) → the same gate and renderer-backed page sessions as MCP (M3-27). `bidi_drives_shell.rs` navigates, snapshots and clicks through BiDi and shows the gate denying a mutating command on an untrusted origin.
+BiDi client → local BiDi server (`BidiServer::serve_loopback`
+in `crates/spiral-browser/src/bidi.rs`, off by default,
+loopback with the M3-20 per-launch client token) →
+`McpBridge::call_tool_gated` (the same gate, per-call
+page-derived trust and ledger as MCP) → the renderer-backed
+page sessions as MCP (M3-27). `bidi_drives_shell.rs`
+navigates, snapshots and clicks through BiDi over a real
+WebSocket socket and shows the gate denying a mutating
+command on an untrusted origin with nothing executed. Not
+started by the shipped binary yet: binary/window start,
+profile configuration and the operator approval prompt are
+M3-88 (mirroring M3-61 for MCP); until then the
+embedder-facing construction above is the reachability path.
 
 ## Result
 
-_Not started._
+Done (ADR 0048). What landed, all inside `owns:` except the
+two new leftover task files noted below:
+
+- **New `crates/spiral-browser/src/bidi.rs`**: `BidiServer`
+  serving the named subset over loopback WebSocket
+  (`session.status/new/end`, `browsingContext.getTree`,
+  `browsingContext.navigate`, extension commands
+  `browsingContext.snapshot`, `input.click`,
+  `input.typeText`, `input.submitForm`). Off by default;
+  non-loopback binds refused; per-launch 256-bit bearer
+  token required before upgrade (constant-time, printed
+  once to stderr like MCP HTTP); Host/Origin allowlists;
+  server-side RFC 6455 framing (masked client frames,
+  fragmentation, ping/pong, 1 MiB message cap, bounded
+  handshake) reusing `spiral-network`'s accept-key helper.
+  Standard commands outside the subset answer
+  `unsupported operation`, unknown methods `unknown
+  command`, wrong contexts `no such browsing context` —
+  nothing outside the subset is faked. Deviations from
+  the W3C text (single context, synchronous-complete
+  navigation returning `navigation: null`, empty
+  capabilities, no events, `approvalRef` retry carrier)
+  are recorded in ADR 0048.
+- **`mcp.rs` shared gated outcome**: `call_tool_inner`'s
+  authorisation core extracted to
+  `McpBridge::call_tool_gated` returning the
+  transport-neutral `GatedCallOutcome`; MCP formats it
+  byte-identically to before, BiDi formats it as
+  success/error envelopes (Deny → `unknown error` carrying
+  `denied by policy: …`; Ask → the approval JSON in the
+  error message, retried with `approvalRef` only after a
+  browser-process operator grant). `parse_bearer_token`
+  widened to `pub(crate)` for reuse. No dependency changes.
+- **`tests/bidi_drives_shell.rs`**: raw-socket BiDi client
+  against loopback fixture origins A (enrolled) and B:
+  401 (missing/wrong token), 403 (evil Host/Origin), 101
+  upgrade, session lifecycle, navigate + snapshot on A,
+  click Ask → operator grant → executed retry (renderer
+  attribute verified), navigate to B then click/typeText/
+  submitForm denied with nothing executed, named refusals
+  (wrong context, unknown param, `wait: "none"`,
+  `script.evaluate`, `input.performActions`, unknown
+  method, malformed JSON), ledger digest-only with 4
+  executions (2 navigations, snapshot, approved click) at
+  the trusts actually used. 12 colocated unit tests in
+  `bidi.rs` cover framing (masked/fragmented/ping-pong,
+  unmasked refusal), handshake validation order and
+  command classification.
+- **Docs**: ADR 0048 + index row, CHANGELOG entry.
+  `lib.rs` gains `pub mod bidi` and the `BidiServer`
+  re-export (orphan audit green).
+
+Commands run (exact, each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-browser --lib bidi` — 12 passed.
+- `cargo test -p spiral-browser --test mcp_stdio --test agent_trust_from_origin`
+  — passed (1 + 3; the refactor's MCP regression check).
+- `cargo test -p spiral-browser --test bidi_drives_shell`
+  — 1 passed. (The first run caught a real bug — a
+  malformed-JSON refusal being overwritten by dispatching
+  the error envelope as a request — fixed in
+  `handle_connection` and covered by the garbled-message
+  step.)
+- `cargo clippy -p spiral-browser --all-targets` — clean
+  for the crate's targets (only the pre-existing workspace
+  manifest warnings remain).
+- `bash scripts/audit-orphan-exports.sh` — OK, 0 orphans
+  (spiral-browser 127 symbols wired).
+- `bash scripts/audit-doc-drift.sh` — OK, 0 findings.
+- `just check` — ALL GREEN (fmt, clippy, workspace tests,
+  build, both audits).
+
+Left over, each with its task file created in this PR
+(AGENTS §4.5; the files sit outside this task's `owns:`
+list, so the runner's scope check may need the orchestrator
+rescue used on M3-09):
+
+- **M3-88** — start the BiDi server from the binary/window
+  (profile configuration and the operator approval prompt,
+  mirroring M3-61 for MCP).
+- **M3-89** — BiDi depth: multiple contexts, navigation ids
+  and events, gated `script.evaluate`, standard
+  `input.performActions`.
