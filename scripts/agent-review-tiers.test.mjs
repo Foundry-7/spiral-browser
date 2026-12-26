@@ -274,10 +274,10 @@ describe('toolchain routes reviews by tier', () => {
     assert.ok(t.budget.need_review_critical > t.budget.need_review);
   });
 
-  it('keeps GLM-5.3 and LongCat out of the toolchain tier defaults (GLM is wave fallback only; owner 2026-12-17)', () => {
+  it('keeps Mistral-5-Flash, GLM-5.3 and LongCat out of the toolchain tier defaults (Mistral is wave fallback only; owner 2026-12-17, swapped 2026-12-26)', () => {
     const oc = toolchain().harnesses.opencode;
     for (const k of ['model', 'model_light', 'model_standard', 'model_review', 'model_review_docs'])
-      assert.doesNotMatch(oc[k], /glm-5\.3$|longcat/, k);
+      assert.doesNotMatch(oc[k], /glm-5\.3$|mistral-5-flash$|longcat/, k);
     assert.equal(oc.model_heavy, undefined); // heavy falls back to `model` (Ember); a heavy alias would trip heavyReviewRefusal on every Ember review
   });
 
