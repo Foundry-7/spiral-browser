@@ -428,7 +428,9 @@ async fn redirect_dropping_body_also_drops_content_type() {
     // preflight the target never answers.
     // The redirect crosses origin, so the final hop's
     // effective origin is opaque (`null`, M3-47) and its
-    // response must grant exactly that.
+    // response must grant exactly that. The 302 itself is
+    // CORS-checked at its own hop too (PR #194 review round)
+    // and grants the document origin.
     let target = start(|_req: &RecordedRequest| {
         raw_response(
             "200 OK",
@@ -451,7 +453,10 @@ async fn redirect_dropping_body_also_drops_content_type() {
         } else {
             raw_response(
                 "302 Found",
-                &[("Location", &format!("{target_base}/final"))],
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Location", &format!("{target_base}/final")),
+                ],
                 "",
             )
         }
@@ -759,7 +764,10 @@ async fn preflight_after_cross_origin_redirect_sends_null_origin() {
         } else {
             raw_response(
                 "307 Temporary Redirect",
-                &[("Location", &format!("{target_base}/final"))],
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Location", &format!("{target_base}/final")),
+                ],
                 "",
             )
         }
@@ -790,4 +798,229 @@ async fn preflight_after_cross_origin_redirect_sends_null_origin() {
         "post-redirect actual request sends Origin: null"
     );
     assert_eq!(target_requests[1].body, b"payload");
+}
+
+// --- Review round on PR #194: referrer-policy Origin, redirect
+// taint, and CORS checks on redirect responses ---
+
+#[tokio::test]
+async fn non_cors_form_post_origin_follows_referrer_policy() {
+    // Fetch §3.2: a non-CORS POST (a form submission) identifies
+    // the page only as far as its referrer policy allows —
+    // `no-referrer` sends `Origin: null`, and `same-origin`
+    // sends `null` cross-origin, even though a CORS-mode
+    // request from the same page would send the real origin.
+    let server = start(|_req: &RecordedRequest| raw_response("200 OK", &[], "posted"));
+
+    for (policy, path) in [
+        ("no-referrer", "/no-referrer"),
+        ("same-origin", "/same-origin"),
+    ] {
+        let client = loopback_client();
+        let mut context = doc_context("http://example.com/page");
+        context.fetch_kind = CspFetchKind::Form;
+        context.document_headers.referrer_policy = Some(policy.to_string());
+        client.set_security_context(Some(context));
+
+        client
+            .post(&format!("{}{path}", server.base()), b"a=1")
+            .await
+            .expect("form POST proceeds");
+    }
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    for request in &recorded {
+        assert_eq!(
+            request.header("origin"),
+            Some("null"),
+            "form POST under a suppressing referrer policy sends Origin: null: {request:?}"
+        );
+        assert_eq!(
+            request.header("referer"),
+            None,
+            "no Referer either: {request:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_redirect_from_document_origin_keeps_real_origin() {
+    // Fetch redirect-taint: a first redirect from the
+    // document's own origin (A) to another origin (B) does not
+    // taint — B still sees `Origin: A` and may grant A. Only a
+    // redirect *from* an already cross-origin URL taints (the
+    // `null` case pinned above).
+    let target = start(|req: &RecordedRequest| {
+        let origin = req.header("origin").unwrap_or("null").to_string();
+        raw_response(
+            "200 OK",
+            &[("Access-Control-Allow-Origin", &origin)],
+            "final-ok",
+        )
+    });
+    let target_base = target.base();
+    let first = start(move |_req: &RecordedRequest| {
+        raw_response(
+            "302 Found",
+            &[("Location", &format!("{target_base}/final"))],
+            "",
+        )
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context(&format!("{}/page", first.base()))));
+
+    let response = client
+        .get(&format!("{}/start", first.base()))
+        .await
+        .expect("A -> B redirect proceeds with the real origin");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"final-ok");
+
+    let target_requests = target.requests();
+    assert_eq!(target_requests.len(), 1, "{target_requests:?}");
+    assert_eq!(
+        target_requests[0].header("origin"),
+        Some(first.base().as_str()),
+        "first cross-origin hop sends Origin: A, not null"
+    );
+}
+
+#[tokio::test]
+async fn put_redirect_from_document_origin_preflights_with_real_origin() {
+    // The 307 PUT shape of the same rule: the replayed PUT at B
+    // is preflighted with `Origin: A` (not `null`), and B grants
+    // A on both the preflight and the actual response.
+    let target = start(|req: &RecordedRequest| {
+        let origin = req.header("origin").unwrap_or("null").to_string();
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", &origin),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", &origin)],
+                "final-ok",
+            )
+        }
+    });
+    let target_base = target.base();
+    let first = start(move |_req: &RecordedRequest| {
+        raw_response(
+            "307 Temporary Redirect",
+            &[("Location", &format!("{target_base}/final"))],
+            "",
+        )
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context(&format!("{}/page", first.base()))));
+
+    let response = client
+        .request("PUT", &format!("{}/start", first.base()), b"payload")
+        .await
+        .expect("redirected PUT is preflighted at B as origin A and proceeds");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"final-ok");
+
+    let target_requests = target.requests();
+    assert_eq!(target_requests.len(), 2, "{target_requests:?}");
+    assert_eq!(target_requests[0].method, "OPTIONS");
+    assert_eq!(
+        target_requests[0].header("origin"),
+        Some(first.base().as_str()),
+        "preflight at B sends Origin: A, not null"
+    );
+    assert_eq!(target_requests[1].method, "PUT");
+    assert_eq!(
+        target_requests[1].header("origin"),
+        Some(first.base().as_str()),
+        "actual PUT at B sends Origin: A, not null"
+    );
+    assert_eq!(target_requests[1].body, b"payload");
+}
+
+#[tokio::test]
+async fn redirect_response_without_cors_grant_is_refused_before_following() {
+    // Fetch "HTTP fetch" runs the CORS check on a response
+    // before redirect handling: a preflighted PUT whose actual
+    // response is a 307 carrying no grant (and a cookie) must
+    // fail here — the redirect is not followed, the body is
+    // not replayed at the next origin, and the refused
+    // response's cookie is not stored.
+    let target = start(|_req: &RecordedRequest| {
+        raw_response(
+            "200 OK",
+            &[("Access-Control-Allow-Origin", "null")],
+            "final-ok",
+        )
+    });
+    let target_base = target.base();
+    let origin_server = start(move |req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "307 Temporary Redirect",
+                &[
+                    ("Location", &format!("{target_base}/final")),
+                    ("Set-Cookie", "hop=1; Path=/"),
+                ],
+                "",
+            )
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let err = match client
+        .request(
+            "PUT",
+            &format!("{}/start", origin_server.base()),
+            b"payload",
+        )
+        .await
+    {
+        Ok(_) => panic!("ungranted redirect response must fail the fetch"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS actual response refused"),
+        "got: {err}"
+    );
+
+    let recorded = origin_server.requests();
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["OPTIONS", "PUT"],
+        "preflight then actual, nothing after: {recorded:?}"
+    );
+    assert_eq!(
+        target.requests().len(),
+        0,
+        "the redirect must not be followed: {:?}",
+        target.requests()
+    );
+    assert_eq!(
+        client.cookie_count(),
+        0,
+        "a refused redirect response's cookies are not stored"
+    );
 }

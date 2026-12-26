@@ -764,6 +764,71 @@ pub fn referrer_header(document: &Url, request: &Url, policy: ReferrerPolicy) ->
     }
 }
 
+/// The `Origin` header value for an actual request (Fetch
+/// §3.2, "append a request `Origin` header").
+///
+/// `serialized_origin` is the request origin already
+/// serialised with redirect taint applied by the caller (the
+/// document origin, or the literal `null` once tainted).
+/// `cors_mode` models a CORS-mode request (response tainting
+/// "`cors`" in Fetch terms, or mode "`cors`"): its origin is
+/// appended unchanged, whatever the referrer policy and
+/// whatever the method. Otherwise the header is appended only
+/// for methods other than `GET`/`HEAD`, and a non-`cors` mode
+/// then consults the referrer policy:
+///
+/// - `no-referrer`: the value is `null`;
+/// - `no-referrer-when-downgrade`, `strict-origin` and
+///   `strict-origin-when-cross-origin`: `null` when the
+///   document origin is `https` and the request scheme is not
+///   `https`;
+/// - `same-origin`: `null` when the document origin is not
+///   same origin with the current request URL;
+/// - every other policy (`origin`, `origin-when-cross-origin`,
+///   `unsafe-url`): unchanged.
+///
+/// Returns `None` when no header is appended (a non-CORS
+/// `GET`/`HEAD`).
+#[must_use]
+pub fn origin_header_value(
+    document: &Url,
+    request: &Url,
+    serialized_origin: &str,
+    referrer_policy: ReferrerPolicy,
+    cors_mode: bool,
+    get_or_head: bool,
+) -> Option<String> {
+    if cors_mode {
+        return Some(serialized_origin.to_string());
+    }
+    if get_or_head {
+        return None;
+    }
+    let value = match referrer_policy {
+        ReferrerPolicy::NoReferrer => "null",
+        ReferrerPolicy::NoReferrerWhenDowngrade
+        | ReferrerPolicy::StrictOrigin
+        | ReferrerPolicy::StrictOriginWhenCrossOrigin => {
+            if document.scheme() == "https" && request.scheme() != "https" {
+                "null"
+            } else {
+                serialized_origin
+            }
+        }
+        ReferrerPolicy::SameOrigin => {
+            if is_same_origin(document, request) {
+                serialized_origin
+            } else {
+                "null"
+            }
+        }
+        ReferrerPolicy::Origin
+        | ReferrerPolicy::OriginWhenCrossOrigin
+        | ReferrerPolicy::UnsafeUrl => serialized_origin,
+    };
+    Some(value.to_string())
+}
+
 /// The document URL with fragment and userinfo removed (the
 /// "full" referrer form).
 fn strip_fragment_and_userinfo(url: &Url) -> String {
@@ -2849,6 +2914,134 @@ mod tests {
         let req = url("https://other.net/a");
         let value = referrer_header(&doc, &req, ReferrerPolicy::UnsafeUrl).expect("sent");
         assert_eq!(value, "https://example.com/page");
+    }
+
+    #[test]
+    fn origin_header_value_follows_fetch_append_rules() {
+        let doc = url("https://example.com/dir/page");
+        let same = url("https://example.com/other");
+        let cross = url("https://cdn.other.net/res");
+        let downgrade = url("http://example.com/down");
+        let origin = "https://example.com";
+        // CORS mode appends the origin unchanged: any method,
+        // any referrer policy (Fetch step 3).
+        assert_eq!(
+            origin_header_value(&doc, &cross, origin, ReferrerPolicy::NoReferrer, true, true)
+                .as_deref(),
+            Some(origin)
+        );
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &cross,
+                origin,
+                ReferrerPolicy::NoReferrer,
+                true,
+                false
+            )
+            .as_deref(),
+            Some(origin)
+        );
+        // Non-CORS GET/HEAD appends nothing.
+        assert_eq!(
+            origin_header_value(&doc, &cross, origin, ReferrerPolicy::UnsafeUrl, false, true),
+            None
+        );
+        // no-referrer: null for a non-CORS POST, same-origin too.
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &same,
+                origin,
+                ReferrerPolicy::NoReferrer,
+                false,
+                false
+            )
+            .as_deref(),
+            Some("null")
+        );
+        // same-origin policy: null only cross-origin.
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &cross,
+                origin,
+                ReferrerPolicy::SameOrigin,
+                false,
+                false
+            )
+            .as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &same,
+                origin,
+                ReferrerPolicy::SameOrigin,
+                false,
+                false
+            )
+            .as_deref(),
+            Some(origin)
+        );
+        // The strict-* trio (and no-referrer-when-downgrade):
+        // null only on an https -> non-https downgrade.
+        for policy in [
+            ReferrerPolicy::NoReferrerWhenDowngrade,
+            ReferrerPolicy::StrictOrigin,
+            ReferrerPolicy::StrictOriginWhenCrossOrigin,
+        ] {
+            assert_eq!(
+                origin_header_value(&doc, &downgrade, origin, policy, false, false).as_deref(),
+                Some("null"),
+                "{policy:?} downgrade"
+            );
+            assert_eq!(
+                origin_header_value(&doc, &cross, origin, policy, false, false).as_deref(),
+                Some(origin),
+                "{policy:?} cross-origin https"
+            );
+        }
+        // `origin` is not in Fetch's switch: unchanged even on
+        // downgrade, unlike its Referer suppression.
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &downgrade,
+                origin,
+                ReferrerPolicy::Origin,
+                false,
+                false
+            )
+            .as_deref(),
+            Some(origin)
+        );
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &downgrade,
+                origin,
+                ReferrerPolicy::UnsafeUrl,
+                false,
+                false
+            )
+            .as_deref(),
+            Some(origin)
+        );
+        // A tainted (already `null`) serialisation stays `null`.
+        assert_eq!(
+            origin_header_value(
+                &doc,
+                &cross,
+                "null",
+                ReferrerPolicy::UnsafeUrl,
+                false,
+                false
+            )
+            .as_deref(),
+            Some("null")
+        );
     }
 
     // -- Permissions-Policy -------------------------------------------

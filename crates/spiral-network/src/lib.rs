@@ -363,17 +363,21 @@ struct HopOptions<'a> {
 }
 
 /// The per-hop CORS snapshot (M3-47): the effective origin
-/// serialisation (the document's, or the literal `null` after
-/// a cross-origin redirect), whether the hop is cross-origin
-/// with the document, whether it is CORS-mode (`fetch_kind ==
-/// Connect` — the `fetch()`/XHR model; every other kind is a
-/// no-cors embed or navigation), and whether it is a form
-/// submission. Computed once per hop by
-/// [`Client::cors_hop_context`]; `None` (no context, or a
-/// navigation context) means no CORS surface fires at all.
+/// serialisation (the document's, or the literal `null` once
+/// a redirect tainted it per Fetch's redirect-taint rule),
+/// the `Origin` header value for the actual request (Fetch
+/// §3.2, referrer-policy mediated for non-CORS requests),
+/// whether the hop is cross-origin with the document,
+/// whether it is CORS-mode (`fetch_kind == Connect` — the
+/// `fetch()`/XHR model; every other kind is a no-cors embed
+/// or navigation), and whether it is a form submission.
+/// Computed once per hop by [`Client::cors_hop_context`];
+/// `None` (no context, or a navigation context) means no CORS
+/// surface fires at all.
 #[derive(Debug, Clone)]
 struct CorsHopContext {
     origin: String,
+    actual_origin: Option<String>,
     cross_origin: bool,
     cors_mode: bool,
     is_form: bool,
@@ -1478,6 +1482,37 @@ impl<R: Resolver> Client<R> {
             .await
     }
 
+    /// The installed document URL (the request origin for
+    /// redirect-taint purposes), read once at the start of a
+    /// fetch chain.
+    fn installed_document_url(&self) -> Option<Url> {
+        let state = self
+            .security
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .context
+            .as_ref()
+            .map(|context| context.document_url.clone())
+    }
+
+    /// Fetch's redirect-taint for one hop: the request's
+    /// origin goes opaque (`Origin: null` from the next hop
+    /// on) only when the hop crosses origin *and* the URL
+    /// being redirected from is already cross-origin with the
+    /// request's (document) origin. A first redirect from the
+    /// document's own origin to another origin keeps the real
+    /// origin: that server is the document's own, so sharing
+    /// the origin with the target leaks nothing it did not
+    /// already know. With no document context there is no
+    /// request origin to taint.
+    fn redirect_taints_origin(document: Option<&Url>, current: &Url, next: &Url) -> bool {
+        let Some(document) = document else {
+            return false;
+        };
+        !policy::is_same_origin(current, next) && !policy::is_same_origin(document, current)
+    }
+
     /// The CORS snapshot for one hop (M3-47): everything the
     /// preflight gate, the actual-request `Origin` header and
     /// the actual-response check need, read once from the
@@ -1486,6 +1521,7 @@ impl<R: Resolver> Client<R> {
     fn cors_hop_context(
         &self,
         prepared: &Prepared,
+        method: &Method,
         kind_override: Option<policy::CspFetchKind>,
         redirected_cross_origin: bool,
     ) -> Option<CorsHopContext> {
@@ -1501,13 +1537,14 @@ impl<R: Resolver> Client<R> {
             return None;
         }
         let effective_kind = kind_override.unwrap_or(context.fetch_kind);
-        // After a cross-origin redirect the request's origin
-        // is opaque (M3-47, Fetch redirect handling): the
-        // literal `null`, whatever the document's origin was.
-        // Opaque document origins serialise as `null` too, and
-        // preflight like any other origin (`Origin: null`,
-        // ACAO must echo it): skipping them would send the
-        // actual request ungated (M3-07 review round 1).
+        // Once a redirect tainted the request's origin (Fetch
+        // redirect-taint, computed by the engines), it is
+        // opaque: the literal `null`, whatever the document's
+        // origin was. Opaque document origins serialise as
+        // `null` too, and preflight like any other origin
+        // (`Origin: null`, ACAO must echo it): skipping them
+        // would send the actual request ungated (M3-07 review
+        // round 1).
         let origin = if redirected_cross_origin {
             "null".to_string()
         } else {
@@ -1515,37 +1552,46 @@ impl<R: Resolver> Client<R> {
         };
         let cross_origin = redirected_cross_origin
             || !policy::is_same_origin(&context.document_url, &prepared.parsed.url);
+        let cors_mode = effective_kind == policy::CspFetchKind::Connect;
+        // Fetch §3.2: the actual request's `Origin` value. A
+        // CORS-mode request appends the (possibly tainted)
+        // origin unchanged; a non-CORS non-GET/HEAD request
+        // (a form POST above all) goes through the referrer
+        // policy switch, so `no-referrer` and its kin send
+        // `null` instead of identifying the page.
+        let actual_origin = policy::origin_header_value(
+            &context.document_url,
+            &prepared.parsed.url,
+            &origin,
+            context.document_headers.referrer_policy(),
+            cors_mode,
+            matches!(*method, Method::GET | Method::HEAD),
+        );
         Some(CorsHopContext {
             origin,
+            actual_origin,
             cross_origin,
-            cors_mode: effective_kind == policy::CspFetchKind::Connect,
+            cors_mode,
             is_form: effective_kind == policy::CspFetchKind::Form,
         })
     }
 
-    /// The `Origin` header value for an actual request (M3-47,
-    /// Fetch "append an `Origin` header"): sent for CORS-mode
-    /// requests (`fetch_kind == Connect` in this client's
-    /// model) and for requests whose method is neither `GET`
-    /// nor `HEAD` — form POSTs included, as in browsers. Plain
-    /// no-cors subresource GETs (scripts, styles, images) carry
-    /// no `Origin`, and neither do navigations or fetches with
-    /// no installed context (`cors_context` is `None` for
-    /// both).
-    fn cors_actual_origin_header(
-        cors_context: Option<&CorsHopContext>,
-        method: &Method,
-    ) -> Option<String> {
-        let context = cors_context?;
-        if context.cors_mode || !matches!(*method, Method::GET | Method::HEAD) {
-            Some(context.origin.clone())
-        } else {
-            None
-        }
+    /// The `Origin` header value for an actual request,
+    /// precomputed per hop by [`Self::cors_hop_context`] under
+    /// Fetch §3.2 ("append an `Origin` header"): CORS-mode
+    /// requests and non-GET/HEAD requests under a document
+    /// context carry one (form POSTs included, with the
+    /// referrer policy able to reduce a non-CORS value to
+    /// `null`); plain no-cors subresource GETs carry none, and
+    /// neither do navigations or fetches with no installed
+    /// context (`cors_context` is `None` for both).
+    fn cors_actual_origin_header(cors_context: Option<&CorsHopContext>) -> Option<String> {
+        cors_context.and_then(|context| context.actual_origin.clone())
     }
 
     /// The actual-response CORS check for one hop (M3-47,
-    /// Fetch §3.2.5 CORS check): a preflighted request's actual
+    /// Fetch §3.2.5 CORS check, run by "HTTP fetch" before
+    /// redirect handling): a preflighted request's actual
     /// response — and any CORS-mode request's response, simple
     /// or not — must authorise the effective origin before its
     /// body is consumed or followed. `preflighted` carries the
@@ -1555,12 +1601,15 @@ impl<R: Resolver> Client<R> {
     /// submissions are no-cors navigations and are exempt, as
     /// are plain no-cors subresource fetches (an `Img`-kind
     /// GET is a no-cors embed: its response is used, never
-    /// CORS-checked — redirects included). Redirect responses
-    /// that will be followed are exempt here and checked at
-    /// their final hop. Credentials are recomputed from the jar
-    /// *before* this hop's `Set-Cookie` storage (the caller runs
-    /// this check ahead of `store_cookies`), matching the signal
-    /// the preflight gate judged.
+    /// CORS-checked — redirects included). A response that
+    /// will be followed as a redirect is checked here too, at
+    /// the hop that produced it and against that hop's
+    /// effective origin, ahead of cookie storage: a redirect
+    /// without the grant refuses the fetch instead of being
+    /// followed ungated. Credentials are recomputed from the
+    /// jar *before* this hop's `Set-Cookie` storage (the caller
+    /// runs this check ahead of `store_cookies`), matching the
+    /// signal the preflight gate judged.
     async fn check_cors_actual_response(
         &self,
         prepared: &Prepared,
@@ -1900,8 +1949,10 @@ impl<R: Resolver> Client<R> {
         let mut content_type = content_type;
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
-        // M3-47: once a redirect crosses origin, the request's
-        // origin is opaque (`Origin: null`) for every later hop.
+        // M3-47: the request origin (the installed document's)
+        // for the redirect-taint rule, and whether a redirect
+        // has already tainted it (`Origin: null` from then on).
+        let document_url = self.installed_document_url();
         let mut redirected_cross_origin = false;
         // M3-47: once any hop of the chain was preflight-gated,
         // every later hop's actual response is checked too.
@@ -1909,7 +1960,8 @@ impl<R: Resolver> Client<R> {
         loop {
             let prepared = self.prepare(&current)?;
             let original = current.canonical.clone();
-            let cors_context = self.cors_hop_context(&prepared, None, redirected_cross_origin);
+            let cors_context =
+                self.cors_hop_context(&prepared, &method, None, redirected_cross_origin);
             let preflighted = self
                 .maybe_cors_preflight(
                     &prepared,
@@ -1924,7 +1976,7 @@ impl<R: Resolver> Client<R> {
             // document context (navigations and no-context
             // fetches carry none — `cors_context` is `None`).
             let mut extra_headers: Vec<(String, String)> = Vec::new();
-            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref(), &method) {
+            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
                 extra_headers.push(("origin".to_string(), origin));
             }
             let hop = self
@@ -1952,21 +2004,22 @@ impl<R: Resolver> Client<R> {
             let follow =
                 is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
             // M3-47: the actual-response CORS check runs on
-            // final responses (a followed redirect is checked
-            // at its final hop), ahead of cookie storage so a
-            // refused response's cookies are not stored either.
+            // every gated/CORS-mode response — a redirect that
+            // will be followed included, checked at the hop
+            // that produced it (Fetch "HTTP fetch" runs the
+            // CORS check before redirect handling) — ahead of
+            // cookie storage so a refused response's cookies
+            // are not stored either.
             let gated = preflighted || chain_preflighted;
             chain_preflighted = gated;
-            if !follow {
-                self.check_cors_actual_response(
-                    &prepared,
-                    &method,
-                    &hop.headers,
-                    cors_context.as_ref(),
-                    gated,
-                )
-                .await?;
-            }
+            self.check_cors_actual_response(
+                &prepared,
+                &method,
+                &hop.headers,
+                cors_context.as_ref(),
+                gated,
+            )
+            .await?;
             self.store_cookies(&prepared, &hop.headers).await;
             self.record_hsts_for_hop(&prepared, &hop.headers);
             self.check_coep(&prepared, &hop.headers)?;
@@ -2011,11 +2064,12 @@ impl<R: Resolver> Client<R> {
                         next_url.scheme()
                     )));
                 }
-                // M3-47: a cross-origin redirect makes the
-                // request's origin opaque for later hops (their
-                // preflights and actual requests carry
-                // `Origin: null`).
-                if !policy::is_same_origin(&current.url, &next_url) {
+                // M3-47: a redirect taints the request's
+                // origin only per Fetch's rule (see
+                // `redirect_taints_origin`): later hops then
+                // carry `Origin: null` on their preflights
+                // and actual requests.
+                if Self::redirect_taints_origin(document_url.as_ref(), &current.url, &next_url) {
                     redirected_cross_origin = true;
                 }
                 let (next_method, next_chunks) = redirect_rewrite(status, &method, &chunks);
@@ -2176,16 +2230,20 @@ impl<R: Resolver> Client<R> {
     ) -> Result<StreamingResponse> {
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
-        // M3-47: see `request_inner` — a cross-origin redirect
-        // makes the request's origin opaque for later hops, and
-        // a preflight-gated hop gates the rest of the chain.
+        // M3-47: see `request_inner` — the request origin for
+        // the redirect-taint rule, read once for the chain.
+        let document_url = self.installed_document_url();
         let mut redirected_cross_origin = false;
         let mut chain_preflighted = false;
         loop {
             let prepared = self.prepare_inner(&current, kind_override)?;
             let original = current.canonical.clone();
-            let cors_context =
-                self.cors_hop_context(&prepared, kind_override, redirected_cross_origin);
+            let cors_context = self.cors_hop_context(
+                &prepared,
+                &Method::GET,
+                kind_override,
+                redirected_cross_origin,
+            );
             // GET is always simple, so this preflights nothing
             // today; it keeps the streaming entry point on the
             // same per-hop CORS gate as the buffered one.
@@ -2199,9 +2257,7 @@ impl<R: Resolver> Client<R> {
                 )
                 .await?;
             let mut extra_headers: Vec<(String, String)> = Vec::new();
-            if let Some(origin) =
-                Self::cors_actual_origin_header(cors_context.as_ref(), &Method::GET)
-            {
+            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
                 extra_headers.push(("origin".to_string(), origin));
             }
             let hop = self
@@ -2227,21 +2283,20 @@ impl<R: Resolver> Client<R> {
             // budget exceeded mid-chain is an error.
             let follow =
                 is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
-            // M3-47: check the final response before it is
-            // handed to the caller as a stream (see
-            // `request_inner`).
+            // M3-47: check every gated/CORS-mode response
+            // before it is handed to the caller as a stream —
+            // a followed redirect included, at its own hop
+            // (see `request_inner`).
             let gated = preflighted || chain_preflighted;
             chain_preflighted = gated;
-            if !follow {
-                self.check_cors_actual_response(
-                    &prepared,
-                    &Method::GET,
-                    &hop.headers,
-                    cors_context.as_ref(),
-                    gated,
-                )
-                .await?;
-            }
+            self.check_cors_actual_response(
+                &prepared,
+                &Method::GET,
+                &hop.headers,
+                cors_context.as_ref(),
+                gated,
+            )
+            .await?;
             self.store_cookies(&prepared, &hop.headers).await;
             self.record_hsts_for_hop(&prepared, &hop.headers);
             self.check_coep(&prepared, &hop.headers)?;
@@ -2272,7 +2327,7 @@ impl<R: Resolver> Client<R> {
                         next_url.scheme()
                     )));
                 }
-                if !policy::is_same_origin(&current.url, &next_url) {
+                if Self::redirect_taints_origin(document_url.as_ref(), &current.url, &next_url) {
                     redirected_cross_origin = true;
                 }
                 redirects_done += 1;
