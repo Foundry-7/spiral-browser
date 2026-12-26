@@ -15,7 +15,7 @@
 
 [harnesses.claude-code]
 description = "Claude Code CLI. Reads AGENTS.md (see the CLAUDE.md pointer). Owner subscription: Claude."
-available = true
+available = false # owner-directed 2026-12-26: held for another project; auto-routing falls to opencode/antigravity-cli. Flip back to true to restore.
 vendor = "anthropic"
 cli = "claude"
 cli_package = "@anthropic-ai/claude-code"
