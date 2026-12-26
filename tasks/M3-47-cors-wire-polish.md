@@ -347,3 +347,74 @@ Commands run this round (each as its own call):
 - `git status --short` / `git diff --stat` — only the three
   `crates/spiral-network/` files and this task file modified;
   no files outside `owns:`.
+
+Fix round (PR #194 review, REQUEST CHANGES by foundryseven on
+`742936fd`):
+
+Test-coverage blockers only; no behaviour change. All inside
+the task's `owns:` (`crates/spiral-network/`).
+
+1. **WebSocket `Origin` coverage.** New recording server
+   (`spawn_recording_ws_server` in `tests/common/mod.rs`,
+   storing the upgrade request) drives `connect_websocket`
+   under an installed `SecurityContext` in
+   `tests/websocket_client.rs`:
+   `websocket_under_document_context_sends_serialised_origin`
+   (non-navigation document sends `Origin: <serialised
+   origin>`, and the echo still works),
+   `websocket_under_opaque_document_context_sends_null_origin`
+   (opaque `data:` document sends `Origin: null`),
+   `websocket_under_navigation_context_sends_no_origin`
+   (navigation context sends no `Origin`), and
+   `websocket_without_context_sends_no_origin` (no context
+   sends no `Origin`). The handshake layer itself is pinned
+   by `handshake_sends_origin_when_supplied` in
+   `src/websocket.rs` (`perform_handshake` with
+   `Some(origin)` emits that exact value). Probe-verified
+   this round: forcing the `ws_origin` computation to `None`
+   fails the two send cases; guarding the `perform_handshake`
+   emission with `false` fails the handshake unit test; both
+   probes were reverted before the final runs.
+2. **Streaming engine CORS coverage.** Three new cases in
+   `tests/cors_preflight.rs` drive `get_streaming` /
+   `get_streaming_for_kind` under a `Connect` document
+   context: `cors_streaming_sends_actual_origin_and_delivers_granted_body`
+   (actual-request `Origin` emission on both entry points, granted
+   body delivered), `cors_streaming_refuses_ungranted_response_before_delivery`
+   (ungranted cross-origin response fails the call before any
+   `StreamingResponse` is handed out), and
+   `cors_streaming_redirect_taints_origin_to_null_after_cross_origin_hop`
+   (`Origin` becomes `null` after a cross-origin hop from an
+   already cross-origin URL). Probe-verified this round:
+   dropping the streaming `Origin` header fails all three;
+   dropping the streaming actual-response check fails the
+   refusal case; dropping the streaming redirect-taint update
+   fails the taint case; all probes reverted before the final
+   runs.
+3. The leftover paragraph is unchanged, per the review (M3-90
+   naming already correct; nothing proposed or created here).
+
+Commands run this round (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-network --test websocket_client -- websocket_` — 7 passed.
+- `cargo test -p spiral-network --lib -- handshake_sends_origin_when_supplied handshake_surfaces_response_headers` — 2 passed.
+- `cargo test -p spiral-network --test cors_preflight -- cors_streaming` — 3 passed.
+- The five mutation probes above (streaming `Origin`, streaming
+  check, streaming taint, `ws_origin`, handshake emission) —
+  each failed the named cases as expected; every probe
+  reverted afterwards.
+- `cargo test -p spiral-network --test cors_preflight` — 29 passed.
+- `cargo test -p spiral-network --test websocket_client` — 7 passed.
+- `cargo test -p spiral-network` — every suite green (126 lib
+  tests, including the new handshake unit test).
+- `cargo fmt -p spiral-network` — applied; `cargo fmt --check
+  -p spiral-network` — clean (no output).
+- `bash scripts/audit-doc-drift.sh` — 0 findings.
+- `just check` — ALL GREEN (fmt, clippy, workspace tests,
+  build, orphan-exports, tool-coverage and doc-drift audits;
+  first invocation was cut off by the shell timeout mid-suite,
+  the rerun with a longer timeout completed green).
+- `git status --short` — only the four
+  `crates/spiral-network/` files modified (plus this task
+  file); no files outside `owns:`.

@@ -1249,3 +1249,175 @@ async fn redirect_response_without_cors_grant_is_refused_before_following() {
         "a refused redirect response's cookies are not stored"
     );
 }
+
+// --- Review round on PR #194: the streaming engine's CORS path ---
+//
+// `get_streaming` / `get_streaming_for_kind` run the same
+// per-hop CORS gate as the buffered `get`/`request` paths
+// (`cors_hop_context`, preflight, actual-response check,
+// redirect taint), but the buffered fixtures above cannot
+// prove the streaming loop wires them in: its preflight call,
+// its `Origin` extra header and its check-ahead-of-delivery
+// are separate code (M3-47 review round). These three cases
+// drive the streaming entry points directly, under a
+// `Connect` document context, for each streaming-only surface.
+
+#[tokio::test]
+async fn cors_streaming_sends_actual_origin_and_delivers_granted_body() {
+    // Actual-request `Origin` emission on the streaming
+    // request itself: the recorded hop carries the document
+    // origin, and the granted body streams through to the
+    // caller. Exercised through both the installed `Connect`
+    // context (`get_streaming`) and an explicit kind override
+    // (`get_streaming_for_kind`), which must agree.
+    let server = start(|_req: &RecordedRequest| {
+        raw_response(
+            "200 OK",
+            &[("Access-Control-Allow-Origin", "http://example.com")],
+            "streamed-ok",
+        )
+    });
+
+    let via_context = loopback_client();
+    via_context.set_security_context(Some(doc_context("http://example.com/page")));
+    let response = via_context
+        .get_streaming(&format!("{}/via-context", server.base()))
+        .await
+        .expect("granted streaming GET proceeds");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("http://example.com")
+    );
+    let collected = response.collect().await.expect("streamed body collects");
+    assert_eq!(collected.body, b"streamed-ok");
+
+    // The installed context declares `ScriptElem`; the override
+    // makes this entry a CORS-mode `Connect` fetch by kind.
+    let via_kind = loopback_client();
+    let mut script_context = doc_context("http://example.com/page");
+    script_context.fetch_kind = CspFetchKind::ScriptElem;
+    via_kind.set_security_context(Some(script_context));
+    let response = via_kind
+        .get_streaming_for_kind(
+            &format!("{}/via-kind", server.base()),
+            CspFetchKind::Connect,
+        )
+        .await
+        .expect("kind-overridden streaming GET proceeds");
+    assert_eq!(response.status(), 200);
+    let collected = response.collect().await.expect("streamed body collects");
+    assert_eq!(collected.body, b"streamed-ok");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    for request in &recorded {
+        assert_eq!(
+            request.header("origin"),
+            Some("http://example.com"),
+            "streaming actual request carries Origin: {request:?}"
+        );
+        assert_eq!(request.method, "GET");
+    }
+}
+
+#[tokio::test]
+async fn cors_streaming_refuses_ungranted_response_before_delivery() {
+    // Actual-response refusal on the streaming path: a
+    // CORS-mode streaming GET whose response carries no
+    // `Access-Control-Allow-Origin` fails the call itself —
+    // no `StreamingResponse` is handed to the caller, so the
+    // ungranted body can never be read. The request did go
+    // out (the gate is on consuming the response).
+    let server = start(|_req: &RecordedRequest| raw_response("200 OK", &[], "secret-body"));
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let err = match client
+        .get_streaming(&format!("{}/data", server.base()))
+        .await
+    {
+        Ok(_) => panic!("ungranted streaming response must fail before delivery"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS actual response refused"),
+        "got: {err}"
+    );
+    assert!(
+        err.to_string().contains("Access-Control-Allow-Origin"),
+        "got: {err}"
+    );
+
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the actual GET was sent, its response refused: {recorded:?}"
+    );
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(
+        recorded[0].header("origin"),
+        Some("http://example.com"),
+        "the refused streaming request still carried Origin"
+    );
+}
+
+#[tokio::test]
+async fn cors_streaming_redirect_taints_origin_to_null_after_cross_origin_hop() {
+    // Cross-origin redirect taint on the streaming path: the
+    // chain starts cross-origin with the document, so the
+    // first hop's redirect from an already cross-origin URL
+    // taints the request origin — the hop at the second
+    // origin carries `Origin: null` and must be granted
+    // exactly that. (The first redirect is itself checked
+    // at its hop and grants the document origin.)
+    let target = start(|_req: &RecordedRequest| {
+        raw_response(
+            "200 OK",
+            &[("Access-Control-Allow-Origin", "null")],
+            "final-ok",
+        )
+    });
+    let target_base = target.base();
+    let origin_server = start(move |_req: &RecordedRequest| {
+        raw_response(
+            "302 Found",
+            &[
+                ("Access-Control-Allow-Origin", "http://example.com"),
+                ("Location", &format!("{target_base}/final")),
+            ],
+            "",
+        )
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let response = client
+        .get_streaming(&format!("{}/start", origin_server.base()))
+        .await
+        .expect("tainted streaming redirect proceeds to the null grant");
+    assert_eq!(response.status(), 200);
+    let collected = response.collect().await.expect("streamed body collects");
+    assert_eq!(collected.body, b"final-ok");
+
+    let first_requests = origin_server.requests();
+    assert_eq!(first_requests.len(), 1, "{first_requests:?}");
+    assert_eq!(
+        first_requests[0].header("origin"),
+        Some("http://example.com"),
+        "the chain starts with the real origin"
+    );
+
+    let target_requests = target.requests();
+    assert_eq!(target_requests.len(), 1, "{target_requests:?}");
+    assert_eq!(
+        target_requests[0].header("origin"),
+        Some("null"),
+        "after a cross-origin hop from a cross-origin URL the streaming \
+         request sends Origin: null"
+    );
+}

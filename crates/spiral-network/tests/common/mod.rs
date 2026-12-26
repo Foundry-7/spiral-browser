@@ -291,6 +291,70 @@ pub fn write_server_frame(stream: &mut std::net::TcpStream, opcode: u8, payload:
     let _ = stream.flush();
 }
 
+/// Loopback RFC 6455 server that records the upgrade request's
+/// headers (for `Origin` assertions) and otherwise behaves like
+/// [`spawn_ws_server`]: text frames echoed prefixed `echo:`.
+/// Returns the port and a handle to the recorded handshake
+/// request (populated once the handshake arrives).
+pub fn spawn_recording_ws_server() -> (u16, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ws server");
+    let port = listener.local_addr().expect("addr").port();
+    let recorded: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let recorded_thread = std::sync::Arc::clone(&recorded);
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut raw = Vec::new();
+        let mut byte = [0u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => raw.push(byte[0]),
+                _ => return,
+            }
+        }
+        let request = String::from_utf8_lossy(&raw).into_owned();
+        *recorded_thread.lock().expect("recorded lock") = Some(request.clone());
+        assert!(
+            request.starts_with("GET /chat "),
+            "unexpected request line: {request:?}"
+        );
+        assert_eq!(
+            header_value(&request, "sec-websocket-version").as_deref(),
+            Some("13")
+        );
+        let key = header_value(&request, "sec-websocket-key").expect("client key");
+        let accept = compute_accept_key(&key);
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(response.as_bytes()).is_err() {
+            return;
+        }
+        loop {
+            let Some((opcode, payload)) = read_client_frame(&mut stream) else {
+                return;
+            };
+            match opcode {
+                1 => {
+                    let mut echo = b"echo:".to_vec();
+                    echo.extend_from_slice(&payload);
+                    write_server_frame(&mut stream, 1, &echo);
+                }
+                2 => write_server_frame(&mut stream, 2, &payload),
+                8 => {
+                    write_server_frame(&mut stream, 8, &[]);
+                    return;
+                }
+                9 => write_server_frame(&mut stream, 10, &payload),
+                _ => return,
+            }
+        }
+    });
+    (port, recorded)
+}
+
 /// Loopback RFC 6455 echo server for `GET /chat` (one connection):
 /// text frames are echoed prefixed `echo:`.
 pub fn spawn_ws_server() -> u16 {

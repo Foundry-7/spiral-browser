@@ -862,6 +862,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_sends_origin_when_supplied() {
+        // M3-47 review round: `perform_handshake` with
+        // `Some(origin)` puts that exact value on the wire;
+        // removing the emission must fail here even before the
+        // client-level `ws_origin` computation is exercised.
+        let (client_end, mut server_end) = tokio::io::duplex(8192);
+        let handle = tokio::spawn(async move {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while !raw.ends_with(b"\r\n\r\n") {
+                server_end.read_exact(&mut byte).await.expect("read req");
+                raw.push(byte[0]);
+            }
+            let text = String::from_utf8(raw).expect("utf8 request");
+            let origin = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("origin") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("Origin header present");
+            assert_eq!(origin, "http://example.com");
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("client key present");
+            let accept = compute_accept_key(&key);
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            server_end
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 101");
+            server_end
+        });
+        let _ws = perform_handshake(client_end, "127.0.0.1", "/chat", Some("http://example.com"))
+            .await
+            .expect("handshake");
+        let _server_end = handle.await.expect("server task");
+    }
+
+    #[tokio::test]
     async fn handshake_rejects_case_mismatched_accept() {
         // Base64 is case-sensitive: an accept value differing only
         // by letter case must not satisfy the RFC 6455 comparison.
