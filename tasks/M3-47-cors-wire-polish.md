@@ -1,9 +1,9 @@
 ---
 id: M3-47
 title: CORS/HSTS wire polish — preflight cache, actual-request Origin, wss STS recording
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-47
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-07
 owns:
