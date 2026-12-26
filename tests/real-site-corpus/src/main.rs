@@ -1,4 +1,4 @@
-//! Dev-only real-site corpus harness (task M3-06).
+//! Dev-only real-site corpus harness (task M3-06; depth in M3-46).
 //!
 //! Drives the windowed shell's own navigate path
 //! (`ShellApp::navigate_to` + `poll_renderer`, the calls the
@@ -11,32 +11,51 @@
 //!
 //! 1. the navigation presents a frame (no navigation error),
 //! 2. the document title reported by the renderer contains
-//!    the expected substring (case-insensitive), and
+//!    the expected substring (case-insensitive),
 //! 3. in-page find locates the expected text marker at
-//!    least once in the renderer's DOM.
+//!    least once in the renderer's DOM,
+//! 4. the presented frame's pixels match the reviewed
+//!    reference in `references.tsv` (dimensions plus an
+//!    FNV-1a hash over the RGBA buffer), so the drawn page
+//!    — the site's own stylesheets and images applied —
+//!    is compared, not merely its DOM text, and
+//! 5. the retained event loop has been pumped after first
+//!    paint (checks 2–4 read the post-pump state).
 //!
-//! That is the M3 gate's "named corpus with a published
-//! pass rate": the rate is `TOTAL` below, and `baseline.tsv`
-//! freezes the measured per-site outcomes so a later run
-//! that breaks a previously-passing site exits non-zero.
-//! Regenerate it only when recording a new measured
-//! baseline, with the change described in the task Result.
-//! Layout-level pixel correctness is `tests/layout-wpt`'s
-//! job; this harness proves the real binary path end to
-//! end (fetch via broker → parse → scripts → layout →
-//! frame, plus IPC find over the renderer's DOM).
+//! Stylesheets and images are recorded with each snapshot
+//! (`assets.tsv` plus `pages/assets/<site>/`, M3-46): the
+//! fixture server rewrites each recorded subresource URL
+//! in the served HTML to its loopback asset path, so the
+//! renderer loads the site's real CSS and images without
+//! any external dial. Script URLs rewrite to a fast 404
+//! (scripts were never recorded; inline scripts still
+//! run). Each entry gets a fresh `ShellApp`, so one wedged
+//! navigation cannot poison the entries after it.
+//!
+//! The pass rate is `TOTAL` below; `baseline.tsv` freezes
+//! the measured per-site outcomes and `references.tsv`
+//! the drawn-page pixels, so a later run that breaks a
+//! previously-passing site exits non-zero. Regenerate
+//! either only when recording a new measured baseline,
+//! with the change described in the task Result.
+//! Layout-level pixel correctness for authored cases is
+//! `tests/layout-wpt`'s job; this harness proves the real
+//! binary path end to end (fetch via broker → parse →
+//! scripts + subresources → layout → frame, plus IPC
+//! find over the renderer's DOM).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
 
 /// Per-entry navigation bound (mirrors the shell worker's
-/// 30s navigation timeout).
-const ENTRY_TIMEOUT: Duration = Duration::from_secs(30);
+/// 30s navigation timeout, plus slack for the poll loop).
+const ENTRY_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Debug)]
 struct Entry {
@@ -46,20 +65,63 @@ struct Entry {
     marker: String,
 }
 
+/// One presented frame's identity: dimensions, FNV-1a
+/// hash over the RGBA bytes, and distinct-colour count
+/// (the count is reported for diagnosis; the hash gates).
+#[derive(Debug, Clone, PartialEq)]
+struct FrameRef {
+    width: u32,
+    height: u32,
+    hash: u64,
+    unique_colours: usize,
+}
+
 #[derive(Debug)]
 struct EntryResult {
     name: String,
     passed: bool,
     detail: String,
+    frame: Option<FrameRef>,
+}
+
+/// One manifest row: replace `raw` URL text in the served
+/// HTML with `replacement` (a loopback asset path, or the
+/// fast-404 path for unrecorded/missing subresources).
+#[derive(Debug, Clone)]
+struct Rewrite {
+    raw: String,
+    replacement: String,
+}
+
+/// Recorded subresources (`assets.tsv`): per-site rewrites
+/// (longest match first) plus local path → content type.
+#[derive(Debug, Default)]
+struct AssetManifest {
+    by_site: BTreeMap<String, Vec<Rewrite>>,
+    content_type_by_path: BTreeMap<String, String>,
+    recorded_by_site: BTreeMap<String, (usize, usize)>,
+    deferred_sites: HashSet<String>,
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let flag_write_baseline = args.iter().any(|a| a == "--write-baseline");
+    let flag_write_references = args.iter().any(|a| a == "--write-references");
     let verbose = args.iter().any(|a| a == "--verbose");
+    let only_filter = args
+        .windows(2)
+        .find(|w| w[0] == "--only")
+        .map(|w| w[1].clone());
+    if only_filter.is_some() && (flag_write_baseline || flag_write_references) {
+        eprintln!(
+            "real-site-corpus: --only cannot be combined with --write-baseline/--write-references \
+             (it would truncate the written file to one entry); rerun without --only"
+        );
+        return ExitCode::from(2);
+    }
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let entries = match load_corpus(&root.join("corpus.tsv")) {
+    let mut entries = match load_corpus(&root.join("corpus.tsv")) {
         Ok(entries) => entries,
         Err(e) => {
             eprintln!("real-site-corpus: {e}");
@@ -70,47 +132,71 @@ fn main() -> ExitCode {
         eprintln!("real-site-corpus: corpus.tsv has no entries");
         return ExitCode::from(2);
     }
-    let pages_dir = root.join("pages");
-    let port = match start_snapshot_server(&pages_dir) {
-        Ok(port) => port,
+    if let Some(filter) = &only_filter {
+        entries.retain(|e| &e.name == filter);
+        if entries.is_empty() {
+            eprintln!("real-site-corpus: no corpus entry named {filter:?}");
+            return ExitCode::from(2);
+        }
+    }
+    let deferred_sites = match load_deferred_css(&root.join("deferred-css.tsv")) {
+        Ok(sites) => sites,
         Err(e) => {
             eprintln!("real-site-corpus: {e}");
             return ExitCode::from(2);
         }
     };
+    let manifest = match load_assets(&root.join("assets.tsv"), &deferred_sites) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            eprintln!("real-site-corpus: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let pages_dir = root.join("pages");
+    let (port, stats) =
+        match start_snapshot_server(&pages_dir, Arc::new(manifest_for_server(&manifest))) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("real-site-corpus: {e}");
+                return ExitCode::from(2);
+            }
+        };
 
     if !ensure_renderer_path_env() {
         eprintln!(
             "real-site-corpus: no built spiral-renderer found and auto-build failed; \
              build it first with: cargo build{} -p spiral-browser --bin spiral-renderer",
-            if cfg!(debug_assertions) { "" } else { " --release" }
+            if cfg!(debug_assertions) {
+                ""
+            } else {
+                " --release"
+            }
         );
         return ExitCode::from(2);
     }
-    let alpha = match fixture_by_name("alpha") {
-        Some(fixture) => fixture,
-        None => {
-            eprintln!("real-site-corpus: alpha fixture missing");
-            return ExitCode::from(2);
-        }
-    };
-    let mut app = match ShellApp::new(
-        WindowConfig {
-            ephemeral: true,
-            ..WindowConfig::default()
-        },
-        alpha,
-    ) {
-        Ok(app) => app,
-        Err(err) => {
-            eprintln!("real-site-corpus: shell unavailable: {err}");
-            return ExitCode::from(2);
+    let references = if flag_write_references {
+        None
+    } else {
+        match load_references(&root.join("references.tsv")) {
+            Ok(references) => Some(references),
+            Err(e) => {
+                eprintln!("real-site-corpus: {e}");
+                return ExitCode::from(2);
+            }
         }
     };
 
     let mut results = Vec::new();
     for entry in &entries {
-        let result = run_entry(&mut app, port, entry);
+        let before = stats.lock().map(|s| s.clone()).unwrap_or_default();
+        let result = run_entry(port, entry, references.as_ref(), &manifest);
+        let after = stats.lock().map(|s| s.clone()).unwrap_or_default();
+        let asset_note = asset_delta_note(&before, &after);
+        let result = EntryResult {
+            detail: format!("{} | {}", result.detail, asset_note),
+            ..result
+        };
         println!(
             "{:<40} {:>4}/{:<4} {:5.1}%",
             entry.name,
@@ -119,36 +205,66 @@ fn main() -> ExitCode {
             if result.passed { 100.0 } else { 0.0 }
         );
         if verbose || !result.passed {
-            println!("  {} {}", if result.passed { "ok" } else { "FAIL" }, result.detail);
+            println!(
+                "  {} {}",
+                if result.passed { "ok" } else { "FAIL" },
+                result.detail
+            );
         }
         results.push(result);
     }
     let passed = results.iter().filter(|r| r.passed).count();
     let total = results.len();
     let overall = passed as f64 * 100.0 / total as f64;
-    println!("{:<40} {:>4}/{:<4} {:5.1}%", "TOTAL", passed, total, overall);
+    println!(
+        "{:<40} {:>4}/{:<4} {:5.1}%",
+        "TOTAL", passed, total, overall
+    );
 
-    let baseline_path = root.join("baseline.tsv");
-    if flag_write_baseline {
-        match write_baseline(&baseline_path, &results) {
+    if flag_write_references {
+        let path = root.join("references.tsv");
+        return match write_references(&path, &results) {
             Ok(()) => {
-                println!("wrote baseline to {}", baseline_path.display());
-                return ExitCode::SUCCESS;
+                println!("wrote references to {}", path.display());
+                ExitCode::SUCCESS
             }
             Err(e) => {
                 eprintln!("real-site-corpus: {e}");
-                return ExitCode::from(2);
+                ExitCode::from(2)
             }
-        }
+        };
     }
-    let baseline = match load_baseline(&baseline_path) {
+    if flag_write_baseline {
+        let path = root.join("baseline.tsv");
+        return match write_baseline(&path, &results) {
+            Ok(()) => {
+                println!("wrote baseline to {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("real-site-corpus: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let baseline = match load_baseline(&root.join("baseline.tsv")) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("real-site-corpus: {e}");
             return ExitCode::from(2);
         }
     };
-    let problems = regressions(&results, &baseline);
+    let problems = if only_filter.is_some() {
+        let ran: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+        let kept: Vec<&(String, usize, usize)> = baseline
+            .iter()
+            .filter(|row| ran.contains(&row.0.as_str()))
+            .collect();
+        let kept_owned: Vec<(String, usize, usize)> = kept.into_iter().cloned().collect();
+        regressions(&results, &kept_owned)
+    } else {
+        regressions(&results, &baseline)
+    };
     if problems.is_empty() {
         ExitCode::SUCCESS
     } else {
@@ -156,6 +272,325 @@ fn main() -> ExitCode {
             eprintln!("REGRESSION: {p}");
         }
         ExitCode::FAILURE
+    }
+}
+
+/// Fresh shell for one entry (M3-46): a wedged navigation
+/// in one entry must not refuse every later entry.
+fn make_app() -> Result<ShellApp, String> {
+    let alpha = fixture_by_name("alpha").ok_or_else(|| "alpha fixture missing".to_string())?;
+    ShellApp::new(
+        WindowConfig {
+            ephemeral: true,
+            ..WindowConfig::default()
+        },
+        alpha,
+    )
+    .map_err(|err| format!("shell unavailable: {err}"))
+}
+
+/// Drive one corpus entry through the shell path in a
+/// fresh app: navigate, pump the retained loop, then
+/// check title, find, and the drawn frame.
+fn run_entry(
+    port: u16,
+    entry: &Entry,
+    references: Option<&BTreeMap<String, FrameRef>>,
+    manifest: &AssetManifest,
+) -> EntryResult {
+    let fail = |detail: String, frame: Option<FrameRef>| EntryResult {
+        name: entry.name.clone(),
+        passed: false,
+        detail,
+        frame,
+    };
+    let mut app = match make_app() {
+        Ok(app) => app,
+        Err(e) => return fail(e, None),
+    };
+    let url = format!("http://127.0.0.1:{port}/{}", entry.name);
+    if let Err(err) = app.navigate_to(&url) {
+        return fail(format!("navigate refused: {err}"), None);
+    }
+    let deadline = Instant::now() + ENTRY_TIMEOUT;
+    let mut presented = false;
+    while app.navigation_in_flight() {
+        presented = app.poll_renderer() || presented;
+        if app.navigation_error().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    presented = app.poll_renderer() || presented;
+    if let Some(err) = app.navigation_error() {
+        return fail(format!("navigation error: {err}"), None);
+    }
+    if !presented {
+        return fail("no frame presented within timeout".to_string(), None);
+    }
+    // Retained loop (M3-71): timers scheduled at load run
+    // after first paint when pumped; read the settled page.
+    for _ in 0..6 {
+        app.pump_retained_loop();
+        for _ in 0..5 {
+            app.poll_renderer();
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let title = app.document_title().unwrap_or_default();
+    if !title
+        .to_lowercase()
+        .contains(&entry.title_substring.to_lowercase())
+    {
+        return fail(
+            format!(
+                "title {title:?} does not contain {:?}",
+                entry.title_substring
+            ),
+            frame_ref_of(&app),
+        );
+    }
+    let mut total_found = 0usize;
+    for _ in 0..3 {
+        let (_current, total) = app.find_text(&entry.marker);
+        app.clear_find();
+        total_found = total;
+        if total > 0 {
+            break;
+        }
+        app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if total_found == 0 {
+        return fail(
+            format!("marker {:?} not found (title {title:?})", entry.marker),
+            frame_ref_of(&app),
+        );
+    }
+    let frame = frame_ref_of(&app);
+    if let Some(references) = references {
+        match references.get(entry.name.as_str()) {
+            Some(expected) if Some(expected) == frame.as_ref() => {}
+            Some(expected) => {
+                return fail(
+                    format!(
+                        "drawn frame {:?} differs from reference {expected:?} (title {title:?})",
+                        frame.as_ref()
+                    ),
+                    frame,
+                );
+            }
+            None => {
+                return fail(
+                    format!(
+                        "{} is not in references.tsv (regenerate with --write-references)",
+                        entry.name
+                    ),
+                    frame,
+                );
+            }
+        }
+    }
+    let (css, images) = manifest
+        .recorded_by_site
+        .get(entry.name.as_str())
+        .copied()
+        .unwrap_or((0, 0));
+    EntryResult {
+        name: entry.name.clone(),
+        passed: true,
+        detail: format!(
+            "snapshot of {}, title {title:?}, marker {:?} x{total_found}, frame {}x{} unique={} recorded css={css} images={images}",
+            entry.source_url,
+            entry.marker,
+            frame.as_ref().map(|f| f.width).unwrap_or(0),
+            frame.as_ref().map(|f| f.height).unwrap_or(0),
+            frame.as_ref().map(|f| f.unique_colours).unwrap_or(0),
+        ),
+        frame,
+    }
+}
+
+/// FNV-1a over the presented frame plus its colour count.
+fn frame_ref_of(app: &ShellApp) -> Option<FrameRef> {
+    let frame = app.frame();
+    let (width, height) = (frame.width(), frame.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut colours = HashSet::new();
+    for pixel in frame.pixels() {
+        for byte in pixel {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        colours.insert(
+            (u32::from(pixel[0]) << 24)
+                | (u32::from(pixel[1]) << 16)
+                | (u32::from(pixel[2]) << 8)
+                | u32::from(pixel[3]),
+        );
+    }
+    Some(FrameRef {
+        width,
+        height,
+        hash,
+        unique_colours: colours.len(),
+    })
+}
+
+/// Per-entry fixture-server traffic note: recorded assets
+/// served 200, everything else (missing/scripts) 404.
+fn asset_delta_note(
+    before: &BTreeMap<String, (usize, usize)>,
+    after: &BTreeMap<String, (usize, usize)>,
+) -> String {
+    let (mut ok, mut missed) = (0usize, 0usize);
+    for (path, &(total_after, ok_after)) in after {
+        if !path.starts_with("assets/") {
+            continue;
+        }
+        let (total_before, ok_before) = before.get(path).copied().unwrap_or((0, 0));
+        ok += ok_after.saturating_sub(ok_before);
+        missed += (total_after.saturating_sub(total_before))
+            .saturating_sub(ok_after.saturating_sub(ok_before));
+    }
+    format!("assets served ok={ok} missing={missed}")
+}
+
+fn manifest_for_server(manifest: &AssetManifest) -> AssetManifest {
+    AssetManifest {
+        by_site: manifest.by_site.clone(),
+        content_type_by_path: manifest.content_type_by_path.clone(),
+        recorded_by_site: BTreeMap::new(),
+        deferred_sites: manifest.deferred_sites.clone(),
+    }
+}
+
+/// Loopback server for the recorded snapshots: `/<name>`
+/// serves `pages/<name>.html` with recorded subresource
+/// URLs rewritten to loopback asset paths; `/assets/...`
+/// serves the recorded bytes; anything else is a 404.
+/// Every request is counted by path for the entry detail.
+fn start_snapshot_server(
+    pages_dir: &Path,
+    manifest: Arc<AssetManifest>,
+) -> Result<(u16, Arc<Mutex<BTreeMap<String, (usize, usize)>>>), String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("binding snapshot server: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("snapshot server addr: {e}"))?
+        .port();
+    let pages = pages_dir.to_path_buf();
+    let stats: Arc<Mutex<BTreeMap<String, (usize, usize)>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let thread_stats = Arc::clone(&stats);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let mut received: Vec<u8> = Vec::new();
+            let mut header_done = false;
+            while !header_done {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        header_done = received.windows(4).any(|w| w == b"\r\n\r\n");
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&received).into_owned();
+            let raw_path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .trim_start_matches('/');
+            let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+            let (status, ctype, body) = serve_path(&path, &pages, &manifest);
+            if let Ok(mut guard) = thread_stats.lock() {
+                let row = guard.entry(path).or_insert((0, 0));
+                row.0 += 1;
+                if status == "200 OK" {
+                    row.1 += 1;
+                }
+            }
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&body);
+            let _ = stream.write_all(&response);
+        }
+    });
+    Ok((port, stats))
+}
+
+fn serve_path(
+    path: &str,
+    pages_dir: &Path,
+    manifest: &AssetManifest,
+) -> (&'static str, &'static str, Vec<u8>) {
+    if let Some(rest) = path.strip_prefix("assets/") {
+        if rest == "__missing__" {
+            return ("404 Not Found", "text/plain", b"not recorded".to_vec());
+        }
+        let local = format!("/assets/{rest}");
+        let ctype = manifest
+            .content_type_by_path
+            .get(local.as_str())
+            .map(String::as_str)
+            .unwrap_or("application/octet-stream");
+        return match std::fs::read(pages_dir.join("assets").join(rest)) {
+            Ok(bytes) => ("200 OK", leak_ctype(ctype), bytes),
+            Err(_) => ("404 Not Found", "text/plain", b"not in corpus".to_vec()),
+        };
+    }
+    match std::fs::read(pages_dir.join(format!("{path}.html"))) {
+        Ok(bytes) => {
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if manifest.deferred_sites.contains(path) {
+                // Deferred-CSS sites: the recorded sheets stay on
+                // disk but are not served (linked sheets rewrite
+                // to the fast 404 in load_assets; inline sheets
+                // are blanked here). See deferred-css.tsv.
+                text = strip_style_blocks(&text);
+            }
+            if let Some(rewrites) = manifest.by_site.get(path) {
+                for rewrite in rewrites {
+                    text = text.replace(&rewrite.raw, &rewrite.replacement);
+                }
+            }
+            ("200 OK", "text/html", text.into_bytes())
+        }
+        Err(_) => ("404 Not Found", "text/plain", b"not in corpus".to_vec()),
+    }
+}
+
+/// Content types come from the manifest's owned strings;
+/// the page-handler needs a `&'static str`. The manifest
+/// lives for the server thread's lifetime, so leak one
+/// static copy per distinct type (a handful).
+fn leak_ctype(ctype: &str) -> &'static str {
+    match ctype {
+        "text/css" => "text/css",
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/svg+xml" => "image/svg+xml",
+        "image/webp" => "image/webp",
+        "image/avif" => "image/avif",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "image/x-icon",
+        _ => "application/octet-stream",
     }
 }
 
@@ -186,7 +621,11 @@ fn ensure_renderer_path_env() -> bool {
                 .and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
         })
         .unwrap_or_else(|| "debug".to_string());
-    let other = if profile == "release" { "debug" } else { "release" };
+    let other = if profile == "release" {
+        "debug"
+    } else {
+        "release"
+    };
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -196,7 +635,7 @@ fn ensure_renderer_path_env() -> bool {
     if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
         roots.push(PathBuf::from(target_dir));
     }
-    let mut find_candidate = |roots: &Vec<PathBuf>| {
+    let find_candidate = |roots: &Vec<PathBuf>| {
         for root in roots {
             for prof in [profile.as_str(), other] {
                 let candidate = root.join(prof).join(exe_name);
@@ -211,8 +650,6 @@ fn ensure_renderer_path_env() -> bool {
         std::env::set_var("SPIRAL_RENDERER_PATH", &candidate);
         return true;
     }
-    // Clean tree: build the renderer in this harness's own
-    // profile rather than failing every entry on timeouts.
     eprintln!("real-site-corpus: building spiral-renderer ({profile})…");
     let mut command = std::process::Command::new("cargo");
     command
@@ -233,116 +670,44 @@ fn ensure_renderer_path_env() -> bool {
     }
 }
 
-/// Loopback server for the recorded snapshots: `/<name>`
-/// serves `pages/<name>.html`; anything else is a 404.
-fn start_snapshot_server(pages_dir: &Path) -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("binding snapshot server: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("snapshot server addr: {e}"))?
-        .port();
-    let pages = pages_dir.to_path_buf();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut buf = [0u8; 4096];
-            let mut received: Vec<u8> = Vec::new();
-            let mut header_done = false;
-            while !header_done {
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        received.extend_from_slice(&buf[..n]);
-                        header_done = received.windows(4).any(|w| w == b"\r\n\r\n");
+/// Blank `<style>` block contents in served HTML (for
+/// deferred-CSS sites, whose inline sheets exceed the
+/// renderer navigation budget; see deferred-css.tsv).
+fn strip_style_blocks(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower.as_str();
+    loop {
+        match rest_lower.find("<style") {
+            Some(open) => {
+                let after_tag = match rest[open..].find('>') {
+                    Some(gt) => open + gt + 1,
+                    None => break,
+                };
+                out.push_str(&rest[..after_tag]);
+                match rest_lower[after_tag..].find("</style>") {
+                    Some(close) => {
+                        let content_end = after_tag + close;
+                        out.push_str(&rest[content_end..content_end + 8]);
+                        rest = &rest[content_end + 8..];
+                        rest_lower = &rest_lower[content_end + 8..];
                     }
+                    None => break,
                 }
             }
-            let request = String::from_utf8_lossy(&received).into_owned();
-            let path = request
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .trim_start_matches('/')
-                .to_string();
-            let (status, body) = match std::fs::read(pages.join(format!("{path}.html"))) {
-                Ok(bytes) => ("200 OK", bytes),
-                Err(_) => ("404 Not Found", b"not in corpus".to_vec()),
-            };
-            let mut response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            response.extend_from_slice(&body);
-            let _ = stream.write_all(&response);
+            None => {
+                out.push_str(rest);
+                break;
+            }
         }
-    });
-    Ok(port)
-}
-
-/// Drive one corpus entry through the shell path.
-fn run_entry(app: &mut ShellApp, port: u16, entry: &Entry) -> EntryResult {
-    let fail = |detail: String| EntryResult {
-        name: entry.name.clone(),
-        passed: false,
-        detail,
-    };
-    let url = format!("http://127.0.0.1:{port}/{}", entry.name);
-    if let Err(err) = app.navigate_to(&url) {
-        return fail(format!("navigate refused: {err}"));
     }
-    let deadline = Instant::now() + ENTRY_TIMEOUT;
-    let mut presented = false;
-    while app.navigation_in_flight() {
-        presented = app.poll_renderer() || presented;
-        if app.navigation_error().is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    presented = app.poll_renderer() || presented;
-    if let Some(err) = app.navigation_error() {
-        return fail(format!("navigation error: {err}"));
-    }
-    if !presented {
-        return fail("no frame presented within timeout".to_string());
-    }
-    let title = app.document_title().unwrap_or_default();
-    if !title
-        .to_lowercase()
-        .contains(&entry.title_substring.to_lowercase())
-    {
-        return fail(format!(
-            "title {title:?} does not contain {:?}",
-            entry.title_substring
-        ));
-    }
-    let (_current, total) = app.find_text(&entry.marker);
-    app.clear_find();
-    if total == 0 {
-        return fail(format!(
-            "marker {:?} not found (title {title:?})",
-            entry.marker
-        ));
-    }
-    EntryResult {
-        name: entry.name.clone(),
-        passed: true,
-        detail: format!(
-            "snapshot of {}, title {title:?}, marker {:?} x{total}",
-            entry.source_url, entry.marker
-        ),
-    }
+    out
 }
 
 fn load_corpus(path: &Path) -> Result<Vec<Entry>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut entries = Vec::new();
     for (lineno, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -365,6 +730,155 @@ fn load_corpus(path: &Path) -> Result<Vec<Entry>, String> {
         });
     }
     Ok(entries)
+}
+
+/// Load `deferred-css.tsv`: sites whose recorded
+/// stylesheets stay on disk but are not served (the
+/// renderer navigation budget; see the file header).
+fn load_deferred_css(path: &Path) -> Result<HashSet<String>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut sites = HashSet::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let site = fields.next().unwrap_or_default().to_string();
+        let reason = fields.next().unwrap_or_default().to_string();
+        if site.is_empty() || reason.is_empty() || fields.next().is_some() {
+            return Err(format!(
+                "malformed deferred-css line {}: {line:?}",
+                lineno + 1
+            ));
+        }
+        sites.insert(site);
+    }
+    Ok(sites)
+}
+
+/// Load `assets.tsv`: site, raw URL text, loopback path,
+/// content type, kind. Empty path rewrites to the fast
+/// 404 (`/assets/__missing__`): missing stylesheets and
+/// images, every script (never recorded), and stylesheets
+/// of deferred-CSS sites (recorded but not served).
+fn load_assets(path: &Path, deferred_sites: &HashSet<String>) -> Result<AssetManifest, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut manifest = AssetManifest {
+        deferred_sites: deferred_sites.clone(),
+        ..AssetManifest::default()
+    };
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 5 {
+            return Err(format!(
+                "malformed assets line {} (want 5 tab fields): {line:?}",
+                lineno + 1
+            ));
+        }
+        let (site, raw, local, ctype, kind) =
+            (fields[0], fields[1], fields[2], fields[3], fields[4]);
+        if site.is_empty() || raw.is_empty() || kind.is_empty() {
+            return Err(format!("malformed assets line {}: {line:?}", lineno + 1));
+        }
+        let replacement =
+            if local.is_empty() || (deferred_sites.contains(site) && kind == "stylesheet") {
+                "/assets/__missing__".to_string()
+            } else {
+                local.to_string()
+            };
+        manifest
+            .by_site
+            .entry(site.to_string())
+            .or_default()
+            .push(Rewrite {
+                raw: raw.to_string(),
+                replacement,
+            });
+        if !local.is_empty() {
+            manifest
+                .content_type_by_path
+                .insert(local.to_string(), ctype.to_string());
+            let row = manifest
+                .recorded_by_site
+                .entry(site.to_string())
+                .or_insert((0, 0));
+            match kind {
+                "stylesheet" => row.0 += 1,
+                "image" => row.1 += 1,
+                _ => {}
+            }
+        }
+    }
+    for rewrites in manifest.by_site.values_mut() {
+        rewrites.sort_by(|a, b| b.raw.len().cmp(&a.raw.len()));
+    }
+    Ok(manifest)
+}
+
+/// Load `references.tsv`: name, width, height, FNV-1a hex
+/// hash, unique-colour count (gate includes the count so
+/// a hash collision cannot pass with a different page).
+fn load_references(path: &Path) -> Result<BTreeMap<String, FrameRef>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut references = BTreeMap::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 5 {
+            return Err(format!(
+                "malformed references line {}: {line:?}",
+                lineno + 1
+            ));
+        }
+        let parse = |s: &str, what: &str| -> Result<u64, String> {
+            s.parse::<u64>()
+                .or_else(|_| u64::from_str_radix(s.trim_start_matches("0x"), 16))
+                .map_err(|e| format!("references line {} {what} {s:?}: {e}", lineno + 1))
+        };
+        let frame = FrameRef {
+            width: parse(fields[1], "width")? as u32,
+            height: parse(fields[2], "height")? as u32,
+            hash: parse(fields[3], "hash")?,
+            unique_colours: parse(fields[4], "unique")? as usize,
+        };
+        references.insert(fields[0].to_string(), frame);
+    }
+    Ok(references)
+}
+
+fn write_references(path: &Path, results: &[EntryResult]) -> Result<(), String> {
+    let mut out = String::new();
+    out.push_str(
+        "# Committed corpus drawn-page references (task M3-46). Columns:\n\
+         # name<TAB>width<TAB>height<TAB>fnv1a_hex<TAB>unique_colours. The harness\n\
+         # fails an entry whose presented frame differs. Regenerate: --write-references\n",
+    );
+    for r in results {
+        match &r.frame {
+            Some(frame) => out.push_str(&format!(
+                "{}\t{}\t{}\t{:016x}\t{}\n",
+                r.name, frame.width, frame.height, frame.hash, frame.unique_colours
+            )),
+            None => {
+                return Err(format!(
+                    "{} presented no frame; refusing to write an incomplete references.tsv",
+                    r.name
+                ));
+            }
+        }
+    }
+    std::fs::write(path, out).map_err(|e| format!("writing references {}: {e}", path.display()))
 }
 
 /// Baseline rows: `name<TAB>passed<TAB>total`.

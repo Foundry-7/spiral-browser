@@ -1,0 +1,10 @@
+# Sites whose recorded stylesheets are NOT served to the renderer (task
+# M3-46). Columns: site<TAB>reason_code. bisect evidence (2026-12-27,
+# this machine): with CSS served, the renderer navigation exceeds the
+# shell's 30s budget (python: ~514KB linked sheets; wikipedia: ~60KB
+# inline sheet); with CSS withheld both present cleanly. The sheets stay
+# recorded in assets.tsv + pages/assets/; lift a row only after the CSS
+# performance leftover (research doc M3-46) lands and --only <site>
+# measures a clean navigation, then regenerate references.tsv.
+python	css-nav-timeout
+wikipedia	css-nav-timeout

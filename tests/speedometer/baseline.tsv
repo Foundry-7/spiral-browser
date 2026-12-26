@@ -1,0 +1,11 @@
+# Committed speedometer workload checksums (task M3-46). Columns:
+# name<TAB>checksum. Timings are reported, never gated (machine-
+# dependent); medians for the measurement machine live in
+# docs/research/2026-12-measurement-depth-2.md. Regenerate:
+# --write-baseline (only when recording a new measured baseline).
+arrays	6010608
+json	29017985
+numbers	246993033
+objects	674287
+strings	671922784
+todo-model	20297850

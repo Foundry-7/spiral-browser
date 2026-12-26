@@ -1,0 +1,95 @@
+# Corpus subresource manifest (task M3-46). Columns: site<TAB>raw_match<TAB>local_path<TAB>content_type<TAB>kind
+# raw_match is the attribute value exactly as written in pages/<site>.html; the harness rewrites it to
+# local_path when serving. kind=script rows have empty local_path/content_type and serve as 404 (scripts
+# are deliberately not recorded; see README). Regenerate with .agent fetch helper history in task Result.
+example	/s.js			script
+wikipedia	portal/wikipedia.org/assets/img/Wikipedia-logo-v2.png	/assets/wikipedia/01-Wikipedia-logo-v2.png	image/png	image
+wikipedia	https://upload.wikimedia.org/wikipedia/donate/4/43/Badge-one-time.png	/assets/wikipedia/02-Badge-one-time.png	image/png	image
+wikipedia	https://upload.wikimedia.org/wikipedia/donate/4/4f/Badge-monthly.png	/assets/wikipedia/03-Badge-monthly.png	image/png	image
+wikipedia	https://upload.wikimedia.org/wikipedia/donate/d/de/Badge-workplace-giving.png	/assets/wikipedia/04-Badge-workplace-giving.png	image/png	image
+wikipedia	https://upload.wikimedia.org/wikipedia/donate/7/73/Badge-daf.png	/assets/wikipedia/05-Badge-daf.png	image/png	image
+wikipedia	https://upload.wikimedia.org/wikipedia/donate/6/6a/Badge-cga.png	/assets/wikipedia/06-Badge-cga.png	image/png	image
+wikipedia	https://upload.wikimedia.org/wikipedia/donate/8/81/Badge-endowment.png	/assets/wikipedia/07-Badge-endowment.png	image/png	image
+wikipedia	portal/wikipedia.org/assets/js/index-b42b4b8007.js			script
+wikipedia	portal/wikipedia.org/assets/js/gt-ie9-507b16b6be.js			script
+gnu	/layout.min.css			stylesheet
+gnu	/print.min.css			stylesheet
+gnu	/server/banners/fundraiser.css			stylesheet
+gnu	/graphics/heckert_gnu.transp.small.png			image
+gnu	/graphics/icons/search.png			image
+gnu	/graphics/icons/translations.png			image
+gnu	/distros/screenshots/dragora-tde-thumb.jpg			image
+gnu	/distros/screenshots/guix1.5-plasma-thumb.png			image
+gnu	/distros/screenshots/hyperbola-i3-thumb.jpg			image
+gnu	/distros/screenshots/parabola2020-lxde-thumb.jpg			image
+gnu	/distros/screenshots/pureos10-gnome3-thumb.jpg			image
+gnu	/distros/screenshots/trisquel11-mate-thumb.jpg			image
+gnu	/graphics/snowflake-purple.png			image
+gnu	/feed-icon-30x30.png			image
+gnu	/graphics/pkg-logos-250x100/liberty-eiffel.250x100.png			image
+gnu	/graphics/fsf-logo-notext-small.png			image
+kernel	https://www.kernel.org/theme/css/main.css	/assets/kernel/01-main.css	text/css	stylesheet
+kernel	https://www.kernel.org/css/ie.css			stylesheet
+kernel	https://www.kernel.org/css/ie6.css			stylesheet
+kernel	https://www.kernel.org/theme/images/icons/downloadarrow_small.png	/assets/kernel/04-downloadarrow_small.png	image/png	image
+kernel	https://www.kernel.org/theme/images/logos/akamai.png	/assets/kernel/05-akamai.png	image/png	image
+kernel	https://www.kernel.org/theme/images/logos/constellix-green-logo.png	/assets/kernel/06-constellix-green-logo.png	image/png	image
+kernel	https://www.kernel.org/theme/images/logos/fastly-logo.png	/assets/kernel/07-fastly-logo.png	image/png	image
+kernel	https://www.kernel.org/theme/images/logos/serverscom.svg	/assets/kernel/08-serverscom.svg	image/svg+xml	image
+kernel	https://www.kernel.org/theme/images/logos/google.png	/assets/kernel/09-google.png	image/png	image
+kernel	https://www.kernel.org/theme/images/logos/redhat-community.png	/assets/kernel/10-redhat-community.png	image/png	image
+kernel	https://www.kernel.org/theme/images/logos/thelinuxfoundation.png	/assets/kernel/11-thelinuxfoundation.png	image/png	image
+kernel	https://html5shiv.googlecode.com/svn/trunk/html5.js			script
+kernel	https://www.kernel.org/js/IE8.js			script
+python	/static/stylesheets/style.d4234159bd93.css	/assets/python/01-style.d4234159bd93.css	text/css	stylesheet
+python	/static/stylesheets/mq.ab4b4ea88926.css	/assets/python/02-mq.ab4b4ea88926.css	text/css	stylesheet
+python	/static/stylesheets/font-awesome.bf0c425cdb73.css	/assets/python/03-font-awesome.bf0c425cdb73.css	text/css	stylesheet
+python	https://ajax.googleapis.com/ajax/libs/jqueryui/1.12.1/themes/smoothness/jquery-ui.css	/assets/python/04-jquery-ui.css	text/css	stylesheet
+python	/static/img/python-logo.png	/assets/python/05-python-logo.png	image/png	image
+python	https://analytics.python.org/js/script.file-downloads.outbound-links.js			script
+python	/static/js/libs/modernizr.js			script
+python	https://donate.python.org/fundraiser-banner/fundraiser-banner.js			script
+python	https://ajax.googleapis.com/ajax/libs/jquery/1.8.2/jquery.min.js			script
+python	/static/js/libs/jquery-1.8.2.min.js			script
+python	https://ajax.googleapis.com/ajax/libs/jqueryui/1.12.1/jquery-ui.min.js			script
+python	/static/js/libs/jquery-ui-1.12.1.min.js			script
+python	/static/js/libs/masonry.pkgd.min.js			script
+python	/static/js/libs/html-includes.js			script
+python	/static/js/main-min.b1e587ad1920.js			script
+rust	/static/styles/a11y-dark.css	/assets/rust/01-a11y-dark.css	text/css	stylesheet
+rust	/static/styles/vendor_10880690442070639967.css	/assets/rust/02-vendor_10880690442070639967.css	text/css	stylesheet
+rust	/static/styles/fonts_8049871103083011125.css	/assets/rust/03-fonts_8049871103083011125.css	text/css	stylesheet
+rust	/static/styles/app_17774143076088586802.css	/assets/rust/04-app_17774143076088586802.css	text/css	stylesheet
+rust	/static/images/rust-logo-blk.svg	/assets/rust/05-rust-logo-blk.svg	image/svg+xml	image
+rust	/static/images/cli.svg	/assets/rust/06-cli.svg	image/svg+xml	image
+rust	/static/images/webassembly.svg	/assets/rust/07-webassembly.svg	image/svg+xml	image
+rust	/static/images/networking.svg	/assets/rust/08-networking.svg	image/svg+xml	image
+rust	/static/images/embedded.svg	/assets/rust/09-embedded.svg	image/svg+xml	image
+rust	/static/images/mastodon.svg	/assets/rust/10-mastodon.svg	image/svg+xml	image
+rust	/static/images/bluesky.svg	/assets/rust/11-bluesky.svg	image/svg+xml	image
+rust	/static/images/youtube.svg	/assets/rust/12-youtube.svg	image/svg+xml	image
+rust	/static/images/github.svg	/assets/rust/13-github.svg	image/svg+xml	image
+rust	/static/scripts/highlight.pack.js			script
+rust	/static/scripts/init.js			script
+rust	/static/scripts/languages.js			script
+debian	./debhome.css	/assets/debian/01-debhome.css	text/css	stylesheet
+debian	./startpage.css	/assets/debian/02-startpage.css	text/css	stylesheet
+debian	./5img-carousel-slider.css	/assets/debian/03-5img-carousel-slider.css	text/css	stylesheet
+debian	./debian-en.css	/assets/debian/04-debian-en.css	text/css	stylesheet
+debian	./Pics/openlogo-50.png	/assets/debian/05-openlogo-50.png	image/png	image
+debian	Pics/debconf26_group_photo.jpg	/assets/debian/06-debconf26_group_photo.jpg	image/jpeg	image
+debian	Pics/mini-dc26-hamburg.jpg	/assets/debian/07-mini-dc26-hamburg.jpg	image/jpeg	image
+debian	Pics/mini-dc26-campinas.jpg	/assets/debian/08-mini-dc26-campinas.jpg	image/jpeg	image
+debian	Pics/calamares-installer.png	/assets/debian/09-calamares-installer.png	image/png	image
+debian	Pics/debian-swiss-knife-hands-1024x576.jpg	/assets/debian/10-debian-swiss-knife-hands-1024x576.jpg	image/jpeg	image
+debian	Pics/debian-funny-people-1024x576.jpg	/assets/debian/11-debian-funny-people-1024x576.jpg	image/jpeg	image
+debian	Pics/users.svg	/assets/debian/12-users.svg	image/svg+xml	image
+debian	Pics/heartbeat.svg	/assets/debian/13-heartbeat.svg	image/svg+xml	image
+debian	Pics/user-plus.svg	/assets/debian/14-user-plus.svg	image/svg+xml	image
+debian	Pics/list.svg	/assets/debian/15-list.svg	image/svg+xml	image
+debian	Pics/debian-logo-1024x576.png	/assets/debian/16-debian-logo-1024x576.png	image/png	image
+debian	Pics/trophy.svg	/assets/debian/17-trophy.svg	image/svg+xml	image
+debian	Pics/life-ring.svg	/assets/debian/18-life-ring.svg	image/svg+xml	image
+debian	Pics/security.svg	/assets/debian/19-security.svg	image/svg+xml	image
+debian	Pics/list.svg	/assets/debian/15-list.svg	image/svg+xml	image
+debian	Pics/minidebconf-badge.png	/assets/debian/20-minidebconf-badge.png	image/png	image

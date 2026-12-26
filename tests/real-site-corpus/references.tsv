@@ -1,0 +1,11 @@
+# Committed corpus drawn-page references (task M3-46). Columns:
+# name<TAB>width<TAB>height<TAB>fnv1a_hex<TAB>unique_colours. The harness
+# fails an entry whose presented frame differs. Regenerate: --write-references
+example	1024	740	c47426c2a41dcb20	225
+wikipedia	1024	740	c8f8aebcf812c55b	642
+gnu	1024	740	904c4303f901d88a	2312
+kernel	1024	740	47a6878070f399a2	149
+python	1024	740	3a2ebea3166c2a94	1671
+rust	1024	740	b5ad116b24e84dad	865
+debian	1024	740	1fd84637f69d1083	738
+neverssl	1024	740	5fc3c40cc8ab5a75	426
