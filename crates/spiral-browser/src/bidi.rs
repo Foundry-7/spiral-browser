@@ -912,13 +912,20 @@ fn validate_handshake(
 /// it is copied into `head`, so a stream with no newline
 /// fails closed as soon as the cap is exceeded instead of
 /// buffering without bound until the timeout fires.
+///
+/// Termination is judged on the accumulated `head`, never
+/// on the current chunk alone: a `\r\n` (or `\n`) that only
+/// terminates a header line split across reads must not be
+/// mistaken for the blank line ending the whole head, or
+/// headers arriving in later chunks (`Origin`,
+/// `Authorization`, …) would never be read and validated.
 async fn read_handshake_head<R>(reader: &mut BufReader<R>) -> Result<String, String>
 where
     R: AsyncRead + Unpin,
 {
     let mut head = Vec::new();
     loop {
-        let (line_len, is_blank_line) = {
+        let (line_len, head_complete) = {
             let available = reader
                 .fill_buf()
                 .await
@@ -933,13 +940,21 @@ where
             if head.len() + line_len > MAX_HANDSHAKE_BYTES {
                 return Err(format!("handshake exceeds {MAX_HANDSHAKE_BYTES} bytes"));
             }
-            let is_blank_line =
-                &available[..line_len] == b"\r\n" || &available[..line_len] == b"\n";
             head.extend_from_slice(&available[..line_len]);
-            (line_len, is_blank_line)
+            // The head ends at a blank line: a line ending
+            // (`\n` or `\r\n`) immediately followed by a
+            // blank line (`\n` or `\r\n`). Judging the
+            // accumulated head keeps a split line terminator
+            // (chunk ending before `\r\n`, or between `\r`
+            // and `\n`) from masquerading as that blank line,
+            // and still fires when the blank line itself is
+            // split across chunks.
+            let head_complete =
+                head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") || head.ends_with(b"\n\r\n");
+            (line_len, head_complete)
         };
         reader.consume(line_len);
-        if is_blank_line {
+        if head_complete {
             break;
         }
     }
@@ -1005,9 +1020,13 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    fn new(reader: R, writer: W) -> Self {
+    /// Wrap a buffered reader, keeping any bytes it has
+    /// read past the handshake head in play for the frame
+    /// loop instead of discarding them by unwrapping to
+    /// the inner stream.
+    fn with_buffered_reader(reader: BufReader<R>, writer: W) -> Self {
         Self {
-            reader: BufReader::new(reader),
+            reader,
             writer,
             close_sent: false,
         }
@@ -1284,7 +1303,7 @@ async fn handle_connection(
     write_half.write_all(response.as_bytes()).await?;
     write_half.flush().await?;
 
-    let mut connection = WsServerConnection::new(buffered.into_inner(), write_half);
+    let mut connection = WsServerConnection::with_buffered_reader(buffered, write_half);
     let mut state = ConnectionState::default();
     loop {
         let Some(message) = connection.recv_message().await? else {
@@ -1382,7 +1401,10 @@ mod tests {
     ) {
         let (server_end, client_end) = tokio::io::duplex(8192);
         let (read_half, write_half) = tokio::io::split(server_end);
-        (WsServerConnection::new(read_half, write_half), client_end)
+        (
+            WsServerConnection::with_buffered_reader(BufReader::new(read_half), write_half),
+            client_end,
+        )
     }
 
     #[tokio::test]
@@ -1558,6 +1580,180 @@ mod tests {
             .expect_err("oversized single line must be refused");
         assert!(err.contains("handshake exceeds"), "{err}");
         assert!(err.contains(&MAX_HANDSHAKE_BYTES.to_string()), "{err}");
+    }
+
+    /// An [`AsyncRead`] that hands out one predetermined
+    /// chunk per read, so handshake splitting across reads
+    /// is deterministic rather than at the mercy of duplex
+    /// scheduling.
+    struct ChunkedReader {
+        chunks: Vec<Vec<u8>>,
+        index: usize,
+        offset: usize,
+    }
+
+    impl AsyncRead for ChunkedReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.as_mut().get_mut();
+            while this.index < this.chunks.len() && this.offset >= this.chunks[this.index].len() {
+                this.index += 1;
+                this.offset = 0;
+            }
+            if this.index >= this.chunks.len() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let count = {
+                let chunk = &this.chunks[this.index];
+                let count = (chunk.len() - this.offset).min(buf.remaining());
+                buf.put_slice(&chunk[this.offset..this.offset + count]);
+                count
+            };
+            this.offset += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Read a handshake head fed in exactly these chunks.
+    async fn read_head_from_chunks(chunks: &[&[u8]]) -> String {
+        let reader = ChunkedReader {
+            chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
+            index: 0,
+            offset: 0,
+        };
+        let mut buffered = BufReader::new(reader);
+        tokio::time::timeout(Duration::from_secs(5), read_handshake_head(&mut buffered))
+            .await
+            .expect("within timeout")
+            .expect("head read")
+    }
+
+    /// A complete valid head (token `t0ken`, bound port 9)
+    /// whose `Origin` is not on the loopback allowlist.
+    fn head_with_evil_origin() -> String {
+        "GET /session HTTP/1.1\r\n\
+         host: 127.0.0.1:9\r\n\
+         authorization: Bearer t0ken\r\n\
+         upgrade: websocket\r\n\
+         connection: keep-alive, Upgrade\r\n\
+         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         sec-websocket-version: 13\r\n\
+         origin: https://evil.example\r\n\r\n"
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn split_before_crlf_ahead_of_origin_still_reads_and_refuses_it() {
+        // The chunk boundary sits right before the `\r\n`
+        // terminating `sec-websocket-version: 13`. That
+        // terminator arriving at the start of the next chunk
+        // must not be mistaken for the blank line ending the
+        // head: the `Origin` header after it is read and
+        // refused by the allowlist (403), not silently
+        // dropped by an early upgrade.
+        let prefix = "GET /session HTTP/1.1\r\n\
+                      host: 127.0.0.1:9\r\n\
+                      authorization: Bearer t0ken\r\n\
+                      upgrade: websocket\r\n\
+                      connection: keep-alive, Upgrade\r\n\
+                      sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                      sec-websocket-version: 13";
+        let rest = "\r\norigin: https://evil.example\r\n\r\n";
+        let head = read_head_from_chunks(&[prefix.as_bytes(), rest.as_bytes()]).await;
+        assert_eq!(head, format!("{prefix}{rest}"));
+        assert_eq!(head, head_with_evil_origin());
+        let handshake = parse_handshake(&head).expect("parse");
+        assert_eq!(
+            handshake.headers.get("origin").map(String::as_str),
+            Some("https://evil.example")
+        );
+        let bound: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        assert_eq!(
+            validate_handshake(&handshake, "t0ken", bound),
+            Err((403, "forbidden"))
+        );
+    }
+
+    #[tokio::test]
+    async fn split_before_lf_ahead_of_origin_still_reads_and_refuses_it() {
+        // The LF-only shape of the same split: the `\n` at
+        // the start of the second chunk terminates the
+        // version line, it is not the blank line.
+        let prefix = "GET /session HTTP/1.1\n\
+                      host: 127.0.0.1:9\n\
+                      authorization: Bearer t0ken\n\
+                      upgrade: websocket\n\
+                      connection: keep-alive, Upgrade\n\
+                      sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\n\
+                      sec-websocket-version: 13";
+        let rest = "\norigin: https://evil.example\n\n";
+        let head = read_head_from_chunks(&[prefix.as_bytes(), rest.as_bytes()]).await;
+        assert_eq!(head, format!("{prefix}{rest}"));
+        let handshake = parse_handshake(&head).expect("parse");
+        assert_eq!(
+            handshake.headers.get("origin").map(String::as_str),
+            Some("https://evil.example")
+        );
+        let bound: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        assert_eq!(
+            validate_handshake(&handshake, "t0ken", bound),
+            Err((403, "forbidden"))
+        );
+    }
+
+    #[tokio::test]
+    async fn split_between_cr_and_lf_ahead_of_authorization_still_reads_it() {
+        // The chunk boundary sits between `\r` and `\n` of
+        // the `Host` line terminator, ahead of the
+        // `Authorization` header. The lone `\n` starting
+        // the next chunk completes that line; it does not
+        // end the head, so the token is read and the
+        // handshake validates.
+        let prefix = "GET /session HTTP/1.1\r\nhost: 127.0.0.1:9\r";
+        let rest = "\nauthorization: Bearer t0ken\r\n\
+                    upgrade: websocket\r\n\
+                    connection: keep-alive, Upgrade\r\n\
+                    sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                    sec-websocket-version: 13\r\n\r\n";
+        let head = read_head_from_chunks(&[prefix.as_bytes(), rest.as_bytes()]).await;
+        assert_eq!(head, format!("{prefix}{rest}"));
+        let handshake = parse_handshake(&head).expect("parse");
+        assert_eq!(
+            handshake.headers.get("authorization").map(String::as_str),
+            Some("Bearer t0ken")
+        );
+        let bound: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        assert_eq!(validate_handshake(&handshake, "t0ken", bound), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn split_across_the_blank_line_still_terminates_there() {
+        // The final blank line is itself split, between
+        // its `\r` and `\n`: termination must fire exactly
+        // when the second half arrives, neither earlier
+        // (on the previous line's terminator) nor never.
+        let headers = "GET /session HTTP/1.1\r\n\
+                       host: 127.0.0.1:9\r\n\
+                       authorization: Bearer t0ken\r\n\
+                       upgrade: websocket\r\n\
+                       connection: keep-alive, Upgrade\r\n\
+                       sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                       sec-websocket-version: 13\r\n";
+        let head = read_head_from_chunks(&[headers.as_bytes(), b"\r", b"\n"]).await;
+        assert_eq!(head, format!("{headers}\r\n"));
+        let handshake = parse_handshake(&head).expect("parse");
+        assert_eq!(
+            handshake
+                .headers
+                .get("sec-websocket-version")
+                .map(String::as_str),
+            Some("13")
+        );
+        let bound: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        assert_eq!(validate_handshake(&handshake, "t0ken", bound), Ok(()));
     }
 
     #[test]

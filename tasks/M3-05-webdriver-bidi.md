@@ -160,3 +160,50 @@ call):
   only); after reformatting, `just check` — ALL GREEN
   (fmt, clippy, workspace tests, build, both audits;
   audit-doc-drift 0 findings).
+
+Fix round 2 (cross-vendor review blocker on PR #193):
+
+- `read_handshake_head` no longer misclassifies a split
+  line terminator as the blank line ending the head.
+  Termination is now judged on the accumulated `head`
+  after each chunk is appended — the head is complete
+  only when it ends with `\r\n\r\n`, `\n\n` or `\n\r\n`
+  (a line ending immediately followed by a blank line) —
+  instead of testing the current chunk's slice alone for
+  `\r\n`/`\n`. A chunk ending right before a header's
+  `\r\n`, or between its `\r` and `\n`, therefore no
+  longer truncates the head before later `Origin` /
+  `Authorization` headers are read and validated (the
+  allowlist-bypass and mid-header-truncation scenarios in
+  the review), and a blank line split across chunks
+  still terminates the head exactly when its second half
+  arrives. The 16 KiB cap check before copying each
+  chunk is unchanged.
+- At the same site the review flagged, `handle_connection`
+  now passes the handshake's `BufReader` straight to the
+  frame loop (`WsServerConnection::with_buffered_reader`)
+  instead of `buffered.into_inner()`, so any bytes already
+  buffered past the head are kept rather than discarded;
+  the duplex test helper was updated to the same
+  constructor.
+- Four new colocated tests feed the head through a
+  deterministic `ChunkedReader` (one predetermined chunk
+  per `poll_read`): `split_before_crlf_ahead_of_origin_still_reads_and_refuses_it`
+  (403 on the evil origin, not a silent upgrade),
+  `split_before_lf_ahead_of_origin_still_reads_and_refuses_it`,
+  `split_between_cr_and_lf_ahead_of_authorization_still_reads_it`
+  (token read, handshake validates) and
+  `split_across_the_blank_line_still_terminates_there`.
+  The colocated unit count is now 18.
+
+Commands run in fix round 2 (exact, each as its own
+call):
+
+- `cargo fmt --all` — clean (formatting only).
+- `cargo test -p spiral-browser --lib bidi` — 18 passed.
+- `cargo test -p spiral-browser --test bidi_drives_shell`
+  — 1 passed (accept command; re-run after the
+  constructor tidy, still 1 passed).
+- `just check` — ALL GREEN (fmt, clippy, workspace
+  tests, build, both audits; audit-doc-drift 0
+  findings).
