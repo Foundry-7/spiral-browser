@@ -210,14 +210,24 @@ no entry remains afterwards.
 A killed helper can do none of this. It leaves a registry entry
 (`%TEMP%\spiral-winlaunch-live\<helper-pid>-<profile>.txt`,
 written at profile creation — with the full grant plan, so a
-helper killed mid-grant is still sweepable — and removed only
-after revocation and profile deletion) naming its profile, so
+helper killed mid-grant is still sweepable, then narrowed to
+the grants actually made once granting finishes — and removed
+only after revocation and profile deletion) naming its
+profile, so
 the next launch can derive the dead SID and revoke it from the
 recorded objects that launch also touches, then retire the
 profile and entry once every recorded object has been covered.
 A launch touching only disjoint objects revokes nothing and
 retains the entry and profile for a launch that touches the
-recorded objects, instead of deleting the only record of them.
+recorded objects, instead of deleting the only record of them;
+it rewrites the retained record to only the still-uncovered
+objects, so covered objects stop costing work on later
+launches. A recorded object that no longer exists on disk
+counts as covered — its entries died with it, as the revoke
+paths already treat a missing object — which is what stops a
+`RendererHost` teardown (kill the helper, delete the per-renderer
+scratch root) from leaking the dead profile and entry forever:
+no later launch would ever touch the deleted root again.
 Entries written before recording existed carry no objects and
 are swept from the sweeping launch's targets but retained,
 since their remaining objects are unknowable. The bound: an
@@ -230,7 +240,13 @@ as stale (the sweeping helper's own pid reused, `OpenProcess`
 failing with `ERROR_INVALID_PARAMETER` as the HRESULT
 0x8007_0057, or the opened process already signalled exit —
 a terminated process still opens while another process holds
-a handle to it). Residual risk, stated plainly: an object no
+a handle to it). Revoking from one object follows the by-name
+precedent of reading before writing: an object-only revocation
+asks for `WRITE_DAC` only when the DACL actually carries the
+SID, so an unwritable system ancestor (`C:\Users`) that never
+received the tuning grant revokes cleanly instead of blocking
+retirement of the dead launch. Residual risk, stated plainly: an
+object no
 later launch touches keeps a killed helper's entries until one
 does (and its registry entry and profile with them), and forced
 termination of the helper between revocation and profile

@@ -378,9 +378,26 @@ mod grant_logic {
         (profile, targets)
     }
 
+    /// Whether `path` no longer exists on disk. A recorded grant
+    /// on a deleted object needs no revocation — its entries died
+    /// with the object, the same rule the revoke paths apply —
+    /// and must not block retiring the dead launch forever:
+    /// `RendererHost` deletes each renderer's scratch directory
+    /// at teardown, so an entry recording it would otherwise be
+    /// retained (and re-scanned) on every later launch (M3-48
+    /// fix round 2). Anything but `NotFound` counts as present:
+    /// only a proven absence covers.
+    pub(crate) fn recorded_path_is_missing(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => false,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
     /// The revocations a sweeping launch should make for one dead
-    /// launch, and whether they cover everything the dead launch
-    /// recorded (M3-48 fix round). The sweeping launch revokes
+    /// launch, whether they cover everything the dead launch
+    /// recorded, and the recorded objects that still block
+    /// retirement (M3-48 fix round). The sweeping launch revokes
     /// only from objects it touches itself (same path in its own
     /// plan), using the dead launch's recorded write kind — the
     /// method that can actually remove a by-name grant's
@@ -388,21 +405,33 @@ mod grant_logic {
     /// when every recorded object is touched and, for a recorded
     /// by-name grant, touched by-name (an object-only touch
     /// leaves the inherited copies below it, so the entry must be
-    /// retained for a later by-name launch). Retaining the entry
-    /// and profile until coverage is full is what keeps a
-    /// disjoint launch from stranding the dead launch's grants
-    /// on objects it never touched.
+    /// retained for a later by-name launch); a recorded object
+    /// `missing` says no longer exists counts as covered without
+    /// a revocation. The retained list is what the caller keeps
+    /// in the dead launch's registry entry, so objects already
+    /// covered stop costing work on later launches. Retaining
+    /// the entry and profile until coverage is full is what
+    /// keeps a disjoint launch from stranding the dead launch's
+    /// grants on objects it never touched.
     pub(crate) fn sweep_plan(
         recorded: &[LiveEntryTarget],
         current: &[GrantTarget],
-    ) -> (Vec<GrantTarget>, bool) {
+        missing: &dyn Fn(&Path) -> bool,
+    ) -> (Vec<GrantTarget>, bool, Vec<LiveEntryTarget>) {
         let mut revoke: Vec<GrantTarget> = Vec::new();
+        let mut retained: Vec<LiveEntryTarget> = Vec::new();
         let mut fully_covered = !recorded.is_empty();
         for rec in recorded {
+            if missing(&rec.path) {
+                // Deleted object: covered without a revocation,
+                // and dropped from the retained record.
+                continue;
+            }
             let covering: Vec<&GrantTarget> =
                 current.iter().filter(|t| t.path == rec.path).collect();
             if covering.is_empty() {
                 fully_covered = false;
+                retained.push(rec.clone());
                 continue;
             }
             revoke.push(GrantTarget {
@@ -416,9 +445,10 @@ mod grant_logic {
                 || covering.iter().any(|t| t.kind == GrantKind::ByName);
             if !covered {
                 fully_covered = false;
+                retained.push(rec.clone());
             }
         }
-        (revoke, fully_covered)
+        (revoke, fully_covered, retained)
     }
 }
 
@@ -656,39 +686,114 @@ mod grant_logic_tests {
             inheritance: 0,
             fatal: false,
         };
-        // Disjoint launch: nothing revoked, entry retained.
-        let (revoke, fully) = sweep_plan(&recorded, &[dummy("elsewhere", GrantKind::ByName)]);
+        let nothing_missing = |_path: &Path| false;
+        // Disjoint launch: nothing revoked, everything retained.
+        let (revoke, fully, retained) = sweep_plan(
+            &recorded,
+            &[dummy("elsewhere", GrantKind::ByName)],
+            &nothing_missing,
+        );
         assert!(revoke.is_empty());
         assert!(!fully);
+        assert_eq!(retained, recorded);
         // Object-only touch on the recorded root removes its own
         // entry but cannot refresh the copies below it: revoked
-        // (with the recorded kind) yet not fully covered.
-        let (revoke, fully) = sweep_plan(
+        // (with the recorded kind) yet not fully covered, and the
+        // by-name root stays in the retained record.
+        let (revoke, fully, retained) = sweep_plan(
             &recorded,
             &[
                 dummy("w/root", GrantKind::ObjectOnly),
                 dummy("w", GrantKind::ObjectOnly),
             ],
+            &nothing_missing,
         );
         assert_eq!(revoke.len(), 2);
         assert_eq!(revoke[0].kind, GrantKind::ByName);
         assert!(!fully);
-        // By-name touch on both: fully covered.
-        let (revoke, fully) = sweep_plan(
+        assert_eq!(retained, vec![live_target("w/root", GrantKind::ByName)]);
+        // By-name touch on both: fully covered, nothing retained.
+        let (revoke, fully, retained) = sweep_plan(
             &recorded,
             &[
                 dummy("w/root", GrantKind::ByName),
                 dummy("w", GrantKind::ObjectOnly),
             ],
+            &nothing_missing,
         );
         assert_eq!(revoke.len(), 2);
         assert!(fully);
+        assert!(retained.is_empty());
         // No recorded targets is never "fully covered" (legacy
         // entries are retained by the caller, never retired on
         // the strength of a disjoint sweep).
-        let (revoke, fully) = sweep_plan(&[], &[dummy("w", GrantKind::ObjectOnly)]);
+        let (revoke, fully, retained) =
+            sweep_plan(&[], &[dummy("w", GrantKind::ObjectOnly)], &nothing_missing);
         assert!(revoke.is_empty());
         assert!(!fully);
+        assert!(retained.is_empty());
+    }
+
+    #[test]
+    fn sweep_plan_treats_deleted_recorded_paths_as_covered() {
+        // `RendererHost` deletes each renderer's scratch root at
+        // teardown, after killing the helper: the entry's
+        // recorded root no longer exists, so the sweep must not
+        // retain the profile and entry forever (M3-48 fix round
+        // 2). A recorded path the missing predicate reports gone
+        // is covered without a revocation and dropped from the
+        // retained record, leaving the rest of the plan intact.
+        let recorded = vec![
+            live_target("scratch/gone-root", GrantKind::ByName),
+            live_target("w/root", GrantKind::ByName),
+            live_target("w", GrantKind::ObjectOnly),
+        ];
+        let dummy = |path: &str, kind: GrantKind| GrantTarget {
+            path: PathBuf::from(path),
+            kind,
+            rights: 0,
+            inheritance: 0,
+            fatal: false,
+        };
+        let gone = |path: &Path| path == Path::new("scratch/gone-root");
+        let (revoke, fully, retained) = sweep_plan(
+            &recorded,
+            &[
+                dummy("w/root", GrantKind::ByName),
+                dummy("w", GrantKind::ObjectOnly),
+            ],
+            &gone,
+        );
+        assert_eq!(revoke.len(), 2);
+        assert!(fully);
+        assert!(retained.is_empty());
+        // A disjoint live launch still does not strand the
+        // surviving recorded objects: covered gone path drops
+        // out, the rest are retained.
+        let (revoke, fully, retained) =
+            sweep_plan(&recorded, &[dummy("elsewhere", GrantKind::ByName)], &gone);
+        assert!(revoke.is_empty());
+        assert!(!fully);
+        assert_eq!(
+            retained,
+            vec![
+                live_target("w/root", GrantKind::ByName),
+                live_target("w", GrantKind::ObjectOnly),
+            ]
+        );
+        // The on-disk predicate itself: a path under a fresh
+        // temp directory that was created and removed is
+        // missing; a live one is not.
+        let dir = std::env::temp_dir().join(format!(
+            "spiral-winlaunch-sweep-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gone")).unwrap();
+        assert!(!recorded_path_is_missing(&dir.join("gone")));
+        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        assert!(recorded_path_is_missing(&dir.join("gone")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -701,8 +806,8 @@ mod win {
 
     use crate::grant_logic::{
         ace_is_allow_for_sid, format_live_entry, grant_targets, live_entry_file_name,
-        live_entry_is_stale, parse_live_entry, parse_live_entry_file_name, sweep_plan, GrantKind,
-        GrantRights, GrantTarget, LiveEntryTarget,
+        live_entry_is_stale, parse_live_entry, parse_live_entry_file_name,
+        recorded_path_is_missing, sweep_plan, GrantKind, GrantRights, GrantTarget, LiveEntryTarget,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
@@ -1824,9 +1929,28 @@ mod win {
     /// Remove this launch's ALLOW ACEs for `sid` from `path`
     /// itself (M3-48), the mirror of [`grant_object_only`]:
     /// locked, verified, and tolerant of an absent entry.
+    ///
+    /// The DACL is read before any write is requested
+    /// (M3-48 fix round 2): a best-effort grant this
+    /// launch never actually made — on an unwritable system
+    /// ancestor such as `C:\Users`, which refuses `WRITE_DAC`
+    /// but reads fine — must count as already revoked, not as a
+    /// failure. Only a DACL that actually carries this SID
+    /// needs the `WRITE_DAC` reopen, which then fails as before
+    /// when the write truly cannot be made.
     unsafe fn revoke_object_only(path: &Path, sid: PSID) -> WinResult<()> {
         use windows::Win32::Foundation::ERROR_SUCCESS;
         trace(&format!("revoke_object_only {}", path.display()));
+        // Absent entry: already revoked (mirrors `revoke_acl_once`,
+        // which reads first and only writes when the SID is
+        // present). The read needs only `READ_CONTROL`, so an
+        // object that refuses `WRITE_DAC` still revokes cleanly
+        // here when it carries nothing of ours.
+        match object_dacl_carries_sid(path, sid) {
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(true) => {}
+        }
         let mut last_err = String::new();
         for attempt in 0..MAX_DACL_ATTEMPTS {
             let wide_name = wide(path.as_os_str());
@@ -1899,6 +2023,65 @@ mod win {
             }
         }
         Err(last_err)
+    }
+
+    /// Whether `path`'s DACL carries an ALLOW entry for `sid`,
+    /// read with `READ_CONTROL` alone (M3-48 fix round 2).
+    /// A missing path reads as `Ok(false)`: its entries died
+    /// with it. Other read failures are errors — only a proven
+    /// absence (or a proven nothing-to-remove) is success.
+    unsafe fn object_dacl_carries_sid(path: &Path, sid: PSID) -> WinResult<bool> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        let wide_name = wide(path.as_os_str());
+        let handle = match CreateFileW(
+            PCWSTR(wide_name.as_ptr()),
+            READ_CONTROL.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            // Required to open a directory.
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) {
+            Ok(handle) => handle,
+            // Deleted before we could look: its entries died
+            // with it, so this is already revoked.
+            Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003) => {
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "CreateFileW({}) for revocation read: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let err = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut sd as *mut _),
+        );
+        let result = if err != ERROR_SUCCESS {
+            Err(format!(
+                "GetSecurityInfo(handle) on {}: WIN32_ERROR({})",
+                path.display(),
+                err.0
+            ))
+        } else {
+            // A null DACL allows everyone: nothing of ours to
+            // remove, matching `revoke_dacl_on_handle_once`.
+            Ok(!dacl.is_null() && acl_has_allow_for_sid(dacl, sid))
+        };
+        local_free(sd.0);
+        let _ = CloseHandle(handle);
+        result
     }
 
     /// One handle-based revocation attempt; the caller holds the
@@ -1986,11 +2169,22 @@ mod win {
         std::env::temp_dir().join("spiral-winlaunch-live")
     }
 
+    /// Records the planned full grant set before granting, so a
+    /// killed helper is sweepable from the first grant; after
+    /// granting, [`rewrite_live_entry`] narrows it to the grants
+    /// actually made (M3-48 fix round 2). Best-effort: without the
+    /// entry a killed helper's residue is simply never swept on
+    /// this machine (traced, never fatal to the launch).
+    fn write_live_entry(profile_name: &str, targets: &[LiveEntryTarget]) {
+        let path = live_registry_dir().join(live_entry_file_name(std::process::id(), profile_name));
+        if let Err(e) = std::fs::write(&path, format_live_entry(profile_name, targets)) {
+            trace(&format!("live registry write skipped: {e}"));
+        }
+    }
+
     /// Record this launch as live, with the objects it is about
     /// to grant (the full plan, so a helper killed mid-grant is
-    /// still sweepable). Best-effort: without the entry a killed
-    /// helper's residue is simply never swept on this machine
-    /// (traced, never fatal to the launch).
+    /// still sweepable).
     fn register_live_entry(profile_name: &str, targets: &[GrantTarget]) {
         let dir = live_registry_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -2004,10 +2198,28 @@ mod win {
                 kind: t.kind,
             })
             .collect();
-        let path = dir.join(live_entry_file_name(std::process::id(), profile_name));
-        if let Err(e) = std::fs::write(&path, format_live_entry(profile_name, &recorded)) {
-            trace(&format!("live registry write skipped: {e}"));
-        }
+        write_live_entry(profile_name, &recorded);
+    }
+
+    /// Narrow this launch's registry entry to the grants it
+    /// actually made (M3-48 fix round 2): a best-effort grant the
+    /// machine refused (an unwritable system ancestor) left no
+    /// entry, so the record must not carry it — a later sweep of
+    /// this launch would otherwise chase an object that never
+    /// received this SID (and, on an unwritable ancestor, could
+    /// not be revoked even if it had). The plan write precedes
+    /// granting so a mid-grant kill stays sweepable; this rewrite
+    /// runs before the child is resumed, once every grant's
+    /// outcome is known. Best-effort, like registration.
+    fn rewrite_live_entry(profile_name: &str, grants: &[GrantTarget]) {
+        let recorded: Vec<LiveEntryTarget> = grants
+            .iter()
+            .map(|t| LiveEntryTarget {
+                path: t.path.clone(),
+                kind: t.kind,
+            })
+            .collect();
+        write_live_entry(profile_name, &recorded);
     }
 
     /// Drop this launch's registry entry after its grants were
@@ -2067,8 +2279,13 @@ mod win {
     /// retires the profile and entry only once every recorded
     /// object has been covered — a launch touching disjoint
     /// objects leaves the entry for a launch that does, instead
-    /// of stranding grants nobody can find again. Entries with
-    /// no recorded targets (written by a helper predating
+    /// of stranding grants nobody can find again. A recorded
+    /// object that no longer exists on disk counts as covered:
+    /// its entries died with it (`RendererHost` deletes each
+    /// renderer's scratch root at teardown), so retaining the
+    /// dead launch forever would leak its profile and re-scan
+    /// it on every launch (M3-48 fix round 2). Entries with no
+    /// recorded targets (written by a helper predating
     /// recording) are swept from this launch's targets and then
     /// retained, since their remaining objects are unknowable.
     /// Best-effort per target and per entry: a failure is
@@ -2076,6 +2293,20 @@ mod win {
     /// fatal to this launch — the grants this launch needs are
     /// still attempted afterwards, under the lock, one object at
     /// a time.
+    ///
+    /// Bounded work (M3-48 fix round 2): the sweep runs before
+    /// the ready file, while the parent is not yet draining
+    /// this helper's stderr, so an unbounded scan over every
+    /// stale entry ever left behind can push readiness past the
+    /// parent's 120-second deadline and fail closed (measured
+    /// on `test-windows`, where each of dozens of helper
+    /// invocations re-swept the whole retained backlog). The
+    /// design keeps it bounded: an entry sharing no object
+    /// with this launch costs one file read and no DACL work,
+    /// and the retained record is rewritten to only the
+    /// uncovered objects, so covered objects stop costing work
+    /// on later launches — the backlog drains monotonically
+    /// instead of being re-fought in full by every launch.
     unsafe fn sweep_stale_grants(targets: &[GrantTarget]) {
         let dir = live_registry_dir();
         let Ok(read) = std::fs::read_dir(&dir) else {
@@ -2107,21 +2338,27 @@ mod win {
             trace(&format!(
                 "sweeping dead helper {helper_pid} profile {profile}"
             ));
+            // `DeriveAppContainerSidFromAppContainerName` derives
+            // the SID deterministically from the name string
+            // without consulting the profile store, so it also
+            // succeeds after `DeleteAppContainerProfile` — the
+            // revocations below are then no-ops and the entry
+            // retires cleanly once covered (M3-48 fix round 2).
             let profile_wide = wide(std::ffi::OsStr::new(&profile));
             let sid = match DeriveAppContainerSidFromAppContainerName(PCWSTR(profile_wide.as_ptr()))
             {
                 Ok(sid) => sid,
                 Err(e) => {
-                    // The profile is already gone (a clean exit
-                    // that died between revoking and unregistering
-                    // leaves exactly this): its ACEs went with the
-                    // revocation, so only the entry remains.
+                    // The name cannot name a profile at all: no
+                    // SID was ever derived from it, so no grants
+                    // can be revoked for it — only the entry
+                    // remains to drop.
                     trace(&format!("sweep derive for {profile} skipped: {e}"));
                     let _ = std::fs::remove_file(dir.join(&name));
                     continue;
                 }
             };
-            let (revoke_list, fully_covered) = if recorded.is_empty() {
+            let (revoke_list, fully_covered, retained) = if recorded.is_empty() {
                 // Legacy entry with no recorded objects: clean
                 // this launch's targets, but retain the entry and
                 // profile — the objects it may also have granted
@@ -2130,9 +2367,9 @@ mod win {
                 trace(&format!(
                     "sweep of {profile} has no recorded targets; sweeping this launch's targets and retaining the entry"
                 ));
-                (targets.to_vec(), false)
+                (targets.to_vec(), false, recorded.clone())
             } else {
-                sweep_plan(&recorded, targets)
+                sweep_plan(&recorded, targets, &recorded_path_is_missing)
             };
             let mut all = true;
             for target in &revoke_list {
@@ -2153,6 +2390,13 @@ mod win {
                     Err(e) => trace(&format!("swept registry remove skipped: {e}")),
                 }
             } else {
+                // Keep only what this launch did not cover, so
+                // later launches stop re-fighting covered
+                // objects (M3-48 fix round 2's bound). A legacy
+                // entry keeps its (empty) record untouched.
+                if !recorded.is_empty() && retained.len() != recorded.len() {
+                    write_live_entry(&profile, &retained);
+                }
                 trace(&format!(
                     "sweep of {profile} incomplete (revoked-all: {all}, fully-covered: {fully_covered}); entry and profile retained for a later launch"
                 ));
@@ -2346,6 +2590,11 @@ mod win {
                     }
                 }
             }
+            // Narrow the registry entry to the grants actually
+            // made, before the child runs (M3-48 fix round 2):
+            // a refused best-effort grant left no entry, so a
+            // killed helper must not be swept for it later.
+            rewrite_live_entry(&cfg.appcontainer_name, &grants_made);
             let mut cap_token_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
             if cfg.network_internet {
                 // Rebuild token-side capability entries pointing at

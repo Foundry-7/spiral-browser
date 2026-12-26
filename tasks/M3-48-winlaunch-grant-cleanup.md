@@ -168,9 +168,10 @@ commands are the final-tree runs):
 
 - `bash scripts/doctor.sh` — healthy.
 - `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
-  — 9 passed (grant-plan order/dedup, ACE match rules, SID
+  — 10 passed (grant-plan order/dedup, ACE match rules, SID
   lengths, ancestor chain, registry names, stale decision,
-  live-entry contents round-trip, sweep coverage plan).
+  live-entry contents round-trip, sweep coverage plan, and the
+  deleted-recorded-path coverage added in fix round 2).
 - `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
   — ok, 0 tests on this Mac (the file is `cfg(windows)`); the
   Windows suite runs under CI `test-windows`.
@@ -185,6 +186,59 @@ commands are the final-tree runs):
   `main.rs` from the fix-round edits).
 - `just check` — ALL GREEN on the final tree (fmt, clippy,
   workspace tests incl. the 9 winlaunch unit tests and the
+  0-test macOS `winlaunch_spawn`, build, orphan-exports and
+  doc-drift audits: 0 findings).
+
+Fix round 2 (review REQUEST CHANGES on head `b22571c6` plus the
+failed `test-windows` CI run on that head — all nine
+`winlaunch_spawn` tests timed out at the parent's 120-second
+ready deadline while the helper re-swept an ever-retained
+backlog):
+
+- `revoke_object_only` now reads the DACL with `READ_CONTROL`
+  first (`object_dacl_carries_sid`) and only requests
+  `WRITE_DAC` when the SID is actually present, mirroring
+  `revoke_acl_once`: an unwritable system ancestor
+  (`C:\Users`) that never received the best-effort grant now
+  revokes cleanly instead of failing the sweep's
+  `revoked-all` check and blocking the dead launch's
+  retirement forever.
+- `sweep_plan` takes a missing-path predicate
+  (`recorded_path_is_missing`, `symlink_metadata` `NotFound`
+  only): a recorded object that no longer exists counts as
+  covered, so a `RendererHost` teardown (kill the helper,
+  delete the per-renderer scratch root) can no longer leak
+  the dead profile and entry forever. The plan also returns
+  the still-uncovered recorded objects, and the sweep
+  rewrites the retained entry to just those, so covered
+  objects stop costing work on later launches — the backlog
+  drains monotonically instead of stalling readiness past
+  120 seconds on every launch (`sweep_plan_treats_deleted_
+  recorded_paths_as_covered`, colocated).
+- After granting, the registry entry is rewritten to the
+  grants actually made (`rewrite_live_entry`), so a refused
+  best-effort grant is never recorded for a later sweep to
+  chase. The derive-after-delete comment in the sweep now
+  records that deriving a SID from a profile name is
+  deterministic and store-independent (the review's nit).
+- ADR 0028's M3-48 amendment updated to match.
+
+Fix-round-2 commands run (this Mac; the `cfg(windows)`
+integration tests themselves remain CI `test-windows` work —
+no Windows host here, and no Windows run is claimed):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 10 passed.
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (`cfg(windows)`).
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean.
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean.
+- `just check` — ALL GREEN on the final tree (fmt, clippy,
+  workspace tests incl. the 10 winlaunch unit tests and the
   0-test macOS `winlaunch_spawn`, build, orphan-exports and
   doc-drift audits: 0 findings).
 
