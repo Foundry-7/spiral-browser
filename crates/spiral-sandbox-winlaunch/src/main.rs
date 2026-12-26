@@ -47,6 +47,756 @@ fn main() -> ExitCode {
     win::run()
 }
 
+/// Platform-independent grant planning shared by the Windows
+/// applicator (M3-48): which objects a launch grants to its
+/// AppContainer SID, in which order, and which ACEs are that
+/// launch's own. Kept outside the `cfg(windows)` module so the
+/// planning and the ACE-byte rules carry unit tests on every
+/// platform; the Win32 calls that consume these plans stay in
+/// `win`. Gated to Windows and test builds: on other targets the
+/// helper is an inert stub and the plans would be dead code.
+#[cfg(any(windows, test))]
+mod grant_logic {
+    use std::path::{Path, PathBuf};
+
+    /// How a grant is written to its object.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum GrantKind {
+        /// By-name DACL edit (`SetNamedSecurityInfoW`): refreshes
+        /// inherited entries below the object, so the entry reaches
+        /// files already inside. Only for writable/readable roots.
+        ByName,
+        /// Handle-based DACL edit (`SetKernelObjectSecurity`):
+        /// touches that object alone, at constant cost whatever is
+        /// below it (M3-35). For ancestors and the program.
+        ObjectOnly,
+    }
+
+    /// One planned grant: `rights` (an access mask) for the
+    /// launch's SID on `path`, written via `kind`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct GrantTarget {
+        pub(crate) path: PathBuf,
+        pub(crate) kind: GrantKind,
+        pub(crate) rights: u32,
+        pub(crate) inheritance: u32,
+        /// Fatal grants (the roots) fail the launch when refused;
+        /// best-effort ones (ancestors, the program) are traced
+        /// and skipped, exactly as before M3-48.
+        pub(crate) fatal: bool,
+    }
+
+    /// The rights masks the Windows caller passes per role. The
+    /// planner only arranges them; the values are Win32 generic
+    /// masks chosen by the caller.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct GrantRights {
+        pub(crate) full: u32,
+        pub(crate) read_execute: u32,
+        pub(crate) traverse: u32,
+    }
+
+    /// Ancestors of `dir`, nearest first, excluding the drive
+    /// root (Everyone-traversable; its DACL write stalls on CI —
+    /// M3-15).
+    pub(crate) fn ancestors_of(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut cur = dir.parent().map(PathBuf::from);
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() || p.parent().is_none() {
+                break;
+            }
+            out.push(p.clone());
+            cur = p.parent().map(PathBuf::from);
+        }
+        out
+    }
+
+    fn push_target(out: &mut Vec<GrantTarget>, target: GrantTarget) {
+        // Shared ancestors are granted once per launch, not once
+        // per role that needs them: the already-granted check
+        // would make repeats no-ops, but each repeat still costs
+        // a DACL read on a hot launch path.
+        if let Some(existing) = out.iter_mut().find(|t| {
+            t.path == target.path
+                && t.kind == target.kind
+                && t.rights == target.rights
+                && t.inheritance == target.inheritance
+        }) {
+            existing.fatal |= target.fatal;
+            return;
+        }
+        out.push(target);
+    }
+
+    /// The full grant plan for one launch, in the order the
+    /// applicator has always made the grants (M3-48 keeps one
+    /// list so granting, revoking on exit, and sweeping a killed
+    /// helper's residue all walk the same objects): traverse on
+    /// every ancestor of each writable root, then the inheriting
+    /// full grant on the root; the same shape for readable roots
+    /// with read+execute; traverse on the program's ancestors and
+    /// its parent; read+execute on the program itself.
+    pub(crate) fn grant_targets(
+        writable_dirs: &[PathBuf],
+        readable_dirs: &[PathBuf],
+        program: &Path,
+        rights: GrantRights,
+    ) -> Vec<GrantTarget> {
+        let mut out: Vec<GrantTarget> = Vec::new();
+        for dir in writable_dirs {
+            for anc in ancestors_of(dir) {
+                push_target(
+                    &mut out,
+                    GrantTarget {
+                        path: anc,
+                        kind: GrantKind::ObjectOnly,
+                        rights: rights.traverse,
+                        inheritance: 0,
+                        fatal: false,
+                    },
+                );
+            }
+            push_target(
+                &mut out,
+                GrantTarget {
+                    path: dir.clone(),
+                    kind: GrantKind::ByName,
+                    rights: rights.full,
+                    inheritance: 0x3, // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+                    fatal: true,
+                },
+            );
+        }
+        for dir in readable_dirs {
+            for anc in ancestors_of(dir) {
+                push_target(
+                    &mut out,
+                    GrantTarget {
+                        path: anc,
+                        kind: GrantKind::ObjectOnly,
+                        rights: rights.traverse,
+                        inheritance: 0,
+                        fatal: false,
+                    },
+                );
+            }
+            push_target(
+                &mut out,
+                GrantTarget {
+                    path: dir.clone(),
+                    kind: GrantKind::ByName,
+                    rights: rights.read_execute,
+                    inheritance: 0x3,
+                    fatal: true,
+                },
+            );
+        }
+        if let Some(parent) = program.parent() {
+            for anc in ancestors_of(parent) {
+                push_target(
+                    &mut out,
+                    GrantTarget {
+                        path: anc,
+                        kind: GrantKind::ObjectOnly,
+                        rights: rights.traverse,
+                        inheritance: 0,
+                        fatal: false,
+                    },
+                );
+            }
+            push_target(
+                &mut out,
+                GrantTarget {
+                    path: parent.to_path_buf(),
+                    kind: GrantKind::ObjectOnly,
+                    rights: rights.traverse,
+                    inheritance: 0,
+                    fatal: false,
+                },
+            );
+        }
+        push_target(
+            &mut out,
+            GrantTarget {
+                path: program.to_path_buf(),
+                kind: GrantKind::ObjectOnly,
+                rights: rights.read_execute,
+                inheritance: 0,
+                fatal: false,
+            },
+        );
+        out
+    }
+
+    /// Byte length of the SID at the start of `sid` (revision,
+    /// sub-authority count, 6-byte authority, then that many
+    /// 4-byte sub-authorities), or `None` when the slice is too
+    /// short to hold the SID it declares.
+    pub(crate) fn sid_byte_len(sid: &[u8]) -> Option<usize> {
+        let count = *sid.get(1)? as usize;
+        let len = 8 + count * 4;
+        if len <= sid.len() {
+            Some(len)
+        } else {
+            None
+        }
+    }
+
+    /// True when `ace` is a well-formed ACCESS_ALLOWED_ACE
+    /// (`AceType` 0: type, flags, size and mask precede the SID)
+    /// whose SID is exactly `sid`. Revocation removes only these:
+    /// they are the only entries a launch adds, so no other
+    /// trustee's access — and no deny or audit entry for the same
+    /// SID that some other tool wrote — is touched.
+    pub(crate) fn ace_is_allow_for_sid(ace: &[u8], sid: &[u8]) -> bool {
+        if ace.len() < 8 || ace[0] != 0 {
+            return false;
+        }
+        let ace_size = u16::from_le_bytes([ace[2], ace[3]]) as usize;
+        if ace_size < 8 || ace_size > ace.len() {
+            return false;
+        }
+        match sid_byte_len(&ace[8..ace_size]) {
+            Some(len) => &ace[8..8 + len] == sid,
+            None => false,
+        }
+    }
+
+    /// File name of a live-launch registry entry:
+    /// `<helper-pid>-<profile-name>.txt` in the registry
+    /// directory. The pid is the helper's own, so the next launch
+    /// can tell a still-running helper (entry names a live pid)
+    /// from a killed one (entry names a dead pid) without asking
+    /// the profile store anything.
+    pub(crate) fn live_entry_file_name(helper_pid: u32, profile_name: &str) -> String {
+        let clean: String = profile_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("{helper_pid}-{clean}.txt")
+    }
+
+    /// Inverse of [`live_entry_file_name`]: `(helper pid, profile
+    /// name)`, or `None` for a file that is not one of ours (the
+    /// sweep leaves foreign files alone).
+    pub(crate) fn parse_live_entry_file_name(file_name: &str) -> Option<(u32, String)> {
+        let stem = file_name.strip_suffix(".txt")?;
+        let (pid, profile) = stem.split_once('-')?;
+        if profile.is_empty() {
+            return None;
+        }
+        Some((pid.parse().ok()?, profile.to_string()))
+    }
+
+    /// Whether a registry entry found by the sweeping launch is
+    /// stale. The sweeping launch sweeps before it registers its
+    /// own entry, so an entry naming its own pid can only be a
+    /// dead helper whose pid was reused by this process; an entry
+    /// naming a live pid belongs to a helper still supervising a
+    /// child and must never be swept.
+    pub(crate) fn live_entry_is_stale(
+        helper_pid: u32,
+        sweeping_pid: u32,
+        helper_alive: bool,
+    ) -> bool {
+        helper_pid == sweeping_pid || !helper_alive
+    }
+
+    /// One object a recorded launch granted, as stored in its
+    /// registry entry (M3-48 fix round): the path plus the write
+    /// kind used for it. Rights are not recorded: revocation
+    /// removes every ALLOW entry for the dead SID whatever mask
+    /// they carry.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct LiveEntryTarget {
+        pub(crate) path: PathBuf,
+        pub(crate) kind: GrantKind,
+    }
+
+    /// Contents of a registry entry file: the exact profile name
+    /// on the first line (kept verbatim, so punctuation the file
+    /// name sanitises survives), then one `B\t<path>` (by-name) or
+    /// `O\t<path>` (object-only) line per granted object, in
+    /// grant order. Win32 paths contain no control characters,
+    /// so a tab separator and one path per line are unambiguous.
+    pub(crate) fn format_live_entry(profile_name: &str, targets: &[LiveEntryTarget]) -> String {
+        let mut out = String::from(profile_name);
+        out.push('\n');
+        let mut seen: Vec<&LiveEntryTarget> = Vec::new();
+        for target in targets {
+            if seen
+                .iter()
+                .any(|t| t.path == target.path && t.kind == target.kind)
+            {
+                continue;
+            }
+            seen.push(target);
+            let tag = match target.kind {
+                GrantKind::ByName => 'B',
+                GrantKind::ObjectOnly => 'O',
+            };
+            out.push(tag);
+            out.push('\t');
+            out.push_str(&target.path.to_string_lossy());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Inverse of [`format_live_entry`]: `(profile name, granted
+    /// objects)`. A file with only the profile line (written by a
+    /// helper predating recorded targets) yields an empty target
+    /// list, which the sweep treats as legacy.
+    pub(crate) fn parse_live_entry(contents: &str) -> (String, Vec<LiveEntryTarget>) {
+        let mut lines = contents.lines();
+        let profile = lines.next().unwrap_or_default().to_string();
+        let mut targets = Vec::new();
+        for line in lines {
+            let (tag, path) = match line.split_once('\t') {
+                Some(pair) => pair,
+                None => continue,
+            };
+            let kind = match tag {
+                "B" => GrantKind::ByName,
+                "O" => GrantKind::ObjectOnly,
+                _ => continue,
+            };
+            if !path.is_empty() {
+                targets.push(LiveEntryTarget {
+                    path: PathBuf::from(path),
+                    kind,
+                });
+            }
+        }
+        (profile, targets)
+    }
+
+    /// Whether `path` no longer exists on disk. A recorded grant
+    /// on a deleted object needs no revocation — its entries died
+    /// with the object, the same rule the revoke paths apply —
+    /// and must not block retiring the dead launch forever:
+    /// `RendererHost` deletes each renderer's scratch directory
+    /// at teardown, so an entry recording it would otherwise be
+    /// retained (and re-scanned) on every later launch (M3-48
+    /// fix round 2). Anything but `NotFound` counts as present:
+    /// only a proven absence covers.
+    pub(crate) fn recorded_path_is_missing(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => false,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// The revocations a sweeping launch should make for one dead
+    /// launch, whether they cover everything the dead launch
+    /// recorded, and the recorded objects that still block
+    /// retirement (M3-48 fix round). The sweeping launch revokes
+    /// only from objects it touches itself (same path in its own
+    /// plan), using the dead launch's recorded write kind — the
+    /// method that can actually remove a by-name grant's
+    /// inherited copies below the object. Coverage is full only
+    /// when every recorded object is touched and, for a recorded
+    /// by-name grant, touched by-name (an object-only touch
+    /// leaves the inherited copies below it, so the entry must be
+    /// retained for a later by-name launch); a recorded object
+    /// `missing` says no longer exists counts as covered without
+    /// a revocation. The retained list is what the caller keeps
+    /// in the dead launch's registry entry, so objects already
+    /// covered stop costing work on later launches. Retaining
+    /// the entry and profile until coverage is full is what
+    /// keeps a disjoint launch from stranding the dead launch's
+    /// grants on objects it never touched.
+    pub(crate) fn sweep_plan(
+        recorded: &[LiveEntryTarget],
+        current: &[GrantTarget],
+        missing: &dyn Fn(&Path) -> bool,
+    ) -> (Vec<GrantTarget>, bool, Vec<LiveEntryTarget>) {
+        let mut revoke: Vec<GrantTarget> = Vec::new();
+        let mut retained: Vec<LiveEntryTarget> = Vec::new();
+        let mut fully_covered = !recorded.is_empty();
+        for rec in recorded {
+            if missing(&rec.path) {
+                // Deleted object: covered without a revocation,
+                // and dropped from the retained record.
+                continue;
+            }
+            let covering: Vec<&GrantTarget> =
+                current.iter().filter(|t| t.path == rec.path).collect();
+            if covering.is_empty() {
+                fully_covered = false;
+                retained.push(rec.clone());
+                continue;
+            }
+            revoke.push(GrantTarget {
+                path: rec.path.clone(),
+                kind: rec.kind,
+                rights: 0,
+                inheritance: 0,
+                fatal: false,
+            });
+            let covered = rec.kind == GrantKind::ObjectOnly
+                || covering.iter().any(|t| t.kind == GrantKind::ByName);
+            if !covered {
+                fully_covered = false;
+                retained.push(rec.clone());
+            }
+        }
+        (revoke, fully_covered, retained)
+    }
+}
+
+#[cfg(test)]
+mod grant_logic_tests {
+    use super::grant_logic::*;
+    use std::path::{Path, PathBuf};
+
+    fn fake_sid(sub_auths: &[u32]) -> Vec<u8> {
+        let mut sid = vec![1u8, sub_auths.len() as u8, 0, 0, 0, 0, 0, 5];
+        for sub in sub_auths {
+            sid.extend_from_slice(&sub.to_le_bytes());
+        }
+        sid
+    }
+
+    fn allow_ace(sid: &[u8]) -> Vec<u8> {
+        let mut ace = vec![0u8, 0u8];
+        ace.extend_from_slice(&((8 + sid.len()) as u16).to_le_bytes());
+        ace.extend_from_slice(&0x1f01ffu32.to_le_bytes());
+        ace.extend_from_slice(sid);
+        ace
+    }
+
+    #[test]
+    fn ace_match_requires_allow_type_wellformed_size_and_equal_sid() {
+        let sid = fake_sid(&[21, 1000, 2000, 3000, 4000]);
+        let ace = allow_ace(&sid);
+        assert!(ace_is_allow_for_sid(&ace, &sid));
+
+        // A different SID (one sub-authority differs) is not ours.
+        let other = fake_sid(&[21, 1000, 2000, 3000, 4001]);
+        assert!(!ace_is_allow_for_sid(&ace, &other));
+
+        // A deny ACE (type 1) for our SID is not ours to remove.
+        let mut deny = ace.clone();
+        deny[0] = 1;
+        assert!(!ace_is_allow_for_sid(&deny, &sid));
+
+        // Truncated and short buffers never match.
+        assert!(!ace_is_allow_for_sid(&ace[..7], &sid));
+        assert!(!ace_is_allow_for_sid(&ace[..ace.len() - 2], &sid));
+        assert!(!ace_is_allow_for_sid(&[], &sid));
+
+        // An ACE whose size field runs past the buffer is rejected
+        // rather than read out of bounds.
+        let mut lying = ace.clone();
+        lying[2] = 0xff;
+        lying[3] = 0xff;
+        assert!(!ace_is_allow_for_sid(&lying, &sid));
+    }
+
+    #[test]
+    fn sid_byte_len_follows_the_sub_authority_count() {
+        let sid = fake_sid(&[21, 1, 2, 3]);
+        assert_eq!(sid_byte_len(&sid), Some(8 + 4 * 4));
+        // Trailing bytes past the declared SID are not part of it.
+        let mut padded = sid.clone();
+        padded.extend_from_slice(&[9, 9, 9]);
+        assert_eq!(sid_byte_len(&padded), Some(24));
+        assert_eq!(sid_byte_len(&sid[..20]), Some(24).filter(|n| *n <= 20));
+        assert_eq!(sid_byte_len(&[]), None);
+        assert_eq!(sid_byte_len(&[1]), None);
+    }
+
+    #[test]
+    fn ancestors_stop_before_the_root() {
+        let rel = ancestors_of(Path::new("a/b/c"));
+        assert_eq!(rel, vec![PathBuf::from("a/b"), PathBuf::from("a")]);
+
+        let abs = std::env::temp_dir().join("spiral-x").join("y");
+        let chain = ancestors_of(&abs);
+        assert_eq!(chain.first().unwrap(), &abs.parent().unwrap());
+        for anc in &chain {
+            // Every listed ancestor still has a parent; the root
+            // itself (whose parent is `None`) is never listed.
+            assert!(anc.parent().is_some(), "root listed: {anc:?}");
+        }
+    }
+
+    #[test]
+    fn grant_targets_mirror_the_launch_grants_in_order() {
+        let rights = GrantRights {
+            full: 100,
+            read_execute: 200,
+            traverse: 300,
+        };
+        let targets = grant_targets(
+            &[PathBuf::from("w/root")],
+            &[PathBuf::from("r/data")],
+            Path::new("prog/bin/tool"),
+            rights,
+        );
+        let shape: Vec<(&str, GrantKind, u32, u32, bool)> = targets
+            .iter()
+            .map(|t| {
+                (
+                    t.path.to_str().unwrap(),
+                    t.kind,
+                    t.rights,
+                    t.inheritance,
+                    t.fatal,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("w", GrantKind::ObjectOnly, 300, 0, false),
+                ("w/root", GrantKind::ByName, 100, 0x3, true),
+                ("r", GrantKind::ObjectOnly, 300, 0, false),
+                ("r/data", GrantKind::ByName, 200, 0x3, true),
+                ("prog", GrantKind::ObjectOnly, 300, 0, false),
+                ("prog/bin", GrantKind::ObjectOnly, 300, 0, false),
+                ("prog/bin/tool", GrantKind::ObjectOnly, 200, 0, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn grant_targets_grant_shared_ancestors_once() {
+        let rights = GrantRights {
+            full: 100,
+            read_execute: 200,
+            traverse: 300,
+        };
+        // `a` is a writable root, an ancestor of the readable
+        // root and of the program: its traverse grant appears
+        // once, and the program's read+execute grant is not
+        // confused with the readable root's by-name one.
+        let targets = grant_targets(
+            &[PathBuf::from("a")],
+            &[PathBuf::from("a/b")],
+            Path::new("a/b/tool"),
+            rights,
+        );
+        let traverse_a = targets
+            .iter()
+            .filter(|t| {
+                t.path.as_path() == Path::new("a")
+                    && t.kind == GrantKind::ObjectOnly
+                    && t.rights == 300
+            })
+            .count();
+        assert_eq!(traverse_a, 1);
+        assert!(targets.iter().any(|t| {
+            t.path.as_path() == Path::new("a") && t.kind == GrantKind::ByName && t.fatal
+        }));
+        assert!(targets.iter().any(|t| {
+            t.path.as_path() == Path::new("a/b/tool")
+                && t.kind == GrantKind::ObjectOnly
+                && t.rights == 200
+        }));
+    }
+
+    #[test]
+    fn live_entry_names_round_trip_and_reject_foreign_files() {
+        let name = live_entry_file_name(4242, "spiral-browser-renderer-99-3");
+        assert_eq!(name, "4242-spiral-browser-renderer-99-3.txt");
+        assert_eq!(
+            parse_live_entry_file_name(&name),
+            Some((4242, "spiral-browser-renderer-99-3".to_string()))
+        );
+        // Path-hostile profile bytes are flattened, never kept.
+        let dirty = live_entry_file_name(7, "a/b\\c:d");
+        assert_eq!(dirty, "7-a_b_c_d.txt");
+        assert_eq!(
+            parse_live_entry_file_name(&dirty),
+            Some((7, "a_b_c_d".into()))
+        );
+
+        assert_eq!(parse_live_entry_file_name("notes.txt"), None);
+        assert_eq!(parse_live_entry_file_name("12-.txt"), None);
+        assert_eq!(parse_live_entry_file_name("abc-def.txt"), None);
+        assert_eq!(parse_live_entry_file_name("12-def.dat"), None);
+    }
+
+    #[test]
+    fn stale_decision_spares_live_helpers_only() {
+        // Another helper still running: never stale.
+        assert!(!live_entry_is_stale(10, 20, true));
+        // Another helper gone: stale.
+        assert!(live_entry_is_stale(10, 20, false));
+        // Own pid (reused after a dead helper): stale even though
+        // this process is, tautologically, alive.
+        assert!(live_entry_is_stale(20, 20, true));
+        assert!(live_entry_is_stale(20, 20, false));
+    }
+
+    fn live_target(path: &str, kind: GrantKind) -> LiveEntryTarget {
+        LiveEntryTarget {
+            path: PathBuf::from(path),
+            kind,
+        }
+    }
+
+    #[test]
+    fn live_entry_contents_keep_the_exact_profile_and_targets() {
+        // Punctuation the file name sanitises (a dot, a colon)
+        // survives verbatim on the first line.
+        let targets = vec![
+            live_target("w/root", GrantKind::ByName),
+            live_target("w", GrantKind::ObjectOnly),
+            // A repeated (path, kind) is stored once.
+            live_target("w/root", GrantKind::ByName),
+        ];
+        let contents = format_live_entry("spiral.renderer:1", &targets);
+        let (profile, parsed) = parse_live_entry(&contents);
+        assert_eq!(profile, "spiral.renderer:1");
+        assert_eq!(
+            parsed,
+            vec![
+                live_target("w/root", GrantKind::ByName),
+                live_target("w", GrantKind::ObjectOnly),
+            ]
+        );
+        // A profile-only file (legacy helper) parses to no targets.
+        assert_eq!(
+            parse_live_entry("spiral.renderer:1\n"),
+            ("spiral.renderer:1".to_string(), Vec::new())
+        );
+        assert_eq!(parse_live_entry(""), (String::new(), Vec::new()));
+    }
+
+    #[test]
+    fn sweep_plan_touches_only_shared_objects_and_reports_coverage() {
+        let recorded = vec![
+            live_target("w/root", GrantKind::ByName),
+            live_target("w", GrantKind::ObjectOnly),
+        ];
+        let dummy = |path: &str, kind: GrantKind| GrantTarget {
+            path: PathBuf::from(path),
+            kind,
+            rights: 0,
+            inheritance: 0,
+            fatal: false,
+        };
+        let nothing_missing = |_path: &Path| false;
+        // Disjoint launch: nothing revoked, everything retained.
+        let (revoke, fully, retained) = sweep_plan(
+            &recorded,
+            &[dummy("elsewhere", GrantKind::ByName)],
+            &nothing_missing,
+        );
+        assert!(revoke.is_empty());
+        assert!(!fully);
+        assert_eq!(retained, recorded);
+        // Object-only touch on the recorded root removes its own
+        // entry but cannot refresh the copies below it: revoked
+        // (with the recorded kind) yet not fully covered, and the
+        // by-name root stays in the retained record.
+        let (revoke, fully, retained) = sweep_plan(
+            &recorded,
+            &[
+                dummy("w/root", GrantKind::ObjectOnly),
+                dummy("w", GrantKind::ObjectOnly),
+            ],
+            &nothing_missing,
+        );
+        assert_eq!(revoke.len(), 2);
+        assert_eq!(revoke[0].kind, GrantKind::ByName);
+        assert!(!fully);
+        assert_eq!(retained, vec![live_target("w/root", GrantKind::ByName)]);
+        // By-name touch on both: fully covered, nothing retained.
+        let (revoke, fully, retained) = sweep_plan(
+            &recorded,
+            &[
+                dummy("w/root", GrantKind::ByName),
+                dummy("w", GrantKind::ObjectOnly),
+            ],
+            &nothing_missing,
+        );
+        assert_eq!(revoke.len(), 2);
+        assert!(fully);
+        assert!(retained.is_empty());
+        // No recorded targets is never "fully covered" (legacy
+        // entries are retained by the caller, never retired on
+        // the strength of a disjoint sweep).
+        let (revoke, fully, retained) =
+            sweep_plan(&[], &[dummy("w", GrantKind::ObjectOnly)], &nothing_missing);
+        assert!(revoke.is_empty());
+        assert!(!fully);
+        assert!(retained.is_empty());
+    }
+
+    #[test]
+    fn sweep_plan_treats_deleted_recorded_paths_as_covered() {
+        // `RendererHost` deletes each renderer's scratch root at
+        // teardown, after killing the helper: the entry's
+        // recorded root no longer exists, so the sweep must not
+        // retain the profile and entry forever (M3-48 fix round
+        // 2). A recorded path the missing predicate reports gone
+        // is covered without a revocation and dropped from the
+        // retained record, leaving the rest of the plan intact.
+        let recorded = vec![
+            live_target("scratch/gone-root", GrantKind::ByName),
+            live_target("w/root", GrantKind::ByName),
+            live_target("w", GrantKind::ObjectOnly),
+        ];
+        let dummy = |path: &str, kind: GrantKind| GrantTarget {
+            path: PathBuf::from(path),
+            kind,
+            rights: 0,
+            inheritance: 0,
+            fatal: false,
+        };
+        let gone = |path: &Path| path == Path::new("scratch/gone-root");
+        let (revoke, fully, retained) = sweep_plan(
+            &recorded,
+            &[
+                dummy("w/root", GrantKind::ByName),
+                dummy("w", GrantKind::ObjectOnly),
+            ],
+            &gone,
+        );
+        assert_eq!(revoke.len(), 2);
+        assert!(fully);
+        assert!(retained.is_empty());
+        // A disjoint live launch still does not strand the
+        // surviving recorded objects: covered gone path drops
+        // out, the rest are retained.
+        let (revoke, fully, retained) =
+            sweep_plan(&recorded, &[dummy("elsewhere", GrantKind::ByName)], &gone);
+        assert!(revoke.is_empty());
+        assert!(!fully);
+        assert_eq!(
+            retained,
+            vec![
+                live_target("w/root", GrantKind::ByName),
+                live_target("w", GrantKind::ObjectOnly),
+            ]
+        );
+        // The on-disk predicate itself: a path under a fresh
+        // temp directory that was created and removed is
+        // missing; a live one is not.
+        let dir = std::env::temp_dir().join(format!(
+            "spiral-winlaunch-sweep-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gone")).unwrap();
+        assert!(!recorded_path_is_missing(&dir.join("gone")));
+        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        assert!(recorded_path_is_missing(&dir.join("gone")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsString;
@@ -54,6 +804,11 @@ mod win {
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
 
+    use crate::grant_logic::{
+        ace_is_allow_for_sid, format_live_entry, grant_targets, live_entry_file_name,
+        live_entry_is_stale, parse_live_entry, parse_live_entry_file_name,
+        recorded_path_is_missing, sweep_plan, GrantKind, GrantRights, GrantTarget, LiveEntryTarget,
+    };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
         GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -123,7 +878,8 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
+        CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
+        PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +1223,168 @@ mod win {
         }
     }
 
+    /// Attempts and lock wait for one DACL read-modify-write
+    /// (M3-48): the lock serialises cooperating helpers, the
+    /// verify-and-retry loop catches a lost update from any
+    /// writer that did not take the lock.
+    const MAX_DACL_ATTEMPTS: u32 = 5;
+    const DACL_LOCK_TIMEOUT_MS: u32 = 30_000;
+
+    /// Machine-wide lock serialising DACL edits in this helper
+    /// (M3-48, goal 3). Two helpers granting to the same object
+    /// at once otherwise race: both read the DACL, each adds its
+    /// own SID, and the second write silently drops the first
+    /// helper's entry. The mutex lives in the Local namespace
+    /// (helpers run in the browser's logon session, so they
+    /// share it); a helper that cannot take it in time proceeds
+    /// unlocked but verifies its write and retries, so holders
+    /// in another session still cannot lose its entry.
+    struct DaclLock {
+        handle: HANDLE,
+        acquired: bool,
+    }
+
+    impl DaclLock {
+        unsafe fn acquire(timeout_ms: u32) -> Self {
+            use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+            let name_wide = wide(std::ffi::OsStr::new("Local\\SpiralWinlaunchDacl-v1"));
+            let handle = match CreateMutexW(None, false, PCWSTR(name_wide.as_ptr())) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    trace(&format!("CreateMutexW for DACL lock skipped: {e}"));
+                    return Self {
+                        handle: HANDLE::default(),
+                        acquired: false,
+                    };
+                }
+            };
+            let wait = windows::Win32::System::Threading::WaitForSingleObject(handle, timeout_ms);
+            // WAIT_ABANDONED: the previous owner died holding the
+            // lock; the mutex is ours and the DACL it guarded is
+            // re-read by the caller before any write.
+            let acquired = wait.0 == WAIT_OBJECT_0.0 || wait.0 == WAIT_ABANDONED.0;
+            if !acquired {
+                trace(&format!(
+                    "DACL lock wait ended ({}) without ownership; proceeding with verify-retry",
+                    wait.0
+                ));
+            }
+            Self { handle, acquired }
+        }
+    }
+
+    impl Drop for DaclLock {
+        fn drop(&mut self) {
+            if self.acquired {
+                unsafe {
+                    let _ = ReleaseMutex(self.handle);
+                }
+            }
+            if !self.handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    fn dacl_backoff(attempt: u32) {
+        let base = 10u64 << attempt.min(4);
+        let jitter = u64::from(std::process::id() % 13);
+        std::thread::sleep(std::time::Duration::from_millis(base + jitter));
+    }
+
+    /// True when `acl` carries an ALLOW ACE for `sid` (any mask,
+    /// any flags): the revocation presence check. The byte rules
+    /// live in [`crate::grant_logic::ace_is_allow_for_sid`].
+    unsafe fn acl_has_allow_for_sid(acl: *const ACL, sid: PSID) -> bool {
+        use windows::Win32::Security::{GetAce, GetLengthSid};
+        if acl.is_null() {
+            return false;
+        }
+        let sid_len = GetLengthSid(sid) as usize;
+        let sid_bytes = std::slice::from_raw_parts(sid.0 as *const u8, sid_len);
+        let ace_count =
+            *(acl as *const u8).add(4) as usize | ((*(acl as *const u8).add(5) as usize) << 8);
+        for i in 0..ace_count {
+            let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GetAce(acl, i as u32, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                continue;
+            }
+            let size = *(ace_ptr as *const u8).add(2) as usize
+                | ((*(ace_ptr as *const u8).add(3) as usize) << 8);
+            if size < 8 {
+                continue;
+            }
+            let ace_bytes = std::slice::from_raw_parts(ace_ptr as *const u8, size);
+            if ace_is_allow_for_sid(ace_bytes, sid_bytes) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rebuild `old` without this launch's ALLOW ACEs for `sid`,
+    /// as owned ACL bytes the caller installs and then drops.
+    /// Every other ACE is copied byte-for-byte, order included,
+    /// so revocation changes nothing it does not remove (unlike
+    /// a `REVOKE_ACCESS` entry, whose matching rules on generic
+    /// masks are the reason this rebuild exists).
+    unsafe fn dacl_without_sid(old: *const ACL, sid: PSID) -> WinResult<Vec<u32>> {
+        use windows::Win32::Security::{AddAce, GetAce, GetLengthSid, ACE_REVISION};
+        let sid_len = GetLengthSid(sid) as usize;
+        let sid_bytes = std::slice::from_raw_parts(sid.0 as *const u8, sid_len);
+        let ace_count =
+            *(old as *const u8).add(4) as usize | ((*(old as *const u8).add(5) as usize) << 8);
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        let mut total = 8usize; // ACL header
+        for i in 0..ace_count {
+            let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GetAce(old, i as u32, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                continue;
+            }
+            let size = *(ace_ptr as *const u8).add(2) as usize
+                | ((*(ace_ptr as *const u8).add(3) as usize) << 8);
+            if size < 8 {
+                continue;
+            }
+            let ace_bytes = std::slice::from_raw_parts(ace_ptr as *const u8, size);
+            if !ace_is_allow_for_sid(ace_bytes, sid_bytes) {
+                kept.push(ace_bytes.to_vec());
+                total += size;
+            }
+        }
+        // Preserve the source revision (2, or 4 when it carries
+        // object-specific ACEs): forcing ACL_REVISION would make
+        // `AddAce` refuse a revision-4 source.
+        let revision = *(old as *const u8);
+        // `words` keeps the buffer aligned for `ACL` (4 bytes);
+        // a `Vec<u8>` allocation carries no such guarantee.
+        let mut words = vec![0u32; total.div_ceil(4)];
+        let acl_ptr = words.as_mut_ptr() as *mut ACL;
+        // `CreateAcl` is not bound in windows 0.62, so initialise
+        // the header the same way it does (revision, total size,
+        // zero ACEs); `AddAce` then appends and keeps the counts.
+        {
+            let header = &mut *acl_ptr;
+            header.AclRevision = revision;
+            header.AclSize = total as u16;
+            header.AceCount = 0;
+        }
+        for ace in &kept {
+            // u32::MAX starting index appends.
+            AddAce(
+                acl_ptr,
+                ACE_REVISION(u32::from(revision)),
+                u32::MAX,
+                ace.as_ptr() as *const std::ffi::c_void,
+                ace.len() as u32,
+            )
+            .map_err(|e| format!("AddAce: {e}"))?;
+        }
+        Ok(words)
+    }
+
     /// True when `acl` already carries an ALLOW ACE for `sid`
     /// whose mask covers `rights` and whose inherit flags cover
     /// `inheritance` — the grant is then already in effect and the
@@ -522,6 +1440,67 @@ mod win {
         false
     }
 
+    /// [`grant_acl_once`] under the DACL lock, verified by
+    /// re-reading the DACL after the write (M3-48): a concurrent
+    /// writer that overwrote our entry between our read and
+    /// write is caught here and the grant is re-applied, so two
+    /// helpers editing one DACL cannot lose each other's entry.
+    unsafe fn grant_acl(dir: &Path, sid: PSID, rights: u32, inheritance: u32) -> WinResult<()> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        let mut last_err = String::new();
+        for attempt in 0..MAX_DACL_ATTEMPTS {
+            let once = {
+                let _lock = DaclLock::acquire(DACL_LOCK_TIMEOUT_MS);
+                grant_acl_once(dir, sid, rights, inheritance)
+            };
+            match once {
+                Ok(()) => {
+                    // Verify outside the lock: the kernel DACL is
+                    // the state that matters, whoever wrote last.
+                    let wide_name = wide(dir.as_os_str());
+                    let mut sd = PSECURITY_DESCRIPTOR::default();
+                    let mut dacl: *mut ACL = std::ptr::null_mut();
+                    let err = GetNamedSecurityInfoW(
+                        PCWSTR(wide_name.as_ptr()),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        Some(&mut dacl),
+                        None,
+                        &mut sd,
+                    );
+                    if err != ERROR_SUCCESS {
+                        last_err = format!(
+                            "verifying grant on {}: WIN32_ERROR({})",
+                            dir.display(),
+                            err.0
+                        );
+                    } else {
+                        // A null DACL allows everyone, so it
+                        // already satisfies the grant (as the
+                        // handle form's check above does).
+                        let present =
+                            dacl.is_null() || acl_already_grants(dacl, sid, rights, inheritance);
+                        local_free(sd.0);
+                        if present {
+                            return Ok(());
+                        }
+                        last_err = format!(
+                            "grant on {} was overwritten by a concurrent writer",
+                            dir.display()
+                        );
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+            if attempt + 1 < MAX_DACL_ATTEMPTS {
+                dacl_backoff(attempt);
+            }
+        }
+        Err(last_err)
+    }
+
     /// Add one inheriting ALLOW ACE for `sid` to `dir` and to
     /// everything already below it.
     ///
@@ -529,8 +1508,14 @@ mod win {
     /// inherited entries, so its cost grows with the contents (even
     /// for an ACE that does not inherit). Use it only on the scratch
     /// and profile roots; ancestors and the program go through
-    /// [`grant_object_only`].
-    unsafe fn grant_acl(dir: &Path, sid: PSID, rights: u32, inheritance: u32) -> WinResult<()> {
+    /// [`grant_object_only`]. Callers hold the DACL lock (see
+    /// [`grant_acl`]).
+    unsafe fn grant_acl_once(
+        dir: &Path,
+        sid: PSID,
+        rights: u32,
+        inheritance: u32,
+    ) -> WinResult<()> {
         trace(&format!("grant_acl start {}", dir.display()));
         use windows::Win32::Foundation::ERROR_SUCCESS;
         let wide_name = wide(dir.as_os_str());
@@ -552,6 +1537,13 @@ mod win {
                 dir.display(),
                 err.0
             ));
+        }
+        if dacl.is_null() {
+            // A null DACL already allows everyone (the handle
+            // form treats it the same way); adding an entry
+            // would replace it with one allowing only `sid`.
+            local_free(sd.0);
+            return Ok(());
         }
         if acl_already_grants(dacl, sid, rights, inheritance) {
             trace(&format!("grant_acl already present {}", dir.display()));
@@ -604,13 +1596,141 @@ mod win {
         result
     }
 
+    /// Remove this launch's ALLOW ACEs for `sid` from `dir` (and,
+    /// via the by-name refresh, from everything below it) under
+    /// the DACL lock with verify-and-retry, mirroring
+    /// [`grant_acl`] (M3-48). An absent entry is already the goal
+    /// state, so objects whose best-effort grant was refused are
+    /// quietly left alone.
+    unsafe fn revoke_acl(dir: &Path, sid: PSID) -> WinResult<()> {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        };
+        let mut last_err = String::new();
+        for attempt in 0..MAX_DACL_ATTEMPTS {
+            let once = {
+                let _lock = DaclLock::acquire(DACL_LOCK_TIMEOUT_MS);
+                revoke_acl_once(dir, sid)
+            };
+            match once {
+                Ok(()) => {
+                    let wide_name = wide(dir.as_os_str());
+                    let mut sd = PSECURITY_DESCRIPTOR::default();
+                    let mut dacl: *mut ACL = std::ptr::null_mut();
+                    let err = GetNamedSecurityInfoW(
+                        PCWSTR(wide_name.as_ptr()),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        Some(&mut dacl),
+                        None,
+                        &mut sd,
+                    );
+                    if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                        // The object (or a parent directory) is
+                        // gone, so its entries are gone with it:
+                        // already revoked.
+                        return Ok(());
+                    }
+                    if err != ERROR_SUCCESS {
+                        last_err = format!(
+                            "verifying revocation on {}: WIN32_ERROR({})",
+                            dir.display(),
+                            err.0
+                        );
+                    } else {
+                        let present = acl_has_allow_for_sid(dacl, sid);
+                        local_free(sd.0);
+                        if !present {
+                            return Ok(());
+                        }
+                        last_err = format!(
+                            "revocation on {} was overwritten by a concurrent writer",
+                            dir.display()
+                        );
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+            if attempt + 1 < MAX_DACL_ATTEMPTS {
+                dacl_backoff(attempt);
+            }
+        }
+        Err(last_err)
+    }
+
+    /// One by-name revocation attempt; the caller holds the lock.
+    unsafe fn revoke_acl_once(dir: &Path, sid: PSID) -> WinResult<()> {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        };
+        trace(&format!("revoke_acl {}", dir.display()));
+        let wide_name = wide(dir.as_os_str());
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(wide_name.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            // Deleted before we could revoke (a scratch root the
+            // child removed): its entries died with it.
+            return Ok(());
+        }
+        if err != ERROR_SUCCESS {
+            return Err(format!(
+                "GetNamedSecurityInfoW({}): WIN32_ERROR({})",
+                dir.display(),
+                err.0
+            ));
+        }
+        // Null DACL (everyone allowed) or no entry of ours: the
+        // revocation goal state is already reached.
+        if dacl.is_null() || !acl_has_allow_for_sid(dacl, sid) {
+            local_free(sd.0);
+            return Ok(());
+        }
+        let result = match dacl_without_sid(dacl, sid) {
+            Ok(filtered) => {
+                let err2 = SetNamedSecurityInfoW(
+                    PCWSTR(wide_name.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(filtered.as_ptr() as *mut ACL),
+                    None,
+                );
+                if err2 == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "SetNamedSecurityInfoW({}): WIN32_ERROR({})",
+                        dir.display(),
+                        err2.0
+                    ))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        local_free(sd.0);
+        result
+    }
+
     /// Grant `rights` to `sid` on an already-open handle's DACL
     /// (the handle-based form of [`grant_acl`], for objects the
     /// by-name APIs reject — named pipes: `SE_FILE_OBJECT` by
     /// name fails `ERROR_INVALID_PARAMETER`, `SE_KERNEL_OBJECT`
     /// by name fails `ERROR_BAD_PATHNAME`; measured on
     /// `test-windows`, M3-08).
-    unsafe fn grant_dacl_on_handle(handle: HANDLE, sid: PSID, rights: u32) -> WinResult<()> {
+    unsafe fn grant_dacl_on_handle_once(handle: HANDLE, sid: PSID, rights: u32) -> WinResult<()> {
         use windows::Win32::Foundation::ERROR_SUCCESS;
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -695,25 +1815,303 @@ mod win {
             .map_err(|e| format!("SetKernelObjectSecurity: {e}"))
     }
 
-    /// Add one non-inheriting ALLOW ACE for `sid` to `path` itself.
-    /// Constant cost: nothing below `path` is visited (M3-35).
+    /// Grant one planned target (see
+    /// [`crate::grant_logic::grant_targets`]).
+    unsafe fn grant_one(target: &GrantTarget, sid: PSID) -> WinResult<()> {
+        match target.kind {
+            GrantKind::ByName => grant_acl(&target.path, sid, target.rights, target.inheritance),
+            GrantKind::ObjectOnly => grant_object_only(&target.path, sid, target.rights),
+        }
+    }
+
+    /// Revoke one planned target's grants for `sid`.
+    unsafe fn revoke_one(target: &GrantTarget, sid: PSID) -> WinResult<()> {
+        match target.kind {
+            GrantKind::ByName => revoke_acl(&target.path, sid),
+            GrantKind::ObjectOnly => revoke_object_only(&target.path, sid),
+        }
+    }
+
+    /// Revoke every recorded grant; true when all are removed.
+    /// Failures are reported on stderr here (never swallowed):
+    /// the entry is left for the next launch's sweep, and the
+    /// caller keeps the profile and its registry entry so that
+    /// sweep can find the SID again (M3-48).
+    unsafe fn revoke_grants(grants: &[GrantTarget], sid: PSID) -> bool {
+        let mut all = true;
+        for target in grants {
+            if let Err(e) = revoke_one(target, sid) {
+                eprintln!(
+                    "spiral-sandbox-winlaunch: revoking grant on {} failed: {e}",
+                    target.path.display()
+                );
+                all = false;
+            }
+        }
+        all
+    }
+
+    /// Add one non-inheriting ALLOW ACE for `sid` to `path` itself
+    /// under the DACL lock with verify-and-retry (M3-48), as
+    /// [`grant_acl`] does for the by-name form. Constant cost:
+    /// nothing below `path` is visited (M3-35).
     unsafe fn grant_object_only(path: &Path, sid: PSID, rights: u32) -> WinResult<()> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
         trace(&format!("grant_object_only {}", path.display()));
+        let mut last_err = String::new();
+        for attempt in 0..MAX_DACL_ATTEMPTS {
+            let wide_name = wide(path.as_os_str());
+            let handle = CreateFileW(
+                PCWSTR(wide_name.as_ptr()),
+                READ_CONTROL.0 | WRITE_DAC.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                // Required to open a directory.
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            .map_err(|e| format!("CreateFileW({}): {e}", path.display()))?;
+            let once = {
+                let _lock = DaclLock::acquire(DACL_LOCK_TIMEOUT_MS);
+                grant_dacl_on_handle_once(handle, sid, rights)
+            };
+            let outcome = match once {
+                Ok(()) => {
+                    let mut sd = PSECURITY_DESCRIPTOR::default();
+                    let mut dacl: *mut ACL = std::ptr::null_mut();
+                    let err = GetSecurityInfo(
+                        handle,
+                        SE_KERNEL_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        Some(&mut dacl),
+                        None,
+                        Some(&mut sd as *mut _),
+                    );
+                    if err != ERROR_SUCCESS {
+                        Err(format!(
+                            "verifying grant on {}: WIN32_ERROR({})",
+                            path.display(),
+                            err.0
+                        ))
+                    } else {
+                        // Null DACL means everyone is allowed
+                        // already, matching the check in
+                        // `grant_dacl_on_handle_once`.
+                        let present = dacl.is_null() || acl_already_grants(dacl, sid, rights, 0);
+                        local_free(sd.0);
+                        if present {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "grant on {} was overwritten by a concurrent writer",
+                                path.display()
+                            ))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = CloseHandle(handle);
+            match outcome {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = format!("{}: {e}", path.display()),
+            }
+            if attempt + 1 < MAX_DACL_ATTEMPTS {
+                dacl_backoff(attempt);
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Remove this launch's ALLOW ACEs for `sid` from `path`
+    /// itself (M3-48), the mirror of [`grant_object_only`]:
+    /// locked, verified, and tolerant of an absent entry.
+    ///
+    /// The DACL is read before any write is requested
+    /// (M3-48 fix round 2): a best-effort grant this
+    /// launch never actually made — on an unwritable system
+    /// ancestor such as `C:\Users`, which refuses `WRITE_DAC`
+    /// but reads fine — must count as already revoked, not as a
+    /// failure. Only a DACL that actually carries this SID
+    /// needs the `WRITE_DAC` reopen, which then fails as before
+    /// when the write truly cannot be made.
+    unsafe fn revoke_object_only(path: &Path, sid: PSID) -> WinResult<()> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        trace(&format!("revoke_object_only {}", path.display()));
+        // Absent entry: already revoked (mirrors `revoke_acl_once`,
+        // which reads first and only writes when the SID is
+        // present). The read needs only `READ_CONTROL`, so an
+        // object that refuses `WRITE_DAC` still revokes cleanly
+        // here when it carries nothing of ours.
+        match object_dacl_carries_sid(path, sid) {
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(true) => {}
+        }
+        let mut last_err = String::new();
+        for attempt in 0..MAX_DACL_ATTEMPTS {
+            let wide_name = wide(path.as_os_str());
+            let handle = match CreateFileW(
+                PCWSTR(wide_name.as_ptr()),
+                READ_CONTROL.0 | WRITE_DAC.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                // Required to open a directory.
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            ) {
+                Ok(handle) => handle,
+                // Deleted before we could revoke: its entries
+                // died with it, so this is already revoked.
+                Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003) => {
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(format!("CreateFileW({}): {e}", path.display()));
+                }
+            };
+            let once = {
+                let _lock = DaclLock::acquire(DACL_LOCK_TIMEOUT_MS);
+                revoke_dacl_on_handle_once(handle, sid)
+            };
+            let outcome = match once {
+                Ok(()) => {
+                    let mut sd = PSECURITY_DESCRIPTOR::default();
+                    let mut dacl: *mut ACL = std::ptr::null_mut();
+                    let err = GetSecurityInfo(
+                        handle,
+                        SE_KERNEL_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        Some(&mut dacl),
+                        None,
+                        Some(&mut sd as *mut _),
+                    );
+                    if err != ERROR_SUCCESS {
+                        Err(format!(
+                            "verifying revocation on {}: WIN32_ERROR({})",
+                            path.display(),
+                            err.0
+                        ))
+                    } else {
+                        let present = acl_has_allow_for_sid(dacl, sid);
+                        local_free(sd.0);
+                        if !present {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "revocation on {} was overwritten by a concurrent writer",
+                                path.display()
+                            ))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = CloseHandle(handle);
+            match outcome {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = format!("{}: {e}", path.display()),
+            }
+            if attempt + 1 < MAX_DACL_ATTEMPTS {
+                dacl_backoff(attempt);
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Whether `path`'s DACL carries an ALLOW entry for `sid`,
+    /// read with `READ_CONTROL` alone (M3-48 fix round 2).
+    /// A missing path reads as `Ok(false)`: its entries died
+    /// with it. Other read failures are errors — only a proven
+    /// absence (or a proven nothing-to-remove) is success.
+    unsafe fn object_dacl_carries_sid(path: &Path, sid: PSID) -> WinResult<bool> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
         let wide_name = wide(path.as_os_str());
-        let handle = CreateFileW(
+        let handle = match CreateFileW(
             PCWSTR(wide_name.as_ptr()),
-            READ_CONTROL.0 | WRITE_DAC.0,
+            READ_CONTROL.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             // Required to open a directory.
             FILE_FLAG_BACKUP_SEMANTICS,
             None,
-        )
-        .map_err(|e| format!("CreateFileW({}): {e}", path.display()))?;
-        let result = grant_dacl_on_handle(handle, sid, rights)
-            .map_err(|e| format!("{}: {e}", path.display()));
+        ) {
+            Ok(handle) => handle,
+            // Deleted before we could look: its entries died
+            // with it, so this is already revoked.
+            Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003) => {
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "CreateFileW({}) for revocation read: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let err = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut sd as *mut _),
+        );
+        let result = if err != ERROR_SUCCESS {
+            Err(format!(
+                "GetSecurityInfo(handle) on {}: WIN32_ERROR({})",
+                path.display(),
+                err.0
+            ))
+        } else {
+            // A null DACL allows everyone: nothing of ours to
+            // remove, matching `revoke_dacl_on_handle_once`.
+            Ok(!dacl.is_null() && acl_has_allow_for_sid(dacl, sid))
+        };
+        local_free(sd.0);
         let _ = CloseHandle(handle);
+        result
+    }
+
+    /// One handle-based revocation attempt; the caller holds the
+    /// lock. A null DACL or an absent entry is already revoked.
+    unsafe fn revoke_dacl_on_handle_once(handle: HANDLE, sid: PSID) -> WinResult<()> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let err = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut sd as *mut _),
+        );
+        if err != ERROR_SUCCESS {
+            return Err(format!("GetSecurityInfo(handle): WIN32_ERROR({})", err.0));
+        }
+        if dacl.is_null() || !acl_has_allow_for_sid(dacl, sid) {
+            local_free(sd.0);
+            return Ok(());
+        }
+        let result = match dacl_without_sid(dacl, sid) {
+            Ok(filtered) => set_dacl_keeping_control(handle, sd, filtered.as_ptr() as *const ACL),
+            Err(e) => Err(e),
+        };
+        local_free(sd.0);
         result
     }
 
@@ -749,39 +2147,261 @@ mod win {
         );
         let _ = CloseHandle(source_process);
         dup_result.map_err(|e| format!("DuplicateHandle(pipe): {e}"))?;
-        let result = grant_dacl_on_handle(dup, sid, rights);
+        let result = grant_dacl_on_handle_once(dup, sid, rights);
         let _ = CloseHandle(dup);
         result
     }
 
-    /// Best-effort traverse grant for one ancestor directory.
-    ///
-    /// Ancestors we cannot modify (`C:\Users` returns access
-    /// denied for the owning user) are system directories whose
-    /// default ACLs already permit Everyone traversal; a failed
-    /// grant there does not widen or narrow the child's rights
-    /// beyond defaults, and the child-process probes verify the
-    /// net effect. The writable-root grant itself stays fatal.
-    unsafe fn grant_traverse_best_effort(dir: &Path, sid: PSID) {
-        if let Err(e) = grant_object_only(dir, sid, FILE_TRAVERSE.0) {
-            eprintln!(
-                "spiral-sandbox-winlaunch: traverse grant skipped for {}: {e}",
-                dir.display()
-            );
+    /// Directory holding one `<helper-pid>-<profile>.txt` entry
+    /// per live launch (M3-48). It bounds what a killed helper
+    /// leaves behind: the entry survives the helper, names its
+    /// profile (from which the SID is derived) and the objects
+    /// the launch granted, and, through the pid, proves the
+    /// helper is gone — so a later launch that touches the same
+    /// objects sweeps the residue before adding its own grants.
+    /// Entries for helpers still running name a live pid and are
+    /// never swept. Per-object residue is thus bounded by the
+    /// launches running at once plus the dead launches no later
+    /// launch has touched yet; a launch against an object always
+    /// leaves that object with no dead entries the sweep could
+    /// reach (see [`sweep_plan`]).
+    fn live_registry_dir() -> PathBuf {
+        std::env::temp_dir().join("spiral-winlaunch-live")
+    }
+
+    /// Records the planned full grant set before granting, so a
+    /// killed helper is sweepable from the first grant; after
+    /// granting, [`rewrite_live_entry`] narrows it to the grants
+    /// actually made (M3-48 fix round 2). Best-effort: without the
+    /// entry a killed helper's residue is simply never swept on
+    /// this machine (traced, never fatal to the launch).
+    fn write_live_entry(profile_name: &str, targets: &[LiveEntryTarget]) {
+        let path = live_registry_dir().join(live_entry_file_name(std::process::id(), profile_name));
+        if let Err(e) = std::fs::write(&path, format_live_entry(profile_name, targets)) {
+            trace(&format!("live registry write skipped: {e}"));
         }
     }
-    /// Ancestors, excluding the drive root (Everyone-traversable; its DACL write stalls on CI — M3-15).
-    fn ancestors_of(dir: &Path) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        let mut cur = dir.parent().map(PathBuf::from);
-        while let Some(p) = cur {
-            if p.as_os_str().is_empty() || p.parent().is_none() {
-                break;
-            }
-            out.push(p.clone());
-            cur = p.parent().map(PathBuf::from);
+
+    /// Record this launch as live, with the objects it is about
+    /// to grant (the full plan, so a helper killed mid-grant is
+    /// still sweepable).
+    fn register_live_entry(profile_name: &str, targets: &[GrantTarget]) {
+        let dir = live_registry_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            trace(&format!("live registry mkdir skipped: {e}"));
+            return;
         }
-        out
+        let recorded: Vec<LiveEntryTarget> = targets
+            .iter()
+            .map(|t| LiveEntryTarget {
+                path: t.path.clone(),
+                kind: t.kind,
+            })
+            .collect();
+        write_live_entry(profile_name, &recorded);
+    }
+
+    /// Narrow this launch's registry entry to the grants it
+    /// actually made (M3-48 fix round 2): a best-effort grant the
+    /// machine refused (an unwritable system ancestor) left no
+    /// entry, so the record must not carry it — a later sweep of
+    /// this launch would otherwise chase an object that never
+    /// received this SID (and, on an unwritable ancestor, could
+    /// not be revoked even if it had). The plan write precedes
+    /// granting so a mid-grant kill stays sweepable; this rewrite
+    /// runs before the child is resumed, once every grant's
+    /// outcome is known. Best-effort, like registration.
+    fn rewrite_live_entry(profile_name: &str, grants: &[GrantTarget]) {
+        let recorded: Vec<LiveEntryTarget> = grants
+            .iter()
+            .map(|t| LiveEntryTarget {
+                path: t.path.clone(),
+                kind: t.kind,
+            })
+            .collect();
+        write_live_entry(profile_name, &recorded);
+    }
+
+    /// Drop this launch's registry entry after its grants were
+    /// revoked and its profile deleted.
+    fn remove_live_entry(profile_name: &str) {
+        let path = live_registry_dir().join(live_entry_file_name(std::process::id(), profile_name));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => trace(&format!("live registry remove skipped: {e}")),
+        }
+    }
+
+    /// Whether `pid` names a running process. Only a proven
+    /// absence counts as death: `OpenProcess` failing with
+    /// `HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER)`
+    /// (0x8007_0057 — `Error::code()` is an `HRESULT` in the
+    /// `windows` crate, never the raw Win32 code 87), or a
+    /// successful open whose process has already signalled exit
+    /// (`WaitForSingleObject(handle, 0)` is not `WAIT_TIMEOUT`;
+    /// a terminated process still opens while some other process
+    /// holds a handle to it, as a test parent does). Any other
+    /// failure (access denied on a protected process) is treated
+    /// as alive, so a live helper is never swept on a guess.
+    fn pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        unsafe {
+            match OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            ) {
+                Ok(handle) => {
+                    let wait = WaitForSingleObject(handle, 0);
+                    let _ = CloseHandle(handle);
+                    // `WAIT_TIMEOUT` (not signalled) means still
+                    // running; `WAIT_OBJECT_0` means exited. Any
+                    // other outcome is inconclusive and stays
+                    // conservative: alive.
+                    wait.0 != WAIT_OBJECT_0.0
+                }
+                Err(e) => e.code().0 as u32 != 0x8007_0057,
+            }
+        }
+    }
+
+    /// Remove the grants of dead launches from the objects this
+    /// launch touches (M3-48, goal 2). Runs before this launch
+    /// registers itself, so every entry found is another
+    /// launch's. Each entry records the objects its launch
+    /// granted; this launch revokes the dead SID only from the
+    /// recorded objects it also touches (see [`sweep_plan`]) and
+    /// retires the profile and entry only once every recorded
+    /// object has been covered — a launch touching disjoint
+    /// objects leaves the entry for a launch that does, instead
+    /// of stranding grants nobody can find again. A recorded
+    /// object that no longer exists on disk counts as covered:
+    /// its entries died with it (`RendererHost` deletes each
+    /// renderer's scratch root at teardown), so retaining the
+    /// dead launch forever would leak its profile and re-scan
+    /// it on every launch (M3-48 fix round 2). Entries with no
+    /// recorded targets (written by a helper predating
+    /// recording) are swept from this launch's targets and then
+    /// retained, since their remaining objects are unknowable.
+    /// Best-effort per target and per entry: a failure is
+    /// reported and the entry kept for the next sweep, never
+    /// fatal to this launch — the grants this launch needs are
+    /// still attempted afterwards, under the lock, one object at
+    /// a time.
+    ///
+    /// Bounded work (M3-48 fix round 2): the sweep runs before
+    /// the ready file, while the parent is not yet draining
+    /// this helper's stderr, so an unbounded scan over every
+    /// stale entry ever left behind can push readiness past the
+    /// parent's 120-second deadline and fail closed (measured
+    /// on `test-windows`, where each of dozens of helper
+    /// invocations re-swept the whole retained backlog). The
+    /// design keeps it bounded: an entry sharing no object
+    /// with this launch costs one file read and no DACL work,
+    /// and the retained record is rewritten to only the
+    /// uncovered objects, so covered objects stop costing work
+    /// on later launches — the backlog drains monotonically
+    /// instead of being re-fought in full by every launch.
+    unsafe fn sweep_stale_grants(targets: &[GrantTarget]) {
+        let dir = live_registry_dir();
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            return; // First launch on this machine: nothing to sweep.
+        };
+        let mut names: Vec<String> = read
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let sweeping_pid = std::process::id();
+        for name in names {
+            let Some((helper_pid, profile)) = parse_live_entry_file_name(&name) else {
+                continue; // Not one of ours; leave it alone.
+            };
+            if !live_entry_is_stale(helper_pid, sweeping_pid, pid_alive(helper_pid)) {
+                continue;
+            }
+            // The exact profile name lives in the file (the name
+            // on disk is sanitised); fall back to the file name
+            // for an unreadable or legacy entry.
+            let contents = std::fs::read_to_string(dir.join(&name)).unwrap_or_default();
+            let (file_profile, recorded) = parse_live_entry(&contents);
+            let profile = if file_profile.is_empty() {
+                profile.clone()
+            } else {
+                file_profile
+            };
+            trace(&format!(
+                "sweeping dead helper {helper_pid} profile {profile}"
+            ));
+            // `DeriveAppContainerSidFromAppContainerName` derives
+            // the SID deterministically from the name string
+            // without consulting the profile store, so it also
+            // succeeds after `DeleteAppContainerProfile` — the
+            // revocations below are then no-ops and the entry
+            // retires cleanly once covered (M3-48 fix round 2).
+            let profile_wide = wide(std::ffi::OsStr::new(&profile));
+            let sid = match DeriveAppContainerSidFromAppContainerName(PCWSTR(profile_wide.as_ptr()))
+            {
+                Ok(sid) => sid,
+                Err(e) => {
+                    // The name cannot name a profile at all: no
+                    // SID was ever derived from it, so no grants
+                    // can be revoked for it — only the entry
+                    // remains to drop.
+                    trace(&format!("sweep derive for {profile} skipped: {e}"));
+                    let _ = std::fs::remove_file(dir.join(&name));
+                    continue;
+                }
+            };
+            let (revoke_list, fully_covered, retained) = if recorded.is_empty() {
+                // Legacy entry with no recorded objects: clean
+                // this launch's targets, but retain the entry and
+                // profile — the objects it may also have granted
+                // are unknowable, so retiring it could strand
+                // grants no later launch can find.
+                trace(&format!(
+                    "sweep of {profile} has no recorded targets; sweeping this launch's targets and retaining the entry"
+                ));
+                (targets.to_vec(), false, recorded.clone())
+            } else {
+                sweep_plan(&recorded, targets, &recorded_path_is_missing)
+            };
+            let mut all = true;
+            for target in &revoke_list {
+                if let Err(e) = revoke_one(target, sid) {
+                    eprintln!(
+                        "spiral-sandbox-winlaunch: sweeping grant on {} for dead profile {profile} failed: {e}",
+                        target.path.display()
+                    );
+                    all = false;
+                }
+            }
+            local_free(sid.0);
+            if all && fully_covered {
+                delete_appcontainer_profile(&profile);
+                match std::fs::remove_file(dir.join(&name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => trace(&format!("swept registry remove skipped: {e}")),
+                }
+            } else {
+                // Keep only what this launch did not cover, so
+                // later launches stop re-fighting covered
+                // objects (M3-48 fix round 2's bound). A legacy
+                // entry keeps its (empty) record untouched.
+                if !recorded.is_empty() && retained.len() != recorded.len() {
+                    write_live_entry(&profile, &retained);
+                }
+                trace(&format!(
+                    "sweep of {profile} incomplete (revoked-all: {all}, fully-covered: {fully_covered}); entry and profile retained for a later launch"
+                ));
+            }
+        }
     }
 
     /// Best-effort AppContainer profile deletion, run once the
@@ -799,21 +2419,50 @@ mod win {
 
     /// AppContainer token plus the profile SID (LocalFree'd by the
     /// caller once the child has been created; the token copies
-    /// what it needs at creation time).
+    /// what it needs at creation time) and the grants this launch
+    /// made, so the exit path can revoke exactly those (M3-48).
     struct AppContainerSetup {
         token: HANDLE,
         profile_sid: PSID,
+        grants: Vec<GrantTarget>,
     }
 
-    /// Prepare AppContainer process creation: profile (created with
-    /// the reviewed capabilities under the per-spawn unique name the
-    /// caller passes), scratch-root ACL grants for the AppContainer
-    /// SID, traverse grants on ancestors of the scratch roots and
-    /// the program, a read+execute grant on the program itself, and
-    /// the AppContainer token built from SECURITY_CAPABILITIES via
-    /// the dynamically resolved CreateAppContainerToken.
+    /// Prepare AppContainer process creation: first sweep any
+    /// dead launch's residue from this launch's target objects,
+    /// then profile (created with the reviewed capabilities under
+    /// the per-spawn unique name the caller passes), scratch-root
+    /// ACL grants for the AppContainer SID, traverse grants on
+    /// ancestors of the scratch roots and the program, a
+    /// read+execute grant on the program itself, and the
+    /// AppContainer token built from SECURITY_CAPABILITIES via
+    /// the dynamically resolved CreateAppContainerToken. Grants
+    /// made are returned so the exit path revokes them (M3-48).
     unsafe fn setup_appcontainer(cfg: &Config) -> WinResult<AppContainerSetup> {
         trace("setup_appcontainer start");
+        // One grant plan drives granting, exit revocation and
+        // the sweep of dead launches' residue (M3-48): writable
+        // roots get inheriting full control, readable roots
+        // inheriting read+execute (the caller excludes writable
+        // roots from --readable so this cannot downgrade a
+        // writable grant), ancestors traverse only, and the
+        // program read+execute. Ancestors and program grants are
+        // best-effort: system directories (C:\Users, System32)
+        // cannot be modified by the owning user but are
+        // Everyone-traversable/readable-executable by default, so
+        // a refused grant there changes nothing beyond defaults
+        // (the child-process probes verify the net effect); the
+        // root grants stay fatal.
+        let targets = grant_targets(
+            &cfg.writable_dirs,
+            &cfg.readable_dirs,
+            &PathBuf::from(&cfg.program),
+            GrantRights {
+                full: FILE_ALL_ACCESS.0,
+                read_execute: FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
+                traverse: FILE_TRAVERSE.0,
+            },
+        );
+        sweep_stale_grants(&targets);
         // Capability SID buffers (network capabilities only
         // when asked): internet client for routed destinations
         // plus private-network client/server for loopback and
@@ -880,122 +2529,129 @@ mod win {
             }
             Err(e) => return Err(format!("CreateAppContainerProfile: {e}")),
         };
-        // The confined program connects back to the browser over
-        // a named pipe the browser created before spawning us;
-        // the default pipe DACL does not grant this AppContainer
-        // SID, so an AppContainer client connect is refused
-        // (measured on `test-windows`, M3-08: "renderer did not
-        // connect within 5s"). Grant read+write on the pipe
-        // object now, before the child is resumed — fatal when
-        // refused, since the spawn's IPC handshake depends on it.
-        // Repeatable: the main channel and the socket broker
-        // channel (M3-34) are separate pipes.
-        for &handle_value in &cfg.grant_pipe_handles {
-            // By-name security APIs reject pipes outright
-            // (SE_FILE_OBJECT: ERROR_INVALID_PARAMETER;
-            // SE_KERNEL_OBJECT: ERROR_BAD_PATHNAME — both
-            // measured on `test-windows`), so the browser
-            // passes its pipe server handle by value and we
-            // duplicate + grant on the handle (see
-            // `grant_pipe_handle_acl`).
-            let owner_pid = cfg
-                .grant_pipe_owner_pid
-                .ok_or("--grant-pipe-handle requires --grant-pipe-owner-pid")?;
-            grant_pipe_handle_acl(
-                handle_value,
-                owner_pid,
+        register_live_entry(&cfg.appcontainer_name, &targets);
+        // From here on a failure must undo the grants already
+        // made (and, when that undo succeeds, retire the profile
+        // and registry entry): the phase runs as one closure so
+        // every early return funnels into the same cleanup, and
+        // a failed undo keeps profile + entry for the next
+        // launch's sweep instead of stranding entries nobody
+        // can derive a SID for (M3-48).
+        let mut grants_made: Vec<GrantTarget> = Vec::new();
+        let phase: WinResult<HANDLE> = (|| {
+            // The confined program connects back to the browser over
+            // a named pipe the browser created before spawning us;
+            // the default pipe DACL does not grant this AppContainer
+            // SID, so an AppContainer client connect is refused
+            // (measured on `test-windows`, M3-08: "renderer did not
+            // connect within 5s"). Grant read+write on the pipe
+            // object now, before the child is resumed — fatal when
+            // refused, since the spawn's IPC handshake depends on it.
+            // Repeatable: the main channel and the socket broker
+            // channel (M3-34) are separate pipes. Pipe grants are
+            // per-launch objects the browser owns and closes, so
+            // unlike the filesystem grants they need no revocation.
+            for &handle_value in &cfg.grant_pipe_handles {
+                // By-name security APIs reject pipes outright
+                // (SE_FILE_OBJECT: ERROR_INVALID_PARAMETER;
+                // SE_KERNEL_OBJECT: ERROR_BAD_PATHNAME — both
+                // measured on `test-windows`), so the browser
+                // passes its pipe server handle by value and we
+                // duplicate + grant on the handle (see
+                // `grant_pipe_handle_acl`).
+                let owner_pid = cfg
+                    .grant_pipe_owner_pid
+                    .ok_or("--grant-pipe-handle requires --grant-pipe-owner-pid")?;
+                grant_pipe_handle_acl(
+                    handle_value,
+                    owner_pid,
+                    profile_sid,
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                )?;
+            }
+            // Filesystem grants from the shared plan: fatal ones
+            // (the roots) fail the phase; best-effort ones are
+            // reported and skipped, as the traverse/program
+            // grants always were. The program itself needs
+            // read+execute: traverse on ancestors is not enough,
+            // and binaries in user directories (including CI
+            // workspaces) carry no default ALL APPLICATION
+            // PACKAGES / Everyone RX grant, so
+            // CreateProcessAsUserW would fail access-denied.
+            for target in &targets {
+                match grant_one(target, profile_sid) {
+                    Ok(()) => grants_made.push(target.clone()),
+                    Err(e) if target.fatal => return Err(e),
+                    Err(e) => {
+                        eprintln!(
+                            "spiral-sandbox-winlaunch: grant skipped for {}: {e}",
+                            target.path.display()
+                        );
+                    }
+                }
+            }
+            // Narrow the registry entry to the grants actually
+            // made, before the child runs (M3-48 fix round 2):
+            // a refused best-effort grant left no entry, so a
+            // killed helper must not be swept for it later.
+            rewrite_live_entry(&cfg.appcontainer_name, &grants_made);
+            let mut cap_token_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+            if cfg.network_internet {
+                // Rebuild token-side capability entries pointing at
+                // the same well-known SID buffers (kept alive in
+                // cap_bufs).
+                for buf in &mut cap_bufs {
+                    cap_token_attrs.push(SID_AND_ATTRIBUTES {
+                        Sid: PSID(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                        Attributes: 0,
+                    });
+                }
+            }
+            trace("setup_appcontainer grants done");
+            let caps = SECURITY_CAPABILITIES {
+                AppContainerSid: profile_sid,
+                Capabilities: if cap_token_attrs.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    cap_token_attrs.as_mut_ptr()
+                },
+                CapabilityCount: cap_token_attrs.len() as u32,
+                Reserved: 0,
+            };
+            let mut current: HANDLE = HANDLE::default();
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut current,
+            )
+            .map_err(|e| format!("OpenProcessToken: {e}"))?;
+            let mut token: HANDLE = HANDLE::default();
+            let created = create_app_container_token(current, &caps, &mut token);
+            let _ = CloseHandle(current);
+            created?;
+            trace("setup_appcontainer token created");
+            Ok(token)
+        })();
+        match phase {
+            Ok(token) => Ok(AppContainerSetup {
+                token,
                 profile_sid,
-                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
-            )?;
-        }
-        // Filesystem grants: full control (inheriting to new files
-        // and subdirectories: OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE
-        // = 0x3) on each writable root; traverse-only on every
-        // ancestor of those roots and of the program so the
-        // AppContainer token can reach them without gaining
-        // read/list rights elsewhere.
-        for dir in &cfg.writable_dirs {
-            for anc in ancestors_of(dir) {
-                grant_traverse_best_effort(&anc, profile_sid);
-            }
-            grant_acl(dir, profile_sid, FILE_ALL_ACCESS.0, 0x3)?;
-        }
-        // Readable-but-not-writable roots (the caller excludes
-        // writable roots from --readable so this cannot downgrade
-        // a writable grant): inheriting read+execute for the SID.
-        for dir in &cfg.readable_dirs {
-            for anc in ancestors_of(dir) {
-                grant_traverse_best_effort(&anc, profile_sid);
-            }
-            grant_acl(
-                dir,
-                profile_sid,
-                FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
-                0x3,
-            )?;
-        }
-        let program_path = PathBuf::from(&cfg.program);
-        if let Some(parent) = program_path.parent() {
-            for anc in ancestors_of(parent) {
-                grant_traverse_best_effort(&anc, profile_sid);
-            }
-            // Best-effort: system program dirs (System32) can't be
-            // modified by the user but are Everyone-traversable by
-            // default; the writable-root grant stays fatal.
-            grant_traverse_best_effort(parent, profile_sid);
-        }
-        // The program itself needs read+execute for the AppContainer
-        // SID: traverse on ancestors is not enough, and binaries in
-        // user directories (including CI workspaces) carry no
-        // default ALL APPLICATION PACKAGES / Everyone RX grant, so
-        // CreateProcessAsUserW would fail access-denied. Best-effort
-        // for the same System32 reason as the traverse grants.
-        if let Err(e) = grant_object_only(
-            &program_path,
-            profile_sid,
-            FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
-        ) {
-            trace(&format!("program RX grant skipped: {e}"));
-        }
-        let mut cap_token_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
-        if cfg.network_internet {
-            // Rebuild token-side capability entries pointing at
-            // the same well-known SID buffers (kept alive in
-            // cap_bufs).
-            for buf in &mut cap_bufs {
-                cap_token_attrs.push(SID_AND_ATTRIBUTES {
-                    Sid: PSID(buf.as_mut_ptr() as *mut std::ffi::c_void),
-                    Attributes: 0,
-                });
+                grants: grants_made,
+            }),
+            Err(e) => {
+                let revoked = revoke_grants(&grants_made, profile_sid);
+                if revoked {
+                    delete_appcontainer_profile(&cfg.appcontainer_name);
+                    remove_live_entry(&cfg.appcontainer_name);
+                } else {
+                    trace(
+                        "setup revocation incomplete; profile and registry entry left for the next launch's sweep",
+                    );
+                }
+                local_free(profile_sid.0);
+                Err(e)
             }
         }
-        trace("setup_appcontainer grants done");
-        let caps = SECURITY_CAPABILITIES {
-            AppContainerSid: profile_sid,
-            Capabilities: if cap_token_attrs.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                cap_token_attrs.as_mut_ptr()
-            },
-            CapabilityCount: cap_token_attrs.len() as u32,
-            Reserved: 0,
-        };
-        let mut current: HANDLE = HANDLE::default();
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY,
-            &mut current,
-        )
-        .map_err(|e| format!("OpenProcessToken: {e}"))?;
-        let mut token: HANDLE = HANDLE::default();
-        let created = create_app_container_token(current, &caps, &mut token);
-        let _ = CloseHandle(current);
-        if let Err(e) = created {
-            local_free(profile_sid.0);
-            return Err(e);
-        }
-        trace("setup_appcontainer token created");
-        Ok(AppContainerSetup { token, profile_sid })
     }
 
     pub(super) fn run() -> ExitCode {
@@ -1041,14 +2697,33 @@ mod win {
                     result
                 }
                 Mode::AppContainer => {
+                    // Setup failure cleans up its own grants,
+                    // profile and registry entry (see
+                    // `setup_appcontainer`); only the job handle
+                    // is ours to close here.
                     let setup = setup_appcontainer(cfg).inspect_err(|_| {
-                        delete_appcontainer_profile(&cfg.appcontainer_name);
                         let _ = CloseHandle(job);
                     })?;
                     let result = spawn_suspended(cfg, Some(setup.token), job);
                     let _ = CloseHandle(setup.token);
+                    // The child has exited (or never started):
+                    // revoke this launch's entries while the SID
+                    // buffer is still alive, then retire the
+                    // profile and registry entry (M3-48). A
+                    // failed revocation keeps both so the next
+                    // launch's sweep can find the SID and retry;
+                    // it never masks the child's result.
+                    let revoked = revoke_grants(&setup.grants, setup.profile_sid);
+                    if revoked {
+                        delete_appcontainer_profile(&cfg.appcontainer_name);
+                        remove_live_entry(&cfg.appcontainer_name);
+                    } else {
+                        eprintln!(
+                            "spiral-sandbox-winlaunch: some grants for {} were not revoked; profile and registry entry left for the next launch's sweep",
+                            cfg.appcontainer_name
+                        );
+                    }
                     local_free(setup.profile_sid.0);
-                    delete_appcontainer_profile(&cfg.appcontainer_name);
                     let _ = CloseHandle(job);
                     result
                 }

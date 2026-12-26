@@ -39,3 +39,8 @@ windows = { version = "0.62", features = [
 # and cargo-deny's workspace-duplicate rule requires every
 # declaration to use it.
 spiral-sandbox.workspace = true
+
+# No second `windows` declaration here: integration tests in
+# `tests/*.rs` already link the `[target.'cfg(windows)'.dependencies]`
+# `windows` crate above, and a duplicate declaration trips
+# cargo-deny's workspace-duplicate ban (M3-48 fix round).

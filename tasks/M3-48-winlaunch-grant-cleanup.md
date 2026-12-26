@@ -1,9 +1,9 @@
 ---
 id: M3-48
 title: Remove the access entries each confined Windows launch leaves behind
-status: todo
-branch:
-agent:
+status: done
+branch: task/M3-48
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-35
 owns:
@@ -44,13 +44,213 @@ for the launch's own SID.
 
 ## Reachability
 
-Every confined launch on Windows.
+Every confined launch on Windows: `RendererHost` →
+`spawn_confined` (`spiral-sandbox`) → the
+`spiral-sandbox-winlaunch` supervisor. In the helper,
+`setup_appcontainer` sweeps dead launches' residue from the
+shared grant plan's targets, registers this launch, then grants
+from that plan; `run_inner`'s exit path revokes exactly the
+recorded grants, then retires the profile and registry entry.
+The revocation, lock and sweep are all on that existing call
+path — nothing new to wire.
 
 ## Verification
 
 - Repeated launches leave the access lists of the binary and the
-  ancestors as they were.
+  ancestors as they were (`repeated_launches_leave_access_lists_as_they_were`;
+  the updated `ancestor_grants_do_not_walk_the_subtree` asserts
+  the same for its ancestor and writable root). By-name roots
+  are compared by entry set: the by-name API re-derives the
+  auto-inherited representation, which the suite's
+  `entry_set_sddl` normalises away; object-only objects keep
+  exact comparison.
 
 ## Result
 
-_Not started._
+Implemented in `crates/spiral-sandbox-winlaunch` (ADR 0028
+amended; changelog entry added):
+
+- **Exit revocation.** One shared plan (`grant_logic::grant_targets`)
+  lists every object a launch grants, in grant order, with its
+  write kind (by-name for roots, object-only for ancestors and
+  the program), rights and fatality. Setup records the grants
+  made; `run_inner` revokes them when the child exits (and setup
+  revokes on its own failure paths), by rebuilding each DACL
+  without this launch's ALLOW entries for its SID — every other
+  ACE byte-for-byte, order included — through the same kind of
+  API that granted it. A missing object counts as revoked. A
+  failed revocation is reported on stderr, keeps the profile
+  and registry entry for the next sweep, and never masks the
+  child's exit code. The plan, ACE-byte rules and registry-name
+  rules are platform-independent (`grant_logic`, gated to
+  Windows/test builds) with colocated unit tests.
+- **Concurrent-edit safety.** Grant and revoke run under a
+  named mutex (`Local\SpiralWinlaunchDacl-v1`, 30 s wait) so
+  cooperating helpers serialise their read-modify-writes, and
+  every write is verified by re-reading the DACL; a lost update
+  (e.g. from a writer in another session) is retried with
+  backoff, five attempts. Covered by
+  `concurrent_launches_keep_each_others_grants` (four parallel
+  launches, one root and binary).
+- **Killed-helper bound.** Each helper registers
+  `%TEMP%\spiral-winlaunch-live\<helper-pid>-<profile>.txt` at
+  profile creation, recording the exact profile name and the
+  full grant plan (path and write kind per object), and removes
+  it only after revocation and profile deletion. Every launch
+  sweeps before granting: entries naming a dead helper pid (or
+  its own reused pid) have their SID derived from the recorded
+  profile name and revoked from the recorded objects this launch
+  also touches, using the recorded write kind; the profile and
+  entry are retired only once every recorded object has been
+  covered (for a recorded by-name grant, by a by-name touch), so
+  a disjoint launch retains them instead of stranding grants.
+  Entries with no recorded objects (predating recording) are
+  swept from the sweeping launch's targets and retained. A pid
+  counts as dead only when `OpenProcess` fails with the
+  `ERROR_INVALID_PARAMETER` HRESULT (0x8007_0057) or the opened
+  process has already signalled exit (`PROCESS_SYNCHRONIZE` plus
+  a zero-timeout wait); entries naming live pids are never
+  touched. So an object carries dead entries only until a launch
+  against it, and each launch leaves its targets with live
+  entries only. Covered by
+  `killed_helper_residue_is_swept_by_the_next_launch` (supervisor
+  killed during a sleeping confined child; new `sleep` probe
+  mode).
+- **Goal 1 reproduction.** `full_access_list_fails_closed` fills
+  a throwaway copy of the probe binary natively until not one
+  more entry fits under the 64 KB `AclSize` ceiling (batches
+  halve 128 → 1 on refusal; the suite asserts over 65,000
+  bytes). The copy lives outside every granted root, so no
+  inheriting grant can reach it and the refusal is the program
+  grant's. It then asserts a confined launch fails closed with
+  a typed error while the unfilled copy launches normally. The
+  ceiling figure itself remains reasoned from the format, as
+  the task recorded; no harness number is claimed for it.
+- Probe gained a `sleep <ms>` mode (test-only binary). The
+  native fill uses the crate's existing `windows` dependency;
+  no dev-dependency duplicate is declared (it tripped
+  cargo-deny's workspace-duplicate ban).
+
+Fix round (review of PR #197 head `6c1f443e` plus the
+`test-windows` CI failures on that head):
+
+- Removed the redundant `[target.'cfg(windows)'.dev-dependencies]
+  windows` block from the crate manifest (`cargo deny check
+  bans` green again; integration tests link the normal
+  dependency).
+- Fixed `pid_alive` (HRESULT check, exited-process signal) as
+  described above — this was why killed-helper sweeps never
+  fired and normal teardown relied on them.
+- Registry entries now record granted objects and the sweep
+  retains uncovered entries/profiles (`sweep_plan`, with
+  colocated unit tests for the entry format and coverage
+  rules), removing the stranded-grant and cross-test-binary
+  sweep races. The exact profile name is read from the file,
+  not the sanitised file name.
+- `dacl_without_sid` builds its ACL in a 4-byte-aligned
+  `Vec<u32>` and preserves the source ACL revision;
+  `revoke_acl` verification treats `ERROR_PATH_NOT_FOUND` as
+  already revoked; null DACLs satisfy grants consistently in
+  the by-name and object-only verifications.
+- `fill_acl` steps batch size down to a single entry and the
+  filled copy moved outside the writable/readable roots, so
+  the full-list refusal is the one under test.
+- By-name writable roots are compared by entry set in the
+  suite (`entry_set_sddl`): the `test-windows` run showed the
+  by-name API re-derives the root's DACL as auto-inherited
+  (`D:AI…`, `ID` ACE flags), which is the same entry set with
+  a different provenance mark. Object-only objects (ancestor,
+  program, moved sibling) keep exact SDDL comparison. The
+  killed-helper test also asserts the writable root.
+
+Commands run (this Mac, `aarch64-apple-darwin`; fix round
+commands are the final-tree runs):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 10 passed (grant-plan order/dedup, ACE match rules, SID
+  lengths, ancestor chain, registry names, stale decision,
+  live-entry contents round-trip, sweep coverage plan, and the
+  deleted-recorded-path coverage added in fix round 2).
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (the file is `cfg(windows)`); the
+  Windows suite runs under CI `test-windows`.
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean (one iteration failed on the `ACE_REVISION`
+  constructor's `u32` payload; fixed and re-run clean).
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean (re-run after `cargo fmt --all`).
+- `cargo deny check bans` — `bans ok`, exit 0 (via a Node
+  helper under `.agent/` filtering the summary lines).
+- `cargo fmt --all` — applied (three formatting hunks in
+  `main.rs` from the fix-round edits).
+- `just check` — ALL GREEN on the final tree (fmt, clippy,
+  workspace tests incl. the 9 winlaunch unit tests and the
+  0-test macOS `winlaunch_spawn`, build, orphan-exports and
+  doc-drift audits: 0 findings).
+
+Fix round 2 (review REQUEST CHANGES on head `b22571c6` plus the
+failed `test-windows` CI run on that head — all nine
+`winlaunch_spawn` tests timed out at the parent's 120-second
+ready deadline while the helper re-swept an ever-retained
+backlog):
+
+- `revoke_object_only` now reads the DACL with `READ_CONTROL`
+  first (`object_dacl_carries_sid`) and only requests
+  `WRITE_DAC` when the SID is actually present, mirroring
+  `revoke_acl_once`: an unwritable system ancestor
+  (`C:\Users`) that never received the best-effort grant now
+  revokes cleanly instead of failing the sweep's
+  `revoked-all` check and blocking the dead launch's
+  retirement forever.
+- `sweep_plan` takes a missing-path predicate
+  (`recorded_path_is_missing`, `symlink_metadata` `NotFound`
+  only): a recorded object that no longer exists counts as
+  covered, so a `RendererHost` teardown (kill the helper,
+  delete the per-renderer scratch root) can no longer leak
+  the dead profile and entry forever. The plan also returns
+  the still-uncovered recorded objects, and the sweep
+  rewrites the retained entry to just those, so covered
+  objects stop costing work on later launches — the backlog
+  drains monotonically instead of stalling readiness past
+  120 seconds on every launch (`sweep_plan_treats_deleted_
+  recorded_paths_as_covered`, colocated).
+- After granting, the registry entry is rewritten to the
+  grants actually made (`rewrite_live_entry`), so a refused
+  best-effort grant is never recorded for a later sweep to
+  chase. The derive-after-delete comment in the sweep now
+  records that deriving a SID from a profile name is
+  deterministic and store-independent (the review's nit).
+- ADR 0028's M3-48 amendment updated to match.
+
+Fix-round-2 commands run (this Mac; the `cfg(windows)`
+integration tests themselves remain CI `test-windows` work —
+no Windows host here, and no Windows run is claimed):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 10 passed.
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (`cfg(windows)`).
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean.
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean.
+- `just check` — ALL GREEN on the final tree (fmt, clippy,
+  workspace tests incl. the 10 winlaunch unit tests and the
+  0-test macOS `winlaunch_spawn`, build, orphan-exports and
+  doc-drift audits: 0 findings).
+
+Not run here: the Windows integration tests themselves (no
+Windows host available in this worktree). They are
+cross-checked for compilation above and are the `test-windows`
+CI job's to execute on the pushed head; the Result claims no
+Windows run. The `deny` CI job likewise re-executes the bans
+check above.
+
+Leftovers: none. The residual documented in the ADR amendment
+(entries on objects no later launch touches, until one does —
+with the dead launch's registry entry and profile retained
+until a launch covers every recorded object) is the bound the
+sweep implements, not unwired work.
