@@ -7,6 +7,7 @@ agent:
 depends_on:
   - M3-47
 owns:
+  - crates/spiral-vortex/
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/broker.rs
   - crates/spiral-network/
@@ -42,7 +43,13 @@ under an installed `Connect` context in
    renderer runs under a `Connect` security context
    derived from the document, so preflight, CORS-mode
    `Origin`, and actual-response checks apply on the
-   production path.
+   production path. Note the JS surface itself does not
+   exist yet: Vortex has no page `fetch()` or `WebSocket`
+   global (`install_globals` registers neither), so this
+   task includes implementing the minimal spec-shaped
+   `fetch()`/`WebSocket` script APIs in Vortex on top of
+   the existing `connect_websocket`/broker dial paths —
+   wiring alone cannot reach Goal 1.
 2. `connect_websocket` gains a binary caller through the
    same broker-mediated dialling as every other renderer
    connection (renderer never dials directly).
@@ -50,6 +57,25 @@ under an installed `Connect` context in
    cross-origin `fetch()` preflights and sends the
    document `Origin`; a WebSocket dial records STS and
    sends `Origin` on the production path.
+
+## Integration sketch
+
+Vortex `install_globals` gains `fetch`/`WebSocket`
+builtins → renderer request over IPC to the browser →
+broker dials via `spiral-network` `Client` under a
+`Connect` `SecurityContext` built from the document
+(the browser-derived context, never renderer-claimed:
+spawn/target/initiator records as in M3-56) → preflight,
+CORS-mode `Origin`, actual-response check and STS
+recording happen per hop in the client before dialling
+→ response body/events stream back over the existing
+broker socket path. Boundary crossed: renderer →
+browser IPC (new fetch/WebSocket request shapes in
+`spiral-core` if the ADR-worthy protocol change is
+needed — record it in `docs/decisions/` in this PR),
+then browser → network. The renderer never dials and
+never supplies its own policy inputs beyond the
+document URL the browser already recorded.
 
 ## Reachability
 
