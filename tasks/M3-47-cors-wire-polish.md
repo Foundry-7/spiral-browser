@@ -161,3 +161,16 @@ Commands run (each as its own call):
 
 No leftovers: every item above is wired through the
 existing renderer `Client` call paths.
+
+Fix round (runner verification on `b60174f`):
+
+- `just check` failed at the `docs` recipe: `docs/product-feature-map.md:62`
+  listed M3-47 as open while the task is `done`. Moved M3-47 from the
+  row's Open column to its Shipped column (the audit-named doc
+  correction AGENTS.md §4 permits in the same PR).
+- `bash scripts/doctor.sh` — healthy.
+- `bash scripts/audit-doc-drift.sh` — 0 findings after the move
+  (was 1: M3-47 listed open but done).
+- `cargo test -p spiral-network --test cors_preflight` — 19 passed.
+- `just check` — ALL GREEN (fmt, clippy, workspace tests, build,
+  orphan-exports, tool-coverage and doc-drift audits).
