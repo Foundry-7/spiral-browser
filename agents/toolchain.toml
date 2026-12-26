@@ -63,7 +63,7 @@ headless = ["codex", "exec", "--model", "{model}", "-c", "model_reasoning_effort
 
 [harnesses.antigravity-cli]
 description = "Antigravity CLI (agy) on the owner's Google AI subscription: Gemini 4 models (and Claude, in a separate quota group). Reads AGENTS.md natively. Shares ~/.ll-agy and its login with the Last Light runner."
-available = true
+available = false # owner-directed 2026-12-27: no Gemini runs until owner says so; all work via OpenCode/OpenRouter. Flip back to true to restore.
 vendor = "by-model"
 # Tiers follow Last Light's M0-06g spec: the effort is baked into the model slug (agy models). review_critical must
 # differ from model_heavy, because heavyReviewRefusal refuses a review on the heavy model.

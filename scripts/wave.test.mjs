@@ -80,15 +80,16 @@ esac
 const skip = process.platform === 'win32' ? 'needs POSIX fake commands' : false;
 
 describe('wave.sh reviewer routing', { skip }, () => {
-  it('sends a critical PR to Gemini first, at the critical tier', () => {
+  it('sends a critical PR to the cheap OpenRouter models first while Gemini/Claude are held out (owner 2026-12-26/27)', () => {
     const r = wave(['review', '7'], {
       labels: ['vendor:anthropic'],
       files: ['docs/x.md', CRITICAL],
-      verdicts: { antigravity: 'success' },
+      verdicts: { 'muse-ember': 'success' },
     });
-    assert.equal(r.out, '#7: review success');
+    assert.match(r.out, /^#7: review success \[critical PR, but only a fallback model/);
     assert.equal(r.calls.length, 1);
-    assert.match(r.calls[0], /--agent antigravity .*--effort review_critical/);
+    assert.match(r.calls[0], /--agent opencode .*--effort review_critical/);
+    assert.ok(r.calls.every((c) => !c.includes('--agent antigravity') && !c.includes('--agent claude')));
   });
 
   it('says so when only a cheap model passed a critical PR', () => {
@@ -98,7 +99,7 @@ describe('wave.sh reviewer routing', { skip }, () => {
       verdicts: { deepseek: 'success' },
     });
     assert.match(r.out, /^#7: OWNER review passed \[critical PR, but only a fallback model/);
-    assert.match(r.calls[0], /antigravity/);
+    assert.match(r.calls[0], /muse-ember/);
   });
 
   it('never asks Claude to review an Anthropic PR', () => {
