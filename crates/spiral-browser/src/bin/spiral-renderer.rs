@@ -1285,6 +1285,28 @@ impl RetainedRuntime {
     }
 }
 
+/// Fingerprint of the rendered tree for change detection
+/// (M3-71 fix round): `Vortex::pump` reports only timer
+/// firings, so a pump whose only work was microtasks
+/// (a promise reaction or `queueMicrotask` callback queued
+/// by a click listener) looks idle while it mutated the
+/// arena. Comparing this fingerprint across a pump is how
+/// the renderer notices that work without a Vortex API for
+/// microtask activity. `Dom` has no `PartialEq`, so the
+/// fingerprint formats each rendered node's public record
+/// (tag, attributes, children, text) in document order,
+/// plus the root and node count; mutations outside the
+/// rendered tree (detached nodes, template contents) do
+/// not affect the presented frame and need no repaint.
+#[cfg(any(unix, windows))]
+fn dom_fingerprint(dom: &spiral_dom::Dom) -> String {
+    let mut out = format!("count={};", dom.node_count());
+    for (id, depth) in dom.descendants(dom.root) {
+        out.push_str(&format!("{id}@{depth}={:?};", dom.get_node(id)));
+    }
+    out
+}
+
 /// Map a session error to its wire form (M3-27) so the
 /// browser reconstructs the identical variant and message.
 #[cfg(any(unix, windows))]
@@ -2456,17 +2478,29 @@ impl RendererSession {
     /// aborts at the deadline instead of wedging the
     /// renderer, and later pumps keep the window live. A
     /// throwing callback is logged; the rest of the step
-    /// still runs.
+    /// still runs. Microtask-only work counts as ran too:
+    /// the arena fingerprint is compared across the pump,
+    /// since the timer count alone misses it.
     fn pump_retained(&mut self) -> bool {
         let Some(runtime) = self.page_runtime.as_mut() else {
             return false;
         };
+        // Fingerprint the session DOM before the pump so
+        // microtask-only work is detectable afterwards (see
+        // `dom_fingerprint`): `Vortex::pump` drains
+        // microtasks but reports only timer firings.
+        let before = self.dom.as_ref().map(dom_fingerprint);
         // Sync the session DOM into the retained arena first,
         // so host-side edits since the last pump (agent
         // actions, form fills) are visible to the callbacks;
         // the clone preserves node ids. After the pump the
         // arena flows back (below) so repaint/find/hit-test
-        // see the callbacks' mutations.
+        // see the callbacks' mutations. Syncing back whenever
+        // anything ran — timers, a pump error, or a
+        // fingerprint change from microtasks alone — is what
+        // stops the next pump's sync-in from overwriting the
+        // retained arena with a stale session copy and
+        // erasing a microtask mutation permanently.
         if let Some(dom) = &self.dom {
             *runtime.dom.borrow_mut() = dom.clone();
         }
@@ -2476,13 +2510,18 @@ impl RendererSession {
         let fired = runtime.vortex.pump();
         runtime.vortex.set_execution_deadline(None);
         runtime.vortex.set_timer_deadline(None);
-        let ran = match &fired {
+        let timer_ran = match &fired {
             Ok(count) => *count > 0,
             Err(err) => {
                 eprintln!("spiral-renderer: retained timer callback failed: {err:?}");
                 true
             }
         };
+        let dom_changed = match &before {
+            Some(before) => dom_fingerprint(&runtime.dom.borrow()) != *before,
+            None => false,
+        };
+        let ran = timer_ran || dom_changed;
         if ran {
             self.dom = Some(runtime.dom.borrow().clone());
         }
@@ -2494,7 +2533,8 @@ impl RendererSession {
     /// page-logical `(x, y)` up the DOM ancestors to
     /// `document` and `window`, each listener under the
     /// per-callback execution deadline. Returns whether any
-    /// listener ran (so the caller repaints after the usual
+    /// listener ran, a queued microtask drained, or the DOM
+    /// changed (so the caller repaints after the usual
     /// link/form handling).
     ///
     /// The event's `target` is the hit node's live wrapper
@@ -2509,12 +2549,14 @@ impl RendererSession {
             return false;
         }
         // Hit-test and chain against the session DOM before
-        // borrowing the runtime mutably for dispatch.
-        let Some(hit) = self.deepest_at(x, y + self.scroll_y) else {
-            return false;
-        };
+        // borrowing the runtime mutably for dispatch. A
+        // click in empty viewport space (below short page
+        // content) hits no node: the chain is then empty,
+        // but `document`/`window` listeners still run below,
+        // as they would for any click on the page.
+        let hit = self.deepest_at(x, y + self.scroll_y);
         let mut chain: Vec<spiral_dom::NodeId> = Vec::new();
-        let mut current = Some(hit);
+        let mut current = hit;
         while let Some(id) = current {
             chain.push(id);
             current = self.dom.as_ref().and_then(|dom| dom.get_parent(id));
@@ -2525,6 +2567,7 @@ impl RendererSession {
         // Sync the session DOM into the retained arena before
         // dispatch (see `pump_retained`): listeners look nodes
         // up in the arena the Vortex bindings hold.
+        let before = self.dom.as_ref().map(dom_fingerprint);
         if let Some(dom) = &self.dom {
             *runtime.dom.borrow_mut() = dom.clone();
         }
@@ -2577,10 +2620,36 @@ impl RendererSession {
                 }
             }
         }
-        if ran {
+        // Microtask checkpoint after dispatch: a listener
+        // that queued work (`Promise.resolve().then(...)`,
+        // `queueMicrotask(...)`) must see it run before the
+        // repaint below, not survive unrun to a later pump
+        // whose timer count would report it as idle. One
+        // bounded pump drains the queue (and fires any timer
+        // already due at this macrotask boundary).
+        {
+            let deadline = std::time::Instant::now() + PAGE_EXEC_BUDGET;
+            runtime.vortex.set_timer_deadline(Some(deadline));
+            runtime.vortex.set_execution_deadline(Some(deadline));
+            let drained = runtime.vortex.pump();
+            runtime.vortex.set_execution_deadline(None);
+            runtime.vortex.set_timer_deadline(None);
+            match drained {
+                Ok(count) => ran |= count > 0,
+                Err(err) => {
+                    eprintln!("spiral-renderer: click microtask drain failed: {err:?}");
+                    ran = true;
+                }
+            }
+        }
+        let dom_changed = match &before {
+            Some(before) => dom_fingerprint(&runtime.dom.borrow()) != *before,
+            None => false,
+        };
+        if ran || dom_changed {
             self.dom = Some(runtime.dom.borrow().clone());
         }
-        ran
+        ran || dom_changed
     }
 
     /// Scroll so the current find match is in view

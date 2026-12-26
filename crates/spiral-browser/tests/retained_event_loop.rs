@@ -10,7 +10,10 @@
 //!   mutates the presented frame;
 //! - a click listener registered after load (from a timer
 //!   that itself fires only post-paint) runs on a window
-//!   click;
+//!   click, and its mutation reaches the presented frame
+//!   pixels (not only the renderer DOM find queries);
+//! - a microtask queued by a post-paint click listener
+//!   runs and repaints the presented frame;
 //! - navigating retires the old loop: its interval never
 //!   fires again on the new page;
 //! - an infinite post-paint timer is budget-aborted without
@@ -99,6 +102,21 @@ fn runaway_page() -> String {
         .to_string()
 }
 
+/// A page whose load-time click listener queues a
+/// microtask that mutates `#app` — the microtask exists
+/// only post-paint (queued by the click), never at load.
+fn microtask_page(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Late Microtask</title></head>\
+         <body><div id=\"band\" style=\"height:60px;background-color:#336699\">band</div>\
+         <div id=\"app\">{app_text}</div>\
+         <script>window.addEventListener('click', () => {{ \
+         queueMicrotask(() => {{ \
+         document.getElementById('app').textContent = 'Micro'; }}); }});</script>\
+         </body></html>"
+    )
+}
+
 fn start_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
     let port = listener.local_addr().expect("server addr").port();
@@ -130,6 +148,7 @@ fn start_server() -> u16 {
             let body = match path.as_str() {
                 "/late-timer" => late_timer_page("Original"),
                 "/late-click" => late_click_page("Waiting"),
+                "/late-microtask" => microtask_page("Waiting"),
                 "/tick" => tick_page(),
                 "/plain" => plain_page(),
                 "/runaway" => runaway_page(),
@@ -298,6 +317,70 @@ fn listener_registered_after_load_runs_on_a_window_click() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(app.navigation_error(), None, "click listener must not fail");
+
+    // The presented frame — not only the renderer DOM that
+    // find queries over IPC — must show the mutation. Poll
+    // until the click repaint is adopted on screen: this is
+    // the assertion that catches a repaint frame dropped
+    // while the click exchange held the in-flight flag.
+    let clicked = expected_frame(late_click_page("Clicked"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.frame().pixels() != clicked.pixels() {
+        let _ = app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "presented frame never showed the click mutation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.frame().pixels(),
+        clicked.pixels(),
+        "click listener mutation must be what the shell presents"
+    );
+}
+
+#[test]
+fn click_queued_microtask_mutates_the_presented_frame() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/late-microtask"));
+
+    // At presentation the microtask has not been queued:
+    // the frame is the unmutated page.
+    let original = expected_frame(microtask_page("Waiting"));
+    assert_eq!(
+        app.frame().pixels(),
+        original.pixels(),
+        "first presented frame must not yet show the microtask mutation"
+    );
+
+    // Click the band: the window listener queues the
+    // microtask post-paint. Dispatch drains it at its
+    // microtask checkpoint and the repaint must reach the
+    // presented frame; driving pumps as well covers a
+    // microtask left pending for the next pump step.
+    app.click_at(20.0, 30.0);
+    settle_nav(&mut app);
+
+    let micro = expected_frame(microtask_page("Micro"));
+    let expected_pixels = micro.pixels().to_vec();
+    pump_until(
+        &mut app,
+        |app| app.frame().pixels() == expected_pixels.as_slice(),
+        "click-queued microtask",
+    );
+    assert_eq!(
+        app.frame().pixels(),
+        expected_pixels.as_slice(),
+        "microtask mutation must be what the shell presents"
+    );
+    assert_ne!(
+        app.frame().pixels(),
+        original.pixels(),
+        "control: the microtask mutation differs from the presented-at-load page"
+    );
+    assert_eq!(app.navigation_error(), None);
 }
 
 #[test]

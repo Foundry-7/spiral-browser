@@ -467,6 +467,13 @@ const CRASH_GENERATION: u64 = u64::MAX - 2;
 /// against outstanding view requests) under the same
 /// presented-page guards.
 const PUMP_GENERATION: u64 = u64::MAX - 3;
+/// Frame-channel tag for click-listener repaints forwarded
+/// ahead of a click's own generation result (M3-71):
+/// tagged separately from pump replies because the click
+/// exchange still holds `navigation_in_flight` when the
+/// repaint lands, and gating it on that flag would discard
+/// the listener's mutation with no later pump to recover it.
+const CLICK_REPAINT_GENERATION: u64 = u64::MAX - 4;
 
 /// Commands from the shell to its renderer-host worker thread.
 enum HostCommand {
@@ -894,8 +901,11 @@ async fn host_command_loop(
                         // exchange still resolves on the frame
                         // channel so the shell clears its
                         // outstanding flag and can pump again.
-                        // A dead presented renderer still
-                        // surfaces through the crash notice.
+                        // A dead presented renderer is reaped
+                        // here: `notify_if_presented_crashed`
+                        // drains the host's dead-renderer list
+                        // and surfaces the crash, and the
+                        // periodic prune removes the handle.
                         let _ = frame_tx.send((
                             PUMP_GENERATION,
                             Err(FrameFailure::Navigation(McpSessionError::NoMatch(
@@ -1425,7 +1435,9 @@ fn click_initiator(
 /// initiator (the renderer never supplies that), a miss
 /// answers `NoMatch` so the shell simply stays put. A
 /// click-listener repaint frame (M3-71) arriving ahead of
-/// the link answer is forwarded as a pump repaint.
+/// the link answer is forwarded under
+/// `CLICK_REPAINT_GENERATION` so the shell adopts it during
+/// the click exchange instead of dropping it as stale.
 async fn drive_click(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
@@ -1548,9 +1560,11 @@ async fn drive_click(
                 }
                 // Retained-loop click-listener repaint
                 // (M3-71): a listener mutated the page ahead
-                // of the link answer. Forward it as a pump
-                // repaint (adopted only for the page still
-                // presented) and keep awaiting the answer.
+                // of the link answer. Forward it under the
+                // click-repaint tag (adopted for the page
+                // still presented, even though this click
+                // exchange still holds the in-flight flag)
+                // and keep awaiting the answer.
                 IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
                     url,
                     title,
@@ -1562,7 +1576,7 @@ async fn drive_click(
                     ..
                 }) => {
                     let _ = frame_tx.send((
-                        PUMP_GENERATION,
+                        CLICK_REPAINT_GENERATION,
                         Ok(PresentedFrame {
                             url,
                             title,
@@ -3598,6 +3612,28 @@ impl ShellApp {
                         && self.kind == PageKind::Remote
                         && !self.failure_shown
                     {
+                        if let Ok(frame) = result {
+                            if self.remote_url.as_deref() == Some(frame.url.as_str()) {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                        }
+                    }
+                }
+                Ok((generation, result)) if generation == CLICK_REPAINT_GENERATION => {
+                    // Click-listener repaint (M3-71): forwarded
+                    // ahead of the click's own generation result,
+                    // while the click exchange still holds
+                    // `navigation_in_flight`. Adopting it must not
+                    // wait for that flag to clear (the click
+                    // result is processed next, and no later pump
+                    // recovers the paint: the mutation already
+                    // synced renderer-side, so a pump runs
+                    // nothing). Adopt only for the page still
+                    // presented; a repaint whose URL has been
+                    // superseded is dropped. This tag never
+                    // clears `pump_outstanding`: it is not a pump
+                    // reply.
+                    if self.kind == PageKind::Remote && !self.failure_shown {
                         if let Ok(frame) = result {
                             if self.remote_url.as_deref() == Some(frame.url.as_str()) {
                                 presented |= self.adopt_frame(frame, false);

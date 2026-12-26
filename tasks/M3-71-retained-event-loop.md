@@ -74,11 +74,18 @@ as `PUMP_GENERATION` → `poll_frames` adopts it.
 Window clicks: `ShellApp::click_at` (FieldClick for
 controls, else Click) → renderer
 `dispatch_click_listeners` runs document/window click
-listeners under deadline; its repaint frame is forwarded
-by `drive_click` the same way.
+listeners under deadline, then drains queued microtasks
+at its checkpoint; its repaint frame is forwarded by
+`drive_click` under the separate `CLICK_REPAINT_GENERATION`
+frame tag, so `poll_frames` adopts it during the click
+exchange (which still holds `navigation_in_flight`)
+instead of dropping it as a stale pump reply.
 `retained_event_loop.rs` covers: a post-paint `setTimeout`
 fires and mutates the presented frame, a click listener
-registered after load runs on a window click, navigation
+registered after load runs on a window click and its
+mutation reaches the presented frame pixels, a microtask
+queued by a post-paint click listener runs and repaints
+the presented frame, navigation
 retires the old loop, and an infinite post-paint timer is
 budget-aborted without wedging the window.
 
@@ -181,4 +188,63 @@ Behaviour notes / costs, accepted for this slice:
 Leftovers: element-target listener dispatch and
 control-path click dispatch → **M3-91** (created in this
 PR).
+
+Fix round (review of head `2028f08`, REQUEST CHANGES with
+two blockers):
+
+- **Click repaints dropped during the click exchange**
+  (`window.rs`): `click_at` holds `navigation_in_flight`
+  for the whole `HostCommand::Click` exchange, and the
+  listener repaint forwarded by `drive_click` rode
+  `PUMP_GENERATION`, whose adoption branch required the
+  flag clear — so `poll_frames` discarded it and no later
+  pump recovered the paint (the mutation had already
+  synced renderer-side, so a pump ran nothing). Fix:
+  click repaints now ride a separate
+  `CLICK_REPAINT_GENERATION` tag; `poll_frames` adopts
+  them for the page still presented (URL guard) during
+  the exchange, without clearing `pump_outstanding`.
+  Pump replies keep the in-flight guard, so a late pump
+  for a superseded page is still dropped. The click test
+  now asserts the presented frame pixels equal the
+  mutated page, not only `find_text`.
+- **Microtask-only work discarded** (`spiral-renderer.rs`):
+  `Vortex::pump` drains microtasks but reports only timer
+  firings, so a microtask-only pump returned idle, never
+  synced the arena back, and the next pump overwrote the
+  retained arena with the stale session DOM. Fix:
+  `pump_retained` fingerprints the rendered tree
+  (`dom_fingerprint`; `Dom` has no `PartialEq` and the
+  fingerprint covers the rendered tree) before the pump
+  and syncs back whenever timers ran, the pump errored,
+  or the fingerprint changed — microtask-only mutations
+  now repaint and survive. `dispatch_click_listeners`
+  also drains queued microtasks at its post-dispatch
+  checkpoint (one bounded pump) and syncs back on any
+  DOM change. New test:
+  `click_queued_microtask_mutates_the_presented_frame`.
+- Suggestions also addressed: a click in empty viewport
+  space (no hit node) still dispatches to
+  `document`/`window` listeners instead of returning
+  early; the pump error path's dead-renderer reap is
+  documented at the site (`notify_if_presented_crashed`
+  drains the host's dead list; the periodic prune removes
+  the handle) — behaviour was already correct there, so
+  no change beyond the comment.
+
+Commands run in this fix round (all in this worktree,
+each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — clean (run after edits; one
+  compile error in the first fingerprint draft —
+  `Descendants` yields `(NodeId, depth)` pairs — fixed
+  before the test run below).
+- `cargo test -p spiral-browser --test retained_event_loop`
+  — **5 passed, 0 failed** (12.00s): the four original
+  tests (click test now pixel-asserting) plus the new
+  microtask test.
+- `just check` — **ALL GREEN** (fmt, clippy, full
+  workspace tests, build, orphan-exports and doc-drift
+  audits).
 
