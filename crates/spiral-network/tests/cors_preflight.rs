@@ -581,6 +581,231 @@ async fn preflight_cache_misses_for_a_different_url() {
     );
 }
 
+/// A server authorising PUT and DELETE preflights from
+/// `http://example.com` with a long max-age, so cache-key
+/// dimension misses are observable as repeat wire preflights.
+fn multi_method_caching_server() -> common::TestServer {
+    start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT, DELETE"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                    ("Access-Control-Max-Age", "600"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", "http://example.com")],
+                "actual-ok",
+            )
+        }
+    })
+}
+
+#[tokio::test]
+async fn preflight_cache_misses_for_a_different_method() {
+    let server = multi_method_caching_server();
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("PUT preflights and proceeds");
+    client
+        .request("DELETE", &url, b"")
+        .await
+        .expect("DELETE proceeds on its own preflight");
+    client
+        .request("DELETE", &url, b"")
+        .await
+        .expect("repeat DELETE hits the cache");
+
+    let recorded = server.requests();
+    let options = recorded
+        .iter()
+        .filter(|r| r.method == "OPTIONS")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        options.len(),
+        2,
+        "PUT and DELETE each preflight once; the repeat DELETE hits: {recorded:?}"
+    );
+    assert_eq!(
+        options[0].header("access-control-request-method"),
+        Some("PUT")
+    );
+    assert_eq!(
+        options[1].header("access-control-request-method"),
+        Some("DELETE")
+    );
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "DELETE").count(),
+        2,
+        "both DELETE actuals arrive: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn preflight_cache_misses_for_different_caller_headers() {
+    let server = multi_method_caching_server();
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/resource", server.base());
+    // `request` with a body sends a non-safelisted
+    // `application/octet-stream` Content-Type, naming
+    // `content-type` in the cache key's headers dimension.
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("PUT with body preflights");
+    // The same method and URL with an empty body sends no
+    // Content-Type, so the headers dimension differs and the
+    // cached grant must not cover it.
+    client
+        .request("PUT", &url, b"")
+        .await
+        .expect("bodyless PUT preflights on its own");
+    // Repeating the original shape hits again.
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("repeat PUT with body hits the cache");
+
+    let recorded = server.requests();
+    let options = recorded
+        .iter()
+        .filter(|r| r.method == "OPTIONS")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        options.len(),
+        2,
+        "differing caller headers miss; the identical repeat hits: {recorded:?}"
+    );
+    assert_eq!(
+        options[0].header("access-control-request-headers"),
+        Some("content-type")
+    );
+    assert_eq!(
+        options[1].header("access-control-request-headers"),
+        None,
+        "the bodyless preflight names no request headers"
+    );
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "PUT").count(),
+        3,
+        "all three actual PUTs arrive: {recorded:?}"
+    );
+}
+
+/// A server whose preflight grants the credentialed shape
+/// (explicit credentials) and whose actual responses grant
+/// the origin with credentials, setting a partitioned cookie
+/// on `/set-chip` so fetches become credentialed.
+fn credentialed_caching_server() -> common::TestServer {
+    start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "PUT"),
+                    ("Access-Control-Allow-Headers", "content-type"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                    ("Access-Control-Max-Age", "600"),
+                ],
+                "",
+            )
+        } else if req.path == "/set-chip" {
+            "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: http://example.com\r\nAccess-Control-Allow-Credentials: true\r\nSet-Cookie: chip=1; Path=/; Secure; Partitioned; SameSite=None\r\nContent-Length: 2\r\n\r\nok"
+                .to_string()
+        } else {
+            raw_response(
+                "200 OK",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ],
+                "actual-ok",
+            )
+        }
+    })
+}
+
+#[tokio::test]
+async fn preflight_cache_misses_when_credentials_mode_differs() {
+    // A grant cached without credentials must not cover a
+    // credentialed fetch for the same URL/method/headers, and
+    // vice versa: the credentials dimension is part of the key.
+    let server = credentialed_caching_server();
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+    let url = format!("{}/resource", server.base());
+
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("uncredentialed PUT preflights");
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("repeat uncredentialed PUT hits the cache");
+
+    client
+        .get(&format!("{}/set-chip", server.base()))
+        .await
+        .expect("chip cookie stored");
+    assert_eq!(client.cookie_count(), 1);
+
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("credentialed PUT preflights on its own");
+    client
+        .request("PUT", &url, b"payload")
+        .await
+        .expect("repeat credentialed PUT hits its own cache entry");
+
+    let recorded = server.requests();
+    let options = recorded
+        .iter()
+        .filter(|r| r.method == "OPTIONS")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        options.len(),
+        2,
+        "one preflight per credentials mode, repeats hit: {recorded:?}"
+    );
+    // The credentialed preflight (the second wire OPTIONS) is
+    // followed by an actual PUT carrying the cookie; the
+    // uncredentialed one is not.
+    let put_positions: Vec<usize> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.method == "PUT")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(put_positions.len(), 4, "{recorded:?}");
+    assert_eq!(
+        recorded[put_positions[0]].header("cookie"),
+        None,
+        "first PUT is uncredentialed"
+    );
+    assert_eq!(
+        recorded[put_positions[2]].header("cookie"),
+        Some("chip=1"),
+        "third PUT carries the cookie"
+    );
+    assert_eq!(recorded[put_positions[3]].header("cookie"), Some("chip=1"));
+}
+
 #[tokio::test]
 async fn zero_max_age_preflights_every_time() {
     let server = caching_server("0");

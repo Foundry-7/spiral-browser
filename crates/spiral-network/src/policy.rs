@@ -1507,8 +1507,10 @@ pub fn cors_preflight_cache_duration(response_headers: &[(String, String)]) -> D
         .unwrap_or("");
     // Digits only (a leading `+`/`-` or decimal point is not an
     // integer-seconds value); anything else takes the default.
+    // An all-digits value too large for `u64` saturates to the
+    // cap below rather than the default.
     let seconds: u64 = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        raw.parse().unwrap_or(DEFAULT_MAX_AGE_SECS)
+        raw.parse().unwrap_or(MAX_CACHE_DURATION_SECS)
     } else {
         DEFAULT_MAX_AGE_SECS
     };
@@ -3481,6 +3483,13 @@ mod tests {
         // name is matched case-insensitively.
         assert_eq!(
             cors_preflight_cache_duration(&with("999999")),
+            Duration::from_secs(7200)
+        );
+        // An all-digits value too large for `u64` saturates to
+        // the cap, not the 5-second default (which is only for
+        // absent or unparseable values).
+        assert_eq!(
+            cors_preflight_cache_duration(&with("99999999999999999999")),
             Duration::from_secs(7200)
         );
         let upper = vec![("Access-Control-Max-Age".to_string(), "42".to_string())];

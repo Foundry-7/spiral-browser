@@ -90,12 +90,11 @@ binary's callers):
   navigation contexts, which are never preflighted. These
   surfaces are exercised by the `spiral-network` integration
   tests under an installed `Connect` context.
-- **Leftover:** wiring page `fetch()`/WebSocket in the
-  renderer to a `Connect` context, with a binary caller for
-  `connect_websocket`, is proposed as the next task after
-  M3-85 (M3-86) in the Result below; creating that task file
-  is outside this PR's `owns:`, so the orchestrator tickets
-  it on merge.
+- **Leftover:** Left open → M3-90 (page fetch/WebSocket
+  wiring in the renderer, with a binary caller for
+  `connect_websocket`): the task file exists on `main`
+  (orchestrator glue, merged separately), so it is not
+  proposed or created here.
 
 ## Result
 
@@ -161,10 +160,10 @@ All six items landed in `crates/spiral-network/`:
    cross-origin with the document origin — the effective
    origin is the literal `null`: later preflights, actual
    `Origin` headers and actual-response grants all use it
-   (the pre-existing `null` test pins the wire `Origin: null`
+   (the pre-existing    `null` test pins the wire `Origin: null`
    on both for a chain that starts cross-origin). A first
    redirect from the document's own origin keeps the real
-   origin (A→A→B tests, GET and 307 PUT). (b) `Client::prepare` now judges a form submission
+   origin (A→B tests, GET and 307 PUT). (b) `Client::prepare` now judges a form submission
    against the submitting page even when an explicit top
    site is installed (regression test in `cookies_client`:
    a Strict cookie rides the follow-up form POST that the
@@ -200,17 +199,13 @@ Commands run (each as its own call):
 - `just check` — ALL GREEN (fmt, clippy, workspace tests,
   build, orphan-exports and doc-drift audits).
 
-Leftover: wiring page `fetch()`/WebSocket in the renderer
-to a `Connect` context, with a binary caller for
-`connect_websocket` (which would make the preflight cache,
-CORS-mode `Origin`, the actual-response check and the
-WebSocket `Origin`/STS surfaces reachable — see
-Reachability). Proposed as the next task after M3-85
-(M3-86, page fetch/WebSocket wiring in the renderer); this
-PR's `owns:` does not include a new task file and the
-headless runner rejects changes outside `owns:`, so the
-orchestrator tickets M3-86 on merge from this paragraph.
-No other leftovers.
+Leftover: Left open → M3-90 (page fetch/WebSocket wiring in
+the renderer, with a binary caller for `connect_websocket`,
+which would make the preflight cache, CORS-mode `Origin`, the
+actual-response check and the WebSocket `Origin`/STS surfaces
+reachable — see Reachability). The task file exists on
+`main` (orchestrator glue, merged separately). No other
+leftovers.
 
 Fix round (runner verification on `b60174f`):
 
@@ -245,7 +240,8 @@ handling) before implementing.
 2. **Redirect taint.** `redirect_taints_origin` taints only
    when the hop crosses origin *and* the redirecting URL is
    already cross-origin with the document origin, in both
-   engines. New A→A→B tests (GET and 307 PUT) expect
+   engines. New A→B tests (GET and 307 PUT, each redirecting
+   from the document origin A directly to B) expect
    `Origin: A` at B; the existing chain-starting-cross-origin
    `Origin: null` test remains.
 3. **CORS check on redirects.** Both engines now run the
@@ -266,7 +262,8 @@ handling) before implementing.
    2/5/6 and the closing leftover paragraph are corrected
    to match, and the wiring work is ticketed as the
    proposed M3-86 (see the leftover paragraph above for why
-   the task file itself is the orchestrator's to create).
+   the task file itself is the orchestrator's to create;
+   superseded this round by the merged M3-90 — see below).
 
 Commands run this round (each as its own call):
 
@@ -283,3 +280,70 @@ Commands run this round (each as its own call):
 - `bash scripts/audit-doc-drift.sh` — 0 findings.
 - `just check` — ALL GREEN (fmt, clippy, workspace tests,
   build, orphan-exports, tool-coverage and doc-drift audits).
+
+Fix round (PR #194 review, REQUEST CHANGES by foundryseven on
+`b918ca04`):
+
+All four remaining items fixed, inside the task's `owns:`:
+
+1. **Zero max-age cache store.** `store_preflight_cache` in
+   `crates/spiral-network/src/lib.rs` now returns early on a
+   zero duration, so a preflight advertising
+   `Access-Control-Max-Age: 0` neither evicts a live grant for
+   the same key nor inserts an already-expired entry. Unit
+   test `zero_max_age_cache_store_neither_evicts_nor_inserts`:
+   a live 600 s grant survives a zero-duration store for the
+   same key, and a zero store into an empty cache stores
+   nothing.
+2. **All-digit overflow saturates to the cap.**
+   `policy::cors_preflight_cache_duration` now falls back to
+   the 7200 s Fetch cap when an all-digits value overflows
+   `u64` (the 5 s default is only for absent/unparseable
+   values). Unit assertion in
+   `cors_preflight_cache_duration_defaults_and_caps`:
+   `"99999999999999999999"` gives 7200 s.
+3. **Cache-key dimensions integrated.** Three new tests in
+   `crates/spiral-network/tests/cors_preflight.rs` pin the
+   remaining key dimensions beyond URL (URL-miss already
+   covered): differing credentials mode, method, or caller
+   headers each miss and re-preflight, while identical keys
+   hit — `preflight_cache_misses_when_credentials_mode_differs`
+   (uncredentialed grant cached, credentialed fetch
+   preflights on its own, each repeat hits),
+   `preflight_cache_misses_for_a_different_method` (PUT and
+   DELETE each preflight once; repeat DELETE hits), and
+   `preflight_cache_misses_for_different_caller_headers`
+   (body-bearing PUT naming `content-type` vs bodyless PUT
+   naming none).
+4. **Leftover wording.** The proposed "(M3-86, ...)" wording
+   is replaced throughout: the closing leftover and the
+   Reachability `**Leftover:**` bullet now name the merged
+   follow-up as "Left open → M3-90"
+   (`tasks/M3-90-page-fetch-websocket-wiring.md` on `main`,
+   orchestrator glue merged separately); the prior-round
+   item 4 note carries a "superseded this round by the merged
+   M3-90" pointer so the history stays accurate. The
+   A→B redirect test naming is aligned: the task now says
+   "A→B tests" and the prior-round note spells out that each
+   test redirects from the document origin A directly to B
+   (no A→A→B chain exists). No references to M3-86 remain
+   outside that historical note.
+
+Commands run this round (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-network --lib -- zero_max_age_cache_store_neither_evicts_nor_inserts cors_preflight_cache_duration_defaults_and_caps`
+  — 2 passed.
+- `cargo test -p spiral-network --test cors_preflight -- preflight_cache`
+  — 4 passed (the new method/headers/credentials miss tests
+  plus the existing URL miss).
+- `cargo test -p spiral-network --test cors_preflight` —
+  26 passed.
+- `cargo test -p spiral-network --lib` — 125 passed.
+- `cargo fmt --check -p spiral-network` — clean (no output).
+- `bash scripts/audit-doc-drift.sh` — 0 findings.
+- `just check` — ALL GREEN (fmt, clippy, workspace tests,
+  build, orphan-exports, tool-coverage and doc-drift audits).
+- `git status --short` / `git diff --stat` — only the three
+  `crates/spiral-network/` files and this task file modified;
+  no files outside `owns:`.

@@ -697,8 +697,14 @@ impl SecurityState {
     /// Record a successful preflight grant for `key`, expiring
     /// `max_age` from now (already defaulted and capped by
     /// [`policy::cors_preflight_cache_duration`]). A zero
-    /// duration stores nothing that can ever hit.
+    /// duration inserts nothing: it must neither evict a live
+    /// grant for the same key nor store an already-expired
+    /// entry (a server advertising `Access-Control-Max-Age: 0`
+    /// must not shorten a still-live grant).
     fn store_preflight_cache(&mut self, key: PreflightCacheKey, max_age: Duration) {
+        if max_age.is_zero() {
+            return;
+        }
         let now = self.now();
         self.preflight_cache.retain(|_, expiry| *expiry > now);
         while self.preflight_cache.len() >= MAX_CACHED_PREFLIGHTS {
@@ -2886,6 +2892,34 @@ mod tests {
     fn http_response_with_status() {
         let r = HttpResponse::with_status(404);
         assert_eq!(r.status, 404);
+    }
+
+    #[test]
+    fn zero_max_age_cache_store_neither_evicts_nor_inserts() {
+        fn cache_key() -> PreflightCacheKey {
+            PreflightCacheKey {
+                origin: "http://example.com".to_string(),
+                url: "http://127.0.0.1/resource".to_string(),
+                credentials: false,
+                method: "PUT".to_string(),
+                headers: "content-type:application/octet-stream".to_string(),
+            }
+        }
+        let key = cache_key();
+        let mut state = SecurityState::new();
+        state.store_preflight_cache(key.clone(), Duration::from_secs(600));
+        assert!(state.preflight_cache_hit(&key));
+        state.store_preflight_cache(cache_key(), Duration::ZERO);
+        assert!(
+            state.preflight_cache_hit(&key),
+            "a zero max-age must leave a live grant in place"
+        );
+        let mut empty = SecurityState::new();
+        empty.store_preflight_cache(cache_key(), Duration::ZERO);
+        assert!(
+            !empty.preflight_cache_hit(&cache_key()),
+            "a zero max-age stores no dead entry"
+        );
     }
 
     #[test]
