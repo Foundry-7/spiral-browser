@@ -70,6 +70,7 @@ reviewers_for() { # $1 vendor, $2 tier
       deepseek)  printf '%s\n' "$agy" "$cl" "$em" "$ms" ;;
       google)    printf '%s\n' "$cl" "$em" "$ds" "$dg" "$ms" ;;
       meta)      printf '%s\n' "$agy" "$cl" "$ds" "$dg" "$ms" ;;
+      mistral)   printf '%s\n' "$agy" "$cl" "$em" "$ds" "$dg" ;;
       *)         printf '%s\n' "$agy" "$cl" "$em" "$ds" "$dg" ;;
     esac
     return
@@ -79,7 +80,8 @@ reviewers_for() { # $1 vendor, $2 tier
     deepseek)  printf '%s\n' "$em" "$cdx" "$agy" "$cl" ;;
     google)    printf '%s\n' "$em" "$ds" "$dg" "$cl" ;;
     meta)      printf '%s\n' "$ds" "$dg" "$ms" "$agy" "$cl" ;;
-    zhipu)     printf '%s\n' "$em" "$ds" "$dg" "$agy" "$cl" ;;
+    zhipu)     printf '%s\n' "$em" "$ds" "$dg" "$ms" "$agy" "$cl" ;;
+    mistral)   printf '%s\n' "$em" "$ds" "$dg" "$agy" "$cl" ;;
     *)         printf '%s\n' "$em" "$ds" "$dg" "$ms" "$agy" "$cl" ;;
   esac
 }

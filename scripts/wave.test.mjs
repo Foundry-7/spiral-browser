@@ -110,6 +110,22 @@ describe('wave.sh reviewer routing', { skip }, () => {
     }
   });
 
+  it('never routes a vendor:mistral PR to mistral-5-flash (either tier), and reaches it as fallback for zhipu', () => {
+    for (const files of [[CRITICAL], [CODE]]) {
+      const r = wave(['review', '7'], { labels: ['vendor:mistral'], files });
+      assert.ok(
+        r.calls.every((c) => !c.includes('mistral-5-flash')),
+        `mistral calls: ${JSON.stringify(r.calls)}`,
+      );
+    }
+    const r = wave(['review', '7'], {
+      labels: ['vendor:zhipu'],
+      verdicts: { 'mistral-5-flash': 'success' },
+    });
+    assert.equal(r.out, '#7: review success');
+    assert.ok(r.calls.some((c) => c.includes('mistral-5-flash')));
+  });
+
   it('keeps ordinary code on the cheap reviewers, with no fallback note', () => {
     const r = wave(['review', '7'], {
       labels: ['vendor:anthropic'],
