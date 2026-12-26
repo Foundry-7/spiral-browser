@@ -1,0 +1,79 @@
+---
+id: M3-87
+title: Present the first frame before subresource settle
+status: todo
+branch:
+agent:
+depends_on:
+  - M3-86
+owns:
+  - crates/spiral-browser/src/window.rs
+  - crates/spiral-browser/src/renderer_host.rs
+  - crates/spiral-browser/src/bin/spiral-renderer.rs
+  - crates/spiral-core/src/lib.rs
+  - crates/spiral-browser/tests/window_first_frame.rs
+  - docs/decisions/
+  - tasks/M3-87-first-frame-presentation.md
+  - CHANGELOG.md
+accept:
+  - "cargo test -p spiral-browser --test window_first_frame"
+  - "just check"
+---
+
+# M3-87 — Present the first frame before subresource settle
+
+Found live 2026-12-26 (see M3-86): on a large page the
+window presents nothing until the renderer finishes the
+whole load — document, scripts, stylesheets and images —
+because the shell waits for the first `Frame` only after
+the navigation completes in the renderer, bounded by a
+hard 30-second wait (`window.rs` navigation wait). A slow
+or never-settling subresource therefore blanks the page
+existence of content the user could already read, and on
+Wikipedia-scale pages the wait expires first. Browsers
+present first paint as soon as parse + first layout +
+paint are ready and stream the rest in.
+
+## Goal
+
+1. The shell presents the first frame as soon as the
+   document is parsed and first layout/paint completes,
+   without waiting for images and other subresources to
+   settle; late subresources update the presented page
+   in place (existing post-load frame path).
+2. Semantics other callers rely on are preserved:
+   agent/MCP navigation waits still complete only at
+   `NavigateComplete` (full settle), Stop/error/crash
+   handling is unchanged, and the navigation timeout now
+   bounds time-to-first-frame rather than full settle.
+   Any protocol-visible change is recorded in an ADR in
+   `docs/decisions/` in this PR.
+3. Regression test on a loopback fixture whose image
+   subresource is deliberately slow: first frame presents
+   before the image settles, the image appears when it
+   arrives, and an agent wait still returns only after
+   settle.
+
+## Integration sketch
+
+`spiral-renderer.rs` navigation: parse → layout → paint
+→ send first `Frame` → continue subresource load →
+`NavigateComplete`. `window.rs` `drive_navigation` /
+`await_navigation_frame` presents on the first `Frame`
+and keeps awaiting completion only where the caller
+needs it (agent/MCP paths in `mcp.rs` already wait for
+completion explicitly). Boundary crossed: renderer →
+browser IPC timing only — no new message shapes unless
+the ADR records one; the browser still trusts no
+renderer content beyond the existing frame contract.
+
+## Reachability
+
+`main.rs --window` → navigation → first frame painted
+while subresources stream → settled page. Covered by
+`window_first_frame.rs` through the user-driven window
+path (the §4.4 behavioural check), not only unit level.
+
+## Result
+
+_Not started._
