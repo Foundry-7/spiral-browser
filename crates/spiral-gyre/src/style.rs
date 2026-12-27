@@ -537,7 +537,7 @@ fn builtin_user_agent_stylesheet() -> &'static Stylesheet {
              {blocks} {{ display: block; }}\n\
              li {{ display: list-item; }}\n\
              {table_display}\n\
-             input, button {{ display: inline-block; }}\n\
+             input, button, select, textarea {{ display: inline-block; }}\n\
              {hidden} {{ display: none; }}\n\
              dialog:not([open]) {{ display: none; }}\n\
              body {{ margin-top: 8px; margin-right: 8px; margin-bottom: 8px; margin-left: 8px; }}\n\
@@ -608,7 +608,11 @@ fn tag_default_display(tag: &str) -> &'static str {
         "none"
     } else if tag.eq_ignore_ascii_case("li") {
         "list-item"
-    } else if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("button") {
+    } else if tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("button")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("textarea")
+    {
         "inline-block"
     } else if let Some((_, display)) = TABLE_DISPLAY_TAGS
         .iter()
@@ -5371,6 +5375,8 @@ mod tests {
         assert_eq!(style_for("th", "").display, "table-cell");
         assert_eq!(style_for("input", "").display, "inline-block");
         assert_eq!(style_for("button", "").display, "inline-block");
+        assert_eq!(style_for("select", "").display, "inline-block");
+        assert_eq!(style_for("textarea", "").display, "inline-block");
         assert_eq!(style_for("span", "").display, "inline");
 
         // Heading sizes scale with the parent size, and
@@ -5629,6 +5635,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "", "b"],
             "break split across text nodes"
+        );
+        assert_eq!(
+            lines_of(&page("<pre><span>\n</span>a</pre>"), 800.0)
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["", "a"],
+            "leading break in a newline-only text node"
         );
         let tabs = lines_of(&page("<pre>a\tb</pre>"), 800.0);
         assert_eq!(tabs.len(), 1, "tab pre lines: {tabs:?}");

@@ -173,9 +173,13 @@ pub fn collapsed_words(content: &str) -> Vec<Word> {
 pub(crate) enum WhiteSpaceMode {
     /// Collapse whitespace, trim segment ends, soft-wrap.
     Normal,
-    /// Collapse like `normal`, but never soft-wrap.
+    /// Collapse like `normal`, with soft wrapping suppressed
+    /// for runs in this mode (a nested run inside a wrapping
+    /// container is the M3-78 subset noted in `inline`).
     Nowrap,
-    /// Preserve spaces, tabs and segment breaks; no wrapping.
+    /// Preserve spaces, tabs and segment breaks, with soft
+    /// wrapping suppressed for runs in this mode (same
+    /// M3-78 subset for nested runs).
     Pre,
     /// Preserve like `pre`, but soft-wrap at break
     /// opportunities.
@@ -459,8 +463,12 @@ fn intrinsic_text_width(
                 collapsed_width(content)
             }
         }
-        // `nowrap` never wraps, so its min-content is its
-        // full collapsed width.
+        // For a text run in `nowrap` mode, intrinsic sizing
+        // treats it as unwrappable, so its min-content is
+        // its full collapsed width. (Line breaking in a
+        // wrapping container can still split such a run at
+        // its leaves; per-leaf soft-break gating is owned
+        // by M3-78.)
         WhiteSpaceMode::Nowrap => collapsed_width(content),
         WhiteSpaceMode::PreLine => {
             if min_mode {

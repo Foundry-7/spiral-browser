@@ -60,8 +60,9 @@ Gyre can lay out:
   `address`, `fieldset`, `figcaption`, `hgroup`,
   `search`, `listing`, `plaintext`, `xmp`, `center` and
   the list containers), `li` as `list-item`, the
-  table-internal display values, `input`/`button` as
-  `inline-block`, and `dialog:not([open])` as `none`.
+  table-internal display values, `input`/`button`/
+  `select`/`textarea` as `inline-block`, and
+  `dialog:not([open])` as `none`.
 - Sizes and margins: heading font sizes as percentages
   of the parent size (h1 200% … h6 67%) with the
   standard block margins, `body` margins of 8px,
@@ -83,16 +84,17 @@ Gyre can lay out:
   keyword behaves as `unset`, as CSS requires.
 - `white-space` is a resolved, inherited property.
   Layout, intrinsic sizing and the flex/grid text paths
-  consume it: `normal`/`nowrap` collapse (nowrap never
-  wraps), `pre` preserves spaces, tabs (8-column stops)
-  and segment breaks without wrapping, `pre-wrap` wraps
-  with preserved spaces, `pre-line` preserves breaks
-  with collapsed spaces, and `break-spaces` follows
-  `pre-wrap` with breaks after preserved runs. `pre`,
-  `listing`, `plaintext` and `xmp` default to `pre`;
-  `textarea` to `pre-wrap`; `nobr` to `nowrap`. A nested
-  `nowrap` inside a wrapping container can still split
-  at its leaves (recorded subset).
+  consume it: `normal`/`nowrap` collapse (a `nowrap`
+  container does not wrap), `pre` as a container preserves
+  spaces, tabs (8-column stops) and segment breaks without
+  wrapping, `pre-wrap` wraps with preserved spaces,
+  `pre-line` preserves breaks with collapsed spaces, and
+  `break-spaces` follows `pre-wrap` with breaks after
+  preserved runs. `pre`, `listing`, `plaintext` and `xmp`
+  default to `pre`; `textarea` to `pre-wrap`; `nobr` to
+  `nowrap`. A nested `nowrap`/`pre` inside a wrapping
+  container can still split at its leaves (per-leaf
+  soft-break gating owned by M3-78).
 
 Reference images: `alpha-slice.png` and `beta-slice.png`
 were regenerated through `screenshot_png` (a temporary
@@ -160,6 +162,48 @@ Checks run for the fix round:
   test suites, both orphan-export audits, doc-drift
   audit 0 findings).
 
+Review round 2 fixes (PR #202):
+
+- A leading preserved segment break in a newline-only
+  text node is no longer dropped: the inline collector
+  emits a blank leaf when a single empty segment ends
+  with a segment break and no leaf has been emitted
+  yet (`inline.rs`), so `<pre><span>\n</span>a</pre>`
+  lays out as lines `["", "a"]`;
+  `pre_preserves_whitespace_in_layout` covers it.
+- `select` and `textarea` now default to
+  `inline-block` in the UA sheet (`input, button,
+  select, textarea`), mirrored in `tag_default_display`;
+  `html_default_styles` asserts both.
+- Nested `nowrap`/`pre` ownership is recorded under
+  M3-78 instead of an ownerless subset note: soft
+  wrapping is still decided by the container mode, so
+  a nested `nowrap`/`pre` inside a wrapping container
+  can still split at its leaves (leftover below), and
+  the `nowrap`/`pre` no-wrap claims in `inline.rs`,
+  `measure.rs`, this Result and `CHANGELOG.md` are
+  qualified to the container/`nowrap`-mode run they
+  describe.
+
+Checks run for this fix round:
+
+- `bash scripts/doctor.sh`: healthy.
+- `cargo test -p spiral-gyre html_default_styles`:
+  passes (1 test).
+- `cargo test -p spiral-gyre
+  pre_preserves_whitespace_in_layout`: passes.
+- `cargo test -p spiral-gyre`: all pass (88 unit
+  tests, 1 edge-size surface, 38 layout_completeness,
+  1 layout-engine surface, 6 layout_tests).
+- `cargo test -p spiral-browser --test text_layout`,
+  `--test window_forms tab_password_post_and_submit_button`
+  and `--test window_scroll`: all pass (window_scroll
+  12 passed, 1 ignored capture test).
+- `cargo fmt --all`, then `just check`: ALL GREEN
+  (fmt, clippy `-D warnings`, workspace build and
+  test suites, both orphan-export audits, doc-drift
+  audit 0 findings).
+
 Left over:
 
 - Plain-text pages still fake indentation with padding
@@ -170,3 +214,7 @@ Left over:
 - `em`-relative UA margins do not scale with an
   author-changed `font-size` while `spiral-fmt` drops
   units: M3-78.
+- A nested `nowrap`/`pre` inside a wrapping container
+  can still split at its leaves, because soft wrapping
+  is decided by the container mode rather than per
+  leaf: M3-78.

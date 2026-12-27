@@ -306,6 +306,20 @@ impl<'a> Collector<'a> {
                                 // line between the two.
                                 self.push_blank_leaf(node_id, ancestors, inherited_align, metrics);
                                 self.pending_breaks = 0;
+                            } else if self.leaves.is_empty()
+                                && ends_with_segment_break(&text.content)
+                            {
+                                // A leading newline-only text
+                                // node at the start of the run:
+                                // no leaf has been emitted yet,
+                                // so line breaking would ignore
+                                // the pending break on the next
+                                // leaf (`end > index` there) and
+                                // the blank first line would
+                                // vanish. Emit it here; the
+                                // break counted after this loop
+                                // still ends the blank line.
+                                self.push_blank_leaf(node_id, ancestors, inherited_align, metrics);
                             }
                             first = false;
                             continue;
@@ -522,8 +536,9 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
     // rect (the word box for words). The container's
     // `white-space` decides soft wrapping for the run
     // (`pre`/`nowrap` containers never wrap; a nested
-    // `nowrap` inside a wrapping container can still be
-    // split at its leaves — a recorded subset).
+    // `nowrap`/`pre` inside a wrapping container can still
+    // be split at its leaves — per-leaf soft-break gating
+    // is owned by M3-78).
     let wraps = WhiteSpaceMode::parse(&container_style.white_space).wraps();
     let mut placements: Vec<Option<Rect>> = Vec::new();
     placements.resize_with(leaves.len(), || None);
