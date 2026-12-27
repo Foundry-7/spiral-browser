@@ -467,7 +467,33 @@ mod grant_logic {
         profile_name: &str,
         targets: &[LiveEntryTarget],
     ) -> std::io::Result<()> {
-        std::fs::write(path, format_live_entry(profile_name, targets))
+        let contents = format_live_entry(profile_name, targets);
+        // Write a sibling temporary first and rename it over the
+        // entry, so a crash or a concurrent sweep mid-write cannot
+        // leave a truncated entry behind: readers see either the
+        // old record in full or the new one. The temporary name
+        // does not end in `.txt`, so the sweep never mistakes it
+        // for a registry entry. `rename` replaces the destination
+        // where the platform allows it; where it refuses because
+        // the destination exists, remove the destination and
+        // rename again rather than truncating it in place.
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(format!(".tmp-{}", std::process::id()));
+        let tmp = PathBuf::from(tmp_name);
+        std::fs::write(&tmp, contents)?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(path)?;
+                std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     /// The retained record after a sweep that revoked some or all
@@ -499,6 +525,50 @@ mod grant_logic {
             })
             .cloned()
             .collect()
+    }
+
+    /// Helper diagnostics held back until the readiness boundary
+    /// (M3-48 fix round 4): the parent does not drain the
+    /// helper's stderr pipe until the ready file appears, so a
+    /// line written before then can block the helper inside the
+    /// write once the pipe fills — a sweep over a large retained
+    /// backlog traces and reports per target and would deadlock
+    /// readiness outright. Lines pushed before the flush are
+    /// held in order and returned by [`DiagnosticBuffer::flush`]
+    /// for the caller to write after the ready file is
+    /// published; lines pushed afterwards are returned at once
+    /// for immediate emission. Nothing is dropped: the caller
+    /// emits either the pushed line or every flushed line.
+    pub(crate) struct DiagnosticBuffer {
+        flushed: bool,
+        lines: Vec<String>,
+    }
+
+    impl DiagnosticBuffer {
+        pub(crate) const fn new() -> Self {
+            Self {
+                flushed: false,
+                lines: Vec::new(),
+            }
+        }
+
+        /// Queue `line`, returning it for immediate emission once
+        /// the buffer has been flushed.
+        pub(crate) fn push(&mut self, line: String) -> Option<String> {
+            if self.flushed {
+                Some(line)
+            } else {
+                self.lines.push(line);
+                None
+            }
+        }
+
+        /// Mark the buffer flushed and return every held line in
+        /// order. A second flush returns nothing.
+        pub(crate) fn flush(&mut self) -> Vec<String> {
+            self.flushed = true;
+            std::mem::take(&mut self.lines)
+        }
     }
 }
 
@@ -920,6 +990,22 @@ mod grant_logic_tests {
         assert_eq!(parsed, vec![live_target("w", GrantKind::ObjectOnly)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn diagnostic_buffer_holds_lines_until_the_flush() {
+        // Before the readiness boundary every line is held, in
+        // order, and nothing is returned for immediate emission:
+        // writing any of them to the unread stderr pipe could
+        // block the helper past the parent's ready deadline.
+        let mut buffer = DiagnosticBuffer::new();
+        assert_eq!(buffer.push("one".to_string()), None);
+        assert_eq!(buffer.push("two".to_string()), None);
+        assert_eq!(buffer.flush(), vec!["one".to_string(), "two".to_string()]);
+        // After the flush lines come straight back for emission,
+        // and a second flush has nothing left to give.
+        assert_eq!(buffer.push("three".to_string()), Some("three".to_string()));
+        assert!(buffer.flush().is_empty());
+    }
 }
 
 #[cfg(windows)]
@@ -932,8 +1018,8 @@ mod win {
     use crate::grant_logic::{
         ace_is_allow_for_sid, grant_targets, live_entry_file_name, live_entry_is_stale,
         parse_live_entry, parse_live_entry_file_name, recorded_path_is_missing, sweep_plan,
-        sweep_retained_after, write_live_entry_at, GrantKind, GrantRights, GrantTarget,
-        LiveEntryTarget,
+        sweep_retained_after, write_live_entry_at, DiagnosticBuffer, GrantKind, GrantRights,
+        GrantTarget, LiveEntryTarget,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
@@ -1187,16 +1273,69 @@ mod win {
         Err("missing `-- <program>`".to_string())
     }
 
+    /// Helper diagnostics awaiting the readiness boundary
+    /// (M3-48 fix round 4): see [`DiagnosticBuffer`]. Every
+    /// `trace` line and every report routed through
+    /// `report_line` lands here first; `flush_diagnostics`
+    /// emits the backlog only after the ready file is
+    /// published, when the parent has started draining stderr
+    /// (or, on the `ERR` path, reads it after killing us).
+    static DIAGNOSTICS: std::sync::Mutex<DiagnosticBuffer> =
+        std::sync::Mutex::new(DiagnosticBuffer::new());
+
+    fn emit_line(line: String) {
+        let immediate = {
+            let mut buffer = match DIAGNOSTICS.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            buffer.push(line)
+        };
+        if let Some(line) = immediate {
+            eprintln!("{line}");
+        }
+    }
+
+    /// Report a diagnostic the caller must not lose: held in
+    /// the diagnostic buffer until readiness, emitted at once
+    /// afterwards. Routing through the buffer is what keeps a
+    /// backlog of per-target failures (the sweep, the grant
+    /// loop) from filling the unread stderr pipe before the
+    /// ready file exists.
+    fn report_line(message: String) {
+        emit_line(message);
+    }
+
+    /// Publish every held diagnostic and switch the buffer to
+    /// immediate emission. Called only after the ready file
+    /// has been written (`OK` in `spawn_suspended`, `ERR` in
+    /// `fail`), never before.
+    fn flush_diagnostics() {
+        let lines = {
+            let mut buffer = match DIAGNOSTICS.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            buffer.flush()
+        };
+        for line in lines {
+            eprintln!("{line}");
+        }
+    }
+
     fn trace(message: &str) {
         if std::env::var_os("SPIRAL_WINLAUNCH_DEBUG").is_some() {
             // Elapsed time is stamped here because the parent
             // forwards this pipe only once the child is running.
+            // The stamped line is buffered until readiness
+            // (fix round 4): emitting it now could block inside
+            // the write on the unread pipe.
             static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
             let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-            eprintln!(
+            emit_line(format!(
                 "spiral-sandbox-winlaunch[trace] +{}ms: {message}",
                 elapsed.as_millis()
-            );
+            ));
         }
     }
 
@@ -1211,8 +1350,15 @@ mod win {
     }
 
     fn fail(cfg: &Config, message: String) -> ExitCode {
-        eprintln!("spiral-sandbox-winlaunch: {message}");
+        // Publish the outcome before flushing held diagnostics:
+        // the parent learns of the failure from the ready file
+        // (and reads stderr after stopping this helper), so a
+        // large held backlog cannot block the helper on the
+        // unread pipe before the failure is even signalled
+        // (M3-48 fix round 4).
         let _ = write_ready(cfg, &format!("ERR {message}\n"));
+        flush_diagnostics();
+        eprintln!("spiral-sandbox-winlaunch: {message}");
         ExitCode::from(2)
     }
 
@@ -2012,18 +2158,20 @@ mod win {
     }
 
     /// Revoke every recorded grant; true when all are removed.
-    /// Failures are reported on stderr here (never swallowed):
-    /// the entry is left for the next launch's sweep, and the
-    /// caller keeps the profile and its registry entry so that
-    /// sweep can find the SID again (M3-48).
+    /// Failures are reported here (never swallowed): before
+    /// readiness the report is held in the diagnostic buffer
+    /// and emitted after the ready file, afterwards it is
+    /// emitted at once. The entry is left for the next launch's
+    /// sweep, and the caller keeps the profile and its registry
+    /// entry so that sweep can find the SID again (M3-48).
     unsafe fn revoke_grants(grants: &[GrantTarget], sid: PSID) -> bool {
         let mut all = true;
         for target in grants {
             if let Err(e) = revoke_one(target, sid) {
-                eprintln!(
+                report_line(format!(
                     "spiral-sandbox-winlaunch: revoking grant on {} failed: {e}",
                     target.path.display()
-                );
+                ));
                 all = false;
             }
         }
@@ -2131,11 +2279,10 @@ mod win {
         }
         // Traced only once write work is actually needed
         // (M3-48 fix round 3): the sweep re-checks every dead
-        // launch against the shared objects before readiness,
-        // while the parent is not yet draining this helper's
-        // stderr, so a trace per already-revoked object could
-        // fill the pipe and block the helper past the parent's
-        // readiness deadline.
+        // launch against the shared objects before readiness.
+        // Before readiness the line is held in the diagnostic
+        // buffer and emitted after the ready file (fix round
+        // 4), so it cannot fill the unread pipe.
         trace(&format!("revoke_object_only {}", path.display()));
         let mut last_err = String::new();
         for attempt in 0..MAX_DACL_ATTEMPTS {
@@ -2480,7 +2627,7 @@ mod win {
     /// still attempted afterwards, under the lock, one object at
     /// a time.
     ///
-    /// Bounded work (M3-48 fix rounds 2–3): the sweep runs before
+    /// Bounded work (M3-48 fix rounds 2–4): the sweep runs before
     /// the ready file, while the parent is not yet draining
     /// this helper's stderr, so an unbounded scan over every
     /// stale entry ever left behind can push readiness past the
@@ -2497,15 +2644,16 @@ mod win {
     /// [`sweep_retained_after`]), so covered objects stop
     /// costing work on later launches and the backlog drains
     /// monotonically instead of being re-fought in full by
-    /// every launch. Sweep diagnostics are one summary trace
-    /// after the scan, not one per entry: the parent does not
-    /// drain this helper's stderr pipe before readiness, so
-    /// per-entry traces over a large backlog could fill the
-    /// pipe and block the helper inside a trace write,
-    /// deadlocking readiness (measured on `test-windows`:
-    /// every helper's last trace was mid-sweep at +32 ms).
-    /// Genuine per-target revocation failures still report on
-    /// stderr as they happen.
+    /// every launch. No diagnostic is written to stderr before
+    /// readiness (fix round 4): the sweep keeps its one summary
+    /// trace after the scan rather than one per entry, and
+    /// every trace and per-target failure report — the sweep's
+    /// included — is held in the diagnostic buffer and emitted
+    /// only after the ready file is published, so a large
+    /// retained backlog cannot fill the unread pipe and stall
+    /// the helper inside a stderr write (measured on
+    /// `test-windows`: every helper's last trace was mid-sweep
+    /// at +32 ms).
     unsafe fn sweep_stale_grants(targets: &[GrantTarget]) {
         let dir = live_registry_dir();
         let Ok(read) = std::fs::read_dir(&dir) else {
@@ -2575,10 +2723,19 @@ mod win {
                 match revoke_one(target, sid) {
                     Ok(()) => revoke_ok.push(true),
                     Err(e) => {
-                        eprintln!(
+                        // Held in the diagnostic buffer, not
+                        // written now (M3-48 fix round 4): this
+                        // sweep runs before readiness, while the
+                        // parent is not draining stderr, so one
+                        // report per failed target over a large
+                        // backlog could fill the pipe and block
+                        // the helper before it ever signals
+                        // ready. The report is emitted after the
+                        // ready file, unchanged.
+                        report_line(format!(
                             "spiral-sandbox-winlaunch: sweeping grant on {} for dead profile {profile} failed: {e}",
                             target.path.display()
-                        );
+                        ));
                         revoke_ok.push(false);
                     }
                 }
@@ -2802,10 +2959,15 @@ mod win {
                     Ok(()) => grants_made.push(target.clone()),
                     Err(e) if target.fatal => return Err(e),
                     Err(e) => {
-                        eprintln!(
+                        // Buffered until readiness like every
+                        // other pre-ready report (fix round 4):
+                        // one line per skipped grant on the
+                        // unread pipe could block setup before
+                        // the ready file exists.
+                        report_line(format!(
                             "spiral-sandbox-winlaunch: grant skipped for {}: {e}",
                             target.path.display()
-                        );
+                        ));
                     }
                 }
             }
@@ -2937,10 +3099,10 @@ mod win {
                         delete_appcontainer_profile(&cfg.appcontainer_name);
                         remove_live_entry(&cfg.appcontainer_name);
                     } else {
-                        eprintln!(
+                        report_line(format!(
                             "spiral-sandbox-winlaunch: some grants for {} were not revoked; profile and registry entry left for the next launch's sweep",
                             cfg.appcontainer_name
-                        );
+                        ));
                     }
                     local_free(setup.profile_sid.0);
                     let _ = CloseHandle(job);
@@ -3019,6 +3181,14 @@ mod win {
             let _ = CloseHandle(pi.hProcess);
             return Err(format!("signalling readiness: {e}"));
         }
+        // The ready file is published, so the parent starts
+        // draining this helper's stderr pipe now: emit every
+        // diagnostic held back during setup (the sweep's
+        // per-target traces and failure reports included)
+        // before resuming the child (M3-48 fix round 4). The
+        // flush can only block until the parent's drain thread
+        // reads, never on an unread pipe.
+        flush_diagnostics();
         ResumeThread(pi.hThread);
         WaitForSingleObject(pi.hProcess, u32::MAX);
         let mut code: u32 = 0;

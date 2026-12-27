@@ -254,11 +254,15 @@ received the tuning grant revokes cleanly instead of blocking
 retirement of the dead launch. The same reading-first rule
 bounds the sweep's cost before readiness (the parent does not
 drain the helper's stderr until the child is running): a
-revocation whose SID is already absent takes no lock, and the
+revocation whose SID is already absent takes no lock, the
 sweep emits one summary trace after its scan rather than one
-per entry, so a large retained backlog cannot stall the helper
-inside a stderr write past the parent's readiness deadline —
-both measured on `test-windows`, where helpers timed out
+per entry, and — the structural bound — every helper
+diagnostic is held in a buffer and flushed only after the
+ready file is published (`OK`, or `ERR` on the failure path),
+so no per-target trace or failure report written before
+readiness can fill the unread stderr pipe and stall the
+helper inside a write, however large the retained backlog:
+measured on `test-windows`, where helpers timed out
 mid-sweep with the backlog still at full width. Residual risk, stated plainly: an
 object no
 later launch touches keeps a killed helper's entries until one
@@ -273,13 +277,19 @@ access lists.
 Goal 1's reproduction (the ceiling itself reasoned from the
 format, not re-measured at full size on a developer machine) is
 the suite's `full_access_list_fails_closed`: a throwaway copy of
-the probe binary, outside every granted root, is filled natively
-until not one more entry fits under the ceiling (the suite
-asserts over 65,000 bytes), and a confined launch of it must then
-fail closed with a typed error — the program grant cannot be
-added and process creation is refused — while the same copy
-unfilled launches normally. That failure mode is what unbounded
-accumulation would eventually have caused on the real binary.
+the probe binary, beside the probe itself in the target
+directory and outside every granted root (a location measured
+to carry no default grant an AppContainer token can execute
+through, so the launch depends on the program grant under
+test), is filled natively until not one more entry fits under
+the ceiling (the suite asserts over 65,000 bytes; the filler
+entries are smaller than a launch entry, so the headroom left
+when filling stops cannot fit one), and a confined launch of it
+must then fail closed with a typed error — the program grant
+cannot be added and process creation is refused — while the
+same copy unfilled launches normally. That failure mode is
+what unbounded accumulation would eventually have caused on
+the real binary.
 
 The earlier consequence bullet ("Traverse ACEs granted on
 ancestors persist after the child exits") is superseded by this

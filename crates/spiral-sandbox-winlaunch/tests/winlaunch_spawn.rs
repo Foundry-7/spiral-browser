@@ -85,6 +85,18 @@ impl Drop for Scratch {
     }
 }
 
+/// Removes the throwaway full-access-list probe copy (M3-48 fix
+/// round 4) when the test ends, panic included. The copy lives
+/// beside the probe binary rather than under a `Scratch` root,
+/// so it needs its own guard.
+struct ProbeCopy(PathBuf);
+
+impl Drop for ProbeCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Profile for the write/network probes: children allowed (so a
 /// probe failure is the denial under test, not the job process
 /// limit), writable root = inside, network denied (the default).
@@ -598,7 +610,15 @@ fn fake_sid(sub_auths: &[u32]) -> Vec<u8> {
 /// so retrying smaller converges on a list with less than one
 /// entry of headroom instead of stopping a batch short of the
 /// ceiling — where the launch under test could still squeeze
-/// its own entry in.
+/// its own entry in. The filler entries are deliberately the
+/// smallest useful size (a one-sub-authority SID: a 20-byte ACE
+/// including its header), so the headroom left when filling
+/// stops is under 20 bytes — smaller than the entry a launch
+/// adds for its AppContainer SID, which therefore cannot fit
+/// either (M3-48 fix round 4: with five-sub-authority filler
+/// entries the sub-entry headroom could still admit a launch
+/// entry, and the launch under test succeeded on
+/// `test-windows`).
 fn fill_acl(path: &Path) -> u32 {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
@@ -660,7 +680,7 @@ fn fill_acl(path: &Path) -> u32 {
         loop {
             assert!(added < 8192, "fill loop unbounded at {added} entries");
             let sid_bufs: Vec<Vec<u8>> = (0..batch)
-                .map(|i| fake_sid(&[21, 1_000_100, 2_000_200, 3_000_300, added + i]))
+                .map(|i| fake_sid(&[1_000_100 + added + i]))
                 .collect();
             let mut dacl_before: *mut ACL = std::ptr::null_mut();
             let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -731,18 +751,35 @@ fn fill_acl(path: &Path) -> u32 {
 /// AppContainer token can execute through, so process creation
 /// is refused and the launch fails closed with a typed error —
 /// never an unconfined fallback. A control launch of the
-/// unfilled copy proves the path itself works. The copy lives
-/// outside every granted root, so no inheriting root grant can
-/// reach it (a filled list under a writable root would fail the
-/// fatal root grant instead of the program grant). This is why
-/// launches must not accumulate entries: past the ceiling,
-/// confinement setup fails for a reason no caller can fix.
+/// unfilled copy proves the path itself works. The copy sits
+/// beside the probe binary in the target directory, outside
+/// every granted root: binaries there carry no default
+/// ALL APPLICATION PACKAGES / Everyone read+execute grant (the
+/// measured reason the helper grants the program at all), so
+/// the launch depends on the explicit program grant. The
+/// previous location under `%TEMP%` let the launch succeed on
+/// `test-windows` despite the full list; this location is the
+/// measured one (M3-48 fix round 4). No inheriting root grant
+/// reaches it. This is why launches must not accumulate
+/// entries: past the ceiling, confinement setup fails for a
+/// reason no caller can fix.
 #[test]
 fn full_access_list_fails_closed() {
     let _guard = hold_spawn_lock();
     init();
     let scratch = Scratch::new("full-acl");
-    let copy = scratch.outside.join("probe-copy.exe");
+    // Beside the probe binary (see the doc comment above), named
+    // for this test process so a crashed earlier run's leftover
+    // is the only file this name can collide with.
+    let copy_dir = probe_path()
+        .parent()
+        .expect("probe path has a parent directory")
+        .to_path_buf();
+    let copy = copy_dir.join(format!(
+        "spiral-winlaunch-full-acl-copy-{}.exe",
+        std::process::id()
+    ));
+    let _copy_guard = ProbeCopy(copy.clone());
     std::fs::copy(probe_path(), &copy).unwrap();
     let copy_str = copy.to_string_lossy().into_owned();
     let profile = ConfinementProfile::new()

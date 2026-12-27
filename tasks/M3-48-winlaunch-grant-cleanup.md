@@ -305,6 +305,75 @@ Windows host here, and no Windows run is claimed):
   0-test macOS `winlaunch_spawn`, build, orphan-exports and
   doc-drift audits: 0 findings).
 
+Fix round 4 (review REQUEST CHANGES on head `a466d6e5` plus the
+failed `test-windows` run 51973845227, whose tail shows
+`full_access_list_fails_closed` failing with a launch that
+unexpectedly succeeded):
+
+- **No stderr before readiness.** Round 3 kept one summary
+  trace but left per-target traces in `revoke_acl_once` and
+  `revoke_object_only` and per-target failure reports in the
+  sweep, all written before the ready file to a pipe the
+  parent does not drain until readiness — over a retained
+  backlog that fills the 4 KB pipe and deadlocks the helper
+  inside a write, past the parent's 120-second deadline. All
+  helper diagnostics now go through one buffer
+  (`DiagnosticBuffer` in `grant_logic`, with the colocated
+  `diagnostic_buffer_holds_lines_until_the_flush` test):
+  `trace` lines are stamped as before and held, and the
+  sweep's per-target failure reports, the grant loop's
+  skipped-grant reports and `revoke_grants`' failure reports
+  route through the same buffer instead of `eprintln!`. The
+  buffer flushes only after the ready file is published —
+  after `OK` in `spawn_suspended` (before the child is
+  resumed, when the parent starts draining) and after `ERR`
+  in `fail` — and emits immediately afterwards. The sweep
+  keeps its single post-scan summary trace, now buffered like
+  the rest. ADR 0028's amendment updated to match.
+- **`full_access_list_fails_closed` made deterministic.** The
+  CI tail records the filled-copy launch succeeding. Two
+  paths could admit that, and both are closed: the filler
+  entries are now the smallest useful size (one-sub-authority
+  SIDs, 20-byte ACEs), so the headroom left when filling
+  stops is under 20 bytes and cannot fit a launch entry; and
+  the copy now sits beside the probe binary in the target
+  directory — the location measured to carry no default
+  AppContainer read+execute grant, which is why the helper
+  grants the program at all — instead of under `%TEMP%`,
+  guarded by `ProbeCopy` so it is removed on every exit path.
+  The unfilled control launch is unchanged.
+- **Atomic registry rewrite.** `write_live_entry_at` writes a
+  sibling temporary (pid-suffixed, never sweepable) and
+  renames it over the entry, with a remove-and-rename
+  fallback only where the platform refuses to rename over an
+  existing file, instead of truncate-then-write in place.
+
+Fix-round-4 commands run (this Mac; the `cfg(windows)`
+integration tests themselves only execute on Windows CI — no
+Windows host here, no Windows run claimed, and the
+`test-windows` outcome on the pushed head remains that job's
+to confirm):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 12 passed (incl. the new diagnostic-buffer test; the
+  atomic rewrite is exercised by the existing partial-sweep
+  rewrite test).
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (`cfg(windows)`).
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean.
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean (one iteration flagged `map_err` over
+  `inspect_err` in the atomic rename; fixed and re-run clean).
+- `just check` — ALL GREEN on the final tree (first attempt
+  was terminated by the tool harness's 120-second limit
+  during the workspace tests; re-run to completion: fmt,
+  clippy, workspace tests incl. the 12 winlaunch unit tests
+  and the 0-test macOS `winlaunch_spawn`, build,
+  orphan-exports and doc-drift audits: 0 findings).
+
 Not run here: the Windows integration tests themselves (no
 Windows host available in this worktree). They are
 cross-checked for compilation above and are the `test-windows`
