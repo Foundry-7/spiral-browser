@@ -52,7 +52,9 @@ fn check(dom: &Dom, node: &LayoutNode, sheet: &Stylesheet, seen: &mut Vec<String
 
 #[test]
 fn drawn_text_fits_layout() {
-    let html = "<html><body>\
+    // `margin: 0` on body keeps this test about drawn
+    // text fitting layout, not the UA body margin (M3-41).
+    let html = "<html><body style=\"margin: 0\">\
         <h1>Heading</h1><p>beside it</p>\
         <div>A paragraph\n   long enough to wrap over several lines, with a well-known \
         hyphen, so that every line has to be drawn where layout broke it.</div>\

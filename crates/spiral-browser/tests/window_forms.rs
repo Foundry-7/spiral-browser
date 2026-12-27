@@ -476,9 +476,11 @@ fn tab_password_post_and_submit_button() {
     // Insets sit strictly inside the input boxes (borders
     // at their edges). Left of the caret, bullet dots ink
     // a few rows tall where letters ink the full x-height
-    // plus ascenders; total ink is sparser too.
-    let (user_count, user_top, user_bottom) = ink_stats_in(&app, 4, 4, 30, 36);
-    let (pw_count, pw_top, pw_bottom) = ink_stats_in(&app, 4, 61, 30, 93);
+    // plus ascenders; total ink is sparser too. The boxes
+    // sit at the UA body margin (8px, M3-41), so the
+    // insets are offset by that margin from the page edge.
+    let (user_count, user_top, user_bottom) = ink_stats_in(&app, 12, 12, 38, 44);
+    let (pw_count, pw_top, pw_bottom) = ink_stats_in(&app, 12, 69, 38, 101);
     assert!(user_count > 0 && pw_count > 0, "both fields must draw ink");
     assert!(
         pw_bottom - pw_top < user_bottom - user_top,
@@ -486,8 +488,8 @@ fn tab_password_post_and_submit_button() {
         pw_bottom - pw_top,
         user_bottom - user_top
     );
-    let (user_all, _, _) = ink_stats_in(&app, 4, 4, 196, 36);
-    let (pw_all, _, _) = ink_stats_in(&app, 4, 61, 196, 93);
+    let (user_all, _, _) = ink_stats_in(&app, 12, 12, 204, 44);
+    let (pw_all, _, _) = ink_stats_in(&app, 12, 69, 204, 101);
     assert!(
         pw_all < user_all,
         "masked bullets ink {pw_all} must be sparser than letter ink {user_all}"
