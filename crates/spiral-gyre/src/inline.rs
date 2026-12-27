@@ -16,15 +16,21 @@
 //! with `start`/`end` mapped left-to-right) and keyword
 //! `vertical-align` on atomic boxes and text (baseline alignment
 //! aligns box bottoms, the approximation this engine's text
-//! metrics allow). Whitespace collapsing follows
-//! `white-space: normal`.
+//! metrics allow). Whitespace handling follows the text
+//! run's `white-space` mode (`measure::white_space_segments`):
+//! collapsing for `normal`/`nowrap`, preserved spaces and
+//! segment breaks for `pre`/`pre-wrap`/`break-spaces`, and
+//! preserved breaks with collapsed spaces for `pre-line`.
 
 use crate::block::{
     apply_relative_shift, border_box_size, containing_block_for, layout_box, resolve_geometry,
     FloatRect, Hint, LayoutCtx, PendingAbspos, Placed,
 };
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
-use crate::measure::{collapsed_words, non_auto_length, text_metrics_for, word_width, TextMetrics};
+use crate::measure::{
+    collapsed_words, ends_with_segment_break, non_auto_length, text_metrics_for,
+    white_space_mode_for, white_space_segments, word_width, TextMetrics, WhiteSpaceMode,
+};
 use crate::style::ResolvedStyle;
 use spiral_core::Result;
 use spiral_dom::{Dom, Node, NodeId};
@@ -110,6 +116,10 @@ struct Leaf {
     margin_top: f32,
     vertical_align: String,
     space_before: bool,
+    /// Whether a forced break (`white-space` segment
+    /// break from a preserved-mode ancestor) precedes
+    /// this leaf: it always starts a new line.
+    break_before: bool,
     space_width: f32,
     prefix: f32,
     suffix: f32,
@@ -147,9 +157,72 @@ struct Collector<'a> {
     pending: Vec<PendingAbspos>,
     inline_elements: Vec<(NodeId, ResolvedStyle)>,
     pending_space: bool,
+    /// Count of preserved segment breaks at the end of
+    /// the last text nodes processed that no leaf has
+    /// consumed yet: the next leaf pushed starts a new
+    /// line (one break), and each further pending break
+    /// is a blank line in between (see
+    /// `measure::ends_with_segment_break`). A count, not
+    /// a flag, so a newline-only text node following an
+    /// unconsumed break is not lost.
+    pending_breaks: usize,
+    /// Display columns emitted on the current hard line,
+    /// for tab-stop expansion of later preserved text in
+    /// the same run. Atomic leaves reset it (their width
+    /// is not in text columns).
+    run_column: usize,
 }
 
 impl<'a> Collector<'a> {
+    /// Advance the hard-line column counter for tab-stop
+    /// expansion by one emitted text leaf.
+    fn note_text_leaf(&mut self, text: &str, space_before: bool, break_before: bool) {
+        if break_before {
+            self.run_column = 0;
+        }
+        if space_before {
+            self.run_column += 1;
+        }
+        self.run_column += text
+            .chars()
+            .map(|ch| crate::text::east_asian_width_units(ch) as usize)
+            .sum::<usize>();
+    }
+
+    /// Push the empty leaf a preserved break leaves behind
+    /// when the next leaf starts its line: an empty word
+    /// with `break_before`, which line breaking lays out
+    /// as a blank line. Used when a newline-only text
+    /// node follows an unconsumed pending break, so the
+    /// second break is not lost.
+    fn push_blank_leaf(
+        &mut self,
+        owner: NodeId,
+        ancestors: &[NodeId],
+        inherited_align: &str,
+        metrics: TextMetrics,
+    ) {
+        self.note_text_leaf("", false, true);
+        self.leaves.push(Leaf {
+            owner,
+            border_box_width: 0.0,
+            kind: LeafKind::Word(String::new()),
+            ancestors: ancestors.to_vec(),
+            height: metrics.line_height,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            margin_top: 0.0,
+            vertical_align: inherited_align.to_string(),
+            space_before: false,
+            break_before: true,
+            space_width: metrics.char_width,
+            prefix: 0.0,
+            suffix: 0.0,
+            origin_x: self.content_x,
+            origin_y: self.start_y,
+        });
+    }
+
     fn collect(
         &mut self,
         node_id: NodeId,
@@ -163,44 +236,129 @@ impl<'a> Collector<'a> {
         match node {
             Node::Text(text) => {
                 let metrics = text_metrics_for(self.dom, node_id, self.ctx.stylesheet);
-                let words = collapsed_words(&text.content);
-                let leading_ws = text.content.starts_with(|c: char| c.is_whitespace());
-                let trailing_ws = text.content.ends_with(|c: char| c.is_whitespace());
-                if words.is_empty() {
-                    if !text.content.is_empty() {
-                        self.pending_space = true;
+                let mode = white_space_mode_for(self.dom, node_id, self.ctx.stylesheet);
+                if matches!(mode, WhiteSpaceMode::Normal | WhiteSpaceMode::Nowrap) {
+                    let words = collapsed_words(&text.content);
+                    let leading_ws = text.content.starts_with(|c: char| c.is_whitespace());
+                    let trailing_ws = text.content.ends_with(|c: char| c.is_whitespace());
+                    if words.is_empty() {
+                        if !text.content.is_empty() {
+                            self.pending_space = true;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    for (index, word) in words.into_iter().enumerate() {
+                        // Spaces inside the text always count; a
+                        // leading space counts when something precedes
+                        // this text node in the run — including a
+                        // whitespace-only text node just before it,
+                        // which set `pending_space`. The first leaf
+                        // of a line trims its space either way.
+                        let entry_space = self.pending_space || leading_ws;
+                        let space_before = word.space_before
+                            || (index == 0 && entry_space && !self.leaves.is_empty());
+                        let break_before = index == 0 && self.pending_breaks > 0;
+                        self.note_text_leaf(&word.text, space_before, break_before);
+                        self.leaves.push(Leaf {
+                            owner: node_id,
+                            border_box_width: word_width(&word.text, metrics),
+                            kind: LeafKind::Word(word.text),
+                            ancestors: ancestors.to_vec(),
+                            height: metrics.line_height,
+                            margin_left: 0.0,
+                            margin_right: 0.0,
+                            margin_top: 0.0,
+                            vertical_align: inherited_align.to_string(),
+                            space_before,
+                            break_before,
+                            space_width: metrics.char_width,
+                            prefix: 0.0,
+                            suffix: 0.0,
+                            origin_x: self.content_x,
+                            origin_y: self.start_y,
+                        });
+                        self.pending_breaks = 0;
+                    }
+                    self.pending_space = trailing_ws;
+                } else {
+                    // Preserved modes (`pre`, `pre-wrap`,
+                    // `pre-line`, `break-spaces`): segments
+                    // own their spaces/breaks, except a
+                    // collapsed space left pending by a
+                    // preceding collapsing-mode node and a
+                    // forced break carried from the previous
+                    // node.
+                    let segments = white_space_segments(&text.content, mode, self.run_column);
+                    let single = segments.len() == 1;
+                    let mut first = true;
+                    for seg in segments {
+                        let break_before = seg.break_before || (first && self.pending_breaks > 0);
+                        // A lone empty segment is just
+                        // collapsed-away whitespace, not a
+                        // blank line: no leaf, but the
+                        // pending-space/break state below
+                        // still applies.
+                        if single && seg.text.is_empty() && !seg.break_before {
+                            if self.pending_breaks > 0 && ends_with_segment_break(&text.content) {
+                                // A newline-only text node
+                                // after an unconsumed break:
+                                // this break is a blank
+                                // line between the two.
+                                self.push_blank_leaf(node_id, ancestors, inherited_align, metrics);
+                                self.pending_breaks = 0;
+                            } else if self.leaves.is_empty()
+                                && ends_with_segment_break(&text.content)
+                            {
+                                // A leading newline-only text
+                                // node at the start of the run:
+                                // no leaf has been emitted yet,
+                                // so line breaking would ignore
+                                // the pending break on the next
+                                // leaf (`end > index` there) and
+                                // the blank first line would
+                                // vanish. Emit it here; the
+                                // break counted after this loop
+                                // still ends the blank line.
+                                self.push_blank_leaf(node_id, ancestors, inherited_align, metrics);
+                            }
+                            first = false;
+                            continue;
+                        }
+                        let space_before = seg.space_before
+                            || (first
+                                && self.pending_space
+                                && !break_before
+                                && !seg.text.starts_with(' '));
+                        self.note_text_leaf(&seg.text, space_before, break_before);
+                        self.leaves.push(Leaf {
+                            owner: node_id,
+                            border_box_width: word_width(&seg.text, metrics),
+                            kind: LeafKind::Word(seg.text),
+                            ancestors: ancestors.to_vec(),
+                            height: metrics.line_height,
+                            margin_left: 0.0,
+                            margin_right: 0.0,
+                            margin_top: 0.0,
+                            vertical_align: inherited_align.to_string(),
+                            space_before,
+                            break_before,
+                            space_width: metrics.char_width,
+                            prefix: 0.0,
+                            suffix: 0.0,
+                            origin_x: self.content_x,
+                            origin_y: self.start_y,
+                        });
+                        self.pending_breaks = 0;
+                        first = false;
+                    }
+                    self.pending_space = mode == WhiteSpaceMode::PreLine
+                        && text
+                            .content
+                            .ends_with(|c: char| c.is_whitespace() && c != '\n' && c != '\r');
+                    if ends_with_segment_break(&text.content) {
+                        self.pending_breaks += 1;
+                    }
                 }
-                for (index, word) in words.into_iter().enumerate() {
-                    // Spaces inside the text always count; a
-                    // leading space counts when something precedes
-                    // this text node in the run — including a
-                    // whitespace-only text node just before it,
-                    // which set `pending_space`. The first leaf
-                    // of a line trims its space either way.
-                    let entry_space = self.pending_space || leading_ws;
-                    let space_before =
-                        word.space_before || (index == 0 && entry_space && !self.leaves.is_empty());
-                    self.leaves.push(Leaf {
-                        owner: node_id,
-                        border_box_width: word_width(&word.text, metrics),
-                        kind: LeafKind::Word(word.text),
-                        ancestors: ancestors.to_vec(),
-                        height: metrics.line_height,
-                        margin_left: 0.0,
-                        margin_right: 0.0,
-                        margin_top: 0.0,
-                        vertical_align: inherited_align.to_string(),
-                        space_before,
-                        space_width: metrics.char_width,
-                        prefix: 0.0,
-                        suffix: 0.0,
-                        origin_x: self.content_x,
-                        origin_y: self.start_y,
-                    });
-                }
-                self.pending_space = trailing_ws;
                 Ok(())
             }
             Node::Comment(_) | Node::Document(_) => Ok(()),
@@ -272,6 +430,7 @@ impl<'a> Collector<'a> {
                     margin_top: bm.margin.top,
                     vertical_align: style.vertical_align.clone(),
                     space_before: self.pending_space,
+                    break_before: self.pending_breaks > 0,
                     space_width: self.container_metrics.char_width,
                     prefix: 0.0,
                     suffix: 0.0,
@@ -279,6 +438,8 @@ impl<'a> Collector<'a> {
                     origin_y: self.start_y,
                 });
                 self.pending_space = false;
+                self.pending_breaks = 0;
+                self.run_column = 0;
                 Ok(())
             }
         }
@@ -358,6 +519,8 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
         pending: Vec::new(),
         inline_elements: Vec::new(),
         pending_space: false,
+        pending_breaks: 0,
+        run_column: 0,
     };
     for child_id in &child_ids {
         collector.collect(*child_id, &[], "baseline")?;
@@ -370,7 +533,13 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
     } = collector;
 
     // Line breaking. `placements[i]` is the leaf's border-box
-    // rect (the word box for words).
+    // rect (the word box for words). The container's
+    // `white-space` decides soft wrapping for the run
+    // (`pre`/`nowrap` containers never wrap; a nested
+    // `nowrap`/`pre` inside a wrapping container can still
+    // be split at its leaves — per-leaf soft-break gating
+    // is owned by M3-78).
+    let wraps = WhiteSpaceMode::parse(&container_style.white_space).wraps();
     let mut placements: Vec<Option<Rect>> = Vec::new();
     placements.resize_with(leaves.len(), || None);
     let mut index = 0usize;
@@ -386,8 +555,14 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
             let mut end = index;
             let mut used = 0.0_f32;
             while end < leaves.len() {
+                // A forced break always ends the line
+                // before this leaf (the first leaf of a
+                // line consumes its own break flag).
+                if end > index && leaves[end].break_before {
+                    break;
+                }
                 let total = leaves[end].total_width(end == index);
-                if end > index && used + total > segment_width {
+                if wraps && end > index && used + total > segment_width {
                     break;
                 }
                 used += total;

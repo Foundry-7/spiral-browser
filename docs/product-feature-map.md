@@ -45,14 +45,14 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Windowed shell, per-site renderers | M3-01, M3-19, M3-37, M3-60 | — |
 | Page stylesheets, other page files, images | M3-50, M3-51, M3-52 | — |
 | Scrolling, links, back/forward, forms in the window | M3-53, M3-54, M3-55 | M3-70 |
-| Content types, encodings and error pages | M3-59, M3-58 | M3-41, M3-63 |
+| Content types, encodings and error pages | M3-59, M3-58, M3-41 | M3-63 |
 | Cookies shared across a site and kept after a restart | M3-56 | — |
 | HTML parser conformance | M3-43, M3-58 | — |
 | Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
 | Local Network Access permission | M3-34 | M3-36 |
 | Security-policy suite on navigation | M3-22 | — |
 | Agent trust from origin, MCP token | M3-20, M3-27, M3-45 | M3-73 |
-| Readable page text | M3-38, M3-39, M3-57 | M3-41, M3-69 |
+| Readable page text | M3-38, M3-39, M3-57, M3-41 | M3-69 |
 | Agent (MCP) server started from the browser | — | M3-61 |
 | Page JavaScript execution | M3-24, M3-45, M3-71 | M3-72, M3-74, M3-75, M3-91 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
