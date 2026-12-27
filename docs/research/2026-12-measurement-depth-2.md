@@ -151,7 +151,7 @@ measurement; Error depth at 8% is the honest Tier A gap.)
 The original 326 cases are unchanged files on an unchanged
 engine, so their 164/326 stands inside the new total.
 Tier B (Math/Number/String/Object/Array) and Tier C
-(feature-gated) are specs M3-93/M3-94.
+(feature-gated) are specs M3-100/M3-94.
 
 ## Layout reftests: 32/32 stands
 
@@ -165,7 +165,7 @@ re-run by this task (851/1513 carried).
 | Bullet | Outcome |
 |---|---|
 | Speedometer actually measured | Workload baseline measured above; upstream suite → M3-92 |
-| Test262 tiers | Tier A landed (180/376); B → M3-93, C → M3-94 |
+| Test262 tiers | Tier A landed (180/376); B → M3-100, C → M3-94 |
 | Remaining WPT areas + upstream layout + live corpus | → M3-95 (new area harnesses), M3-98 (layout import), M3-99 (live variant) |
 | Corpus check sees the page | Landed: recorded CSS/images, drawn references, retained-loop pump, 8/8; CSS deferral + gnu recording → M3-96 |
 | Scheduled wiring | → M3-97 (`.github/` is outside this task's `owns:`) |
@@ -194,7 +194,7 @@ orchestrator to file verbatim as `tasks/<id>-<slug>.md`
   (harness must run the vendored suite to completion or
   fail closed naming the missing surface).
 
-### M3-93 — Test262 Tier B expansion
+### M3-100 — Test262 Tier B expansion
 
 - `depends_on: [M3-46]`
 - `owns: [tests/test262-smoke/]`

@@ -108,7 +108,7 @@ method and numbers:
   35→50, expressions 50→65), MANIFEST addendum +
   refreshed baseline in this change: **180/376 (47.9%)**;
   original subset preserved at 164/326 inside it.
-  Tier B → M3-93, Tier C → M3-94.
+  Tier B → M3-100, Tier C → M3-94.
 - **Remaining WPT areas / layout import / live corpus.**
   Not landed (each is its own harness programme);
   ticketed as M3-95 (new area harnesses), M3-98
