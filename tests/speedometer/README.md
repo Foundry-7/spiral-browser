@@ -21,7 +21,13 @@ the median wall time per repetition. Every kernel folds
 its result into one exact integer checksum, pinned in
 `baseline.tsv`: the harness exits non-zero when a kernel
 errors or its checksum drifts, so the gate proves the
-engine computed the same work, on any machine. Timings
+engine computed the same work. The integer kernels are
+exact on any machine; the `numbers` kernel also folds
+`Math.sin`/`Math.cos`/`Math.sqrt` into its checksum, and
+transcendental results can differ by an ulp between libm
+implementations, so that one checksum is pinned to the
+measured platform's libm behaviour rather than promised
+bit-identical everywhere. Timings
 are reported, never gated — wall-clock medians vary by
 machine and load, so gating them would flake; the medians
 measured for a named machine are recorded in

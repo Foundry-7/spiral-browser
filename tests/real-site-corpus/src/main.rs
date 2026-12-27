@@ -66,8 +66,10 @@ struct Entry {
 }
 
 /// One presented frame's identity: dimensions, FNV-1a
-/// hash over the RGBA bytes, and distinct-colour count
-/// (the count is reported for diagnosis; the hash gates).
+/// hash over the RGBA bytes, and distinct-colour count.
+/// All four gate (the derived `PartialEq` compares the
+/// count too), so a hash collision cannot pass with a
+/// different page.
 #[derive(Debug, Clone, PartialEq)]
 struct FrameRef {
     width: u32,
@@ -822,6 +824,67 @@ fn load_assets(path: &Path, deferred_sites: &HashSet<String>) -> Result<AssetMan
     Ok(manifest)
 }
 
+/// Parse one `references.tsv` data row (fields after the
+/// name column: width, height, hash, unique colours).
+/// Widths, heights and the colour count are decimal
+/// strictly; the hash is hex strictly (an optional `0x`
+/// prefix is accepted). Mixing the two parses up — a
+/// digit-only hex hash read back as decimal — would make
+/// the writer and reader disagree on a correctly drawn
+/// page, so each column has exactly one radix.
+fn parse_reference_fields(fields: &[&str], lineno: usize) -> Result<FrameRef, String> {
+    let parse_decimal = |s: &str, what: &str| -> Result<u64, String> {
+        s.parse::<u64>().map_err(|e| {
+            format!(
+                "references line {} {what} {s:?} is not decimal: {e}",
+                lineno + 1
+            )
+        })
+    };
+    let parse_hex_hash = |s: &str| -> Result<u64, String> {
+        let digits = s.strip_prefix("0x").unwrap_or(s);
+        u64::from_str_radix(digits, 16)
+            .map_err(|e| format!("references line {} hash {s:?} is not hex: {e}", lineno + 1))
+    };
+    let width = u32::try_from(parse_decimal(fields[1], "width")?).map_err(|e| {
+        format!(
+            "references line {} width {:?} out of range: {e}",
+            lineno + 1,
+            fields[1]
+        )
+    })?;
+    let height = u32::try_from(parse_decimal(fields[2], "height")?).map_err(|e| {
+        format!(
+            "references line {} height {:?} out of range: {e}",
+            lineno + 1,
+            fields[2]
+        )
+    })?;
+    let unique_colours = usize::try_from(parse_decimal(fields[4], "unique")?).map_err(|e| {
+        format!(
+            "references line {} unique {:?} out of range: {e}",
+            lineno + 1,
+            fields[4]
+        )
+    })?;
+    Ok(FrameRef {
+        width,
+        height,
+        hash: parse_hex_hash(fields[3])?,
+        unique_colours,
+    })
+}
+
+/// Format one `references.tsv` data row. The hash is
+/// written as zero-padded hex (`{:016x}`), which
+/// `parse_reference_fields` reads back as hex strictly.
+fn format_reference_line(name: &str, frame: &FrameRef) -> String {
+    format!(
+        "{}\t{}\t{}\t{:016x}\t{}\n",
+        name, frame.width, frame.height, frame.hash, frame.unique_colours
+    )
+}
+
 /// Load `references.tsv`: name, width, height, FNV-1a hex
 /// hash, unique-colour count (gate includes the count so
 /// a hash collision cannot pass with a different page).
@@ -841,23 +904,18 @@ fn load_references(path: &Path) -> Result<BTreeMap<String, FrameRef>, String> {
                 lineno + 1
             ));
         }
-        let parse = |s: &str, what: &str| -> Result<u64, String> {
-            s.parse::<u64>()
-                .or_else(|_| u64::from_str_radix(s.trim_start_matches("0x"), 16))
-                .map_err(|e| format!("references line {} {what} {s:?}: {e}", lineno + 1))
-        };
-        let frame = FrameRef {
-            width: parse(fields[1], "width")? as u32,
-            height: parse(fields[2], "height")? as u32,
-            hash: parse(fields[3], "hash")?,
-            unique_colours: parse(fields[4], "unique")? as usize,
-        };
+        let frame = parse_reference_fields(&fields, lineno)?;
         references.insert(fields[0].to_string(), frame);
     }
     Ok(references)
 }
 
-fn write_references(path: &Path, results: &[EntryResult]) -> Result<(), String> {
+/// Render the full `references.tsv` contents for `results`.
+/// Refuses any entry that did not pass (a run whose title
+/// or marker checks failed must not silently pin that
+/// failing frame as the new reference) and any entry with
+/// no presented frame.
+fn format_references(results: &[EntryResult]) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(
         "# Committed corpus drawn-page references (task M3-46). Columns:\n\
@@ -865,11 +923,14 @@ fn write_references(path: &Path, results: &[EntryResult]) -> Result<(), String> 
          # fails an entry whose presented frame differs. Regenerate: --write-references\n",
     );
     for r in results {
+        if !r.passed {
+            return Err(format!(
+                "{} did not pass its title/marker checks ({}); refusing to write it as a reference",
+                r.name, r.detail
+            ));
+        }
         match &r.frame {
-            Some(frame) => out.push_str(&format!(
-                "{}\t{}\t{}\t{:016x}\t{}\n",
-                r.name, frame.width, frame.height, frame.hash, frame.unique_colours
-            )),
+            Some(frame) => out.push_str(&format_reference_line(&r.name, frame)),
             None => {
                 return Err(format!(
                     "{} presented no frame; refusing to write an incomplete references.tsv",
@@ -878,6 +939,11 @@ fn write_references(path: &Path, results: &[EntryResult]) -> Result<(), String> 
             }
         }
     }
+    Ok(out)
+}
+
+fn write_references(path: &Path, results: &[EntryResult]) -> Result<(), String> {
+    let out = format_references(results)?;
     std::fs::write(path, out).map_err(|e| format!("writing references {}: {e}", path.display()))
 }
 
@@ -950,4 +1016,118 @@ fn regressions(results: &[EntryResult], baseline: &[(String, usize, usize)]) -> 
         }
     }
     messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(hash: u64) -> FrameRef {
+        FrameRef {
+            width: 1024,
+            height: 740,
+            hash,
+            unique_colours: 225,
+        }
+    }
+
+    fn result(name: &str, passed: bool, frame: Option<FrameRef>) -> EntryResult {
+        EntryResult {
+            name: name.to_string(),
+            passed,
+            detail: "detail".to_string(),
+            frame,
+        }
+    }
+
+    #[test]
+    fn reference_line_round_trips_digit_only_hash_as_hex() {
+        // `0123456789012345` is valid both as decimal and
+        // as hex; the writer emits it as hex (`{:016x}`),
+        // so the reader must parse it as hex. Reading it
+        // as decimal would make a correctly drawn page
+        // fail the gate after regeneration.
+        let expected = frame(0x0123_4567_8901_2345);
+        let line = format_reference_line("digits", &expected);
+        assert!(
+            line.contains("\t0123456789012345\t"),
+            "writer must emit the hash as padded hex: {line:?}"
+        );
+        let fields: Vec<&str> = line.trim_end().split('\t').collect();
+        let parsed = parse_reference_fields(&fields, 0).expect("written row must parse");
+        assert_eq!(parsed, expected);
+        assert_ne!(parsed.hash, 123456789012345u64);
+    }
+
+    #[test]
+    fn reference_line_round_trips_letter_hash_and_0x_prefix() {
+        let expected = frame(0xc474_26c2_a41d_cb20);
+        let line = format_reference_line("letters", &expected);
+        let fields: Vec<&str> = line.trim_end().split('\t').collect();
+        assert_eq!(
+            parse_reference_fields(&fields, 0).expect("written row must parse"),
+            expected
+        );
+        let prefixed = ["letters", "1024", "740", "0xc47426c2a41dcb20", "225"];
+        assert_eq!(
+            parse_reference_fields(&prefixed, 0).expect("0x-prefixed hash must parse as hex"),
+            expected
+        );
+    }
+
+    #[test]
+    fn reference_decimal_columns_reject_hex() {
+        for fields in [
+            ["x", "0x400", "740", "0123456789012345", "225"].as_slice(),
+            ["x", "1024", "0x2e4", "0123456789012345", "225"].as_slice(),
+            ["x", "1024", "740", "0123456789012345", "e1"].as_slice(),
+        ] {
+            let err = parse_reference_fields(fields, 0)
+                .expect_err("decimal columns must reject hex text");
+            assert!(err.contains("not decimal"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn reference_hash_rejects_non_hex() {
+        let fields = ["x", "1024", "740", "zzzz", "225"];
+        let err = parse_reference_fields(&fields, 0).expect_err("hash must reject non-hex");
+        assert!(err.contains("hash"), "unexpected error: {err}");
+        assert!(err.contains("not hex"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn format_references_refuses_failed_and_frameless_entries() {
+        let failed = vec![result("bad", false, Some(frame(1)))];
+        let err = format_references(&failed)
+            .expect_err("a failed entry must not be written as a reference");
+        assert!(err.contains("did not pass"), "unexpected error: {err}");
+
+        let frameless = vec![result("none", true, None)];
+        let err =
+            format_references(&frameless).expect_err("a frameless entry must refuse to write");
+        assert!(err.contains("no frame"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn format_references_round_trips_passing_entries() {
+        let results = vec![
+            result("digits", true, Some(frame(0x0123_4567_8901_2345))),
+            result("letters", true, Some(frame(0xc474_26c2_a41d_cb20))),
+        ];
+        let text = format_references(&results).expect("passing entries must format");
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(rows.len(), 2, "rendered rows: {rows:?}");
+        for (row, want) in rows.iter().zip(results.iter()) {
+            let fields: Vec<&str> = row.split('\t').collect();
+            assert_eq!(fields[0], want.name);
+            assert_eq!(
+                &parse_reference_fields(&fields, 0).expect("rendered row must parse"),
+                want.frame.as_ref().expect("passing result carries a frame")
+            );
+        }
+    }
 }

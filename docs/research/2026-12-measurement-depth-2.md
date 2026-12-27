@@ -69,7 +69,7 @@ IPC find), with four deepenings:
    gnu 0/0 (see misses); kernel css 1, images 8, served
    9 ok; python css 4 (deferred, below), images 1/1;
    rust css 4, images 9, served 13 ok; debian css 4,
-   images 17, served 19 ok (one duplicate reference);
+   images 16, served 19 ok;
    neverssl inline only. Second-order CSS references
    (`@import`, CSS backgrounds) are not recorded and 404
    quickly against the loopback origin (kernel

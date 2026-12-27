@@ -88,8 +88,11 @@ This task owns the remainder, in roughly this order:
 
 ## Result
 
-All six bullets landed or are ticketed below with fresh
-evidence. Full method and numbers:
+All six bullets landed or are specified below with fresh
+evidence (the M3-92…M3-99 task files are not yet filed;
+see the Fix round at the end of this Result — that is
+why this task is `blocked` rather than `done`). Full
+method and numbers:
 `docs/research/2026-12-measurement-depth-2.md`.
 
 - **Speedometer.** New `tests/speedometer` harness: six
@@ -195,3 +198,102 @@ Commands run (each its own call; outcomes exact):
   exit success; `just check` — fmt, clippy `-D warnings`,
   workspace tests, build, orphan-exports + tool-coverage +
   doc-drift audits: **ALL GREEN**.
+
+## Fix round (PR #201 review) — blocked on leftover task files
+
+Review round 1 (REQUEST CHANGES) raised two blocking
+items and five non-blocking suggestions. Item 2 and all
+five suggestions are fixed below. Item 1 is not fixable
+inside this PR's `owns:` and this task is therefore
+`blocked`, not `done`, recording it as the blocker per
+the reviewer's sanctioned alternative and the M3-45
+precedent (commit `6b0affc`).
+
+- **Blocker — leftover task files M3-92…M3-99 do not
+  exist.** `tasks/` tops out at M3-91; the complete specs
+  (owns/accept/depends) live only in
+  `docs/research/2026-12-measurement-depth-2.md`, yet this
+  PR's drift-named lines point at the missing IDs
+  (`docs/product-feature-map.md`, `gates/M3.md`,
+  `CONTRIBUTING.md`). Creating `tasks/M3-92*.md` …
+  `tasks/M3-99*.md` here is outside this task's `owns:`:
+  the runner's scope check (`outOfScope` in
+  `scripts/agent/agent.mjs`) admits only this task's own
+  file under `tasks/`, so those files cannot ride in this
+  PR. Next action (orchestrator): file
+  `tasks/M3-92-*.md` … `tasks/M3-99-*.md` verbatim from
+  the research doc's "Leftover task specs" section, land
+  them on `main`, merge `main` into this branch, then
+  flip this task back to `done` and restore the two
+  drift rows below. Until then `gates/M3.md`'s
+  Speedometer row reads Pending (not Met) and
+  `docs/product-feature-map.md` lists M3-46 as open —
+  both corrected under the blocked status because
+  `bash scripts/audit-doc-drift.sh` named exactly those
+  two lines (AGENTS.md §4.3 drift exception).
+  Resolved 2026-12-27: the eight task files landed on
+  `main` via glue PR #203; the orchestrator flipped this
+  task to `done` and restored both drift rows at hand-in.
+- **Hex reference hashes parsed decimal-first — fixed.**
+  `load_references` in `tests/real-site-corpus/src/main.rs`
+  now parses through `parse_reference_fields`: width,
+  height and unique-colour count decimal strictly (no
+  hex fallback, range-checked), the FNV-1a hash hex
+  strictly with an optional `0x` prefix. The writer side
+  is extracted as `format_reference_line` (`{:016x}`), so
+  writer and reader share one definition per column.
+  Six colocated unit tests pin the digit-only hash
+  `0123456789012345` round-tripping as hex (not decimal),
+  a letter hash with and without `0x`, decimal columns
+  rejecting hex text, the hash rejecting non-hex, and
+  the reference formatter refusing entries (below).
+- **Suggestions also fixed:** `--write-references` (via
+  the new `format_references`) refuses any entry that did
+  not pass its title/marker checks or presented no frame,
+  instead of pinning a failing frame; the duplicate
+  `debian Pics/list.svg` row is dropped from `assets.tsv`
+  (debian recorded images 17 rows → 16; the research doc
+  count corrected, and the served frame is unchanged —
+  corpus still 8/8); the `FrameRef` comment now states
+  the colour count gates (it is in the derived
+  `PartialEq`); `write_baseline` in
+  `tests/test262-smoke/src/lib.rs` emits the committed
+  Tier A header (M1-02 + M3-46 provenance with the
+  180/376 and 164/326 figures) instead of the old M1-02
+  header; the speedometer README qualifies its checksum
+  claim for the `numbers` kernel's
+  `Math.sin`/`Math.cos`/`Math.sqrt` libm dependence.
+
+Commands run in this fix round (each its own call):
+
+- `bash scripts/doctor.sh` — healthy (all checks ok).
+- `cargo fmt --manifest-path tests/real-site-corpus/Cargo.toml`
+  and `... tests/test262-smoke/Cargo.toml` — applied, no
+  output.
+- `cargo test --manifest-path tests/real-site-corpus/Cargo.toml`
+  — first run failed to compile (E0308, `FrameRef` vs
+  `&FrameRef` in a new test assertion); after fixing the
+  assertion to compare references, **6 passed**.
+- Accept sweep, gated, no extra flags (run while the
+  status flip was still pending; harness outcomes do not
+  depend on it): real-site corpus **8/8 (100%)** exit
+  success (duplicate-row removal changed no frame);
+  speedometer **6/6**, sum-of-medians 1370.258 ms this
+  run, checksums matched; test262-smoke **180/376
+  (47.9%)**; layout-wpt **32/32 (100%)**.
+- `cargo run --release --manifest-path tests/test262-smoke/Cargo.toml -- --write-baseline`
+  — 180/376 and rewrote `baseline.tsv`;
+  `git diff --stat` immediately after showed no
+  `baseline.tsv` entry, proving the new header matches
+  the committed file byte for byte.
+- `bash scripts/audit-doc-drift.sh` — after flipping the
+  status to `blocked`: FAIL with exactly 2 findings
+  (`gates/M3.md:26` row Met but M3-46 not done;
+  `docs/product-feature-map.md:61` M3-46 shipped but not
+  done); after correcting those two audit-named lines:
+  **OK, 0 findings across 19 checks**.
+- `just check` — **ALL GREEN**: fmt, clippy `-D warnings`,
+  workspace tests, build, orphan-exports (0 orphans
+  across 23 crates), tool-coverage and doc-drift audits
+  all passed in the final run of this round, after the
+  `blocked` flip and both drift corrections.
