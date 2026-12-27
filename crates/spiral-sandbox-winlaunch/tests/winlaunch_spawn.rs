@@ -747,22 +747,24 @@ fn fill_acl(path: &Path) -> u32 {
 /// probe binary's access list to the 64 KB ceiling with entries
 /// no launch owns, then record what a confined launch does. The
 /// read+execute grant for the AppContainer SID cannot be added
-/// (the list is full), and the copy carries no default grant an
-/// AppContainer token can execute through, so process creation
-/// is refused and the launch fails closed with a typed error —
-/// never an unconfined fallback. A control launch of the
-/// unfilled copy proves the path itself works. The copy sits
-/// beside the probe binary in the target directory, outside
-/// every granted root: binaries there carry no default
-/// ALL APPLICATION PACKAGES / Everyone read+execute grant (the
-/// measured reason the helper grants the program at all), so
-/// the launch depends on the explicit program grant. The
-/// previous location under `%TEMP%` let the launch succeed on
-/// `test-windows` despite the full list; this location is the
-/// measured one (M3-48 fix round 4). No inheriting root grant
-/// reaches it. This is why launches must not accumulate
-/// entries: past the ceiling, confinement setup fails for a
-/// reason no caller can fix.
+/// (the list is full), and because the program grant is fatal
+/// (fix round 5) the helper fails the launch closed with a
+/// typed error before any process is created — never an
+/// unconfined fallback. A control launch of the unfilled copy
+/// proves the path itself works. The copy's inherited entries
+/// are stripped before the control (`/inheritance:r`), so no
+/// default grant from its directory reaches it and the control
+/// succeeds only because the helper granted it; the filled-copy
+/// refusal therefore cannot be rescued by an inherited default
+/// either. (Fix round 4 placed the copy in the target directory
+/// claiming no default grant reaches binaries there; the
+/// `test-windows` run on that head still launched the filled
+/// copy, because the refused program grant was then best-effort
+/// and skipped, and the copy executed through the entries it
+/// inherited from that directory. Both holes are closed here.)
+/// No inheriting root grant reaches the copy. This is why
+/// launches must not accumulate entries: past the ceiling,
+/// confinement setup fails for a reason no caller can fix.
 #[test]
 fn full_access_list_fails_closed() {
     let _guard = hold_spawn_lock();
@@ -781,6 +783,14 @@ fn full_access_list_fails_closed() {
     ));
     let _copy_guard = ProbeCopy(copy.clone());
     std::fs::copy(probe_path(), &copy).unwrap();
+    // Strip every inherited entry the copy took from the target
+    // directory, so no default grant an AppContainer token could
+    // execute through survives on it: the control launch below
+    // then succeeds only because the helper grants the program
+    // explicitly (fix round 5; see the doc comment above). The
+    // owner keeps its implicit DACL rights, so filling and the
+    // helper's grant still work on the stripped list.
+    icacls(&copy, &["/inheritance:r"]);
     let copy_str = copy.to_string_lossy().into_owned();
     let profile = ConfinementProfile::new()
         .with_readable_dir(&scratch.inside)

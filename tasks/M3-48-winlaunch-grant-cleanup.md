@@ -374,6 +374,68 @@ to confirm):
   and the 0-test macOS `winlaunch_spawn`, build,
   orphan-exports and doc-drift audits: 0 findings).
 
+Fix round 5 (review REQUEST CHANGES on head `4df27619` plus the
+failed `test-windows` run 52081787672 — eight passed, and
+`full_access_list_fails_closed` panicked because the launch
+against the filled copy unexpectedly succeeded):
+
+- **Diagnosis.** Both candidate paths from the review were
+  present, and the code settled which carried the launch. The
+  program target in `grant_targets` was `fatal: false`, like the
+  ancestor traverse grants, and the setup grant loop reported a
+  refused non-fatal grant and launched anyway — so on the filled
+  copy the program grant was refused (the list is full), skipped,
+  and the child still ran. It could run because the copy carries
+  the target directory's inherited entries, which include a
+  default read+execute grant an AppContainer token can execute
+  through on the CI runner. Fix round 4's claim that binaries in
+  the target directory carry no such default grant is withdrawn:
+  a filled copy launching with its explicit grant refused is the
+  evidence against it, and ADR 0028's amendment is corrected to
+  match.
+- **Program grant is now fatal.** The program target in
+  `grant_targets` is `fatal: true`, and the setup comments record
+  why: a launch whose program grant could not be added fails
+  closed with a typed error before process creation, for the
+  real binary path too, instead of proceeding on whatever
+  default access the binary happens to carry. The ancestor
+  traverse grants stay best-effort (system ancestors are
+  Everyone-traversable by default; a refused traverse there
+  changes nothing beyond defaults). The colocated host-runnable
+  `grant_targets_mirror_the_launch_grants_in_order` test now
+  expects the program target fatal, pinning the behaviour at
+  the layer this Mac can execute.
+- **Test copy made explicit.** `full_access_list_fails_closed`
+  now strips the copy's inherited entries (`icacls
+  /inheritance:r`) before the control launch, so no default
+  grant reaches the copy and the control succeeds only because
+  the helper granted the program; the filled launch then fails
+  at the fatal program grant regardless of any default. The
+  20-byte filler sizing from fix round 4 is unchanged, as is the
+  copy's location beside the probe.
+
+Fix-round-5 commands run (this Mac; the `cfg(windows)`
+integration tests themselves only execute on Windows CI — no
+Windows host here, no Windows run claimed, and the
+`test-windows` outcome on the pushed head remains that job's
+to confirm):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 12 passed (incl. the updated grant-plan test expecting a
+  fatal program target).
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (`cfg(windows)`).
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean.
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean.
+- `just check` — ALL GREEN on the final tree (fmt, clippy,
+  workspace tests incl. the 12 winlaunch unit tests and the
+  0-test macOS `winlaunch_spawn`, build, orphan-exports and
+  doc-drift audits: 0 findings).
+
 Not run here: the Windows integration tests themselves (no
 Windows host available in this worktree). They are
 cross-checked for compilation above and are the `test-windows`

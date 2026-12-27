@@ -278,18 +278,33 @@ Goal 1's reproduction (the ceiling itself reasoned from the
 format, not re-measured at full size on a developer machine) is
 the suite's `full_access_list_fails_closed`: a throwaway copy of
 the probe binary, beside the probe itself in the target
-directory and outside every granted root (a location measured
-to carry no default grant an AppContainer token can execute
-through, so the launch depends on the program grant under
-test), is filled natively until not one more entry fits under
-the ceiling (the suite asserts over 65,000 bytes; the filler
-entries are smaller than a launch entry, so the headroom left
-when filling stops cannot fit one), and a confined launch of it
-must then fail closed with a typed error — the program grant
-cannot be added and process creation is refused — while the
-same copy unfilled launches normally. That failure mode is
-what unbounded accumulation would eventually have caused on
-the real binary.
+directory and outside every granted root, has its inherited
+access entries stripped (`icacls /inheritance:r`) before use,
+so no default grant from its directory reaches it and the
+control launch succeeds only because the helper granted the
+program explicitly. It is then filled natively until not one
+more entry fits under the ceiling (the suite asserts over
+65,000 bytes; the filler entries are smaller than a launch
+entry, so the headroom left when filling stops cannot fit
+one), and a confined launch of it must then fail closed with a
+typed error. The failure happens in setup, before process
+creation: the program grant is fatal, so a launch whose program
+grant could not be added is refused rather than proceeding on
+whatever default access the binary happens to carry. That
+fatality is a correction to this amendment's first version —
+the program grant was originally best-effort like the ancestor
+traverse grants, and the `test-windows` run on the round-4
+head showed the consequence: the refused grant on the filled
+copy was skipped, and the launch succeeded through the entries
+the copy had inherited from the target directory (the round-4
+claim that binaries there carry no default AppContainer grant
+is withdrawn; the filled copy's launch succeeding with its
+explicit grant refused is the evidence against it). The
+ancestor traverse grants stay best-effort — system ancestors
+are Everyone-traversable by default and their refusal changes
+nothing — but the program grant no longer shares that
+treatment. That failure mode is what unbounded accumulation
+would eventually have caused on the real binary.
 
 The earlier consequence bullet ("Traverse ACEs granted on
 ancestors persist after the child exits") is superseded by this

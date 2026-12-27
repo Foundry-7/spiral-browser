@@ -80,9 +80,13 @@ mod grant_logic {
         pub(crate) kind: GrantKind,
         pub(crate) rights: u32,
         pub(crate) inheritance: u32,
-        /// Fatal grants (the roots) fail the launch when refused;
-        /// best-effort ones (ancestors, the program) are traced
-        /// and skipped, exactly as before M3-48.
+        /// Fatal grants (the roots and the program) fail the
+        /// launch when refused; best-effort ones (ancestors) are
+        /// traced and skipped, as before M3-48. The program grant
+        /// became fatal in fix round 5: a launch whose program
+        /// grant could not be added proceeded on whatever default
+        /// access the binary happened to carry, so a full access
+        /// list silently launched instead of failing closed.
         pub(crate) fatal: bool,
     }
 
@@ -223,7 +227,7 @@ mod grant_logic {
                 kind: GrantKind::ObjectOnly,
                 rights: rights.read_execute,
                 inheritance: 0,
-                fatal: false,
+                fatal: true,
             },
         );
         out
@@ -683,7 +687,7 @@ mod grant_logic_tests {
                 ("r/data", GrantKind::ByName, 200, 0x3, true),
                 ("prog", GrantKind::ObjectOnly, 300, 0, false),
                 ("prog/bin", GrantKind::ObjectOnly, 300, 0, false),
-                ("prog/bin/tool", GrantKind::ObjectOnly, 200, 0, false),
+                ("prog/bin/tool", GrantKind::ObjectOnly, 200, 0, true),
             ]
         );
     }
@@ -2821,13 +2825,18 @@ mod win {
         // inheriting read+execute (the caller excludes writable
         // roots from --readable so this cannot downgrade a
         // writable grant), ancestors traverse only, and the
-        // program read+execute. Ancestors and program grants are
-        // best-effort: system directories (C:\Users, System32)
-        // cannot be modified by the owning user but are
-        // Everyone-traversable/readable-executable by default, so
-        // a refused grant there changes nothing beyond defaults
-        // (the child-process probes verify the net effect); the
-        // root grants stay fatal.
+        // program read+execute. Ancestor grants are best-effort:
+        // system directories (C:\Users, System32) cannot be
+        // modified by the owning user but are Everyone-traversable
+        // by default, so a refused traverse grant there changes
+        // nothing beyond defaults (the child-process probes verify
+        // the net effect). The root grants and the program grant
+        // are fatal: a launch whose program grant could not be
+        // added fails closed here instead of proceeding on
+        // whatever default access the binary happens to carry
+        // (fix round 5 — with the program grant best-effort, a
+        // full access list on the binary was skipped and the
+        // launch succeeded through inherited default entries).
         let targets = grant_targets(
             &cfg.writable_dirs,
             &cfg.readable_dirs,
@@ -2946,14 +2955,16 @@ mod win {
                 )?;
             }
             // Filesystem grants from the shared plan: fatal ones
-            // (the roots) fail the phase; best-effort ones are
-            // reported and skipped, as the traverse/program
-            // grants always were. The program itself needs
-            // read+execute: traverse on ancestors is not enough,
-            // and binaries in user directories (including CI
-            // workspaces) carry no default ALL APPLICATION
-            // PACKAGES / Everyone RX grant, so
-            // CreateProcessAsUserW would fail access-denied.
+            // (the roots and the program) fail the phase;
+            // best-effort ones (the ancestors) are reported and
+            // skipped, as the traverse grants always were. The
+            // program itself needs read+execute: traverse on
+            // ancestors is not enough, and a confined launch must
+            // not proceed on default access the binary happens to
+            // carry in place of the grant this launch added — so
+            // a refused program grant fails the launch closed
+            // (fix round 5) rather than letting process creation
+            // decide on defaults.
             for target in &targets {
                 match grant_one(target, profile_sid) {
                     Ok(()) => grants_made.push(target.clone()),
