@@ -6,7 +6,7 @@
 - **Task:** M3-46. Closes the M3-06 deferrals recorded in
   `docs/research/2026-12-measurement-closure.md` where
   evidence allows; the remainder is ticketed below with
-  fresh evidence (specs M3-92…M3-99, filed by the
+  fresh evidence (specs M3-101…M3-99, filed by the
   orchestrator at the wave checkpoint — the headless
   runner's `owns:` check admits only a task's own file
   under `tasks/`, so follow-up task files cannot ride in
@@ -27,7 +27,7 @@ BiDi subset (M3-05) refuses `script.evaluate`, and no
 harness runs the suite end to end. No upstream score is
 claimed. ADR 0011's flat NOT MEASURED becomes: Vortex
 throughput on Speedometer-shaped work measured as below;
-the upstream run is spec M3-92.
+the upstream run is spec M3-101.
 
 First sizing (5000-element arrays, 3000-part strings)
 measured 8.4s / 6.8s per repetition; kernels were resized
@@ -164,7 +164,7 @@ re-run by this task (851/1513 carried).
 
 | Bullet | Outcome |
 |---|---|
-| Speedometer actually measured | Workload baseline measured above; upstream suite → M3-92 |
+| Speedometer actually measured | Workload baseline measured above; upstream suite → M3-101 |
 | Test262 tiers | Tier A landed (180/376); B → M3-100, C → M3-94 |
 | Remaining WPT areas + upstream layout + live corpus | → M3-95 (new area harnesses), M3-98 (layout import), M3-99 (live variant) |
 | Corpus check sees the page | Landed: recorded CSS/images, drawn references, retained-loop pump, 8/8; CSS deferral + gnu recording → M3-96 |
@@ -177,10 +177,10 @@ The runner's scope check admits only the claiming task's
 own file under `tasks/` (`scripts/agent/agent.mjs`
 `outOfScope`), so these specs live here for the
 orchestrator to file verbatim as `tasks/<id>-<slug>.md`
-(the M3-80…M3-85 precedent). IDs M3-92…M3-99 were free on
+(the M3-80…M3-85 precedent). IDs M3-101…M3-99 were free on
 2026-12-27 (highest existing: M3-91).
 
-### M3-92 — Upstream Speedometer suite run
+### M3-101 — Upstream Speedometer suite run
 
 - `depends_on: [M3-46]`
 - `owns: [tests/]`

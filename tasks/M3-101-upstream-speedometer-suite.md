@@ -1,5 +1,5 @@
 ---
-id: M3-92
+id: M3-101
 title: Upstream Speedometer suite run
 status: todo
 branch:
@@ -8,14 +8,14 @@ depends_on:
   - M3-46
 owns:
   - tests/
-  - tasks/M3-92-upstream-speedometer-suite.md
+  - tasks/M3-101-upstream-speedometer-suite.md
   - CHANGELOG.md
 accept:
   - "cargo run --release --manifest-path tests/speedometer/Cargo.toml"
   - "just check"
 ---
 
-# M3-92 — Upstream Speedometer suite run
+# M3-101 — Upstream Speedometer suite run
 
 Filed verbatim from `docs/research/2026-12-measurement-depth-2.md`
 (M3-46's research doc, written because the runner's scope

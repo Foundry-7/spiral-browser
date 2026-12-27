@@ -89,7 +89,7 @@ This task owns the remainder, in roughly this order:
 ## Result
 
 All six bullets landed or are specified below with fresh
-evidence (the M3-92…M3-99 task files are not yet filed;
+evidence (the M3-101…M3-99 task files are not yet filed;
 see the Fix round at the end of this Result — that is
 why this task is `blocked` rather than `done`). Full
 method and numbers:
@@ -102,7 +102,7 @@ method and numbers:
   1333.047 ms (Apple M5 arm64, release). This is
   explicitly not upstream Speedometer 3.x (no DOM/rAF/
   WebDriver driving harness exists); no upstream score
-  claimed. Upstream run → M3-92.
+  claimed. Upstream run → M3-101.
 - **Test262 Tier A.** 50 stride-sampled cases at the
   pinned commit (Error 15→25, JSON 10→20, statements
   35→50, expressions 50→65), MANIFEST addendum +
@@ -138,7 +138,7 @@ Leftover task files: the runner's scope check
 (`scripts/agent/agent.mjs` `outOfScope`) admits only
 this task's own file under `tasks/`, so new `tasks/*.md`
 files cannot ride in this PR without failing hand-in.
-Complete specs for M3-92…M3-99 (owns/accept/depends
+Complete specs for M3-101…M3-99 (owns/accept/depends
 included) are in the research doc for the orchestrator
 to file at the wave checkpoint, per the M3-80…M3-85
 precedent. Drift-named lines updated in this PR:
@@ -209,19 +209,19 @@ inside this PR's `owns:` and this task is therefore
 the reviewer's sanctioned alternative and the M3-45
 precedent (commit `6b0affc`).
 
-- **Blocker — leftover task files M3-92…M3-99 do not
+- **Blocker — leftover task files M3-101…M3-99 do not
   exist.** `tasks/` tops out at M3-91; the complete specs
   (owns/accept/depends) live only in
   `docs/research/2026-12-measurement-depth-2.md`, yet this
   PR's drift-named lines point at the missing IDs
   (`docs/product-feature-map.md`, `gates/M3.md`,
-  `CONTRIBUTING.md`). Creating `tasks/M3-92*.md` …
+  `CONTRIBUTING.md`). Creating `tasks/M3-101*.md` …
   `tasks/M3-99*.md` here is outside this task's `owns:`:
   the runner's scope check (`outOfScope` in
   `scripts/agent/agent.mjs`) admits only this task's own
   file under `tasks/`, so those files cannot ride in this
   PR. Next action (orchestrator): file
-  `tasks/M3-92-*.md` … `tasks/M3-99-*.md` verbatim from
+  `tasks/M3-101-*.md` … `tasks/M3-99-*.md` verbatim from
   the research doc's "Leftover task specs" section, land
   them on `main`, merge `main` into this branch, then
   flip this task back to `done` and restore the two
