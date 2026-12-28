@@ -4486,6 +4486,7 @@ dependencies = [
 name = "spiral-vortex"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "log",
  "spiral-core",
  "spiral-dom",

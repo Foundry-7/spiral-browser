@@ -8,7 +8,7 @@ Spiral is in its foundation phase. One maintainer directs the work, with agent a
 
 - **Parsers vs. the Web Platform Tests.** Fmt's measured baseline is 56.2% (851/1513) on the WPT parser harness after tree construction landed (M3-58); the remaining failures cluster in specific suites. Pick a failing cluster, fix the spec divergence, and watch the number move.
 - **JavaScript vs. Test262.** Vortex sits at 50.3% (164/326) on the smoke subset and climbing by failure cluster: language completion, builtins, the bytecode VM's next tier.
-- **Layout.** Flex, grid, floats, positioning and the cascade are in behind a green test suite. The authored layout reftest subset passes 32/32 (M3-13); the upstream WPT layout import is still to do (M3-46), and layout fixes are wanted along with it.
+- **Layout.** Flex, grid, floats, positioning and the cascade are in behind a green test suite. The authored layout reftest subset passes 32/32 (M3-13); the upstream WPT layout import is still to do (M3-98), and layout fixes are wanted along with it.
 - **Networking.** HTTP/1.1 and HTTP/2, TLS, DNS, cookies, redirects, pooling, WebSockets and the Public Suffix List work (M3-07); HTTP/3 remains ahead.
 - **Storage, text, and measurement.** Hardening the partitioned storage suite, internationalisation, and the memory/performance harnesses that gate our architectural bets.
 

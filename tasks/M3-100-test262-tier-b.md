@@ -1,5 +1,5 @@
 ---
-id: M3-93
+id: M3-100
 title: Test262 Tier B expansion
 status: todo
 branch:
@@ -8,14 +8,14 @@ depends_on:
   - M3-46
 owns:
   - tests/test262-smoke/
-  - tasks/M3-93-test262-tier-b.md
+  - tasks/M3-100-test262-tier-b.md
   - CHANGELOG.md
 accept:
   - "cargo run --release --manifest-path tests/test262-smoke/Cargo.toml"
   - "just check"
 ---
 
-# M3-93 — Test262 Tier B expansion
+# M3-100 — Test262 Tier B expansion
 
 Filed verbatim from `docs/research/2026-12-measurement-depth-2.md`.
 

@@ -1,0 +1,18 @@
+[package]
+name = "speedometer"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only Speedometer-style workload harness for spiral-vortex (task M3-46); never shipped"
+
+# Standalone dev-only crate: deliberately excluded from the root
+# workspace (run via --manifest-path, like test262-smoke).
+[workspace]
+
+[[bin]]
+name = "speedometer"
+path = "src/main.rs"
+
+[dependencies]
+spiral-vortex = { path = "../../crates/spiral-vortex" }
