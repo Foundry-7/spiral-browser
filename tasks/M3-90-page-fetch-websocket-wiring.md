@@ -1,9 +1,9 @@
 ---
 id: M3-90
 title: Wire page fetch()/WebSocket to a Connect context in the renderer
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-90
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-47
 owns:
