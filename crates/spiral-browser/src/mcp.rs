@@ -595,6 +595,9 @@ const AGENT_TAB_ID: TabId = TabId(1_000_000);
 const AGENT_VIEWPORT: (f32, f32) = (1024.0, 768.0);
 /// Bound on one renderer navigation/action round-trip,
 /// mirroring the shell host worker's navigation timeout.
+/// A navigation drive applies it separately to the wait
+/// for the first frame and to the settle after it
+/// (M3-87, ADR 0050).
 const AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Locate the `spiral-renderer` binary for this executable
@@ -1224,9 +1227,15 @@ async fn drive_agent_navigation(
 }
 
 /// One navigation drive: ensure the site's renderer,
-/// await its frame (a bare completion is the renderer's
-/// failure answer; the typed failure is then asked for
-/// explicitly), and drain the trailing completion.
+/// await its frames, and report only at full settle
+/// (M3-87, ADR 0050): the early first-paint frame and any
+/// settled repaint are recorded, and the drive returns on
+/// the `NavigateComplete` that follows them — agent waits
+/// must not complete on first paint. A bare completion
+/// before any frame remains the renderer's failure answer;
+/// the typed failure is then asked for explicitly. The
+/// request timeout bounds the wait for the first frame,
+/// with a separate bound for the settle that follows it.
 async fn drive_to_report(
     host: &mut RendererHost,
     url: &str,
@@ -1259,11 +1268,30 @@ async fn drive_to_report(
         let site_ref = site.clone();
         let url_ref = current_url.clone();
         let wait = async {
+            let first_deadline = std::time::Instant::now() + AGENT_REQUEST_TIMEOUT;
+            let mut settle_deadline: Option<std::time::Instant> = None;
+            let mut latest: Option<(String, String)> = None;
             loop {
-                let msg = host
-                    .next_message(&site_ref)
-                    .await
-                    .map_err(|err| McpSessionError::Network(err.to_string()))?;
+                let deadline = settle_deadline.unwrap_or(first_deadline);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let msg = match tokio::time::timeout(remaining, host.next_message(&site_ref)).await
+                {
+                    Ok(Ok(msg)) => msg,
+                    Ok(Err(err)) => {
+                        return Err(McpSessionError::Network(err.to_string()));
+                    }
+                    Err(_) => {
+                        // Stop the tab's renderer so its
+                        // late frame/complete can never be
+                        // read as the rollback drive's (or a
+                        // later action's) reply; the timeout
+                        // itself is returned to the caller.
+                        let _ = host.stop_tab(AGENT_TAB_ID).await;
+                        return Err(McpSessionError::Network(
+                            "renderer navigation timed out".into(),
+                        ));
+                    }
+                };
                 match msg {
                     IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
                         url: final_url,
@@ -1275,11 +1303,43 @@ async fn drive_to_report(
                     }) => {
                         validate_frame_rgba(width, height, &rgba)
                             .map_err(|err| McpSessionError::Network(err.to_string()))?;
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            host.next_message(&site_ref),
-                        )
-                        .await;
+                        if settle_deadline.is_none() {
+                            settle_deadline =
+                                Some(std::time::Instant::now() + AGENT_REQUEST_TIMEOUT);
+                        }
+                        latest = Some((final_url, title));
+                        continue;
+                    }
+                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
+                        url: next_url,
+                        redirecting_url,
+                        hops,
+                        ..
+                    }) => {
+                        if latest.is_none() {
+                            return Ok(WaitStep::Redirect {
+                                next_url,
+                                redirecting_url,
+                                hops,
+                            });
+                        }
+                        // Outside the renderer contract after
+                        // a frame (ADR 0050): keep awaiting the
+                        // settle, whose deadline surfaces it.
+                        continue;
+                    }
+                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
+                        ..
+                    }) => {
+                        let Some((final_url, title)) = latest else {
+                            return Err(last_navigation_error(
+                                host,
+                                AGENT_TAB_ID,
+                                &site_ref,
+                                &url_ref,
+                            )
+                            .await);
+                        };
                         let status = exchange_agent_action_raw(
                             host,
                             AGENT_TAB_ID,
@@ -1297,32 +1357,11 @@ async fn drive_to_report(
                             initiator: initiator.clone(),
                         }));
                     }
-                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
-                        url: next_url,
-                        redirecting_url,
-                        hops,
-                        ..
-                    }) => {
-                        return Ok(WaitStep::Redirect {
-                            next_url,
-                            redirecting_url,
-                            hops,
-                        });
-                    }
-                    IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
-                        ..
-                    }) => {
-                        return Err(
-                            last_navigation_error(host, AGENT_TAB_ID, &site_ref, &url_ref).await,
-                        );
-                    }
                     _ => continue,
                 }
             }
         };
-        let step = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, wait)
-            .await
-            .map_err(|_| McpSessionError::Network("renderer navigation timed out".into()))??;
+        let step = wait.await?;
         match step {
             WaitStep::Report(report) => return Ok((site, report)),
             WaitStep::Redirect {
