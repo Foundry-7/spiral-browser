@@ -1,6 +1,6 @@
 //! Integration test: the first frame presents before
 //! subresource settle, and agent navigation waits for
-//! settle (M3-87, ADR 0049).
+//! settle (M3-87, ADR 0050).
 //!
 //! Drives the shell (and an `AgentPageSession`) through
 //! real renderer processes against a loopback server whose
@@ -12,6 +12,14 @@
 //! and scroll prove no late frame or completion leaked
 //! into another exchange. The agent drive, by contrast,
 //! must not return until the gate is released.
+//!
+//! Review regressions (shortened per-phase timeouts drive
+//! the real worker through its bounds): a link click's
+//! navigation must not be cut off by the click-answer
+//! bound once it is settling, and a frame kept after a
+//! settle timeout must stay presented across a following
+//! scroll/resize instead of being replaced by a failure
+//! page.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -19,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use spiral_browser::mcp::{located_renderer_program, AgentPageSession, AgentRendererConfig};
+use spiral_browser::window::NavigationTimeouts;
 use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
 use spiral_net::EgressPolicy;
 
@@ -94,6 +103,18 @@ fn slow_page() -> Vec<u8> {
         .into_bytes()
 }
 
+fn link_home_page() -> Vec<u8> {
+    // The window_links geometry: a 60px band, then the
+    // green link band (click mid-band at y=90).
+    "<html><head><title>Link Home</title></head><body>\
+     <div style=\"height:60px;background-color:#ff0000\">top-band</div>\
+     <a href=\"/slow\" style=\"display:block;height:60px;background-color:#00aa00\">go-slow</a>\
+     <div style=\"height:600px\"></div>\
+     </body></html>"
+        .to_string()
+        .into_bytes()
+}
+
 fn plain_tall_page() -> Vec<u8> {
     let mut body = String::new();
     let colours = ["#ff0000", "#00aa00", "#0000ff"];
@@ -140,6 +161,7 @@ fn start_server(gate: Arc<Gate>) -> u16 {
                     .to_string();
                 let (content_type, body) = match path.as_str() {
                     "/slow" => ("text/html", slow_page()),
+                    "/link-home" => ("text/html", link_home_page()),
                     "/plain-tall" => ("text/html", plain_tall_page()),
                     "/slow.png" => {
                         gate.note_image_request();
@@ -168,6 +190,18 @@ fn shell() -> ShellApp {
     ShellApp::new(
         WindowConfig {
             ephemeral: true,
+            ..WindowConfig::default()
+        },
+        fixture_by_name("alpha").expect("alpha fixture"),
+    )
+    .expect("shell app")
+}
+
+fn shell_with_timeouts(navigation_timeouts: NavigationTimeouts) -> ShellApp {
+    ShellApp::new(
+        WindowConfig {
+            ephemeral: true,
+            navigation_timeouts,
             ..WindowConfig::default()
         },
         fixture_by_name("alpha").expect("alpha fixture"),
@@ -333,4 +367,141 @@ async fn agent_navigation_waits_for_subresource_settle() {
         snapshot.contains("FirstFrameVisible"),
         "settled page snapshot: {snapshot}"
     );
+}
+
+/// Review regression (M3-87 review issue 1): a click whose
+/// navigation is still settling when the click-answer
+/// bound expires must not be cut off. The old drive
+/// wrapped the whole click wait — navigation included —
+/// in one timeout that could fire before the navigation's
+/// own first-frame/settle bounds, dropping the wait and
+/// leaving the renderer sending into the next exchange.
+/// Here the click-answer bound (1.5s) expires while the
+/// gated image is still in flight: the navigation must
+/// still be in flight, then settle normally on release,
+/// with its renderer alive for a following scroll.
+#[test]
+fn click_navigation_settle_outlives_the_click_answer_bound() {
+    let gate = Arc::new(Gate::new());
+    let port = start_server(Arc::clone(&gate));
+    let mut app = shell_with_timeouts(NavigationTimeouts {
+        click_answer: Duration::from_millis(1500),
+        first_frame: Duration::from_secs(10),
+        settle: Duration::from_secs(10),
+    });
+
+    app.navigate_to(&url(port, "/link-home"))
+        .expect("navigate link home");
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None, "link home navigation");
+    assert_eq!(app.document_title().as_deref(), Some("Link Home"));
+
+    let clicked_at = Instant::now();
+    app.click_at(20.0, 90.0);
+    poll_until(&mut app, early_presented, "click navigation early frame");
+
+    // Past the click-answer bound, with the image still
+    // gated: the navigation's settle owns the wait now.
+    let past_answer = clicked_at + Duration::from_secs(2);
+    while Instant::now() < past_answer {
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.navigation_in_flight(),
+        "click navigation was cut off when the click-answer bound expired"
+    );
+    assert_eq!(
+        app.document_title().as_deref(),
+        Some("First Frame"),
+        "clicked page presented while settling"
+    );
+
+    gate.release();
+    poll_until(&mut app, |app| has_exact(app, RED), "settled image repaint");
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None, "click navigation");
+    assert_eq!(app.current_url(), url(port, "/slow"));
+
+    // The renderer was never stopped mid-settle: a scroll
+    // repaint lands on the settled page.
+    app.scroll_to(600.0);
+    poll_until(
+        &mut app,
+        |app| (app.scroll_offset() - 600.0).abs() < 1.0,
+        "scroll repaint after click settle",
+    );
+    assert_eq!(app.navigation_error(), None, "scroll after click settle");
+}
+
+/// Review regression (M3-87 review issue 2): when the
+/// settle bound expires after a first frame, the worker
+/// stops the renderer and keeps the presented frame. A
+/// following scroll (or resize) asks for a repaint from a
+/// renderer that no longer exists; that must be a no-op
+/// keeping the page, not a failure page replacing it.
+#[test]
+fn scroll_after_a_settle_timeout_keeps_the_presented_frame() {
+    let gate = Arc::new(Gate::new());
+    let port = start_server(Arc::clone(&gate));
+    let mut app = shell_with_timeouts(NavigationTimeouts {
+        click_answer: Duration::from_secs(30),
+        first_frame: Duration::from_secs(10),
+        settle: Duration::from_secs(1),
+    });
+
+    app.navigate_to(&url(port, "/slow")).expect("navigate slow");
+    poll_until(&mut app, early_presented, "early first frame");
+    // The image load is in flight under the gate; the 1s
+    // settle bound expires without it ever arriving.
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None, "settle-abandoned navigation");
+    assert_eq!(
+        app.document_title().as_deref(),
+        Some("First Frame"),
+        "kept frame after settle timeout"
+    );
+    assert!(!has_exact(&app, RED), "the gated image never arrived");
+
+    app.scroll_to(600.0);
+    // Let the view exchange (and any reply to it) land.
+    let landed = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < landed {
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        app.navigation_error(),
+        None,
+        "scroll after settle timeout must not fail the kept page"
+    );
+    assert_eq!(
+        app.document_title().as_deref(),
+        Some("First Frame"),
+        "kept frame survived the scroll"
+    );
+    assert!(has_dark_text(&app), "kept heading still presented");
+
+    app.resize_to(800.0, 600.0, 1.0);
+    let landed = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < landed {
+        let _ = app.poll_renderer();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.navigation_error(), None, "resize after settle timeout");
+    assert_eq!(
+        app.document_title().as_deref(),
+        Some("First Frame"),
+        "kept frame survived the resize"
+    );
+
+    // No stale site or leaked message trails the abandoned
+    // renderer: a fresh navigation lands cleanly.
+    app.navigate_to(&url(port, "/plain-tall"))
+        .expect("navigate plain after abandonment");
+    settle_nav(&mut app);
+    assert_eq!(app.navigation_error(), None, "plain navigation");
+    assert_eq!(pixel_at(&app, 2, 2), RED, "first band at top");
+
+    gate.release();
 }

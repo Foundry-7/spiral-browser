@@ -207,6 +207,82 @@ Acceptance:
 - `just check` — ALL GREEN (see above; re-run after the
   final hardening pass before hand-in).
 
+Review fix round (PR #209, REQUEST CHANGES):
+
+- Issue 1 (click timeout preemption): `drive_click` no
+  longer wraps its whole wait in one 30s timeout.
+  Phase 1 awaits only the click's answer under the
+  click-answer bound; a phase-1 timeout stops the tab's
+  renderer, clears `last_site`, and answers the miss, so
+  no late answer can be read by the next exchange.
+  Phase 2 (the navigation the click started) runs outside
+  that bound under `await_navigation_frame`'s own
+  first-frame/settle bounds, exactly as a typed
+  navigation. Per-phase bounds are now
+  `NavigationTimeouts` on `WindowConfig` (production
+  default 30s each; tests shorten them per shell),
+  threaded through `drive_navigation`, `drive_click`,
+  the form-POST wait in `drive_form_submit`, and
+  `await_navigation_frame`.
+- Issue 2 (kept frame replaced on scroll/resize):
+  settle and first-frame timeouts in
+  `await_navigation_frame` and the form-POST wait now
+  clear `last_site` when they stop the renderer, and the
+  host loop's Navigate/Click/Field completion arms clear
+  both `last_site` and the worker's `presented_url`
+  whenever a completed drive leaves no site attached.
+  Scroll/Resize against no attached renderer now reply
+  with a benign `NoMatch` ("no page to repaint"), and the
+  shell's view-tag handling treats that as a no-op that
+  keeps the presented page instead of showing a failure
+  page. Pump/hover/find/click against the absent
+  renderer already degraded to no-ops and still do.
+- Nit: the test file cites ADR 0050 (was 0049); ADR 0050
+  point 3 now records the per-phase bounds and the
+  kept-frame view no-op.
+- New loopback regressions in `window_first_frame.rs`,
+  driven through shortened `NavigationTimeouts`:
+  `click_navigation_settle_outlives_the_click_answer_bound`
+  (click-answer 1.5s expires mid-settle; navigation stays
+  in flight, settles on release, renderer alive for a
+  following scroll) and
+  `scroll_after_a_settle_timeout_keeps_the_presented_frame`
+  (1s settle bound abandons the gated image; following
+  scroll and resize keep the presented frame, and a fresh
+  navigation lands cleanly).
+
+Commands run in the fix round, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — clean (after one missing-semicolon
+  fix in the restructured click loop).
+- `cargo check -p spiral-browser -p spiral-core` — clean.
+- `cargo test -p spiral-browser --test window_first_frame`
+  — **4 passed** (the original two plus the two review
+  regressions).
+- `cargo test -p spiral-browser --test window_links`
+  — 15 passed, 1 ignored.
+- `cargo test -p spiral-browser --test renderer_lifetime`
+  — 14 passed.
+- `cargo test -p spiral-browser --test window_scroll
+  --test window_forms --test retained_event_loop`
+  — 12 passed/1 ignored, 11 passed/1 ignored,
+  6 passed.
+- `just check` — first run failed clippy
+  (`too_many_arguments` on the widened `drive_navigation`
+  and `drive_form_submit`; matching `#[allow]`s added).
+  Second run reached the audits with all tests passing
+  but was cut off by the tool's 120s limit; re-run with a
+  larger allowance: **ALL GREEN** (fmt, clippy, full
+  workspace tests, build, orphan-exports and doc-drift
+  audits).
+
+Acceptance after the fix round:
+
+- `cargo test -p spiral-browser --test window_first_frame`
+  — 4 passed.
+- `just check` — ALL GREEN (see above).
+
 Decisions beyond the sketch: no new IPC shapes (protocol
 v14 records the ordering change); stylesheets stay
 render-blocking before first paint, as in browsers, while

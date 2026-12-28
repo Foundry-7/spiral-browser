@@ -145,6 +145,39 @@ pub struct WindowConfig {
     /// `<home>/Downloads` (`default_downloads_dir`), else
     /// downloads are refused. Never the working directory.
     pub downloads_dir: Option<PathBuf>,
+    /// Host-worker navigation timeouts (M3-87): the
+    /// production default bounds each phase at 30 seconds;
+    /// tests shorten the phases to drive the real worker
+    /// through its timeout paths without real-time waits.
+    pub navigation_timeouts: NavigationTimeouts,
+}
+
+/// Per-phase timeouts for the window host worker's
+/// navigation drives (M3-87, ADR 0050): how long each phase
+/// may take before the worker gives up on it. The phases
+/// are sequential and separately bounded — a click answer,
+/// then (for a link click) a navigation's first frame, then
+/// its settle — so no phase's bound can preempt a later
+/// phase's budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavigationTimeouts {
+    /// Bound on awaiting a click's answer (the link
+    /// verdict) before the click is answered as a miss.
+    pub click_answer: Duration,
+    /// Bound on awaiting a navigation hop's first frame.
+    pub first_frame: Duration,
+    /// Bound on awaiting settle after a first frame.
+    pub settle: Duration,
+}
+
+impl Default for NavigationTimeouts {
+    fn default() -> Self {
+        Self {
+            click_answer: Duration::from_secs(30),
+            first_frame: Duration::from_secs(30),
+            settle: Duration::from_secs(30),
+        }
+    }
 }
 
 impl Default for WindowConfig {
@@ -157,6 +190,7 @@ impl Default for WindowConfig {
             history_dir: None,
             ephemeral: false,
             downloads_dir: None,
+            navigation_timeouts: NavigationTimeouts::default(),
         }
     }
 }
@@ -653,6 +687,7 @@ fn host_worker(
     profile_dir: Option<PathBuf>,
     permissions: LocalNetworkAccess,
     cookie_store: std::sync::Arc<dyn spiral_network::CookieStore>,
+    navigation_timeouts: NavigationTimeouts,
 ) {
     let mut host = match RendererHost::new(
         renderer_program_path(),
@@ -690,7 +725,13 @@ fn host_worker(
             return;
         }
     };
-    runtime.block_on(host_command_loop(host, cmd_rx, frame_tx, hover_tx));
+    runtime.block_on(host_command_loop(
+        host,
+        cmd_rx,
+        frame_tx,
+        hover_tx,
+        navigation_timeouts,
+    ));
 }
 
 /// A failure on this side of the renderer, with no reason the user
@@ -777,6 +818,7 @@ async fn host_command_loop(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
+    navigation_timeouts: NavigationTimeouts,
 ) {
     let mut last_site: Option<String> = None;
     let mut presented_url: Option<String> = None;
@@ -821,6 +863,7 @@ async fn host_command_loop(
                         &mut last_site,
                         &frame_tx,
                         generation,
+                        navigation_timeouts,
                     ),
                     &mut cmd_rx,
                     &mut buffered,
@@ -831,8 +874,17 @@ async fn host_command_loop(
                         let ok = result.is_ok();
                         if let Ok(frame) = &result {
                             presented_url = Some(frame.url.clone());
-                        } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                        }
+                        // A drive that stopped the tab's
+                        // renderer (a settle timeout keeping
+                        // the presented frame, M3-87 review)
+                        // leaves no site attached: the kept
+                        // page has no renderer, so neither
+                        // record may keep pointing at the
+                        // stopped site.
+                        if host.site_for_tab(SHELL_TAB_ID).is_none() {
                             last_site = None;
+                            presented_url = None;
                         }
                         let failure = result.map_err(|err| frame_failure_from_host(&mut host, err));
                         if !ok {
@@ -877,6 +929,23 @@ async fn host_command_loop(
                     tab_id: SHELL_TAB_ID,
                     scroll_y,
                 });
+                // No renderer attached (`last_site` cleared):
+                // either no page was ever presented or the
+                // presented frame was kept after its renderer
+                // was stopped at a settle timeout (M3-87
+                // review). Either way there is nothing to
+                // repaint with, and the presented page stays
+                // exactly as it is — a benign no-op reply,
+                // never a failure page.
+                if last_site.is_none() {
+                    let _ = frame_tx.send((
+                        generation,
+                        Err(FrameFailure::Navigation(McpSessionError::NoMatch(
+                            "no page to repaint".to_string(),
+                        ))),
+                    ));
+                    continue;
+                }
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
                 let ok = result.is_ok();
                 if !ok && host.site_for_tab(SHELL_TAB_ID).is_none() {
@@ -966,6 +1035,18 @@ async fn host_command_loop(
                     scale,
                     respond: true,
                 });
+                // As in the Scroll arm: no renderer attached
+                // means a benign no-op, keeping the presented
+                // (possibly settle-abandoned) page as it is.
+                if last_site.is_none() {
+                    let _ = frame_tx.send((
+                        generation,
+                        Err(FrameFailure::Navigation(McpSessionError::NoMatch(
+                            "no page to repaint".to_string(),
+                        ))),
+                    ));
+                    continue;
+                }
                 let result = drive_view_frame(&mut host, &last_site, msg).await;
                 let ok = result.is_ok();
                 if !ok && host.site_for_tab(SHELL_TAB_ID).is_none() {
@@ -1001,6 +1082,7 @@ async fn host_command_loop(
                         viewport,
                         &frame_tx,
                         generation,
+                        navigation_timeouts,
                     ),
                     &mut cmd_rx,
                     &mut buffered,
@@ -1011,8 +1093,14 @@ async fn host_command_loop(
                         let ok = result.is_ok();
                         if let Ok(frame) = &result {
                             presented_url = Some(frame.url.clone());
-                        } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                        }
+                        // As in the Navigate arm: a stopped
+                        // renderer (settle abandonment, or a
+                        // click-answer timeout) leaves the
+                        // kept page with no site attached.
+                        if host.site_for_tab(SHELL_TAB_ID).is_none() {
                             last_site = None;
+                            presented_url = None;
                         }
                         if !ok {
                             let _ = host.take_dead_renderers();
@@ -1154,6 +1242,7 @@ async fn host_command_loop(
                                 viewport,
                                 &frame_tx,
                                 generation,
+                                navigation_timeouts,
                             ),
                             &mut cmd_rx,
                             &mut buffered,
@@ -1164,8 +1253,14 @@ async fn host_command_loop(
                                 let ok = result.is_ok();
                                 if let Ok(frame) = &result {
                                     presented_url = Some(frame.url.clone());
-                                } else if host.site_for_tab(SHELL_TAB_ID).is_none() {
+                                }
+                                // As in the Navigate arm: a
+                                // stopped renderer leaves the
+                                // kept page with no site
+                                // attached.
+                                if host.site_for_tab(SHELL_TAB_ID).is_none() {
                                     last_site = None;
+                                    presented_url = None;
                                 }
                                 if !ok {
                                     let _ = host.take_dead_renderers();
@@ -1216,6 +1311,7 @@ async fn host_command_loop(
 /// arrives (M3-87, ADR 0050) so the user sees the page while
 /// subresources settle; this drive still returns only at
 /// `NavigateComplete`, with the settled frame when one came.
+#[allow(clippy::too_many_arguments)]
 async fn drive_navigation(
     host: &mut RendererHost,
     url: &str,
@@ -1224,6 +1320,7 @@ async fn drive_navigation(
     last_site: &mut Option<String>,
     frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
     generation: u64,
+    navigation_timeouts: NavigationTimeouts,
 ) -> Result<PresentedFrame, McpSessionError> {
     host.set_viewport_scale(viewport.2);
     let outcome = host
@@ -1256,6 +1353,7 @@ async fn drive_navigation(
         generation,
         initiator.clone(),
         url.to_string(),
+        navigation_timeouts,
     )
     .await?;
     frame.initiator = initiator;
@@ -1275,11 +1373,13 @@ async fn drive_navigation(
 /// never be consumed by the next exchange. A bare
 /// completion before any frame is the renderer's failure
 /// answer, so it is asked why; a completion after a frame
-/// is the settle. The 30-second timeout bounds the wait
-/// for the first frame per hop; a separate 30-second bound
-/// covers settle, after which the renderer is stopped (so
-/// no stray message outlives the exchange) and the
-/// already-presented frame is kept. Frames posted early or
+/// is the settle. The first-frame bound covers the wait
+/// for the first frame per hop; a separate settle bound
+/// covers settling after it, and expiry of either stops
+/// the renderer (so no stray message outlives the exchange)
+/// and clears `last_site` — after a first frame the
+/// already-presented frame is kept, with no renderer left
+/// attached to it. Frames posted early or
 /// settled carry `frame_initiator`/`frame_requested_url` —
 /// the browser-recorded values the caller stamps on the
 /// returned frame — because the shell records history from
@@ -1298,6 +1398,7 @@ async fn await_navigation_frame(
     generation: u64,
     frame_initiator: Option<String>,
     frame_requested_url: String,
+    navigation_timeouts: NavigationTimeouts,
 ) -> Result<PresentedFrame, McpSessionError> {
     let mut current_site = initial_site.to_string();
     let mut current_url = initial_url.to_string();
@@ -1314,7 +1415,7 @@ async fn await_navigation_frame(
             },
         }
         let wait = async {
-            let first_deadline = Instant::now() + Duration::from_secs(30);
+            let first_deadline = Instant::now() + navigation_timeouts.first_frame;
             let mut settle_deadline: Option<Instant> = None;
             let mut latest: Option<PresentedFrame> = None;
             loop {
@@ -1327,9 +1428,11 @@ async fn await_navigation_frame(
                     Err(_) => {
                         if let Some(frame) = latest {
                             log::error!(
-                                "renderer navigation for {url_for_wait} did not settle within 30s of its first frame; stopping its renderer and keeping the presented frame"
+                                "renderer navigation for {url_for_wait} did not settle within {:?} of its first frame; stopping its renderer and keeping the presented frame",
+                                navigation_timeouts.settle
                             );
                             let _ = host.stop_tab(SHELL_TAB_ID).await;
+                            *last_site = None;
                             return Ok(WaitStep::Frame(frame));
                         }
                         // No frame within the bound: stop the
@@ -1337,6 +1440,7 @@ async fn await_navigation_frame(
                         // can never be read as the next
                         // exchange's reply.
                         let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        *last_site = None;
                         return Err(McpSessionError::Network(
                             "renderer navigation timed out".to_string(),
                         ));
@@ -1371,7 +1475,7 @@ async fn await_navigation_frame(
                         };
                         let _ = frame_tx.send((tag | generation, Ok(frame.clone())));
                         if settle_deadline.is_none() {
-                            settle_deadline = Some(Instant::now() + Duration::from_secs(30));
+                            settle_deadline = Some(Instant::now() + navigation_timeouts.settle);
                         }
                         latest = Some(frame);
                         continue;
@@ -1537,6 +1641,15 @@ fn click_initiator(
 /// the link answer is forwarded under
 /// `CLICK_REPAINT_GENERATION` so the shell adopts it during
 /// the click exchange instead of dropping it as stale.
+///
+/// Two separately bounded phases (M3-87 review): only the
+/// wait for the click's answer carries the click-answer
+/// bound; once the renderer asks to navigate, the
+/// navigation's own first-frame and settle bounds own the
+/// rest of the drive. No outer timeout wraps the whole
+/// drive, so nothing here can preempt those bounds, drop
+/// the navigation wait mid-settle, and leave its renderer
+/// sending into the next exchange unread.
 #[allow(clippy::too_many_arguments)]
 async fn drive_click(
     host: &mut RendererHost,
@@ -1547,6 +1660,7 @@ async fn drive_click(
     viewport: (f32, f32, f32),
     frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
     generation: u64,
+    navigation_timeouts: NavigationTimeouts,
 ) -> FrameResult {
     let miss = |error: McpSessionError| FrameFailure::Click {
         error,
@@ -1576,136 +1690,155 @@ async fn drive_click(
             initiator: None,
         });
     }
-    let wait = async {
-        loop {
-            let incoming = match host.next_message(&site).await {
-                Ok(msg) => msg,
-                Err(err) => {
-                    let crash = host.take_last_failure_kind().map(CrashKind::from_host);
-                    return Err(FrameFailure::Click {
-                        error: worker_error("renderer", &err),
-                        crash,
-                        url: None,
-                        initiator: None,
-                    });
-                }
-            };
-            match incoming {
-                IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate {
-                    url, ..
-                }) => {
-                    if !page_started_url_allowed(&url) {
-                        return Err(miss(McpSessionError::NoMatch(format!(
-                            "refused page-started navigation to {url:?}"
-                        ))));
-                    }
-                    let initiator = click_initiator(
-                        host.navigation_target(SHELL_TAB_ID),
-                        presented_url,
-                        host.navigation_document(SHELL_TAB_ID).is_some(),
-                    );
-                    let outcome = host
-                        .ensure_renderer_from(
-                            SHELL_TAB_ID,
-                            &url,
-                            (viewport.0, viewport.1),
-                            Some(initiator.as_str()),
-                        )
-                        .await
-                        .map_err(|err| FrameFailure::Click {
-                            error: worker_error("renderer", &err),
-                            crash: host.take_last_failure_kind().map(CrashKind::from_host),
-                            url: Some(url.clone()),
-                            initiator: Some(initiator.clone()),
-                        })?;
-                    let new_site = match outcome {
-                        EnsureOutcome::Spawned { site, .. }
-                        | EnsureOutcome::Reused { site, .. } => site,
-                        EnsureOutcome::SharedTrusted { .. } => {
-                            return Err(miss(McpSessionError::NoMatch(
-                                "page-started navigation classified shared-trusted".to_string(),
-                            )));
-                        }
-                    };
-                    *last_site = Some(new_site.clone());
-                    let mut frame = await_navigation_frame(
-                        host,
-                        last_site,
-                        &new_site,
-                        &url,
-                        (viewport.0, viewport.1),
-                        (0, Some(initiator.clone())),
-                        None,
-                        frame_tx,
-                        generation,
-                        Some(initiator.clone()),
-                        url.clone(),
-                    )
-                    .await
-                    .map_err(|error| FrameFailure::Click {
-                        error,
-                        crash: host.take_last_failure_kind().map(CrashKind::from_host),
-                        url: Some(url.clone()),
-                        initiator: Some(initiator.clone()),
-                    })?;
-                    // Display/find keep the final URL; the
-                    // browser-validated request is recorded
-                    // separately for history (round 2).
-                    frame.requested_url = Some(url.clone());
-                    frame.initiator = Some(initiator);
-                    return Ok(frame);
-                }
-                // Click-miss acknowledgement, and any other
-                // stray traffic: the click simply did nothing.
-                IPCMessage::RendererToBrowser(RendererToBrowser::LinkHover { .. })
-                | IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
-                    return Err(miss(McpSessionError::NoMatch(
-                        "no link at click point".to_string(),
-                    )));
-                }
-                // Retained-loop click-listener repaint
-                // (M3-71): a listener mutated the page ahead
-                // of the link answer. Forward it under the
-                // click-repaint tag (adopted for the page
-                // still presented, even though this click
-                // exchange still holds the in-flight flag)
-                // and keep awaiting the answer.
-                IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
-                    url,
-                    title,
-                    width,
-                    height,
-                    rgba,
-                    page_height,
-                    scroll_y,
-                    ..
-                }) => {
-                    let _ = frame_tx.send((
-                        CLICK_REPAINT_GENERATION,
-                        Ok(PresentedFrame {
-                            url,
-                            title,
-                            width,
-                            height,
-                            rgba,
-                            page_height,
-                            scroll_y,
-                            initiator: None,
-                            requested_url: None,
-                        }),
-                    ));
-                    continue;
-                }
-                _ => continue,
+    // Phase 1: await the click's answer under its own
+    // bound. Click-listener repaints ahead of the answer
+    // are forwarded and the wait continues within the same
+    // absolute deadline, so repaint traffic cannot extend
+    // the phase without limit.
+    let answer_deadline = Instant::now() + navigation_timeouts.click_answer;
+    let (url, initiator) = loop {
+        let remaining = answer_deadline.saturating_duration_since(Instant::now());
+        let incoming = match tokio::time::timeout(remaining, host.next_message(&site)).await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => {
+                let crash = host.take_last_failure_kind().map(CrashKind::from_host);
+                return Err(FrameFailure::Click {
+                    error: worker_error("renderer", &err),
+                    crash,
+                    url: None,
+                    initiator: None,
+                });
             }
+            Err(_) => {
+                // The renderer never answered as a click
+                // at all: stop it so no late answer can
+                // be read as the next exchange's reply,
+                // and detach the kept page from its site
+                // (the shell keeps the presented pixels;
+                // later view requests are benign no-ops).
+                log::error!(
+                        "click on the presented page was not answered within {:?}; stopping its renderer",
+                        navigation_timeouts.click_answer
+                    );
+                let _ = host.stop_tab(SHELL_TAB_ID).await;
+                *last_site = None;
+                return Err(miss(McpSessionError::NoMatch(
+                    "click timed out".to_string(),
+                )));
+            }
+        };
+        match incoming {
+            IPCMessage::RendererToBrowser(RendererToBrowser::RequestNavigate { url, .. }) => {
+                if !page_started_url_allowed(&url) {
+                    return Err(miss(McpSessionError::NoMatch(format!(
+                        "refused page-started navigation to {url:?}"
+                    ))));
+                }
+                let initiator = click_initiator(
+                    host.navigation_target(SHELL_TAB_ID),
+                    presented_url,
+                    host.navigation_document(SHELL_TAB_ID).is_some(),
+                );
+                break (url, initiator);
+            }
+            // Click-miss acknowledgement, and any other
+            // stray traffic: the click simply did nothing.
+            IPCMessage::RendererToBrowser(RendererToBrowser::LinkHover { .. })
+            | IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete { .. }) => {
+                return Err(miss(McpSessionError::NoMatch(
+                    "no link at click point".to_string(),
+                )));
+            }
+            // Retained-loop click-listener repaint
+            // (M3-71): a listener mutated the page ahead
+            // of the link answer. Forward it under the
+            // click-repaint tag (adopted for the page
+            // still presented, even though this click
+            // exchange still holds the in-flight flag)
+            // and keep awaiting the answer.
+            IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+                url,
+                title,
+                width,
+                height,
+                rgba,
+                page_height,
+                scroll_y,
+                ..
+            }) => {
+                let _ = frame_tx.send((
+                    CLICK_REPAINT_GENERATION,
+                    Ok(PresentedFrame {
+                        url,
+                        title,
+                        width,
+                        height,
+                        rgba,
+                        page_height,
+                        scroll_y,
+                        initiator: None,
+                        requested_url: None,
+                    }),
+                ));
+                continue;
+            }
+            _ => continue,
         }
     };
-    match tokio::time::timeout(Duration::from_secs(30), wait).await {
-        Ok(result) => result,
-        Err(_) => Err(miss(McpSessionError::NoMatch(
-            "click timed out".to_string(),
-        ))),
-    }
+    // Phase 2: the click became a navigation. It is owned
+    // by `await_navigation_frame`'s first-frame and settle
+    // bounds from here, exactly as a typed navigation is;
+    // the click-answer bound above never applies again.
+    let outcome = host
+        .ensure_renderer_from(
+            SHELL_TAB_ID,
+            &url,
+            (viewport.0, viewport.1),
+            Some(initiator.as_str()),
+        )
+        .await
+        .map_err(|err| FrameFailure::Click {
+            error: worker_error("renderer", &err),
+            crash: host.take_last_failure_kind().map(CrashKind::from_host),
+            url: Some(url.clone()),
+            initiator: Some(initiator.clone()),
+        })?;
+    let new_site = match outcome {
+        EnsureOutcome::Spawned { site, .. } | EnsureOutcome::Reused { site, .. } => site,
+        EnsureOutcome::SharedTrusted { .. } => {
+            return Err(miss(McpSessionError::NoMatch(
+                "page-started navigation classified shared-trusted".to_string(),
+            )));
+        }
+    };
+    *last_site = Some(new_site.clone());
+    let mut frame = await_navigation_frame(
+        host,
+        last_site,
+        &new_site,
+        &url,
+        (viewport.0, viewport.1),
+        (0, Some(initiator.clone())),
+        None,
+        frame_tx,
+        generation,
+        Some(initiator.clone()),
+        url.clone(),
+        navigation_timeouts,
+    )
+    .await
+    .map_err(|error| FrameFailure::Click {
+        error,
+        crash: host.take_last_failure_kind().map(CrashKind::from_host),
+        url: Some(url.clone()),
+        initiator: Some(initiator.clone()),
+    })?;
+    // Display/find keep the final URL; the
+    // browser-validated request is recorded
+    // separately for history (round 2).
+    frame.requested_url = Some(url.clone());
+    frame.initiator = Some(initiator);
+    Ok(frame)
 }
 
 /// The GET submission URL for a plan (M3-55): the action's
@@ -1864,6 +1997,7 @@ async fn exchange_field(
 /// Drive a validated form submission (GET as a trusted
 /// navigation with the presented page as initiator; POST in
 /// the destination renderer, adopting its response page).
+#[allow(clippy::too_many_arguments)]
 async fn drive_form_submit(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
@@ -1872,6 +2006,7 @@ async fn drive_form_submit(
     viewport: (f32, f32, f32),
     frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
     generation: u64,
+    navigation_timeouts: NavigationTimeouts,
 ) -> FrameResult {
     let fail = |host: &mut RendererHost, error: McpSessionError, url: String, initiator: String| {
         FrameFailure::Click {
@@ -1957,7 +2092,7 @@ async fn drive_form_submit(
                 // `await_navigation_frame` (M3-87, ADR 0050):
                 // the early frame presents immediately, this
                 // wait still ends only at `NavigateComplete`.
-                let first_deadline = Instant::now() + Duration::from_secs(30);
+                let first_deadline = Instant::now() + navigation_timeouts.first_frame;
                 let mut settle_deadline: Option<Instant> = None;
                 let mut latest: Option<PresentedFrame> = None;
                 loop {
@@ -1971,15 +2106,18 @@ async fn drive_form_submit(
                         Err(_) => {
                             if let Some(frame) = latest {
                                 log::error!(
-                                        "form POST for {current_url} did not settle within 30s of its first frame; stopping its renderer and keeping the presented frame"
+                                        "form POST for {current_url} did not settle within {:?} of its first frame; stopping its renderer and keeping the presented frame",
+                                        navigation_timeouts.settle
                                     );
                                 let _ = host.stop_tab(SHELL_TAB_ID).await;
+                                *last_site = None;
                                 return Some(Ok(PostWait::Frame(frame)));
                             }
                             // As in `await_navigation_frame`:
                             // stop the renderer so no late
                             // message outlives this exchange.
                             let _ = host.stop_tab(SHELL_TAB_ID).await;
+                            *last_site = None;
                             return None;
                         }
                     };
@@ -2018,7 +2156,7 @@ async fn drive_form_submit(
                             };
                             let _ = frame_tx.send((tag | generation, Ok(frame.clone())));
                             if settle_deadline.is_none() {
-                                settle_deadline = Some(Instant::now() + Duration::from_secs(30));
+                                settle_deadline = Some(Instant::now() + navigation_timeouts.settle);
                             }
                             latest = Some(frame);
                             continue;
@@ -2148,6 +2286,7 @@ async fn drive_form_submit(
                         generation,
                         Some(initiator.clone()),
                         url.clone(),
+                        navigation_timeouts,
                     )
                     .await
                     {
@@ -2196,6 +2335,7 @@ async fn drive_form_submit(
         generation,
         Some(initiator.clone()),
         url.clone(),
+        navigation_timeouts,
     )
     .await
     {
@@ -2631,6 +2771,7 @@ impl ShellApp {
         let agent_cookies: std::sync::Arc<dyn spiral_network::CookieStore> =
             std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None));
         let host_cookies = std::sync::Arc::clone(&user_cookies);
+        let navigation_timeouts = config.navigation_timeouts;
         std::thread::spawn(move || {
             host_worker(
                 host_cmd_rx,
@@ -2639,6 +2780,7 @@ impl ShellApp {
                 renderer_dir,
                 host_permissions,
                 host_cookies,
+                navigation_timeouts,
             );
         });
         let downloads = DownloadManager::new(user_cookies, agent_cookies)
@@ -3916,6 +4058,19 @@ impl ShellApp {
                         match result {
                             Ok(frame) => {
                                 presented |= self.adopt_frame(frame, false);
+                            }
+                            Err(FrameFailure::Navigation(McpSessionError::NoMatch(_))) => {
+                                // No renderer is attached to
+                                // the presented page (M3-87
+                                // review): its frame was kept
+                                // when a settle timeout stopped
+                                // the renderer, so there is
+                                // nothing to repaint with and
+                                // nothing to fail — the kept
+                                // page simply stays as it is.
+                                log::info!(
+                                    "view repaint skipped: no renderer for the presented page"
+                                );
                             }
                             Err(FrameFailure::Navigation(err)) => {
                                 self.show_failure(&err, None, false);

@@ -74,7 +74,18 @@ their semantics:
    bound; on expiry of either bound the worker stops the
    tab's renderer so no stray message can outlive the
    exchange — after a first frame it keeps the
-   already-presented frame and logs the abandonment. In
+   already-presented frame and logs the abandonment. The
+   bounds are per phase, never nested: a link click's
+   answer wait carries its own bound, and once the
+   renderer asks to navigate, the navigation's first-frame
+   and settle bounds own the rest of that drive, so no
+   outer timeout can cut a settling click navigation off
+   and leave its renderer sending into the next exchange.
+   A frame kept after a settle timeout has no renderer
+   attached: the worker clears its site record for the
+   page, and later scroll/resize requests are benign
+   no-ops that keep the presented page rather than
+   replacing it with a failure page. In
    practice settle is also bounded by the loader's
    per-page subresource budget (ADR 0044).
 4. **Agent waits still complete only at settle.** The MCP
