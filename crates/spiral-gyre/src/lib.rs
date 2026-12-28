@@ -37,7 +37,7 @@ pub use measure::{
     control_kind, initial_control_value, is_form_control, select_options, selected_option_value,
     ControlKind,
 };
-pub use style::{css_color, BorderSide, CascadeStylesheets, ResolvedStyle};
+pub use style::{css_color, BorderSide, CascadeStylesheets, ResolvedStyle, StyleCache};
 
 /// Layout node.
 #[derive(Debug, Clone)]
@@ -118,7 +118,6 @@ impl LayoutEngine {
             stylesheet
         };
         let ctx = block::LayoutCtx {
-            stylesheet: active_stylesheet,
             viewport: LayoutDimensions {
                 x: 0.0,
                 y: 0.0,
@@ -126,6 +125,9 @@ impl LayoutEngine {
                 height: self.viewport_height,
             },
             image_sizes,
+            style_cache: std::rc::Rc::new(std::cell::RefCell::new(style::OwnedStyleCache::new(
+                active_stylesheet,
+            ))),
         };
         let mut placed = block::layout_root(&ctx, dom, dom.root, 0.0, 0.0, self.viewport_width)?;
         let pending = std::mem::take(&mut placed.pending);

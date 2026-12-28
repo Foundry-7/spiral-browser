@@ -687,14 +687,19 @@ impl PaintEngine {
         forms: &FormState,
     ) -> Result<DisplayList> {
         let mut ops = Vec::new();
+        // One memoised resolver for the whole pass (M3-86):
+        // paint re-resolves every element once here, and
+        // the cache folds each ancestor chain once instead
+        // of once per element.
+        let mut style_cache = spiral_gyre::StyleCache::new(stylesheet);
         self.paint_node(
             dom,
             layout,
-            stylesheet,
             TextStyle::default(),
             base_url,
             images,
             forms,
+            &mut style_cache,
             &mut ops,
         );
         Ok(DisplayList { ops })
@@ -705,11 +710,11 @@ impl PaintEngine {
         &self,
         dom: &Dom,
         node: &LayoutNode,
-        stylesheet: &Stylesheet,
         inherited: TextStyle,
         base_url: &str,
         images: &ImageStore,
         forms: &FormState,
+        style_cache: &mut spiral_gyre::StyleCache<'_>,
         ops: &mut Vec<RenderOp>,
     ) {
         match dom.get_node(node.node_id) {
@@ -733,7 +738,7 @@ impl PaintEngine {
                 }));
             }
             Some(Node::Element(_)) => {
-                let style = ResolvedStyle::resolve(dom, node.node_id, stylesheet);
+                let style = style_cache.resolve(dom, node.node_id);
                 if style.display == "none" {
                     return;
                 }
@@ -784,11 +789,11 @@ impl PaintEngine {
                             self.paint_node(
                                 dom,
                                 child,
-                                stylesheet,
                                 child_style,
                                 base_url,
                                 images,
                                 forms,
+                                style_cache,
                                 target,
                             );
                         }
@@ -826,7 +831,14 @@ impl PaintEngine {
                 // laid-out children still paint.
                 for child in &node.children {
                     self.paint_node(
-                        dom, child, stylesheet, inherited, base_url, images, forms, ops,
+                        dom,
+                        child,
+                        inherited,
+                        base_url,
+                        images,
+                        forms,
+                        style_cache,
+                        ops,
                     );
                 }
             }

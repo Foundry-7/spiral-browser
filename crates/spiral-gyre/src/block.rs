@@ -19,9 +19,9 @@
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 use crate::measure::{
     clamp_height, clamp_width, control_content_size, dimension_attr, horizontal_extras,
-    is_img_element, max_content_width, max_height_content, max_width_content, min_content_width,
-    min_height_content, min_width_content, non_auto_length, specified_content_height,
-    specified_content_width,
+    is_img_element, max_content_width_with_cache, max_height_content, max_width_content,
+    min_content_width_with_cache, min_height_content, min_width_content, non_auto_length,
+    specified_content_height, specified_content_width,
 };
 use crate::style::ResolvedStyle;
 use spiral_core::{Error, Result};
@@ -31,13 +31,26 @@ use spiral_fmt::{Stylesheet, Value};
 /// Shared layout inputs threaded through every formatter.
 #[derive(Debug, Clone)]
 pub(crate) struct LayoutCtx<'a> {
-    pub stylesheet: &'a Stylesheet,
     /// Viewport rectangle (also the initial containing block).
     pub viewport: LayoutDimensions,
     /// Natural pixel sizes of loaded `<img>` elements by
     /// node id (M3-52 replaced sizing); empty when the
     /// caller loaded no images.
     pub image_sizes: &'a std::collections::HashMap<NodeId, (u32, u32)>,
+    /// Per-pass memoised style resolution against this
+    /// pass's (media-filtered) author stylesheet
+    /// (M3-86): interior-mutable because every formatter
+    /// borrows the context immutably. The DOM is
+    /// immutable for the pass, which the cache contract
+    /// requires.
+    pub style_cache: crate::style::StyleResolver,
+}
+
+impl<'a> LayoutCtx<'a> {
+    /// Resolved style for `node_id` from this pass's cache.
+    pub(crate) fn style(&self, dom: &Dom, node_id: NodeId) -> ResolvedStyle {
+        self.style_cache.borrow_mut().resolve(dom, node_id)
+    }
 }
 
 /// How a caller wants a box sized and how its margins behave.
@@ -402,18 +415,14 @@ pub(crate) fn effective_display(style: &ResolvedStyle, hint: &Hint) -> String {
 /// `fixed`, else the nearest positioned ancestor, else the
 /// viewport (initial containing block).
 #[must_use]
-pub(crate) fn containing_block_for(
-    dom: &Dom,
-    stylesheet: &Stylesheet,
-    node_id: NodeId,
-) -> ContainingBlock {
-    let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+pub(crate) fn containing_block_for(ctx: &LayoutCtx, dom: &Dom, node_id: NodeId) -> ContainingBlock {
+    let style = ctx.style(dom, node_id);
     if style.position == "fixed" {
         return ContainingBlock::Viewport;
     }
     let mut cursor = dom.get_parent(node_id);
     while let Some(ancestor_id) = cursor {
-        let ancestor_style = ResolvedStyle::resolve(dom, ancestor_id, stylesheet);
+        let ancestor_style = ctx.style(dom, ancestor_id);
         if ancestor_style.is_positioned() {
             return ContainingBlock::Ancestor(ancestor_id);
         }
@@ -554,7 +563,7 @@ fn layout_abspos(
     cb_rect: LayoutDimensions,
 ) -> Result<Placed> {
     let node_id = pending.node_id;
-    let style = ResolvedStyle::resolve(dom, node_id, ctx.stylesheet);
+    let style = ctx.style(dom, node_id);
     let cb_w = cb_rect.width;
     let cb_h = cb_rect.height;
     let left = resolve_offset(&style.left, cb_w);
@@ -579,14 +588,7 @@ fn layout_abspos(
                     - margins_w
                     - border_padding_w)
                     .max(0.0);
-                shrink_width(
-                    dom,
-                    ctx.stylesheet,
-                    node_id,
-                    style.clone(),
-                    available,
-                    ctx.image_sizes,
-                )
+                shrink_width(ctx, dom, node_id, style.clone(), available)
             }
         },
     };
@@ -668,15 +670,16 @@ fn layout_abspos(
 /// Shrink-to-fit content width: the CSS formula
 /// `min(max(min-content, available), max-content)`, clamped.
 fn shrink_width(
+    ctx: &LayoutCtx,
     dom: &Dom,
-    stylesheet: &Stylesheet,
     node_id: NodeId,
     style: ResolvedStyle,
     available: f32,
-    image_sizes: &crate::measure::ImageSizes,
 ) -> f32 {
-    let max_c = max_content_width(dom, stylesheet, node_id, available, image_sizes);
-    let min_c = min_content_width(dom, stylesheet, node_id, available, image_sizes);
+    let max_c =
+        max_content_width_with_cache(dom, &ctx.style_cache, node_id, available, ctx.image_sizes);
+    let min_c =
+        min_content_width_with_cache(dom, &ctx.style_cache, node_id, available, ctx.image_sizes);
     let upper = max_c.max(min_c);
     let width = available.clamp(min_c.min(upper), upper);
     clamp_width(&style, available, width)
@@ -1010,7 +1013,7 @@ impl<'a> BlockFormatter<'a> {
 
     fn run(mut self, children: &[NodeId]) -> Result<BlockResult> {
         for &child_id in children {
-            let child_style = ResolvedStyle::resolve(self.dom, child_id, self.ctx.stylesheet);
+            let child_style = self.ctx.style(self.dom, child_id);
             if child_style.display == "none" {
                 continue;
             }
@@ -1022,7 +1025,7 @@ impl<'a> BlockFormatter<'a> {
                     parent_id: self.container_id,
                     static_x,
                     static_y,
-                    cb: containing_block_for(self.dom, self.ctx.stylesheet, child_id),
+                    cb: containing_block_for(self.ctx, self.dom, child_id),
                 });
                 continue;
             }
@@ -1031,7 +1034,8 @@ impl<'a> BlockFormatter<'a> {
                 self.place_float(child_id, &child_style)?;
                 continue;
             }
-            if crate::measure::is_inline_level(self.dom, self.ctx.stylesheet, child_id) {
+            if crate::measure::is_inline_level_with_cache(self.dom, &self.ctx.style_cache, child_id)
+            {
                 self.run.push(child_id);
                 continue;
             }
@@ -1122,8 +1126,8 @@ pub(crate) fn layout_text_box(
             )))
         }
     };
-    let metrics = crate::measure::text_metrics_for(dom, node_id, ctx.stylesheet);
-    let mode = crate::measure::white_space_mode_for(dom, node_id, ctx.stylesheet);
+    let metrics = crate::measure::text_metrics_for_with_cache(dom, node_id, &ctx.style_cache);
+    let mode = crate::measure::white_space_mode_for(dom, node_id, &ctx.style_cache);
     let segments = crate::measure::white_space_segments(&text.content, mode, 0);
     let mut box_model = BoxModel::default();
     box_model.content.x = x;
@@ -1248,7 +1252,7 @@ fn replaced_content_size(
         // Form controls are replaced boxes too (M3-55).
         return control_content_size(
             dom,
-            ctx.stylesheet,
+            &ctx.style_cache,
             node_id,
             style,
             containing_width,
@@ -1351,7 +1355,7 @@ fn layout_element(
     containing_height: Option<f32>,
     hint: &Hint,
 ) -> Result<Placed> {
-    let style = ResolvedStyle::resolve(dom, node_id, ctx.stylesheet);
+    let style = ctx.style(dom, node_id);
     if style.display == "none" {
         return Ok(Placed::new(crate::LayoutNode {
             node_id,
@@ -1368,14 +1372,7 @@ fn layout_element(
     {
         let (border_padding, margins) = horizontal_extras(&style, containing_width);
         let available = (containing_width - border_padding - margins).max(0.0);
-        Some(shrink_width(
-            dom,
-            ctx.stylesheet,
-            node_id,
-            style.clone(),
-            available,
-            ctx.image_sizes,
-        ))
+        Some(shrink_width(ctx, dom, node_id, style.clone(), available))
     } else {
         None
     };
@@ -1640,7 +1637,7 @@ pub(crate) fn layout_root(
                 placed.shift(0.0, eff_top);
             }
             // A relative root shifts visually from its flow spot.
-            let style = ResolvedStyle::resolve(dom, node_id, ctx.stylesheet);
+            let style = ctx.style(dom, node_id);
             apply_relative_shift(
                 &mut placed,
                 &style,
@@ -1706,7 +1703,6 @@ pub fn layout_node(
 ) -> Result<crate::LayoutNode> {
     let no_images = std::collections::HashMap::new();
     let ctx = LayoutCtx {
-        stylesheet,
         viewport: LayoutDimensions {
             x: 0.0,
             y: 0.0,
@@ -1714,6 +1710,9 @@ pub fn layout_node(
             height: containing_width,
         },
         image_sizes: &no_images,
+        style_cache: std::rc::Rc::new(std::cell::RefCell::new(crate::style::OwnedStyleCache::new(
+            stylesheet,
+        ))),
     };
     let mut placed = layout_root(&ctx, dom, node_id, x, y, containing_width)?;
     let pending = std::mem::take(&mut placed.pending);
