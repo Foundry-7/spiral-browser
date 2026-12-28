@@ -1,9 +1,9 @@
 ---
 id: M3-87
 title: Present the first frame before subresource settle
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-87
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-86
 owns:
