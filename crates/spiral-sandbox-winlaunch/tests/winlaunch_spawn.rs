@@ -229,6 +229,55 @@ fn icacls(path: &Path, args: &[&str]) {
     assert!(output.status.success(), "icacls {args:?}: {output:?}");
 }
 
+/// The current user's SID as a string (`S-1-5-…`), for granting
+/// this test process — and the helper it spawns, which runs as
+/// the same user — an explicit entry by SID (M3-48 fix round 6).
+/// Mirrors the probe binary's token reads: size `TokenUser`
+/// first, then read the SID pointer at the head of the buffer
+/// and convert it while the buffer is still alive.
+fn current_user_sid() -> String {
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .unwrap_or_else(|e| panic!("OpenProcessToken(current user): {e}"));
+        let mut len: u32 = 0;
+        // Sizing call: the buffer-too-small refusal is expected
+        // and reports the required length through `len`.
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        assert!(len > 0, "TokenUser sizing returned no length");
+        let mut buf = vec![0u8; len as usize];
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        read.unwrap_or_else(|e| panic!("GetTokenInformation(TokenUser): {e}"));
+        // TOKEN_USER's first field is the user SID_AND_ATTRIBUTES,
+        // whose first field is the SID pointer into this buffer.
+        let sid_ptr = *(buf.as_ptr() as *const *mut std::ffi::c_void);
+        assert!(!sid_ptr.is_null(), "TokenUser carried a null SID");
+        let mut pw = windows::core::PWSTR::null();
+        windows::Win32::Security::Authorization::ConvertSidToStringSidW(PSID(sid_ptr), &mut pw)
+            .unwrap_or_else(|e| panic!("ConvertSidToStringSidW(current user): {e}"));
+        assert!(!pw.0.is_null(), "ConvertSidToStringSidW returned null");
+        let mut units = Vec::new();
+        let mut i = 0usize;
+        while *pw.0.add(i) != 0 {
+            units.push(*pw.0.add(i));
+            i += 1;
+        }
+        let _ = LocalFree(Some(HLOCAL(pw.0 as *mut std::ffi::c_void)));
+        String::from_utf16(&units).expect("current user SID string is not valid UTF-16")
+    }
+}
+
 /// The access list of `path` in SDDL form, via `icacls /save`
 /// (UTF-16: a name line, then the SDDL line).
 fn sddl(path: &Path, scratch: &Scratch) -> String {
@@ -753,16 +802,32 @@ fn fill_acl(path: &Path) -> u32 {
 /// unconfined fallback. A control launch of the unfilled copy
 /// proves the path itself works. The copy's inherited entries
 /// are stripped before the control (`/inheritance:r`), so no
-/// default grant from its directory reaches it and the control
-/// succeeds only because the helper granted it; the filled-copy
-/// refusal therefore cannot be rescued by an inherited default
-/// either. (Fix round 4 placed the copy in the target directory
-/// claiming no default grant reaches binaries there; the
-/// `test-windows` run on that head still launched the filled
-/// copy, because the refused program grant was then best-effort
-/// and skipped, and the copy executed through the entries it
-/// inherited from that directory. Both holes are closed here.)
-/// No inheriting root grant reaches the copy. This is why
+/// broad default grant (Everyone/Users-style entries an
+/// AppContainer token can match) reaches it from its directory;
+/// the confined child still needs the helper's explicit program
+/// grant for its per-launch SID, which no other entry on the
+/// copy carries. The one explicit entry the setup then adds is
+/// for the current user SID alone (fix round 6, below): the
+/// calling helper runs as that user and process creation opens
+/// the image in the caller, and ownership by itself grants only
+/// the DACL rights (`READ_CONTROL`/`WRITE_DAC`), no data or
+/// execute access — stripping inheritance left the caller with
+/// no such entry at all, so the control launch was refused
+/// `Access is denied` at `CreateProcessAsUserW` even though the
+/// helper's AppContainer grant verified on the copy and every
+/// ancestor. The current user's SID is not the per-launch
+/// AppContainer SID and is not present in an AppContainer token,
+/// so that entry cannot rescue the confined child either; the
+/// filled-copy refusal therefore cannot be rescued by an
+/// inherited default or by the caller entry. (Fix round 4
+/// placed the copy in the target directory claiming no default
+/// grant reaches binaries there; the `test-windows` run on that
+/// head still launched the filled copy, because the refused
+/// program grant was then best-effort and skipped, and the copy
+/// executed through the entries it inherited from that
+/// directory. Both holes are closed here: the program grant is
+/// fatal, and no inheriting broad grant survives on the copy.)
+/// No inheriting root grant reaches the copy either. This is why
 /// launches must not accumulate entries: past the ceiling,
 /// confinement setup fails for a reason no caller can fix.
 #[test]
@@ -784,13 +849,22 @@ fn full_access_list_fails_closed() {
     let _copy_guard = ProbeCopy(copy.clone());
     std::fs::copy(probe_path(), &copy).unwrap();
     // Strip every inherited entry the copy took from the target
-    // directory, so no default grant an AppContainer token could
-    // execute through survives on it: the control launch below
-    // then succeeds only because the helper grants the program
-    // explicitly (fix round 5; see the doc comment above). The
-    // owner keeps its implicit DACL rights, so filling and the
-    // helper's grant still work on the stripped list.
+    // directory, so no broad default grant an AppContainer token
+    // could execute through survives on it (fix round 5; see the
+    // doc comment above). Ownership alone then gives the caller
+    // only the implicit DACL rights, with no data or execute
+    // access, so process creation refused the control launch at
+    // `CreateProcessAsUserW` on `test-windows` even though the
+    // helper's grant on the copy verified (fix round 6). Grant
+    // the current user — the test process and the helper it
+    // spawns — read+execute explicitly by SID: that SID is not
+    // the per-launch AppContainer SID and does not appear in an
+    // AppContainer token, so the confined child still needs the
+    // helper's own program grant, and the filled launch below
+    // still fails at that grant regardless of this entry.
     icacls(&copy, &["/inheritance:r"]);
+    let owner_sid = current_user_sid();
+    icacls(&copy, &["/grant", &format!("*{owner_sid}:(RX)")]);
     let copy_str = copy.to_string_lossy().into_owned();
     let profile = ConfinementProfile::new()
         .with_readable_dir(&scratch.inside)

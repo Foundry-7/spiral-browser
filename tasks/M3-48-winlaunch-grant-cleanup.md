@@ -436,15 +436,145 @@ to confirm):
   0-test macOS `winlaunch_spawn`, build, orphan-exports and
   doc-drift audits: 0 findings).
 
+Fix round 6 (review REQUEST CHANGES on head `a62fa6c7` plus the
+failed `test-windows` run 52193015167 — eight passed, and the
+`full_access_list_fails_closed` control launch was denied at
+`CreateProcessAsUserW` — plus the repo-wide `cargo deny`
+advisory failure on that head and on `main`):
+
+- **Control-launch diagnosis.** The helper trace on that run
+  shows its program grant verified on the copy and on every
+  ancestor, yet process creation still failed
+  `Access is denied (0x80070005)` for the copy. The copy is a
+  fresh `fs::copy` of the probe binary beside it in the target
+  directory, so the only difference from the probe binary that
+  launches in every other test is its access list: the copy
+  inherits the target directory's entries at creation, and fix
+  round 5 then stripped them all (`icacls /inheritance:r`).
+  Ownership alone carries only the implicit DACL rights
+  (`READ_CONTROL`/`WRITE_DAC`), which is enough for the
+  helper's grant and for filling the list, but it is no data or
+  execute access at all — and the calling helper, which runs as
+  the test user and opens the image in the caller, had no entry
+  left matching its token. The original probe launches because
+  its inherited broad entries supply that caller access (and,
+  in the round-4 filled-copy case, supplied it even with the
+  program grant refused). The production program grant's rights
+  are not the cause and are unchanged: generic read+execute for
+  a file already carries the specific bits an image open
+  requests (read-data, execute, read-attributes, read-EA,
+  synchronize, `READ_CONTROL`), the same mask the passing
+  launches use, and the verified ACE was present on the copy.
+- **Test setup corrected, assertion not weakened.**
+  `full_access_list_fails_closed` now grants the current user
+  explicit read+execute by SID (`current_user_sid`, via
+  `TokenUser`/`ConvertSidToStringSidW` mirroring the probe's
+  token reads, granted with `icacls … /grant *<sid>:(RX)`)
+  immediately after stripping inheritance. That SID is the
+  test/helper caller's, not the per-launch AppContainer SID,
+  and it does not appear in an AppContainer token, so no entry
+  on the copy grants the confined child anything: the control
+  still needs the helper's explicit program grant for its
+  fresh SID, the broad inherited entries an AppContainer token
+  could match remain stripped, and the filled launch still
+  fails closed at the fatal program grant before process
+  creation. ADR 0028's amendment is corrected to match (the
+  round-5 wording that the control succeeded only because the
+  helper granted the program, with the owner's implicit rights
+  sufficing, is withdrawn for the stripped-copy case).
+- **`cargo deny` advisory — attempted within `owns:`, leftover
+  recorded below.** The review text attributes the advisory to
+  `thiserror 1.0.69`; the CI log and a local run identify the
+  flagged crate as `zbus` (`RUSTSEC-2026-0724`, "A message with
+  an unknown header field can cut a program off from D-Bus"),
+  which is the title the review quotes. `thiserror` is already
+  at its latest 1.x (`cargo update -p thiserror@1.0.69
+  --dry-run` locks 0 packages), so that prescribed update
+  changes nothing. For `zbus`, `cargo update -p zbus@5.19.0`
+  moved `zbus`/`zbus_macros` to 5.19.1, the highest version the
+  locked dependents allow; the same update also churned
+  unrelated `windows-sys` version references in the lockfile,
+  so those lines were reverted and only the two `zbus` entries
+  kept (verified with `cargo check --locked` and a lockfile
+  diff limited to those entries). 5.19.1 is still flagged:
+  cargo-deny reports the patched version is precluded by
+  `secret-service` 5.2.0 and
+  `zbus-secret-service-keyring-store` 1.0.1, both requiring
+  `zbus = "^5"`, and updating those dependents within the
+  workspace constraints locks 0 packages (`cargo update -p
+  secret-service@5.2.0 -p zbus-secret-service-keyring-store@1.0.1
+  -p keyring@4.2.0 --dry-run`). No patched `zbus` is reachable
+  by a lockfile-only change inside this task's `owns:`; the
+  `deny.toml` ignore the review names as the fallback is
+  outside `owns:` (the runner always allows only `Cargo.lock`
+  and `CHANGELOG.md` besides `owns:`), so it was not edited
+  here. `just deny` therefore still fails on advisories — as
+  it does on `main` — and is not claimed clean below.
+
+Fix-round-6 commands run (this Mac; the `cfg(windows)`
+integration tests themselves only execute on Windows CI — no
+Windows host here, no Windows run claimed, and the
+`test-windows` outcome on the pushed head remains that job's
+to confirm):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo update -p zbus@5.19.0` — `zbus`/`zbus_macros`
+  5.19.0 → 5.19.1 (lockfile; unrelated `windows-sys` reference
+  churn from the same update reverted by hand, leaving only
+  the two `zbus` entries changed in `Cargo.lock`).
+- `cargo update -p thiserror@1.0.69 --dry-run` — 0 packages
+  locked (already the latest 1.x).
+- `cargo update -p secret-service@5.2.0 -p
+  zbus-secret-service-keyring-store@1.0.1 -p keyring@4.2.0
+  --dry-run` — 0 packages locked (dependents still require
+  `zbus ^5`).
+- `just deny` (before the `zbus` update) — advisories FAILED
+  (`RUSTSEC-2026-0724`, `zbus` 5.19.0); bans, licences and
+  sources ok in the same run.
+- `node .agent/filter-deny.mjs` (runs `cargo deny check
+  advisories`, filtered to the advisory lines; repeated after
+  the update) — still advisories FAILED, now naming `zbus`
+  5.19.1, exit 1. No clean `just deny` is claimed.
+- `cargo fmt --all` — applied.
+- `cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn`
+  — ok, 0 tests on this Mac (`cfg(windows)`).
+- `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
+  — 12 passed.
+- `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
+  — clean.
+- `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  — clean.
+- `cargo check --locked -p spiral-sandbox-winlaunch` — clean
+  (after the hand-narrowed `zbus` lockfile entries).
+- `just check` — ALL GREEN on the final tree (re-run to
+  completion after the lockfile narrowing: fmt, clippy,
+  workspace tests incl. the 12 winlaunch unit tests and the
+  0-test macOS `winlaunch_spawn`, build, orphan-exports and
+  doc-drift audits: 0 findings).
+
 Not run here: the Windows integration tests themselves (no
 Windows host available in this worktree). They are
 cross-checked for compilation above and are the `test-windows`
 CI job's to execute on the pushed head; the Result claims no
 Windows run. The `deny` CI job likewise re-executes the bans
-check above.
+check above; its advisories section still fails repo-wide
+(see the leftover below), as it does on `main`.
 
-Leftovers: none. The residual documented in the ADR amendment
-(entries on objects no later launch touches, until one does —
-with the dead launch's registry entry and profile retained
-until a launch covers every recorded object) is the bound the
-sweep implements, not unwired work.
+Leftovers: the M3-48 grant-cleanup residual documented in the
+ADR amendment (entries on objects no later launch touches,
+until one does — with the dead launch's registry entry and
+profile retained until a launch covers every recorded object)
+is the bound the sweep implements, not unwired work. The
+`RUSTSEC-2026-0724` (`zbus`) advisory is a second leftover,
+repo-wide and failing on `main` too: no patched `zbus` is
+reachable within the locked `keyring`/`secret-service` stack,
+and the fix (a `deny.toml` ignore with a dated justification,
+or upgrading that stack to a `zbus` 6 generation) touches
+`deny.toml` and the `spiral-agent` dependency edges, which are
+outside this task's `owns:`. Next action for the orchestrator:
+ticket that repo-wide `zbus`/`deny` follow-up (owning
+`deny.toml`, the workspace `keyring` declaration and
+`crates/spiral-agent`) and land it on `main` or widen this
+task's `owns:` by owner-approved change; until then the
+required `deny` check stays red for reasons predating this PR,
+and this task's accept commands (above) are unaffected.

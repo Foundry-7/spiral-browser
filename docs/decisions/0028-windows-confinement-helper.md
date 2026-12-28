@@ -280,10 +280,26 @@ the suite's `full_access_list_fails_closed`: a throwaway copy of
 the probe binary, beside the probe itself in the target
 directory and outside every granted root, has its inherited
 access entries stripped (`icacls /inheritance:r`) before use,
-so no default grant from its directory reaches it and the
-control launch succeeds only because the helper granted the
-program explicitly. It is then filled natively until not one
-more entry fits under the ceiling (the suite asserts over
+so no broad default grant from its directory reaches it. The
+setup then grants the current user explicit read+execute by SID
+(a correction from the round-5 head, whose `test-windows` run
+denied the control launch at `CreateProcessAsUserW` with
+`Access is denied` even though the helper trace showed its
+grant verified on the copy and every ancestor): stripping
+inheritance left the calling helper — which runs as that user
+and opens the image in the caller — with no data or execute
+entry at all, since ownership alone carries only the DACL
+rights. The current user's SID is not the per-launch
+AppContainer SID and does not appear in an AppContainer token,
+so the confined child still needs the helper's explicit program
+grant, and no broad inherited grant an AppContainer token could
+match survives on the copy. The program grant's rights were not
+changed: generic read+execute for a file already carries the
+specific read-data, execute, read-attributes, read-EA,
+synchronize and `READ_CONTROL` bits an image open requests, so
+the verified ACE was present and the missing entry was the
+caller's, removed by the strip. It is then filled natively
+until not one more entry fits under the ceiling (the suite asserts over
 65,000 bytes; the filler entries are smaller than a launch
 entry, so the headroom left when filling stops cannot fit
 one), and a confined launch of it must then fail closed with a
