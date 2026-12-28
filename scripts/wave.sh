@@ -64,7 +64,7 @@ reviewers_for() { # $1 vendor, $2 tier
   local agy=""; available antigravity-cli && agy="$ag"
   local cdx=""; available codex-cli && cdx="$cx"
   if [ "${SPIRAL_KEEP_BUDGET:-}" = 1 ]; then ag="${ag/ --ignore-budget/}"; cl="${cl/ --ignore-budget/}"; cx="${cx/ --ignore-budget/}"; agy="${agy/ --ignore-budget/}"; cdx="${cdx/ --ignore-budget/}"; fi
-  local clx=""; available claude-code && clx="$clx" # held out while available=false (owner 2026-12-26/27: OpenCode/OpenRouter models only)
+  local clx=""; available claude-code && clx="$cl" # held out while available=false (owner 2026-12-26/27: OpenCode/OpenRouter models only)
   if [ "$2" = review_critical ]; then
     case "$1" in
       anthropic) printf '%s\n' "$agy" "$em" "$ds" "$dg" "$ms" ;;
