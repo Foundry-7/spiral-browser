@@ -589,7 +589,11 @@ jobs:
                else ([$messages[] | select(strict_shape)] | last) // $final end)' "$1" \
             > "$RUNNER_TEMP/review-message.md"; }
           extract_review "$output"
-          if ! grep -q '<h3>Spiral review</h3>' "$RUNNER_TEMP/review-message.md" || ! grep -q 'spiral-review-meta' "$RUNNER_TEMP/review-message.md"; then
+          # Retry once with the fallback model only when the primary
+          # produced no structured review for this head (heading plus
+          # its head-bound marker), mirroring the extraction shape.
+          marker_prefix='<!-- spiral-review-meta {"head":"'
+          if ! { grep -q '<h3>Spiral review</h3>' "$RUNNER_TEMP/review-message.md" && grep -qF "$marker_prefix$REVIEW_HEAD_SHA" "$RUNNER_TEMP/review-message.md"; }; then
             if [ -n "$REVIEW_FALLBACK_MODEL" ]; then
               echo "::warning::Primary review model yielded no structured review; retrying once with fallback $REVIEW_FALLBACK_MODEL (maker $REVIEW_FALLBACK_MAKER)"
               set +e
