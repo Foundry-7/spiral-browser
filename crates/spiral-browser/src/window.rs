@@ -457,7 +457,7 @@ struct PresentedFrame {
 /// page is dropped instead of painting over it.
 const VIEW_TAG: u64 = 1 << 63;
 /// Frame-channel tag bit marking a navigation's early
-/// first-paint frame (M3-87, ADR 0049): the remaining bits
+/// first-paint frame (M3-87, ADR 0050): the remaining bits
 /// carry the navigation generation, so the shell adopts it
 /// as that navigation's page while the navigation stays
 /// marked in flight until settle.
@@ -1213,7 +1213,7 @@ async fn host_command_loop(
 /// any frame is the renderer's failure answer, so it is
 /// asked why). The early first-paint frame is posted to the
 /// shell under `EARLY_TAG | generation` as soon as it
-/// arrives (M3-87, ADR 0049) so the user sees the page while
+/// arrives (M3-87, ADR 0050) so the user sees the page while
 /// subresources settle; this drive still returns only at
 /// `NavigateComplete`, with the settled frame when one came.
 async fn drive_navigation(
@@ -1270,7 +1270,7 @@ async fn drive_navigation(
 /// The early first-paint frame is posted to the shell under
 /// `EARLY_TAG | generation` and any settled repaint under
 /// `SETTLED_TAG | generation` as each arrives (M3-87, ADR
-/// 0049); this wait still returns only at that hop's
+/// 0050); this wait still returns only at that hop's
 /// `NavigateComplete`, so a late frame or completion can
 /// never be consumed by the next exchange. A bare
 /// completion before any frame is the renderer's failure
@@ -1390,7 +1390,7 @@ async fn await_navigation_frame(
                             });
                         }
                         // A redirect after a frame is outside
-                        // the renderer contract (ADR 0049):
+                        // the renderer contract (ADR 0050):
                         // keep awaiting the settle, whose
                         // deadline surfaces it instead of
                         // silently swapping pages mid-present.
@@ -1954,7 +1954,7 @@ async fn drive_form_submit(
             }
             let wait = async {
                 // First-paint/settle phases as in
-                // `await_navigation_frame` (M3-87, ADR 0049):
+                // `await_navigation_frame` (M3-87, ADR 0050):
                 // the early frame presents immediately, this
                 // wait still ends only at `NavigateComplete`.
                 let first_deadline = Instant::now() + Duration::from_secs(30);
@@ -2030,7 +2030,7 @@ async fn drive_form_submit(
                         }) => {
                             if latest.is_some() {
                                 // Outside the renderer contract
-                                // after a frame (ADR 0049): the
+                                // after a frame (ADR 0050): the
                                 // settle deadline surfaces it.
                                 continue;
                             }
@@ -2401,7 +2401,7 @@ pub struct ShellApp {
     /// Generation of the pending remote navigation, if any.
     pending_generation: Option<u64>,
     /// Generation whose early first-paint frame has already
-    /// been adopted as the presented page (M3-87, ADR 0049),
+    /// been adopted as the presented page (M3-87, ADR 0050),
     /// while its navigation is still marked in flight until
     /// settle. The navigation's own result then repaints
     /// without recording a second history entry, and a
@@ -3857,7 +3857,7 @@ impl ShellApp {
                 }
                 Ok((generation, result)) if generation & EARLY_TAG != 0 => {
                     // Early first-paint frame (M3-87, ADR
-                    // 0049): adopt as the navigation's page
+                    // 0050): adopt as the navigation's page
                     // (chrome/history/scroll facts) while the
                     // navigation stays marked in flight until
                     // settle, so Stop still works and no second
@@ -3974,7 +3974,7 @@ impl ShellApp {
                         Err(FrameFailure::Navigation(err)) => {
                             if early_presented {
                                 // Settle failed after the page
-                                // was presented (ADR 0049 point
+                                // was presented (ADR 0050 point
                                 // 6): keep it, loudly.
                                 log::error!(
                                     "navigation settled with an error after its first frame was presented; keeping the presented page: {err}"

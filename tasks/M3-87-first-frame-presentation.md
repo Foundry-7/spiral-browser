@@ -110,8 +110,8 @@ check), not only unit level.
 
 ## Result
 
-Implemented the two-phase navigation paint of ADR 0049
-(`docs/decisions/0049-first-frame-before-subresource-settle.md`,
+Implemented the two-phase navigation paint of ADR 0050
+(`docs/decisions/0050-first-frame-before-subresource-settle.md`,
 indexed in `docs/decisions/README.md`):
 
 - `spiral-renderer.rs`: `serve_navigation` and

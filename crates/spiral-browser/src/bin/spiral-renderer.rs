@@ -40,7 +40,7 @@
 //! after first paint, a settled `Frame` once the page's images
 //! have loaded (when any decoded), and finally
 //! `NavigateComplete` carrying the final URL and document
-//! title (M3-87, ADR 0049). `Reload` re-runs the tab's current URL. Find runs
+//! title (M3-87, ADR 0050). `Reload` re-runs the tab's current URL. Find runs
 //! over IPC against the parsed DOM held here. A failed fetch
 //! or render, and a response that is a file, is answered with a
 //! bare `NavigateComplete` (no frame); the browser then asks why
@@ -3433,7 +3433,7 @@ async fn send_bare_complete(
 }
 
 /// Send the one settle completion for a navigation that
-/// already presented a frame (M3-87, ADR 0049): the early
+/// already presented a frame (M3-87, ADR 0050): the early
 /// (and any settled) `Frame` preceded it, and the browser's
 /// navigation grant completes only here.
 #[cfg(any(unix, windows))]
@@ -3458,7 +3458,7 @@ async fn send_navigate_complete(
 /// Fetch, parse, lay out, paint and rasterise `url` in this
 /// process, then answer with an early `Frame`, a settled
 /// `Frame` when images decoded, and `NavigateComplete`
-/// (M3-87, ADR 0049). Any failure before the first frame
+/// (M3-87, ADR 0050). Any failure before the first frame
 /// degrades to a bare completion.
 #[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
@@ -3561,7 +3561,7 @@ async fn serve_navigation(
         scale: session.scale,
         fragment: fragment.clone(),
     };
-    // First paint (M3-87, ADR 0049): render and send the
+    // First paint (M3-87, ADR 0050): render and send the
     // early frame with no images yet, so a slow image cannot
     // hide content the user could already read. Stylesheets
     // above stay render-blocking, as in browsers; images
@@ -3648,7 +3648,7 @@ async fn serve_navigation(
             scroll_y: frame.scroll_y,
         }))
         .await?;
-    // Settle (ADR 0049): load the page's images through the
+    // Settle (ADR 0050): load the page's images through the
     // same loader instance the stylesheets used, then repaint
     // once with them. When nothing decoded, the frame above
     // is already the settled page and only the completion
@@ -3678,7 +3678,7 @@ async fn serve_navigation(
         spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view_for(session))
     };
     // A settled repaint that fails after the first frame was
-    // presented keeps that frame (ADR 0049 point 6): the DOM
+    // presented keeps that frame (ADR 0050 point 6): the DOM
     // held here is the new page either way, so there is no
     // rollback to return to. The failure is logged, not hidden.
     let settled = match settled_rendered {
@@ -3725,7 +3725,7 @@ async fn serve_navigation(
 /// Paint the session's just-adopted page (window POST,
 /// M3-55) and answer with the navigation frames +
 /// `NavigateComplete`, mirroring `serve_navigation`'s tail
-/// (M3-87, ADR 0049): page styles load through the shared
+/// (M3-87, ADR 0050): page styles load through the shared
 /// subresource loader, the early frame renders with no
 /// images, then images settle and repaint. Failures before
 /// the first frame degrade to a bare completion like a
@@ -3814,7 +3814,7 @@ async fn present_adopted_page(
         .await
         .map_err(|err| err.to_string())?;
     // Settle: images through the same loader, then repaint
-    // once when anything decoded (ADR 0049).
+    // once when anything decoded (ADR 0050).
     let Some(document_url) = document_url else {
         return send_navigate_complete(transport, tab_id, &final_url, &title)
             .await

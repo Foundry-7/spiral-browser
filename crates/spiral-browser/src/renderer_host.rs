@@ -1429,7 +1429,7 @@ impl RendererHost {
     /// Receive the next message from the renderer serving `site`.
     ///
     /// A tab's navigation grant completes here, and only here:
-    /// on `NavigateComplete` (full settle, ADR 0049) or on a
+    /// on `NavigateComplete` (full settle, ADR 0050) or on a
     /// cross-site `NavigationRedirect` — never on an early or
     /// settled `Frame`, so image loads after first paint keep
     /// riding the grant that first paint preceded.

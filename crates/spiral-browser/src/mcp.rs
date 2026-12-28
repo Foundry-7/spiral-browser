@@ -597,7 +597,7 @@ const AGENT_VIEWPORT: (f32, f32) = (1024.0, 768.0);
 /// mirroring the shell host worker's navigation timeout.
 /// A navigation drive applies it separately to the wait
 /// for the first frame and to the settle after it
-/// (M3-87, ADR 0049).
+/// (M3-87, ADR 0050).
 const AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Locate the `spiral-renderer` binary for this executable
@@ -1228,7 +1228,7 @@ async fn drive_agent_navigation(
 
 /// One navigation drive: ensure the site's renderer,
 /// await its frames, and report only at full settle
-/// (M3-87, ADR 0049): the early first-paint frame and any
+/// (M3-87, ADR 0050): the early first-paint frame and any
 /// settled repaint are recorded, and the drive returns on
 /// the `NavigateComplete` that follows them — agent waits
 /// must not complete on first paint. A bare completion
@@ -1324,7 +1324,7 @@ async fn drive_to_report(
                             });
                         }
                         // Outside the renderer contract after
-                        // a frame (ADR 0049): keep awaiting the
+                        // a frame (ADR 0050): keep awaiting the
                         // settle, whose deadline surfaces it.
                         continue;
                     }

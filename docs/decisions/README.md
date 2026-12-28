@@ -131,7 +131,7 @@ M3-57),
 0048 WebDriver BiDi subset (loopback WebSocket behind the
 same gated outcome as MCP, per-launch bearer token, named
 command subset with by-name refusals; M3-05);
-0049 first frame before subresource settle (a navigation
+0050 first frame before subresource settle (a navigation
 may send an early Frame after first paint and a settled
 Frame before NavigateComplete; agent waits and broker
 grants still complete only at settle; protocol v14; M3-87).

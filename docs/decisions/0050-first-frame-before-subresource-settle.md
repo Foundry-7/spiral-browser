@@ -1,4 +1,4 @@
-# ADR 0049 — First frame before subresource settle
+# ADR 0050 — First frame before subresource settle
 
 - **Date:** 2026-12-29
 - **Status:** Accepted (implemented on branch `task/M3-87` for owner review; not yet merged)

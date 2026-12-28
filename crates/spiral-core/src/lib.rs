@@ -252,7 +252,7 @@ impl HelloMessage {
     /// retained loop and would drop the message, so the
     /// handshake refuses it.
     ///
-    /// Version 14 (M3-87, ADR 0049): a navigation may send two
+    /// Version 14 (M3-87, ADR 0050): a navigation may send two
     /// [`RendererToBrowser::Frame`] messages — an early frame
     /// after first paint and a settled frame once images have
     /// loaded — before its `NavigateComplete`, which still
@@ -716,7 +716,7 @@ pub enum RendererToBrowser {
         /// Progress in `[0.0, 1.0]`.
         progress: f32,
     },
-    /// Navigation completed (full settle, ADR 0049): any early
+    /// Navigation completed (full settle, ADR 0050): any early
     /// and settled `Frame` messages for this navigation precede
     /// it, and it is the only completion a navigation sends.
     NavigateComplete {
@@ -730,7 +730,7 @@ pub enum RendererToBrowser {
     /// A finished frame for a navigation: the renderer's
     /// rasterised pixels, row-major top-down RGBA8. Sent before
     /// the matching `NavigateComplete` — since protocol v14
-    /// (ADR 0049) a navigation may send an early frame after
+    /// (ADR 0050) a navigation may send an early frame after
     /// first paint and a second, settled frame once late
     /// subresources (images) have loaded, both before the one
     /// completion. The browser validates the
