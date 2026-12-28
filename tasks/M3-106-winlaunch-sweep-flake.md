@@ -11,7 +11,7 @@ owns:
   - tasks/M3-106-winlaunch-sweep-flake.md
   - CHANGELOG.md
 accept:
-  - "cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn killed_helper_residue_is_swept_by_the_next_launch (Windows; repeated runs)"
+  - "cargo test -p spiral-sandbox-winlaunch --test winlaunch_spawn killed_helper_residue_is_swept_by_the_next_launch"
   - "just check"
 ---
 

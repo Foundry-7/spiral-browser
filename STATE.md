@@ -12,7 +12,7 @@ Last wave: 2026-12-29 (M3-86/M3-87/M3-90 merged: #208 renderer profiling (per-pa
   no deploy keys. One dead Codacy webhook came along and is retired with
   the bot infrastructure (see M0-03).
 - **Code inventory (2026-12-29, `main` after #209):** about
-  140,100 lines of Rust under `crates/*/src` in 23 crates; 1,980 test
+  143,600 lines of Rust under `crates/*/src` in 23 crates; 1,980 test
   functions. `unsafe` appears only in `spiral-sandbox-winlaunch` and
   the Windows half of `spiral-socket-handoff` (ADRs 0028, 0039).
 - **Honest capability status:** the window loads HTTPS pages and draws
@@ -397,7 +397,7 @@ Last wave: 2026-12-29 (M3-86/M3-87/M3-90 merged: #208 renderer profiling (per-pa
 | M3-08 Sandbox applicators + spawn edge | done | PRs #129, #131 merged 2026-12-21/22 (ADR 0037): Linux Landlock/seccomp supervisor; every renderer spawns confined or not at all. Left open: `sandbox_init` → M3-29. |
 | M3-34 Renderer socket broker | done | PRs #132, #133, #134, #136 merged 2026-12-22 (ADR 0039): renderers have no network of their own on any platform; the browser dials and hands over the socket. Local Network Access prompt. Fixed the Windows AppContainer loopback failure and renderer access to the whole profile. Left open → M3-35, M3-36, M3-37. |
 | M3-38, M3-39, M3-40 Readable page text | done | PRs #138, #139, #140 merged 2026-12-22: upright letters, text drawn where layout puts it, headings and paragraphs stacked. Left open → M3-41, M3-42. |
-| M3-03 Workers/service workers | parked | PR #110 converted to draft 2026-12-21: built before page script execution exists; rebase after M3-24 (ADR 0033). |
+| M3-03 Workers/service workers | parked | PR #110 converted to draft 2026-12-21: built before page script execution exists; PR closed 2026-12-28 per owner decision — M3-03 restarts fresh in its slot. |
 | M3-14…M3-18 Workflow tasks | done | PRs #100, #101, #103, #104, #107 merged. Bot status rule narrowed and owner gate added by PR #112 (merged 2026-12-21). |
 | Re-plan (ADR 0033) | done | PRs #111 (audit), #112 (workflow fixes), #113 (M3-21), #114 (gates, rules, tasks M3-19…M3-27) merged 2026-12-21, each after an approving cross-vendor review. Non-blocking review findings → M3-28. |
 | M3-43 Malformed HTML parser crashes | done | PR #145 merged 2026-12-22: malformed attributes (`<p =x>`), table-cell foster cases and stray end tags no longer crash the parser; WPT parser 654 → 693/1513. |
@@ -462,7 +462,7 @@ every merge needs the owner's `owner:approved` label.
 | ~~I-10 Conformance~~ | done 2026-12-26: #185 (M3-58), #187 (M3-13), #189 (M3-09) merged, alongside #183 (M3-42), #188 (M3-44) | — |
 | I-11 Close the gate | ~~M3-05~~, ~~M3-46~~, M3-31 | The corpus matches reviewed pictures of the pages; Speedometer measured; signed update applied and rolled back |
 | Alongside, small | M3-41, M3-42, M3-44, M3-47, M3-48, M3-30, M3-23 (owner-gated workflow) | Each task's own accept |
-| After the gate items | M3-61, M3-62, M3-10, M3-11, M3-12, M3-03 (rebase #110), M3-36, M3-26, M3-32, M3-33, M3-04; M3-29 waits for its trigger | Each task's own accept |
+| After the gate items | M3-61, M3-62, M3-10, M3-11, M3-12, M3-03 (fresh restart; #110 closed), M3-36, M3-26, M3-32, M3-33, M3-04; M3-29 waits for its trigger | Each task's own accept |
 
 **Plan check 2026-12-24.** I-7 and I-8 exits are met
 (#166/#169/#170/#171); their leftovers are ticketed
