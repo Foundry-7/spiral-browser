@@ -28,7 +28,7 @@ use crate::block::{
 };
 use crate::box_model::{BoxModel, EdgeSizes, LayoutDimensions};
 use crate::measure::{
-    collapsed_words, ends_with_segment_break, non_auto_length, text_metrics_for,
+    collapsed_words, ends_with_segment_break, non_auto_length, text_metrics_for_with_cache,
     white_space_mode_for, white_space_segments, word_width, TextMetrics, WhiteSpaceMode,
 };
 use crate::style::ResolvedStyle;
@@ -235,8 +235,8 @@ impl<'a> Collector<'a> {
         };
         match node {
             Node::Text(text) => {
-                let metrics = text_metrics_for(self.dom, node_id, self.ctx.stylesheet);
-                let mode = white_space_mode_for(self.dom, node_id, self.ctx.stylesheet);
+                let metrics = text_metrics_for_with_cache(self.dom, node_id, &self.ctx.style_cache);
+                let mode = white_space_mode_for(self.dom, node_id, &self.ctx.style_cache);
                 if matches!(mode, WhiteSpaceMode::Normal | WhiteSpaceMode::Nowrap) {
                     let words = collapsed_words(&text.content);
                     let leading_ws = text.content.starts_with(|c: char| c.is_whitespace());
@@ -363,7 +363,7 @@ impl<'a> Collector<'a> {
             }
             Node::Comment(_) | Node::Document(_) => Ok(()),
             Node::Element(_) => {
-                let style = ResolvedStyle::resolve(self.dom, node_id, self.ctx.stylesheet);
+                let style = self.ctx.style(self.dom, node_id);
                 if style.display == "none" {
                     return Ok(());
                 }
@@ -373,7 +373,7 @@ impl<'a> Collector<'a> {
                         parent_id: self.dom.get_parent(node_id).unwrap_or(self.container_id),
                         static_x: self.content_x,
                         static_y: self.start_y,
-                        cb: containing_block_for(self.dom, self.ctx.stylesheet, node_id),
+                        cb: containing_block_for(self.ctx, self.dom, node_id),
                     });
                     return Ok(());
                 }
@@ -514,7 +514,7 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
         start_y,
         width,
         height,
-        container_metrics: text_metrics_for(dom, container_id, ctx.stylesheet),
+        container_metrics: text_metrics_for_with_cache(dom, container_id, &ctx.style_cache),
         leaves: Vec::new(),
         pending: Vec::new(),
         inline_elements: Vec::new(),
@@ -656,7 +656,7 @@ pub(crate) fn layout_inline_run(input: InlineInput) -> Result<InlineResult> {
                     let margin_box_y = rect.y - leaf.margin_top;
                     placed.shift(margin_box_x - leaf.origin_x, margin_box_y - leaf.origin_y);
                 }
-                let style = ResolvedStyle::resolve(dom, leaf.owner, ctx.stylesheet);
+                let style = ctx.style(dom, leaf.owner);
                 if let Some(mut owned) = slot.take() {
                     apply_relative_shift(&mut owned, &style, width, height);
                     pending.append(&mut owned.pending);
@@ -720,7 +720,7 @@ fn build_inline_node(
     let node = dom.get_node(node_id)?.clone();
     match node {
         Node::Text(_) => {
-            let metrics = text_metrics_for(dom, node_id, ctx.stylesheet);
+            let metrics = text_metrics_for_with_cache(dom, node_id, &ctx.style_cache);
             let mut lines: Vec<crate::TextLine> = Vec::new();
             let mut bbox: Option<Rect> = None;
             let mut previous: Option<Rect> = None;
@@ -768,7 +768,7 @@ fn build_inline_node(
             })
         }
         Node::Element(_) => {
-            let style = ResolvedStyle::resolve(dom, node_id, ctx.stylesheet);
+            let style = ctx.style(dom, node_id);
             if style.display == "none" || style.is_out_of_flow() {
                 return None;
             }
@@ -892,7 +892,6 @@ mod tests {
         let sheet = spiral_fmt::parse_css("div { width: 1000px; }").expect("css parse");
         let no_images = std::collections::HashMap::new();
         let ctx = LayoutCtx {
-            stylesheet: &sheet,
             viewport: LayoutDimensions {
                 x: 0.0,
                 y: 0.0,
@@ -900,6 +899,9 @@ mod tests {
                 height: 600.0,
             },
             image_sizes: &no_images,
+            style_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::style::OwnedStyleCache::new(&sheet),
+            )),
         };
         let style = ResolvedStyle::resolve(&dom, div, &sheet);
         layout_inline_run(InlineInput {

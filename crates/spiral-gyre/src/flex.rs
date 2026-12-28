@@ -16,10 +16,10 @@ use crate::block::{
     LayoutCtx, PendingAbspos, Placed,
 };
 use crate::measure::{
-    content_min_content_width, horizontal_extras, is_auto_size, max_content_width,
-    max_height_content, max_width_content, min_content_width, min_height_content,
-    min_width_content, non_auto_length, specified_content_height, specified_content_width,
-    vertical_extras,
+    content_min_content_width_with_cache, horizontal_extras, is_auto_size,
+    max_content_width_with_cache, max_height_content, max_width_content,
+    min_content_width_with_cache, min_height_content, min_width_content, non_auto_length,
+    specified_content_height, specified_content_width, vertical_extras,
 };
 use crate::style::ResolvedStyle;
 use spiral_core::{Error, Result};
@@ -427,7 +427,7 @@ pub(crate) fn layout_flex(input: FlexInput) -> Result<FlexResult> {
     let mut items: Vec<FlexItem> = Vec::new();
 
     for child_id in &children {
-        let style = ResolvedStyle::resolve(dom, *child_id, ctx.stylesheet);
+        let style = ctx.style(dom, *child_id);
         if style.display == "none" {
             continue;
         }
@@ -437,7 +437,7 @@ pub(crate) fn layout_flex(input: FlexInput) -> Result<FlexResult> {
                 parent_id: container_id,
                 static_x: content_x,
                 static_y: content_top,
-                cb: containing_block_for(dom, ctx.stylesheet, *child_id),
+                cb: containing_block_for(ctx, dom, *child_id),
             });
             continue;
         }
@@ -448,7 +448,7 @@ pub(crate) fn layout_flex(input: FlexInput) -> Result<FlexResult> {
             let whitespace_only = match dom.get_node(*child_id) {
                 Some(Node::Text(t)) => !crate::measure::white_space_has_content(
                     &t.content,
-                    crate::measure::white_space_mode_for(dom, *child_id, ctx.stylesheet),
+                    crate::measure::white_space_mode_for(dom, *child_id, &ctx.style_cache),
                 ),
                 _ => false,
             };
@@ -611,17 +611,17 @@ fn layout_row(
     // for cross sizes.
     for item in items.iter_mut() {
         if item.is_text {
-            let base = max_content_width(
+            let base = max_content_width_with_cache(
                 dom,
-                ctx.stylesheet,
+                &ctx.style_cache,
                 item.node_id,
                 content_width,
                 ctx.image_sizes,
             );
             item.base_main = base;
-            item.min_main = min_content_width(
+            item.min_main = min_content_width_with_cache(
                 dom,
-                ctx.stylesheet,
+                &ctx.style_cache,
                 item.node_id,
                 content_width,
                 ctx.image_sizes,
@@ -658,9 +658,9 @@ fn layout_row(
         let basis = resolve_basis_content(&style, Some(content_width), item.border_padding_main);
         let specified = specified_content_width(&style, content_width);
         let base = basis.or(specified).unwrap_or_else(|| {
-            max_content_width(
+            max_content_width_with_cache(
                 dom,
-                ctx.stylesheet,
+                &ctx.style_cache,
                 item.node_id,
                 content_width,
                 ctx.image_sizes,
@@ -671,9 +671,9 @@ fn layout_row(
             Some(min) if !is_auto_size(min) => min_width_content(&style, content_width),
             _ => {
                 if style.overflow_x == "visible" {
-                    content_min_content_width(
+                    content_min_content_width_with_cache(
                         dom,
-                        ctx.stylesheet,
+                        &ctx.style_cache,
                         item.node_id,
                         content_width,
                         ctx.image_sizes,
@@ -949,9 +949,9 @@ fn layout_column(
 
     for item in items.iter_mut() {
         if item.is_text {
-            let metrics_w = max_content_width(
+            let metrics_w = max_content_width_with_cache(
                 dom,
-                ctx.stylesheet,
+                &ctx.style_cache,
                 item.node_id,
                 content_width,
                 ctx.image_sizes,
@@ -961,13 +961,15 @@ fn layout_column(
             let cross = if align == "stretch" || item.specified_cross.is_some() {
                 content_width
             } else {
-                metrics_w.min(content_width).max(min_content_width(
-                    dom,
-                    ctx.stylesheet,
-                    item.node_id,
-                    content_width,
-                    ctx.image_sizes,
-                ))
+                metrics_w
+                    .min(content_width)
+                    .max(min_content_width_with_cache(
+                        dom,
+                        &ctx.style_cache,
+                        item.node_id,
+                        content_width,
+                        ctx.image_sizes,
+                    ))
             };
             item.cross_forced_width = Some(cross);
             item.cross_content = cross;

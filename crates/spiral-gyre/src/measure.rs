@@ -14,7 +14,7 @@
 //! other intrinsic-sizing limits in the M2-07 task Result.
 
 use crate::block::resolve_length;
-use crate::style::ResolvedStyle;
+use crate::style::{ResolvedStyle, StyleResolver};
 use spiral_dom::{Dom, Node, NodeId};
 use spiral_fmt::{Stylesheet, Value};
 
@@ -65,6 +65,21 @@ impl Default for TextMetrics {
 /// `text-align`, which `ResolvedStyle::resolve` inherits).
 #[must_use]
 pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> TextMetrics {
+    let cache = std::rc::Rc::new(std::cell::RefCell::new(crate::style::OwnedStyleCache::new(
+        stylesheet,
+    )));
+    text_metrics_for_with_cache(dom, node_id, &cache)
+}
+
+/// [`text_metrics_for`] resolving through a pass cache
+/// (M3-86): the ancestor chain is computed once per pass
+/// instead of once per text node.
+#[must_use]
+pub(crate) fn text_metrics_for_with_cache(
+    dom: &Dom,
+    node_id: NodeId,
+    cache: &StyleResolver,
+) -> TextMetrics {
     // Ancestor chain from the root down to (and including) the node.
     let mut chain = Vec::new();
     let mut cursor = Some(node_id);
@@ -80,7 +95,7 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
     let mut font_size = 16.0_f32;
     let mut font_sizes: Vec<f32> = Vec::with_capacity(chain.len());
     for &id in &chain {
-        let style = ResolvedStyle::resolve(dom, id, stylesheet);
+        let style = cached_style(dom, id, cache);
         match &style.font_size {
             Some(Value::Length(px)) => font_size = *px,
             Some(Value::Number(n)) => font_size = *n,
@@ -93,7 +108,7 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
     let mut line_height: Option<f32> = None;
     for (idx, &id) in chain.iter().enumerate().rev() {
         let own_font_size = font_sizes[idx];
-        let style = ResolvedStyle::resolve(dom, id, stylesheet);
+        let style = cached_style(dom, id, cache);
         match &style.line_height {
             Some(Value::Length(px)) => line_height = Some(*px),
             Some(Value::Number(n)) => line_height = Some(n * own_font_size),
@@ -111,13 +126,13 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
     // The resolved font (M3-57): element styles inherit
     // `font-family`/`weight`/`style` through the cascade,
     // but a text node's own resolved style is the default
-    // (compute_style only folds elements), so take the
+    // (style computation only folds elements), so take the
     // nearest element ancestor's resolved font.
     let font = chain
         .iter()
         .rev()
         .find(|&&id| matches!(dom.get_node(id), Some(Node::Element(_))))
-        .map(|&id| ResolvedStyle::resolve(dom, id, stylesheet).text_font())
+        .map(|&id| cached_style(dom, id, cache).text_font())
         .unwrap_or_default();
     TextMetrics {
         char_width: crate::fonts::shaped_width_px(" ", font, font_size),
@@ -125,6 +140,11 @@ pub fn text_metrics_for(dom: &Dom, node_id: NodeId, stylesheet: &Stylesheet) -> 
         font_size,
         font,
     }
+}
+
+/// Resolve one node's style through a pass cache.
+fn cached_style(dom: &Dom, node_id: NodeId, cache: &StyleResolver) -> ResolvedStyle {
+    cache.borrow_mut().resolve(dom, node_id)
 }
 
 /// An unbreakable piece of a text run.
@@ -242,12 +262,12 @@ pub(crate) struct WhiteSpaceSegment {
 pub(crate) fn white_space_mode_for(
     dom: &Dom,
     node_id: NodeId,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
 ) -> WhiteSpaceMode {
     let mut cursor = Some(node_id);
     while let Some(id) = cursor {
         if matches!(dom.get_node(id), Some(Node::Element(_))) {
-            let style = ResolvedStyle::resolve(dom, id, stylesheet);
+            let style = cached_style(dom, id, cache);
             return WhiteSpaceMode::parse(&style.white_space);
         }
         cursor = dom.get_parent(id);
@@ -735,7 +755,7 @@ fn positive_attr(dom: &Dom, node_id: NodeId, name: &str, default: f32) -> f32 {
 /// `None` (sized by its contents like any element).
 pub(crate) fn control_content_size(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     node_id: NodeId,
     style: &ResolvedStyle,
     containing_width: f32,
@@ -750,7 +770,7 @@ pub(crate) fn control_content_size(
     {
         return None;
     }
-    let metrics = text_metrics_for(dom, node_id, stylesheet);
+    let metrics = text_metrics_for_with_cache(dom, node_id, cache);
     let avg_char = crate::fonts::shaped_width_px("x", metrics.font, metrics.font_size);
     let intrinsic = match kind {
         ControlKind::Hidden => (0.0, 0.0),
@@ -1024,14 +1044,23 @@ pub fn max_content_width(
     available_width: f32,
     image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width(
-        dom,
+    let cache = std::rc::Rc::new(std::cell::RefCell::new(crate::style::OwnedStyleCache::new(
         stylesheet,
-        node_id,
-        available_width,
-        false,
-        image_sizes,
-    )
+    )));
+    max_content_width_with_cache(dom, &cache, node_id, available_width, image_sizes)
+}
+
+/// [`max_content_width`] resolving through a pass cache
+/// (M3-86).
+#[must_use]
+pub(crate) fn max_content_width_with_cache(
+    dom: &Dom,
+    cache: &StyleResolver,
+    node_id: NodeId,
+    available_width: f32,
+    image_sizes: &ImageSizes,
+) -> f32 {
+    intrinsic_width(dom, cache, node_id, available_width, false, image_sizes)
 }
 
 /// Min-content content width of `node_id`: the narrowest width
@@ -1044,7 +1073,23 @@ pub fn min_content_width(
     available_width: f32,
     image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width(dom, stylesheet, node_id, available_width, true, image_sizes)
+    let cache = std::rc::Rc::new(std::cell::RefCell::new(crate::style::OwnedStyleCache::new(
+        stylesheet,
+    )));
+    min_content_width_with_cache(dom, &cache, node_id, available_width, image_sizes)
+}
+
+/// [`min_content_width`] resolving through a pass cache
+/// (M3-86).
+#[must_use]
+pub(crate) fn min_content_width_with_cache(
+    dom: &Dom,
+    cache: &StyleResolver,
+    node_id: NodeId,
+    available_width: f32,
+    image_sizes: &ImageSizes,
+) -> f32 {
+    intrinsic_width(dom, cache, node_id, available_width, true, image_sizes)
 }
 
 /// Content-based min-content width, ignoring a definite `width`
@@ -1060,9 +1105,25 @@ pub fn content_min_content_width(
     available_width: f32,
     image_sizes: &ImageSizes,
 ) -> f32 {
+    let cache = std::rc::Rc::new(std::cell::RefCell::new(crate::style::OwnedStyleCache::new(
+        stylesheet,
+    )));
+    content_min_content_width_with_cache(dom, &cache, node_id, available_width, image_sizes)
+}
+
+/// [`content_min_content_width`] resolving through a pass
+/// cache (M3-86).
+#[must_use]
+pub(crate) fn content_min_content_width_with_cache(
+    dom: &Dom,
+    cache: &StyleResolver,
+    node_id: NodeId,
+    available_width: f32,
+    image_sizes: &ImageSizes,
+) -> f32 {
     intrinsic_width_inner(
         dom,
-        stylesheet,
+        cache,
         node_id,
         available_width,
         true,
@@ -1073,26 +1134,18 @@ pub fn content_min_content_width(
 
 fn intrinsic_width(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     node_id: NodeId,
     available: f32,
     min_mode: bool,
     image_sizes: &ImageSizes,
 ) -> f32 {
-    intrinsic_width_inner(
-        dom,
-        stylesheet,
-        node_id,
-        available,
-        min_mode,
-        false,
-        image_sizes,
-    )
+    intrinsic_width_inner(dom, cache, node_id, available, min_mode, false, image_sizes)
 }
 
 fn intrinsic_width_inner(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     node_id: NodeId,
     available: f32,
     min_mode: bool,
@@ -1105,18 +1158,18 @@ fn intrinsic_width_inner(
     };
     match node {
         Node::Text(text) => {
-            let metrics = text_metrics_for(dom, node_id, stylesheet);
-            let mode = white_space_mode_for(dom, node_id, stylesheet);
+            let metrics = text_metrics_for_with_cache(dom, node_id, cache);
+            let mode = white_space_mode_for(dom, node_id, cache);
             intrinsic_text_width(&text.content, mode, metrics, min_mode)
         }
         Node::Comment(_) => 0.0,
         Node::Document(doc) => doc
             .children
             .iter()
-            .map(|&child| outer_intrinsic(dom, stylesheet, child, available, min_mode, image_sizes))
+            .map(|&child| outer_intrinsic(dom, cache, child, available, min_mode, image_sizes))
             .fold(0.0, f32::max),
         Node::Element(_) => {
-            let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+            let style = cached_style(dom, node_id, cache);
             if style.display == "none" {
                 return 0.0;
             }
@@ -1141,7 +1194,7 @@ fn intrinsic_width_inner(
                 // width, not their (hidden) contents.
                 if is_form_control(dom, node_id) {
                     if let Some((width, _)) =
-                        control_content_size(dom, stylesheet, node_id, &style, available, None)
+                        control_content_size(dom, cache, node_id, &style, available, None)
                     {
                         return clamp_width(&style, available, width);
                     }
@@ -1151,7 +1204,7 @@ fn intrinsic_width_inner(
             let content = match container_kind(&style) {
                 ContainerKind::FlexRow => flex_intrinsic(
                     dom,
-                    stylesheet,
+                    cache,
                     &children,
                     available,
                     min_mode,
@@ -1160,7 +1213,7 @@ fn intrinsic_width_inner(
                 ),
                 ContainerKind::FlexColumn => flex_intrinsic(
                     dom,
-                    stylesheet,
+                    cache,
                     &children,
                     available,
                     min_mode,
@@ -1169,7 +1222,7 @@ fn intrinsic_width_inner(
                 ),
                 ContainerKind::Grid => grid_intrinsic(
                     dom,
-                    stylesheet,
+                    cache,
                     &style,
                     &children,
                     available,
@@ -1177,7 +1230,7 @@ fn intrinsic_width_inner(
                     image_sizes,
                 ),
                 ContainerKind::BlockOrInline => {
-                    block_intrinsic(dom, stylesheet, &children, available, min_mode, image_sizes)
+                    block_intrinsic(dom, cache, &children, available, min_mode, image_sizes)
                 }
             };
             clamp_width(&style, available, content)
@@ -1216,10 +1269,24 @@ pub(crate) fn container_kind(style: &ResolvedStyle) -> ContainerKind {
 /// or out of flow — those are handled as block-level boxes).
 #[must_use]
 pub fn is_inline_level(dom: &Dom, stylesheet: &Stylesheet, node_id: NodeId) -> bool {
+    let cache = std::rc::Rc::new(std::cell::RefCell::new(crate::style::OwnedStyleCache::new(
+        stylesheet,
+    )));
+    is_inline_level_with_cache(dom, &cache, node_id)
+}
+
+/// [`is_inline_level`] resolving through a pass cache
+/// (M3-86).
+#[must_use]
+pub(crate) fn is_inline_level_with_cache(
+    dom: &Dom,
+    cache: &StyleResolver,
+    node_id: NodeId,
+) -> bool {
     match dom.get_node(node_id) {
         Some(Node::Text(_)) => true,
         Some(Node::Element(_)) => {
-            let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+            let style = cached_style(dom, node_id, cache);
             !style.is_out_of_flow()
                 && !style.is_floated()
                 && matches!(
@@ -1235,21 +1302,21 @@ pub fn is_inline_level(dom: &Dom, stylesheet: &Stylesheet, node_id: NodeId) -> b
 /// own border/padding and non-auto margins.
 fn outer_intrinsic(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     node_id: NodeId,
     available: f32,
     min_mode: bool,
     image_sizes: &ImageSizes,
 ) -> f32 {
-    let content = intrinsic_width(dom, stylesheet, node_id, available, min_mode, image_sizes);
-    let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+    let content = intrinsic_width(dom, cache, node_id, available, min_mode, image_sizes);
+    let style = cached_style(dom, node_id, cache);
     let (border_padding, margins) = horizontal_extras(&style, available);
     content + border_padding + margins
 }
 
 fn block_intrinsic(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     children: &[NodeId],
     available: f32,
     min_mode: bool,
@@ -1271,7 +1338,7 @@ fn block_intrinsic(
     };
 
     for &child_id in children {
-        let style = ResolvedStyle::resolve(dom, child_id, stylesheet);
+        let style = cached_style(dom, child_id, cache);
         if style.display == "none" {
             continue;
         }
@@ -1279,12 +1346,12 @@ fn block_intrinsic(
             flush(&mut result, &mut run_max, &mut run_min_peak, &mut in_run);
             continue;
         }
-        if is_inline_level(dom, stylesheet, child_id) {
+        if is_inline_level_with_cache(dom, cache, child_id) {
             in_run = true;
-            run_max += outer_intrinsic(dom, stylesheet, child_id, available, false, image_sizes);
+            run_max += outer_intrinsic(dom, cache, child_id, available, false, image_sizes);
             run_min_peak = run_min_peak.max(outer_intrinsic(
                 dom,
-                stylesheet,
+                cache,
                 child_id,
                 available,
                 true,
@@ -1294,7 +1361,7 @@ fn block_intrinsic(
             flush(&mut result, &mut run_max, &mut run_min_peak, &mut in_run);
             result = result.max(outer_intrinsic(
                 dom,
-                stylesheet,
+                cache,
                 child_id,
                 available,
                 min_mode,
@@ -1308,7 +1375,7 @@ fn block_intrinsic(
 
 fn flex_intrinsic(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     children: &[NodeId],
     available: f32,
     min_mode: bool,
@@ -1317,13 +1384,13 @@ fn flex_intrinsic(
 ) -> f32 {
     let mut outers: Vec<f32> = Vec::new();
     for &child_id in children {
-        let style = ResolvedStyle::resolve(dom, child_id, stylesheet);
+        let style = cached_style(dom, child_id, cache);
         if style.display == "none" || style.is_out_of_flow() {
             continue;
         }
         outers.push(flex_item_outer_intrinsic(
             dom,
-            stylesheet,
+            cache,
             child_id,
             available,
             min_mode,
@@ -1347,26 +1414,26 @@ fn flex_intrinsic(
 /// `flex-basis`/`width` as its base size.
 fn flex_item_outer_intrinsic(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     node_id: NodeId,
     available: f32,
     min_mode: bool,
     image_sizes: &ImageSizes,
 ) -> f32 {
-    let style = ResolvedStyle::resolve(dom, node_id, stylesheet);
+    let style = cached_style(dom, node_id, cache);
     let (border_padding, margins) = horizontal_extras(&style, available);
     let content = match &style.flex_basis {
         Some(basis) if !matches!(basis, Value::Keyword(kw) if kw == "auto" || kw == "content") => {
             resolve_length(basis, available)
         }
-        _ => intrinsic_width(dom, stylesheet, node_id, available, min_mode, image_sizes),
+        _ => intrinsic_width(dom, cache, node_id, available, min_mode, image_sizes),
     };
     content + border_padding + margins
 }
 
 fn grid_intrinsic(
     dom: &Dom,
-    stylesheet: &Stylesheet,
+    cache: &StyleResolver,
     style: &ResolvedStyle,
     children: &[NodeId],
     available: f32,
@@ -1376,12 +1443,10 @@ fn grid_intrinsic(
     let items: Vec<f32> = children
         .iter()
         .filter(|&&child_id| {
-            let child_style = ResolvedStyle::resolve(dom, child_id, stylesheet);
+            let child_style = cached_style(dom, child_id, cache);
             child_style.display != "none" && !child_style.is_out_of_flow()
         })
-        .map(|&child_id| {
-            outer_intrinsic(dom, stylesheet, child_id, available, min_mode, image_sizes)
-        })
+        .map(|&child_id| outer_intrinsic(dom, cache, child_id, available, min_mode, image_sizes))
         .collect();
     if items.is_empty() {
         return 0.0;

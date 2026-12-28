@@ -251,17 +251,22 @@ pub fn ascent_descent_em(font: TextFont) -> (f32, f32) {
 /// [`UNITS_PER_EM`]) under `font`, shaping with the same
 /// fallback faces the rasteriser draws. Results are
 /// cached per (font, text): layout re-measures the same
-/// words across intrinsic and real passes.
+/// words across intrinsic and real passes. The cache is
+/// keyed by face first so a hit borrows the text instead
+/// of allocating a copy of it as a lookup key (M3-86:
+/// every measured word pays the lookup).
 #[must_use]
 pub fn shaped_width_em(text: &str, font: TextFont) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    if let Some(width) = width_cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&(font.face_index(), text.to_string())).copied())
-    {
+    let face = font.face_index();
+    if let Some(width) = width_cache().lock().ok().and_then(|cache| {
+        cache
+            .get(&face)
+            .and_then(|by_text| by_text.get(text))
+            .copied()
+    }) {
         return width;
     }
     let faces = font.fallback_faces();
@@ -271,16 +276,17 @@ pub fn shaped_width_em(text: &str, font: TextFont) -> f32 {
         .map(|glyph| glyph.advance_x as f32 / UNITS_PER_EM)
         .sum();
     if let Ok(mut cache) = width_cache().lock() {
-        if cache.len() >= 8192 {
-            cache.clear();
+        let by_text = cache.entry(face).or_default();
+        if by_text.len() >= 16384 {
+            by_text.clear();
         }
-        cache.insert((font.face_index(), text.to_string()), width);
+        by_text.insert(text.to_string(), width);
     }
     width
 }
 
-fn width_cache() -> &'static Mutex<HashMap<(usize, String), f32>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, String), f32>>> = OnceLock::new();
+fn width_cache() -> &'static Mutex<HashMap<usize, HashMap<String, f32>>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, HashMap<String, f32>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

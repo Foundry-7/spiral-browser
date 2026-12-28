@@ -18,7 +18,7 @@ use crate::block::{
     LayoutCtx, PendingAbspos, Placed, SubgridInfo,
 };
 use crate::measure::{
-    max_content_width, max_height_content, max_width_content, min_height_content,
+    max_content_width_with_cache, max_height_content, max_width_content, min_height_content,
     min_width_content, non_auto_length, specified_content_height, specified_content_width,
 };
 use crate::style::ResolvedStyle;
@@ -663,7 +663,7 @@ pub(crate) fn layout_grid(input: GridInput) -> Result<GridResult> {
     let mut pending: Vec<PendingAbspos> = Vec::new();
     let mut items: Vec<GridItem> = Vec::new();
     for child_id in &children {
-        let style = ResolvedStyle::resolve(dom, *child_id, ctx.stylesheet);
+        let style = ctx.style(dom, *child_id);
         if style.display == "none" {
             continue;
         }
@@ -673,7 +673,7 @@ pub(crate) fn layout_grid(input: GridInput) -> Result<GridResult> {
                 parent_id: container_id,
                 static_x: content_x,
                 static_y: content_top,
-                cb: containing_block_for(dom, ctx.stylesheet, *child_id),
+                cb: containing_block_for(ctx, dom, *child_id),
             });
             continue;
         }
@@ -684,7 +684,7 @@ pub(crate) fn layout_grid(input: GridInput) -> Result<GridResult> {
             let whitespace_only = match dom.get_node(*child_id) {
                 Some(Node::Text(t)) => !crate::measure::white_space_has_content(
                     &t.content,
-                    crate::measure::white_space_mode_for(dom, *child_id, ctx.stylesheet),
+                    crate::measure::white_space_mode_for(dom, *child_id, &ctx.style_cache),
                 ),
                 _ => false,
             };
@@ -1110,17 +1110,17 @@ fn item_outer_measure(
     _columns: bool,
 ) -> f32 {
     if item.is_text {
-        return max_content_width(
+        return max_content_width_with_cache(
             dom,
-            ctx.stylesheet,
+            &ctx.style_cache,
             item.node_id,
             container_width,
             ctx.image_sizes,
         );
     }
-    let content = max_content_width(
+    let content = max_content_width_with_cache(
         dom,
-        ctx.stylesheet,
+        &ctx.style_cache,
         item.node_id,
         container_width,
         ctx.image_sizes,

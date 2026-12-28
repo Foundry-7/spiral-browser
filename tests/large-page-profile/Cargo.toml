@@ -1,0 +1,26 @@
+[package]
+name = "large-page-profile"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only large-page renderer profiling harness for Spiral (task M3-86); never shipped"
+
+# Standalone dev-only crate: deliberately excluded from the root
+# workspace (run via --manifest-path, like layout-wpt) so its
+# profiling path stays out of the shipped workspace graph.
+[workspace]
+
+[[bin]]
+name = "large-page-profile"
+path = "src/main.rs"
+
+[dependencies]
+spiral-dom = { path = "../../crates/spiral-dom" }
+spiral-fmt = { path = "../../crates/spiral-fmt" }
+spiral-gyre = { path = "../../crates/spiral-gyre" }
+spiral-paint = { path = "../../crates/spiral-paint" }
+spiral-render = { path = "../../crates/spiral-render" }
+
+[profile.release]
+debug = true

@@ -390,7 +390,11 @@ impl ResolvedStyle {
         node_id: NodeId,
         sheets: &CascadeStylesheets<'_>,
     ) -> Self {
-        compute_style(dom, node_id, sheets).style
+        // One-off resolution: a throwaway cache still
+        // resolves the ancestor chain iteratively and
+        // shares each ancestor once within the call.
+        // Pass-long callers use [`StyleCache`] directly.
+        StyleCache::with_stylesheets(*sheets).resolve(dom, node_id)
     }
 }
 
@@ -433,6 +437,166 @@ impl<'a> CascadeStylesheets<'a> {
             author,
         }
     }
+}
+
+/// Memoised style resolution for one pass over a DOM
+/// (M3-86): each node's computed style — including its
+/// inherited values and custom properties — is calculated
+/// once and shared by every later query in the pass,
+/// instead of re-walking the ancestor chain and
+/// re-matching every stylesheet rule per query.
+///
+/// The DOM and the stylesheets must not change while a
+/// cache is in use: entries are keyed by node id alone,
+/// so a mutation after a node was resolved would serve
+/// the pre-mutation style. Layout and paint construct
+/// one cache per pass over the immutable snapshot they
+/// were handed; single-node callers that cannot
+/// guarantee that keep using [`ResolvedStyle::resolve`].
+/// Ancestor chains are resolved iteratively (root
+/// first), so deep documents cannot overflow the stack
+/// through style resolution.
+#[derive(Debug, Clone)]
+pub struct StyleCache<'a> {
+    sheets: CascadeStylesheets<'a>,
+    entries: HashMap<NodeId, ComputedStyle>,
+}
+
+impl<'a> StyleCache<'a> {
+    /// A cache resolving exactly as [`ResolvedStyle::resolve`]
+    /// does: Spiral's built-in user-agent stylesheet beneath
+    /// `author`, with the inline `style` attribute in the
+    /// author origin.
+    #[must_use]
+    pub fn new(author: &'a Stylesheet) -> Self {
+        Self::with_stylesheets(CascadeStylesheets {
+            user_agent: Some(builtin_user_agent_stylesheet()),
+            user: None,
+            author,
+        })
+    }
+
+    /// A cache resolving against explicit UA, user and
+    /// author stylesheets (see
+    /// [`ResolvedStyle::resolve_with_stylesheets`]).
+    #[must_use]
+    pub(crate) fn with_stylesheets(sheets: CascadeStylesheets<'a>) -> Self {
+        Self {
+            sheets,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// The computed style for `node_id`, reusing entries
+    /// resolved earlier in this pass.
+    #[must_use]
+    pub fn resolve(&mut self, dom: &Dom, node_id: NodeId) -> ResolvedStyle {
+        self.computed(dom, node_id).style
+    }
+
+    /// The full computed style (including the custom
+    /// property environment descendants inherit) for
+    /// `node_id`.
+    #[must_use]
+    pub(crate) fn computed(&mut self, dom: &Dom, node_id: NodeId) -> ComputedStyle {
+        compute_cached(dom, node_id, &self.sheets, &mut self.entries)
+    }
+}
+
+/// Pass cache owning a clone of the author stylesheet
+/// (M3-86): the layout pass threads one through
+/// `LayoutCtx`, whose lifetime must stay covariant over
+/// the borrowed stylesheet — an interior-mutable cache
+/// borrowing the sheet would make the context invariant
+/// and break every formatter input. Cloning the sheet
+/// once per layout pass is the price; resolution results
+/// are identical to [`StyleCache::new`] over the same
+/// sheet (built-in UA beneath the cloned author sheet).
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedStyleCache {
+    author: Stylesheet,
+    entries: HashMap<NodeId, ComputedStyle>,
+}
+
+impl OwnedStyleCache {
+    /// An owned cache resolving as [`StyleCache::new`]
+    /// over a clone of `author`.
+    #[must_use]
+    pub(crate) fn new(author: &Stylesheet) -> Self {
+        Self {
+            author: author.clone(),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// The computed style for `node_id`, reusing entries
+    /// resolved earlier in this pass.
+    #[must_use]
+    pub(crate) fn resolve(&mut self, dom: &Dom, node_id: NodeId) -> ResolvedStyle {
+        self.computed(dom, node_id).style
+    }
+
+    /// The full computed style for `node_id` (see
+    /// [`StyleCache::computed`]).
+    #[must_use]
+    pub(crate) fn computed(&mut self, dom: &Dom, node_id: NodeId) -> ComputedStyle {
+        let sheets = CascadeStylesheets {
+            user_agent: Some(builtin_user_agent_stylesheet()),
+            user: None,
+            author: &self.author,
+        };
+        compute_cached(dom, node_id, &sheets, &mut self.entries)
+    }
+}
+
+/// Shared interior-mutable owned-cache handle for the
+/// layout passes, whose helpers borrow their context
+/// immutably. Lifetime-free (the cache owns its sheet),
+/// so `LayoutCtx<'a>` stays covariant over `'a`.
+pub(crate) type StyleResolver = std::rc::Rc<std::cell::RefCell<OwnedStyleCache>>;
+
+/// Fold the uncached ancestor chain for `node_id` into
+/// `entries`, root first, and return its computed style.
+fn compute_cached(
+    dom: &Dom,
+    node_id: NodeId,
+    sheets: &CascadeStylesheets<'_>,
+    entries: &mut HashMap<NodeId, ComputedStyle>,
+) -> ComputedStyle {
+    if let Some(cached) = entries.get(&node_id) {
+        return cached.clone();
+    }
+    // Collect the uncached ancestor chain segment,
+    // stopping at a cached ancestor (whose computed
+    // style seeds the fold) or at a non-element node
+    // (which computes to the default style without
+    // consulting its own parent, as the recursive
+    // original did).
+    let mut chain: Vec<NodeId> = Vec::new();
+    let mut parent: Option<ComputedStyle> = None;
+    let mut cursor = Some(node_id);
+    while let Some(id) = cursor {
+        if let Some(cached) = entries.get(&id) {
+            parent = Some(cached.clone());
+            break;
+        }
+        chain.push(id);
+        if !matches!(dom.get_node(id), Some(spiral_dom::Node::Element(_))) {
+            break;
+        }
+        cursor = dom.get_parent(id);
+    }
+    // Fold root-first so every node's parent entry is
+    // ready; the last fold is `node_id` itself.
+    for &id in chain.iter().rev() {
+        let computed = compute_one(dom, id, sheets, parent.as_ref());
+        entries.insert(id, computed.clone());
+        parent = Some(computed);
+    }
+    parent.unwrap_or_else(|| ComputedStyle {
+        style: ResolvedStyle::default(),
+        custom: HashMap::new(),
+    })
 }
 
 /// Tags that are `display: block` by default (HTML Standard
@@ -740,13 +904,18 @@ fn wide_keyword(value: &Value) -> Option<WideKeyword> {
     let Value::Keyword(kw) = value else {
         return None;
     };
-    match kw.to_ascii_lowercase().as_str() {
-        "inherit" => Some(WideKeyword::Inherit),
-        "initial" => Some(WideKeyword::Initial),
-        "unset" => Some(WideKeyword::Unset),
-        "revert" => Some(WideKeyword::Revert),
-        "revert-layer" => Some(WideKeyword::RevertLayer),
-        _ => None,
+    if kw.eq_ignore_ascii_case("inherit") {
+        Some(WideKeyword::Inherit)
+    } else if kw.eq_ignore_ascii_case("initial") {
+        Some(WideKeyword::Initial)
+    } else if kw.eq_ignore_ascii_case("unset") {
+        Some(WideKeyword::Unset)
+    } else if kw.eq_ignore_ascii_case("revert") {
+        Some(WideKeyword::Revert)
+    } else if kw.eq_ignore_ascii_case("revert-layer") {
+        Some(WideKeyword::RevertLayer)
+    } else {
+        None
     }
 }
 
@@ -2688,12 +2857,25 @@ fn quantity_div(lhs: Quantity, rhs: Quantity) -> Option<Quantity> {
 // Computed style assembly
 // ------------------------------------------------------------
 
-struct ComputedStyle {
+#[derive(Debug, Clone)]
+pub(crate) struct ComputedStyle {
     style: ResolvedStyle,
     custom: HashMap<String, Value>,
 }
 
-fn compute_style(dom: &Dom, node_id: NodeId, sheets: &CascadeStylesheets<'_>) -> ComputedStyle {
+/// Compute one node's style against its already-computed
+/// parent (`None` at the top of the chain the caller is
+/// folding). Extracted from the former recursive
+/// `compute_style` so [`StyleCache`] can fold ancestor
+/// chains iteratively; the inheritance and custom
+/// property inputs are exactly the parent's computed
+/// values the recursion used to thread through.
+fn compute_one(
+    dom: &Dom,
+    node_id: NodeId,
+    sheets: &CascadeStylesheets<'_>,
+    parent: Option<&ComputedStyle>,
+) -> ComputedStyle {
     let element = match dom.get_node(node_id) {
         Some(spiral_dom::Node::Element(el)) => el,
         _ => {
@@ -2710,16 +2892,11 @@ fn compute_style(dom: &Dom, node_id: NodeId, sheets: &CascadeStylesheets<'_>) ->
         .find(|(k, _)| k.eq_ignore_ascii_case("style"))
         .map(|(_, v)| v.clone());
 
-    let parent_computed = dom
-        .get_parent(node_id)
-        .map(|parent_id| compute_style(dom, parent_id, sheets));
     let default_parent = ResolvedStyle::default();
-    let parent_style = parent_computed
-        .as_ref()
+    let parent_style = parent
         .map(|parent| &parent.style)
         .unwrap_or(&default_parent);
-    let parent_custom = parent_computed
-        .as_ref()
+    let parent_custom = parent
         .map(|parent| parent.custom.clone())
         .unwrap_or_default();
 
@@ -3689,7 +3866,7 @@ fn matches_compound(dom: &Dom, node_id: NodeId, compound: &CompoundSelector) -> 
         match type_sel {
             TypeSelector::Universal => {}
             TypeSelector::Element(tag) => {
-                if el.tag.to_lowercase() != tag.to_lowercase() {
+                if !el.tag.eq_ignore_ascii_case(tag) {
                     return false;
                 }
             }
@@ -3717,12 +3894,11 @@ fn matches_compound(dom: &Dom, node_id: NodeId, compound: &CompoundSelector) -> 
             .iter()
             .find(|(k, _)| k == "class")
             .map(|(_, v)| v);
-        let classes: Vec<&str> = match class_attr {
-            Some(c) => c.split_whitespace().collect(),
-            None => return false,
+        let Some(class_attr) = class_attr else {
+            return false;
         };
         for cls in &compound.classes {
-            if !classes.contains(&cls.as_str()) {
+            if !class_attr.split_whitespace().any(|w| w == cls.as_str()) {
                 return false;
             }
         }
@@ -3767,7 +3943,7 @@ fn matches_compound(dom: &Dom, node_id: NodeId, compound: &CompoundSelector) -> 
 /// optionally restricted to the same tag (`*-of-type`).
 fn element_siblings(dom: &Dom, node_id: NodeId, of_type: bool) -> Vec<NodeId> {
     let tag = match dom.get_node(node_id) {
-        Some(spiral_dom::Node::Element(el)) => el.tag.to_lowercase(),
+        Some(spiral_dom::Node::Element(el)) => el.tag.as_str(),
         _ => return Vec::new(),
     };
     let mut siblings: Vec<NodeId> = match dom.get_parent(node_id) {
@@ -3781,7 +3957,7 @@ fn element_siblings(dom: &Dom, node_id: NodeId, of_type: bool) -> Vec<NodeId> {
     };
     if of_type {
         siblings.retain(|id| {
-            matches!(dom.get_node(*id), Some(spiral_dom::Node::Element(el)) if el.tag.to_lowercase() == tag)
+            matches!(dom.get_node(*id), Some(spiral_dom::Node::Element(el)) if el.tag.eq_ignore_ascii_case(tag))
         });
     }
     siblings
@@ -3806,7 +3982,19 @@ fn sibling_position(siblings: &[NodeId], node_id: NodeId, from_end: bool) -> Opt
 /// itself (M3-13); `:has()` is not evaluated and never
 /// matches statically.
 fn matches_pseudo_class(dom: &Dom, node_id: NodeId, name: &str, arg: Option<&str>) -> bool {
-    match name.to_ascii_lowercase().as_str() {
+    // ASCII-lowercased dispatch without allocating: every
+    // recognised pseudo-class name fits the buffer, and a
+    // longer name matches none of them (the default arm).
+    let mut lowered_buf = [0u8; 32];
+    let lowered: &str = if name.len() <= lowered_buf.len() {
+        for (dst, src) in lowered_buf.iter_mut().zip(name.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&lowered_buf[..name.len()]).unwrap_or("")
+    } else {
+        ""
+    };
+    match lowered {
         "root" => match dom.get_parent(node_id) {
             None => true,
             Some(parent_id) => {
@@ -4027,6 +4215,81 @@ mod tests {
         dom.append_child(parent, child).unwrap();
         let sheet = spiral_fmt::parse_css(css).expect("css parse");
         (dom, parent, child, sheet)
+    }
+
+    #[test]
+    fn style_cache_matches_uncached_resolution() {
+        // M3-86: a pass-long StyleCache must return exactly
+        // what one-off resolution returns, including values
+        // inherited from ancestors resolved earlier in the
+        // pass and custom properties substituted through
+        // `var()` at the descendant.
+        let mut dom = Dom::new();
+        let parent = dom.create_element("div");
+        dom.append_child(dom.root, parent).unwrap();
+        dom.set_attribute(parent, "class", "parent").unwrap();
+        let child = dom.create_element("span");
+        dom.append_child(parent, child).unwrap();
+        let sibling = dom.create_element("span");
+        dom.append_child(parent, sibling).unwrap();
+        let sheet = spiral_fmt::parse_css(
+            ".parent { color: #112233; font-size: 20px; --accent: #445566; } \
+             span { color: var(--accent); margin-top: 3px; }",
+        )
+        .expect("css parse");
+
+        let mut cache = StyleCache::new(&sheet);
+        // Resolve the parent first so the simples below are
+        // served from entries computed for the pass.
+        let cached_parent = cache.resolve(&dom, parent);
+        let cached_child = cache.resolve(&dom, child);
+        let cached_child_again = cache.resolve(&dom, child);
+        let cached_sibling = cache.resolve(&dom, sibling);
+
+        let plain_parent = ResolvedStyle::resolve(&dom, parent, &sheet);
+        let plain_child = ResolvedStyle::resolve(&dom, child, &sheet);
+        let plain_sibling = ResolvedStyle::resolve(&dom, sibling, &sheet);
+
+        assert_eq!(cached_parent.color, plain_parent.color);
+        assert_eq!(cached_parent.font_size, plain_parent.font_size);
+        assert_eq!(cached_child.color, plain_child.color);
+        assert_eq!(cached_child.font_size, plain_child.font_size);
+        assert_eq!(cached_child.margin_top, plain_child.margin_top);
+        assert_eq!(cached_sibling.color, plain_sibling.color);
+        // The second resolution of the same node reuses the
+        // pass entry and agrees with the first.
+        assert_eq!(cached_child_again.color, cached_child.color);
+        assert_eq!(cached_child_again.font_size, cached_child.font_size);
+        assert_eq!(cached_child_again.margin_top, cached_child.margin_top);
+    }
+
+    #[test]
+    fn style_cache_resolves_deep_chains_iteratively() {
+        // M3-86: ancestor chains fold iteratively, so a
+        // deep document resolves without growing the call
+        // stack per level (the recursive original overflowed
+        // on the Windows CI thread in M3-52). Inheritance
+        // from the outermost element reaches the deepest.
+        const DEPTH: usize = 20_000;
+        let mut dom = Dom::new();
+        let mut parent = dom.create_element("div");
+        dom.append_child(dom.root, parent).unwrap();
+        dom.set_attribute(parent, "class", "deep-root").unwrap();
+        for _ in 1..DEPTH {
+            let next = dom.create_element("div");
+            dom.append_child(parent, next).unwrap();
+            parent = next;
+        }
+        let sheet = spiral_fmt::parse_css(".deep-root { color: #010203; font-size: 20px; }")
+            .expect("css parse");
+
+        let mut cache = StyleCache::new(&sheet);
+        let cached = cache.resolve(&dom, parent);
+        let plain = ResolvedStyle::resolve(&dom, parent, &sheet);
+        assert_eq!(cached.color, plain.color);
+        assert_eq!(cached.font_size, plain.font_size);
+        assert_eq!(cached.font_size, Some(Value::Length(20.0)));
+        assert!(cached.color.is_some());
     }
 
     #[test]
