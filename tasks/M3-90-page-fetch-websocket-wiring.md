@@ -1,7 +1,7 @@
 ---
 id: M3-90
 title: Wire page fetch()/WebSocket to a Connect context in the renderer
-status: claimed
+status: done
 branch: task/M3-90
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -109,4 +109,125 @@ through the user-driven window path.
 
 ## Result
 
-_Not started._
+Page `fetch()`/`WebSocket` run in the renderer under a
+`Connect` security context (ADR 0049). What changed, by
+crate:
+
+- **`spiral-vortex` — new `builtins/fetch.rs`.** Minimal
+  spec-shaped `fetch`, `WebSocket`, `Response` and
+  `Headers` builtins installed per page realm by
+  `Vortex::attach_page_network` (the `attach_page_dom`
+  shape: the natives need the host queue). `fetch()`
+  validates/normalises (forbidden headers filtered,
+  forbidden methods and GET/HEAD bodies rejected,
+  non-`cors` modes, non-`follow` redirects, `signal` and
+  non-http(s) URLs refused by name), enqueues a
+  `PendingFetch` with the returned Promise's resolving
+  functions and returns it pending. `WebSocket` enqueues
+  dial/send/close operations against a socket id in the
+  object's internal slot; `Response` (buffered body,
+  `text()`/`json()`/`arrayBuffer()`) and `Headers`
+  (get/has/set/append/delete/forEach/entries/keys/values)
+  are built Vortex-side. Host surface:
+  `create_fetch_response`, `fetch_type_error`,
+  `deliver_websocket_event` (readyState + `on*` handlers
+  + registered listeners). Five colocated tests cover
+  enqueue→settle chains, by-name rejections, header
+  forms, the WebSocket open/message/close flow, and the
+  Headers/Response constructors. Deviation from the
+  sketch's letter: the globals arrive via the attach
+  call rather than `install_globals`, because the
+  natives must capture the host queue (recorded in
+  ADR 0049); no new IPC shape was needed, so the
+  sketch's ADR condition is met by recording the bridge
+  decision itself.
+- **`spiral-browser` — `spiral-renderer.rs`.** A
+  `PageNetworkHost` (queue, socket writers, reader
+  tasks, closed set; dropped with the retained runtime,
+  tasks aborted in `Drop`) plus `drain_page_network`:
+  executes queued fetches through the session client
+  under a `Connect` context (document context clone with
+  `fetch_kind` swapped, restored after the batch;
+  bare document context synthesised when none is
+  installed), settles Promises, processes dial/send/
+  close operations, answers pings and delivers reader
+  events, and pumps microtasks between bounded rounds.
+  Drained after each script stage and lifecycle dispatch
+  during load, and on every retained-loop pump
+  (`pump_retained` is now async; the `Pump` IPC arm
+  awaits it). Response headers exposed to script are
+  filtered renderer-side (`set-cookie` never;
+  cross-origin safelist + `Access-Control-Expose-Headers`).
+  `connect_websocket` thereby gains its binary caller
+  through the broker like every renderer connection.
+- **`spiral-network`.** `request_with_headers` (caller
+  headers into preflight planning/cache key/actual hops;
+  first `content-type` becomes the hop type; `Authorization`
+  dropped on cross-origin redirects; generalised
+  preflight header naming), `HttpResponse::final_url`
+  (in `spiral-core`, populated by both engines), and a
+  split `WebSocket` (`WebSocketReader`/`WebSocketWriter`
+  via `WebSocket::split`, frame helpers extracted) so
+  the renderer receives on a task while sending from its
+  own loop without cancelling a pending `recv` mid-frame.
+  New tests: caller-header preflight in
+  `tests/cors_preflight.rs`; split-halves unit test in
+  `src/websocket.rs`.
+- **Docs.** ADR 0049 (bridge decision, alternatives,
+  subset gaps); `docs/product-feature-map.md` moves
+  M3-90 to Shipped (Networking + Page JavaScript rows)
+  and lists M3-103/M3-104 open; CHANGELOG entry.
+
+Regression evidence (`page_fetch_connect.rs`, through
+the windowed shell against two loopback origins): a
+cross-origin PUT `fetch()` preflights with the document
+`Origin` naming `x-custom`/`content-type`, the actual
+request carries `Origin`, caller headers and body, and
+the presented frame shows the granted body plus the
+exposed header with the unexposed one hidden; a
+preflighted fetch whose actual response has no grant
+rejects (`Refused:yes`) instead of reaching script; a
+page WebSocket dials the echo server through the broker
+carrying the document `Origin` and delivers the echo to
+`onmessage`. The WebSocket `wss` STS recording itself is
+M3-47's `connect_websocket` behaviour — now reachable
+from the binary, but a windowed test cannot present a
+certificate the renderer's webpki roots trust, so
+recording stays covered by `spiral-network`'s TLS tests
+(`wss_handshake_records_hsts`, green in `just check`).
+
+Commands run (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-network --lib websocket` — 17 passed.
+- `cargo test -p spiral-network --test cors_preflight` —
+  30 passed (29 pre-existing + new caller-header case).
+- `cargo test -p spiral-vortex --lib fetch` — 5 passed.
+- `cargo test -p spiral-browser --test page_fetch_connect`
+  — 1 passed.
+- `cargo check -p spiral-browser --all-targets` — clean.
+- `cargo fmt --all` — applied (no unrelated files touched).
+- `just check` — ALL GREEN (fmt, clippy, workspace tests,
+  build, orphan-exports, tool-coverage and doc-drift
+  audits). An earlier run in the same session reached the
+  docs audit and named exactly the expected pre-flip drift
+  (M3-90 listed shipped while `claimed`); after this status
+  flip the rerun is fully green, doc-drift at 0 findings.
+
+Leftovers (each named in the code/docs beside the gap):
+
+- Left open → M3-103 (`tasks/M3-103-page-fetch-depth.md`,
+  created here): `Request` constructor, `FormData`/`Blob`/
+  `URLSearchParams` bodies, `no-cors`/`manual` modes,
+  `data:` fetch, exact `credentials` modes and the
+  expose-headers wildcard credential rule, `AbortSignal`,
+  streamed response bodies.
+- Left open → M3-104 (`tasks/M3-104-websocket-depth.md`,
+  created here): subprotocol negotiation, `Blob`/
+  `ArrayBuffer` payloads and `binaryType`, backpressure
+  honesty for `bufferedAmount`, close code/reason on the
+  wire.
+
+No other leftovers. `broker.rs` needed no change: the
+broker already carries the `WebSocket` purpose M3-34
+built.

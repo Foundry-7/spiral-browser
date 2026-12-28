@@ -82,9 +82,15 @@ use spiral_network::policy::{
 #[cfg(any(unix, windows))]
 use spiral_network::{
     document_security_context, navigation_security_context, Client, ResponseSecurityHeaders,
+    SecurityContext, WebSocketMessage, WebSocketReader, WebSocketWriter,
 };
 #[cfg(any(unix, windows))]
 use spiral_socket_handoff::HandoffChannel;
+#[cfg(any(unix, windows))]
+use spiral_vortex::builtins::fetch::{
+    new_page_network_queue, FetchResponseData, PageNetworkQueue, PendingFetch, WebSocketEvent,
+    WsData, WsOp,
+};
 #[cfg(any(unix, windows))]
 use spiral_vortex::dom_bindings::{dispatch_page_event, new_listener_registry, PageDom};
 #[cfg(any(unix, windows))]
@@ -1264,6 +1270,12 @@ struct RetainedRuntime {
     listeners: spiral_vortex::dom_bindings::PageListeners,
     document: JsValue,
     window: JsValue,
+    /// The page's fetch/WebSocket host state (M3-90): the
+    /// queue the Vortex natives enqueue into, plus every
+    /// dialled socket's writer and reader task. Dropped
+    /// with the runtime on adoption (tasks aborted in its
+    /// `Drop`).
+    network: PageNetworkHost,
 }
 
 #[cfg(any(unix, windows))]
@@ -1283,6 +1295,554 @@ impl RetainedRuntime {
     fn live_node(&mut self, _id: spiral_dom::NodeId) -> Option<JsValue> {
         None
     }
+}
+
+/// One event forwarded from a socket's reader task
+/// (M3-90): the split reader half is driven to completion
+/// on its own task so receiving never cancels mid-frame
+/// behind a send; the host drains these at its pump points.
+#[cfg(any(unix, windows))]
+enum HostWsEvent {
+    Message(WebSocketMessage),
+    Ended,
+    Failed(String),
+}
+
+/// The renderer-side host state for one page's fetch/
+/// WebSocket queue (M3-90): socket writers, reader tasks,
+/// delivered-event bookkeeping. Dropping the host (page
+/// retirement) aborts every reader task.
+#[cfg(any(unix, windows))]
+struct PageNetworkHost {
+    queue: PageNetworkQueue,
+    writers: HashMap<u64, WebSocketWriter>,
+    tasks: HashMap<u64, tokio::task::AbortHandle>,
+    sockets: HashMap<u64, JsValue>,
+    closed: std::collections::HashSet<u64>,
+    events_rx: tokio::sync::mpsc::Receiver<(u64, HostWsEvent)>,
+    events_tx: tokio::sync::mpsc::Sender<(u64, HostWsEvent)>,
+}
+
+#[cfg(any(unix, windows))]
+impl PageNetworkHost {
+    fn new(queue: PageNetworkQueue) -> Self {
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(64);
+        Self {
+            queue,
+            writers: HashMap::new(),
+            tasks: HashMap::new(),
+            sockets: HashMap::new(),
+            closed: std::collections::HashSet::new(),
+            events_rx,
+            events_tx,
+        }
+    }
+
+    fn spawn_reader(&mut self, id: u64, mut reader: WebSocketReader) {
+        let tx = self.events_tx.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                match reader.recv().await {
+                    Ok(Some(message)) => {
+                        let last = matches!(message, WebSocketMessage::Close(_));
+                        if tx.send((id, HostWsEvent::Message(message))).await.is_err() {
+                            break;
+                        }
+                        if last {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send((id, HostWsEvent::Ended)).await;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = tx.send((id, HostWsEvent::Failed(err.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        self.tasks.insert(id, handle.abort_handle());
+    }
+
+    fn abort_task(&mut self, id: u64) {
+        if let Some(handle) = self.tasks.remove(&id) {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for PageNetworkHost {
+    fn drop(&mut self) {
+        for (_, handle) in self.tasks.drain() {
+            handle.abort();
+        }
+    }
+}
+
+/// The `Connect` security context for page fetch/WebSocket
+/// execution (M3-90): the installed document context with
+/// its fetch kind swapped to `Connect` (the document
+/// context's own URL and response-header policies carry
+/// over, so CSP `connect-src`, mixed content, referrer and
+/// partitioning judge exactly as for other subresources).
+/// With no (non-navigation) document context installed, a
+/// bare document context over `document_url` is synthesised.
+#[cfg(any(unix, windows))]
+fn connect_context(client: &Client<BrokerOnlyResolver>, document_url: &Url) -> SecurityContext {
+    match client.security_context() {
+        Some(mut context) if !context.is_navigation => {
+            context.fetch_kind = CspFetchKind::Connect;
+            context
+        }
+        _ => {
+            let mut context = document_security_context(
+                document_url,
+                &ResponseSecurityHeaders::default(),
+                &[],
+                None,
+            );
+            context.fetch_kind = CspFetchKind::Connect;
+            context
+        }
+    }
+}
+
+/// The script-visible response for one completed fetch
+/// (M3-90, ADR 0049): `set-cookie` values are never exposed
+/// to script, and cross-origin responses expose only
+/// CORS-safelisted response headers plus names the response
+/// lists in `Access-Control-Expose-Headers` (`*` exposes
+/// all non-cookie headers in this subset).
+#[cfg(any(unix, windows))]
+fn exposed_fetch_response(
+    document_url: &Url,
+    request_url: &str,
+    response: &spiral_network::HttpResponse,
+) -> FetchResponseData {
+    let final_url = if response.final_url.is_empty() {
+        request_url.to_string()
+    } else {
+        response.final_url.clone()
+    };
+    let final_parsed = Url::parse(&final_url).unwrap_or_else(|_| document_url.clone());
+    let cross_origin = !spiral_network::policy::is_same_origin(document_url, &final_parsed);
+    let expose_header = response
+        .headers
+        .get("access-control-expose-headers")
+        .cloned()
+        .unwrap_or_default();
+    let exposed: std::collections::HashSet<String> = expose_header
+        .split(',')
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let wildcard = exposed.contains("*");
+    let mut headers: Vec<(String, String)> = response
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            if lower == "set-cookie" || lower == "set-cookie2" {
+                return None;
+            }
+            if cross_origin
+                && !wildcard
+                && !spiral_network::policy::is_safelisted_response_header(&lower)
+                && !exposed.contains(&lower)
+            {
+                return None;
+            }
+            Some((lower, value.clone()))
+        })
+        .collect();
+    headers.sort();
+    FetchResponseData {
+        status: response.status,
+        headers,
+        body: response.body.clone(),
+        redirected: final_url != request_url,
+        url: final_url,
+    }
+}
+
+/// Deliver one WebSocket event, logging handler failures
+/// the way other host dispatch sites do (M3-90).
+#[cfg(any(unix, windows))]
+fn deliver_ws_event(
+    vortex: &mut Vortex,
+    queue: &PageNetworkQueue,
+    socket: &JsValue,
+    event: WebSocketEvent,
+    what: &str,
+) {
+    if let Err(err) = vortex.deliver_websocket_event(queue, socket, event) {
+        eprintln!("spiral-renderer: WebSocket {what} handler failed: {err:?}");
+    }
+}
+
+/// Drain one page's network queue (M3-90): execute queued
+/// fetches through `client` under a `Connect` context,
+/// settle their Promises, process WebSocket dial/send/close
+/// operations, deliver reader-task events, and pump
+/// microtasks between rounds so `.then` chains and event
+/// handlers that queue further work are followed — bounded
+/// to `MAX_ROUNDS` rounds so a self-chaining fetch loop
+/// cannot hold the navigation forever. Returns whether any
+/// work was processed (retained pumps repaint on it).
+#[cfg(any(unix, windows))]
+async fn drain_page_network(
+    client: &Client<BrokerOnlyResolver>,
+    vortex: &mut Vortex,
+    host: &mut PageNetworkHost,
+    document_url: &Url,
+) -> bool {
+    const MAX_ROUNDS: usize = 64;
+    let mut any_progress = false;
+    for _round in 0..MAX_ROUNDS {
+        let mut progress = false;
+
+        let pending: Vec<PendingFetch> = host.queue.borrow_mut().fetches.drain(..).collect();
+        if !pending.is_empty() {
+            progress = true;
+            any_progress = true;
+            let previous = client.security_context();
+            client.set_security_context(Some(connect_context(client, document_url)));
+            for fetch in pending {
+                let request = &fetch.request;
+                match client
+                    .request_with_headers(
+                        &request.method,
+                        &request.url,
+                        &request.headers,
+                        &request.body,
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        let data = exposed_fetch_response(document_url, &request.url, &response);
+                        let value = vortex.create_fetch_response(data);
+                        if let Err(err) = vortex.call_value(
+                            fetch.resolve.clone(),
+                            JsValue::Undefined,
+                            vec![value],
+                        ) {
+                            eprintln!(
+                                "spiral-renderer: settling fetch promise for {} failed: {err:?}",
+                                request.url
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let reason = vortex.fetch_type_error(&err.to_string());
+                        if let Err(call_err) = vortex.call_value(
+                            fetch.reject.clone(),
+                            JsValue::Undefined,
+                            vec![reason],
+                        ) {
+                            eprintln!(
+                                "spiral-renderer: rejecting fetch promise for {} failed: {call_err:?}",
+                                request.url
+                            );
+                        }
+                    }
+                }
+            }
+            client.set_security_context(previous);
+        }
+
+        let ops: Vec<WsOp> = host.queue.borrow_mut().ws_ops.drain(..).collect();
+        if !ops.is_empty() {
+            progress = true;
+            any_progress = true;
+        }
+        for op in ops {
+            match op {
+                WsOp::Dial {
+                    id,
+                    url,
+                    protocols,
+                    socket,
+                } => {
+                    if host.closed.contains(&id) {
+                        continue;
+                    }
+                    if !protocols.is_empty() {
+                        host.closed.insert(id);
+                        deliver_ws_event(
+                            vortex,
+                            &host.queue,
+                            &socket,
+                            WebSocketEvent::Error(format!(
+                                "WebSocket subprotocol negotiation is not supported \
+                                 in this subset (requested {protocols:?})"
+                            )),
+                            "error",
+                        );
+                        deliver_ws_event(
+                            vortex,
+                            &host.queue,
+                            &socket,
+                            WebSocketEvent::Close {
+                                code: 1006,
+                                reason: String::new(),
+                                was_clean: false,
+                            },
+                            "close",
+                        );
+                        continue;
+                    }
+                    if host.queue.borrow().aborted_ws.contains(&id) {
+                        host.closed.insert(id);
+                        deliver_ws_event(
+                            vortex,
+                            &host.queue,
+                            &socket,
+                            WebSocketEvent::Close {
+                                code: 1006,
+                                reason: String::new(),
+                                was_clean: false,
+                            },
+                            "close",
+                        );
+                        continue;
+                    }
+                    host.sockets.insert(id, socket.clone());
+                    let previous = client.security_context();
+                    client.set_security_context(Some(connect_context(client, document_url)));
+                    let dial = client.connect_websocket(&url).await;
+                    client.set_security_context(previous);
+                    match dial {
+                        Ok(ws) => {
+                            let (reader, writer) = ws.split();
+                            host.writers.insert(id, writer);
+                            host.spawn_reader(id, reader);
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Open,
+                                "open",
+                            );
+                        }
+                        Err(err) => {
+                            host.closed.insert(id);
+                            host.sockets.remove(&id);
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Error(err.to_string()),
+                                "error",
+                            );
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Close {
+                                    code: 1006,
+                                    reason: String::new(),
+                                    was_clean: false,
+                                },
+                                "close",
+                            );
+                        }
+                    }
+                }
+                WsOp::Send { id, data } => {
+                    if host.closed.contains(&id) {
+                        continue;
+                    }
+                    let send_result = match host.writers.get_mut(&id) {
+                        Some(writer) => match &data {
+                            WsData::Text(text) => writer.send_text(text).await,
+                            WsData::Binary(bytes) => writer.send_binary(bytes).await,
+                        },
+                        None => Err(spiral_core::Error::Network(
+                            "socket is not open".to_string(),
+                        )),
+                    };
+                    if let Err(err) = send_result {
+                        eprintln!("spiral-renderer: WebSocket send for socket {id} failed: {err}");
+                        host.writers.remove(&id);
+                        host.abort_task(id);
+                        host.closed.insert(id);
+                        if let Some(socket) = host.sockets.get(&id).cloned() {
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Error(err.to_string()),
+                                "error",
+                            );
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Close {
+                                    code: 1006,
+                                    reason: String::new(),
+                                    was_clean: false,
+                                },
+                                "close",
+                            );
+                        }
+                    }
+                }
+                WsOp::Close { id, code, reason } => {
+                    if host.closed.contains(&id) {
+                        continue;
+                    }
+                    host.closed.insert(id);
+                    let had_writer = host.writers.contains_key(&id);
+                    if let Some(mut writer) = host.writers.remove(&id) {
+                        if let Err(err) = writer.close().await {
+                            eprintln!(
+                                "spiral-renderer: WebSocket close frame for socket {id} failed: {err}"
+                            );
+                        }
+                    }
+                    host.abort_task(id);
+                    if let Some(socket) = host.sockets.get(&id).cloned() {
+                        deliver_ws_event(
+                            vortex,
+                            &host.queue,
+                            &socket,
+                            WebSocketEvent::Close {
+                                code: if had_writer { code } else { 1006 },
+                                reason: if had_writer { reason } else { String::new() },
+                                was_clean: had_writer,
+                            },
+                            "close",
+                        );
+                    }
+                }
+            }
+        }
+
+        while let Ok((id, event)) = host.events_rx.try_recv() {
+            progress = true;
+            any_progress = true;
+            let socket = host.sockets.get(&id).cloned();
+            match event {
+                HostWsEvent::Message(WebSocketMessage::Text(text)) => {
+                    if let Some(socket) = socket {
+                        deliver_ws_event(
+                            vortex,
+                            &host.queue,
+                            &socket,
+                            WebSocketEvent::Message(WsData::Text(text)),
+                            "message",
+                        );
+                    }
+                }
+                HostWsEvent::Message(WebSocketMessage::Binary(bytes)) => {
+                    if let Some(socket) = socket {
+                        deliver_ws_event(
+                            vortex,
+                            &host.queue,
+                            &socket,
+                            WebSocketEvent::Message(WsData::Binary(bytes)),
+                            "message",
+                        );
+                    }
+                }
+                HostWsEvent::Message(WebSocketMessage::Ping(payload)) => {
+                    if let Some(writer) = host.writers.get_mut(&id) {
+                        if let Err(err) = writer.send_pong(&payload).await {
+                            eprintln!(
+                                "spiral-renderer: WebSocket pong for socket {id} failed: {err}"
+                            );
+                        }
+                    }
+                }
+                HostWsEvent::Message(WebSocketMessage::Pong(_)) => {}
+                HostWsEvent::Message(WebSocketMessage::Close(parsed)) => {
+                    if host.closed.insert(id) {
+                        if let Some(mut writer) = host.writers.remove(&id) {
+                            if let Err(err) = writer.close().await {
+                                eprintln!(
+                                    "spiral-renderer: WebSocket close echo for socket {id} failed: {err}"
+                                );
+                            }
+                        }
+                        host.abort_task(id);
+                        if let Some(socket) = socket {
+                            let (code, reason) = parsed.unwrap_or((1005, String::new()));
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Close {
+                                    code,
+                                    reason,
+                                    was_clean: true,
+                                },
+                                "close",
+                            );
+                        }
+                    }
+                }
+                HostWsEvent::Ended => {
+                    if host.closed.insert(id) {
+                        host.writers.remove(&id);
+                        host.abort_task(id);
+                        if let Some(socket) = socket {
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Close {
+                                    code: 1006,
+                                    reason: String::new(),
+                                    was_clean: false,
+                                },
+                                "close",
+                            );
+                        }
+                    }
+                }
+                HostWsEvent::Failed(message) => {
+                    if host.closed.insert(id) {
+                        host.writers.remove(&id);
+                        host.abort_task(id);
+                        if let Some(socket) = socket {
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Error(message),
+                                "error",
+                            );
+                            deliver_ws_event(
+                                vortex,
+                                &host.queue,
+                                &socket,
+                                WebSocketEvent::Close {
+                                    code: 1006,
+                                    reason: String::new(),
+                                    was_clean: false,
+                                },
+                                "close",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if !progress {
+            break;
+        }
+        vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+        if let Err(err) = vortex.pump() {
+            eprintln!("spiral-renderer: page network pump failed: {err:?}");
+        }
+        vortex.set_execution_deadline(None);
+    }
+    any_progress
 }
 
 /// Fingerprint of the rendered tree for change detection
@@ -1834,6 +2394,13 @@ impl RendererSession {
         }
         let listeners = new_listener_registry();
         let (document, window) = vortex.attach_page_dom(Rc::clone(dom), Rc::clone(&listeners));
+        // Page fetch/WebSocket host queue (M3-90): the Vortex
+        // natives enqueue into it; the drains below execute
+        // the work through this session's client under a
+        // Connect context at each script-stage boundary.
+        let network_queue = new_page_network_queue();
+        vortex.attach_page_network(Rc::clone(&network_queue), &final_url.as_str());
+        let mut network = PageNetworkHost::new(Rc::clone(&network_queue));
         let eval_allowed = headers.csp_policies().iter().all(csp_allows_eval);
         vortex.set_eval_allowed(eval_allowed);
 
@@ -1853,6 +2420,7 @@ impl RendererSession {
         while let Some(script) = immediate.pop_front() {
             self.run_single_script(&mut vortex, &script, final_url, &headers)
                 .await;
+            drain_page_network(&self.client, &mut vortex, &mut network, final_url).await;
             let added = {
                 let arena = dom.borrow();
                 collect_page_scripts(&arena, final_url, &mut seen)
@@ -1869,6 +2437,7 @@ impl RendererSession {
         for script in &deferred {
             self.run_single_script(&mut vortex, script, final_url, &headers)
                 .await;
+            drain_page_network(&self.client, &mut vortex, &mut network, final_url).await;
         }
 
         // Drain any scripts dynamically inserted by deferred/module scripts.
@@ -1883,6 +2452,7 @@ impl RendererSession {
             for s in &added {
                 self.run_single_script(&mut vortex, s, final_url, &headers)
                     .await;
+                drain_page_network(&self.client, &mut vortex, &mut network, final_url).await;
             }
         }
 
@@ -1896,7 +2466,9 @@ impl RendererSession {
             }
             vortex.set_execution_deadline(None);
         }
+        drain_page_network(&self.client, &mut vortex, &mut network, final_url).await;
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
+        drain_page_network(&self.client, &mut vortex, &mut network, final_url).await;
         vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
         if let Err(err) = dispatch_page_event(&mut vortex, &listeners, "window", "load", &window) {
             eprintln!("spiral-renderer: load listener failed: {err:?}");
@@ -1942,6 +2514,7 @@ impl RendererSession {
             }
         }
         pump_page_timers(&mut vortex, PAGE_TIMER_BUDGET).await;
+        drain_page_network(&self.client, &mut vortex, &mut network, final_url).await;
 
         // Retain the live runtime for post-first-paint pumps
         // (M3-71): the page's timers and listeners keep running
@@ -1955,6 +2528,7 @@ impl RendererSession {
             listeners,
             document,
             window,
+            network,
         });
     }
 
@@ -2466,11 +3040,13 @@ impl RendererSession {
         Some(rendered)
     }
 
-    /// One retained-loop pump step (M3-71): fire due timers
-    /// and drain microtasks on the adopted page's runtime,
-    /// then sync the session DOM from the shared arena.
-    /// Returns whether anything ran (and so whether the
-    /// caller should repaint and answer with a frame).
+    /// One retained-loop pump step (M3-71, M3-90): fire due
+    /// timers and drain microtasks on the adopted page's
+    /// runtime, drain its fetch/WebSocket queue under a
+    /// `Connect` context, then sync the session DOM from
+    /// the shared arena. Returns whether anything ran (and
+    /// so whether the caller should repaint and answer with
+    /// a frame).
     ///
     /// The budget generalises `pump_page_timers`' stage rule:
     /// every callback fires under a fresh per-step deadline
@@ -2481,7 +3057,11 @@ impl RendererSession {
     /// still runs. Microtask-only work counts as ran too:
     /// the arena fingerprint is compared across the pump,
     /// since the timer count alone misses it.
-    fn pump_retained(&mut self) -> bool {
+    async fn pump_retained(&mut self) -> bool {
+        let document_url = self
+            .final_url
+            .as_deref()
+            .and_then(|url| Url::parse(url).ok());
         let Some(runtime) = self.page_runtime.as_mut() else {
             return false;
         };
@@ -2508,6 +3088,16 @@ impl RendererSession {
         runtime.vortex.set_timer_deadline(Some(deadline));
         runtime.vortex.set_execution_deadline(Some(deadline));
         let fired = runtime.vortex.pump();
+        // Fetches/WebSockets queued by timers, listeners or
+        // earlier pumps run now (M3-90), under the Connect
+        // context; their handlers' microtasks drain inside.
+        let network_ran = match &document_url {
+            Some(url) => {
+                drain_page_network(&self.client, &mut runtime.vortex, &mut runtime.network, url)
+                    .await
+            }
+            None => false,
+        };
         runtime.vortex.set_execution_deadline(None);
         runtime.vortex.set_timer_deadline(None);
         let timer_ran = match &fired {
@@ -2521,7 +3111,7 @@ impl RendererSession {
             Some(before) => dom_fingerprint(&runtime.dom.borrow()) != *before,
             None => false,
         };
-        let ran = timer_ran || dom_changed;
+        let ran = timer_ran || dom_changed || network_ran;
         if ran {
             self.dom = Some(runtime.dom.borrow().clone());
         }
@@ -3957,9 +4547,10 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 // unchanged page answers with the bare
                 // completion so the browser's pump exchange
                 // resolves at once instead of timing out.
-                let ran = sessions
-                    .get_mut(&tab_id)
-                    .is_some_and(|session| session.pump_retained());
+                let ran = match sessions.get_mut(&tab_id) {
+                    Some(session) => session.pump_retained().await,
+                    None => false,
+                };
                 if ran {
                     send_view_frame(&mut transport, &mut sessions, tab_id).await?;
                 } else {

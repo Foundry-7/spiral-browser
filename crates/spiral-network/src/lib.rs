@@ -86,7 +86,7 @@ pub use policy::{
 };
 pub use pool::{ConnectionPool, PoolKey, RequestBody, Sender};
 pub use spiral_core::HttpResponse;
-pub use websocket::{WebSocket, WebSocketMessage};
+pub use websocket::{WebSocket, WebSocketMessage, WebSocketReader, WebSocketWriter};
 
 /// Per-request deadline for connect + exchange. A buffered
 /// request that does not complete within this window fails with
@@ -478,6 +478,7 @@ impl StreamingResponse {
             status: self.status,
             headers: std::mem::take(&mut self.headers),
             body,
+            final_url: self.final_url.clone(),
         })
     }
 }
@@ -1647,9 +1648,9 @@ impl<R: Resolver> Client<R> {
     /// §3.2.5; cache M3-47), now that a requester context
     /// exists: when a non-navigation [`SecurityContext`] is
     /// installed and the hop is cross-origin with the embedding
-    /// document and non-simple (non-safelisted method, or a
-    /// non-safelisted `Content-Type` — the only caller-controlled
-    /// header this client's API sends), an `OPTIONS` preflight
+    /// document and non-simple (non-safelisted method, a
+    /// non-safelisted `Content-Type`, or any non-safelisted
+    /// caller header — M3-90), an `OPTIONS` preflight
     /// goes through the normal hop machinery first (egress,
     /// filter, TLS as usual; no cookies, per spec) and
     /// [`policy::check_preflight`] decides whether the actual
@@ -1670,7 +1671,7 @@ impl<R: Resolver> Client<R> {
         &self,
         prepared: &Prepared,
         method: &Method,
-        content_type: Option<&str>,
+        planned_headers: &[(String, String)],
         original: &str,
         cors_context: Option<&CorsHopContext>,
     ) -> Result<bool> {
@@ -1687,23 +1688,35 @@ impl<R: Resolver> Client<R> {
         }
         let origin = context.origin.clone();
         // The headers the actual request would carry that count
-        // for CORS simplicity. Forbidden headers (Host, Cookie,
-        // Referer, User-Agent) never do.
-        let mut planned_headers: Vec<(String, String)> = Vec::new();
-        if let Some(content_type) = content_type {
-            planned_headers.push(("content-type".to_string(), content_type.to_string()));
-        }
+        // for CORS simplicity (M3-90: the caller's fetch headers,
+        // content type included). Forbidden headers (Host,
+        // Cookie, Referer, User-Agent) never do; the page-fetch
+        // caller filters them before this layer.
+        let planned_headers: Vec<(String, String)> = planned_headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
         let method_str = method.as_str();
         if policy::is_simple_request(method_str, &planned_headers) {
             return Ok(false);
         }
-        let request_header_names: Vec<String> = planned_headers
-            .iter()
-            .filter(|(name, value)| {
-                name == "content-type" && !policy::is_safelisted_content_type(value)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
+        // Every non-safelisted planned header must be named in
+        // `Access-Control-Request-Headers`: safelisted names
+        // (`Accept`, `Accept-Language`, `Content-Language`) are
+        // exempt, and `Content-Type` is named only when its
+        // value is not safelisted (the `check_preflight` rule).
+        let mut request_header_names: Vec<String> = Vec::new();
+        for (name, value) in &planned_headers {
+            let safelisted = matches!(
+                name.as_str(),
+                "accept" | "accept-language" | "content-language"
+            ) || (name == "content-type"
+                && policy::is_safelisted_content_type(value));
+            if !safelisted && !request_header_names.contains(name) {
+                request_header_names.push(name.clone());
+            }
+        }
+        request_header_names.sort();
         let credentials = !self.cookie_header_for(prepared, method).await.is_empty();
 
         // M3-47: a live cached grant for this exact identity
@@ -1949,10 +1962,21 @@ impl<R: Resolver> Client<R> {
         url: &str,
         chunks: Vec<Bytes>,
         content_type: Option<&str>,
+        caller_headers: Vec<(String, String)>,
     ) -> Result<HttpResponse> {
         let mut method = method.clone();
         let mut chunks = chunks;
         let mut content_type = content_type;
+        // Caller headers for `request_with_headers` (M3-90):
+        // sent on every hop's actual request (the first
+        // `content-type` entry, if any, was lifted into
+        // `content_type` by that entry point), replayed across
+        // redirects subject to the body-drop and
+        // cross-origin `Authorization` rules below.
+        let mut caller_headers: Vec<(String, String)> = caller_headers
+            .into_iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .collect();
         let mut current = parse_url(url)?;
         let mut redirects_done = 0usize;
         // M3-47: the request origin (the installed document's)
@@ -1968,11 +1992,18 @@ impl<R: Resolver> Client<R> {
             let original = current.canonical.clone();
             let cors_context =
                 self.cors_hop_context(&prepared, &method, None, redirected_cross_origin);
+            // The headers this hop's actual request will carry
+            // for CORS purposes: caller headers plus the hop
+            // `Content-Type` when the body keeps one.
+            let mut planned_headers = caller_headers.clone();
+            if let Some(content_type) = content_type {
+                planned_headers.push(("content-type".to_string(), content_type.to_string()));
+            }
             let preflighted = self
                 .maybe_cors_preflight(
                     &prepared,
                     &method,
-                    content_type,
+                    &planned_headers,
                     &original,
                     cors_context.as_ref(),
                 )
@@ -1981,10 +2012,12 @@ impl<R: Resolver> Client<R> {
             // CORS-mode and non-GET/HEAD requests under a
             // document context (navigations and no-context
             // fetches carry none — `cors_context` is `None`).
+            // M3-90: caller headers ride along after it.
             let mut extra_headers: Vec<(String, String)> = Vec::new();
             if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
                 extra_headers.push(("origin".to_string(), origin));
             }
+            extra_headers.extend(caller_headers.iter().cloned());
             let hop = self
                 .hop(
                     &prepared,
@@ -2078,6 +2111,12 @@ impl<R: Resolver> Client<R> {
                 if Self::redirect_taints_origin(document_url.as_ref(), &current.url, &next_url) {
                     redirected_cross_origin = true;
                 }
+                // M3-90 (Fetch §3.2.5/§4.5): a cross-origin
+                // redirect does not forward the caller's
+                // `Authorization` header to the new origin.
+                if !policy::is_same_origin(&current.url, &next_url) {
+                    caller_headers.retain(|(name, _)| name != "authorization");
+                }
                 let (next_method, next_chunks) = redirect_rewrite(status, &method, &chunks);
                 method = next_method;
                 // A redirect that drops the body (303, or
@@ -2115,6 +2154,7 @@ impl<R: Resolver> Client<R> {
                 status,
                 headers: headers_to_map(&headers),
                 body,
+                final_url: current.canonical.clone(),
             });
         }
     }
@@ -2137,6 +2177,56 @@ impl<R: Resolver> Client<R> {
                 url,
                 vec![Bytes::copy_from_slice(body)],
                 content_type,
+                Vec::new(),
+            ),
+        )
+        .await
+        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+    }
+
+    /// Perform a request with caller-supplied headers (M3-90,
+    /// the page `fetch()` model): `headers` ride on the actual
+    /// request of every hop (subject to the redirect rules in
+    /// `request_inner`), participate in CORS preflight
+    /// planning (non-safelisted names are named in
+    /// `Access-Control-Request-Headers` and covered by the
+    /// preflight verdict, and join the preflight-cache key),
+    /// and the first `content-type` entry (name matched
+    /// case-insensitively) becomes the hop `Content-Type`
+    /// instead of the `application/octet-stream` default
+    /// [`Self::request`] sends for a body. Header names are
+    /// lowercased here; invalid names/values surface as
+    /// [`Error::Network`] from request building, never
+    /// truncated. Forbidden-header filtering is the page
+    /// layer's job (the Fetch guard in Vortex); internal
+    /// callers using this entry point send what they pass.
+    pub async fn request_with_headers(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<HttpResponse> {
+        let parsed_method = parse_method(method)?;
+        let mut content_type: Option<String> = None;
+        let mut caller_headers: Vec<(String, String)> = Vec::new();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("content-type") {
+                if content_type.is_none() {
+                    content_type = Some(value.clone());
+                }
+            } else {
+                caller_headers.push((name.clone(), value.clone()));
+            }
+        }
+        timeout(
+            REQUEST_TIMEOUT,
+            self.request_inner(
+                &parsed_method,
+                url,
+                vec![Bytes::copy_from_slice(body)],
+                content_type.as_deref(),
+                caller_headers,
             ),
         )
         .await
@@ -2152,6 +2242,7 @@ impl<R: Resolver> Client<R> {
                 url,
                 vec![Bytes::copy_from_slice(body)],
                 Some("application/octet-stream"),
+                Vec::new(),
             ),
         )
         .await
@@ -2165,7 +2256,13 @@ impl<R: Resolver> Client<R> {
         let owned: Vec<Bytes> = chunks.iter().map(|c| Bytes::copy_from_slice(c)).collect();
         timeout(
             REQUEST_TIMEOUT,
-            self.request_inner(&Method::POST, url, owned, Some("application/octet-stream")),
+            self.request_inner(
+                &Method::POST,
+                url,
+                owned,
+                Some("application/octet-stream"),
+                Vec::new(),
+            ),
         )
         .await
         .map_err(|_| Error::Network(format!("request to {url} timed out")))?
@@ -2180,7 +2277,7 @@ impl<R: Resolver> Client<R> {
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
         timeout(
             REQUEST_TIMEOUT,
-            self.request_inner(&Method::GET, url, Vec::new(), None),
+            self.request_inner(&Method::GET, url, Vec::new(), None, Vec::new()),
         )
         .await
         .map_err(|_| Error::Network(format!("request to {url} timed out")))?
@@ -2257,7 +2354,7 @@ impl<R: Resolver> Client<R> {
                 .maybe_cors_preflight(
                     &prepared,
                     &Method::GET,
-                    None,
+                    &[],
                     &original,
                     cors_context.as_ref(),
                 )

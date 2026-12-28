@@ -75,6 +75,53 @@ impl Vortex {
         crate::dom_bindings::install_page_dom(&mut self.interpreter, dom, listeners)
     }
 
+    /// Attach the page-network surface (M3-90): install the
+    /// `fetch`/`WebSocket`/`Response`/`Headers` globals
+    /// whose natives enqueue work into `queue` (shared with
+    /// the host, which executes it outside the interpreter)
+    /// and resolve relative URLs against `base_url` (the
+    /// document URL).
+    pub fn attach_page_network(
+        &mut self,
+        queue: crate::builtins::fetch::PageNetworkQueue,
+        base_url: &str,
+    ) {
+        crate::builtins::fetch::install(&mut self.interpreter, queue, base_url);
+    }
+
+    /// Build the JS `Response` value for one completed page
+    /// fetch (M3-90, host side): the host executes the
+    /// queued request and settles the fetch Promise with
+    /// this value through the stored resolving functions.
+    pub fn create_fetch_response(
+        &mut self,
+        data: crate::builtins::fetch::FetchResponseData,
+    ) -> JsValue {
+        crate::builtins::fetch::create_response_value(&mut self.interpreter, data)
+    }
+
+    /// A `TypeError` JS value (M3-90, host side): the reason
+    /// a failed page fetch rejects its Promise with.
+    pub fn fetch_type_error(&self, message: &str) -> JsValue {
+        self.interpreter
+            .make_error("TypeError", message.to_string())
+    }
+
+    /// Deliver one WebSocket lifecycle event to a socket
+    /// object (M3-90, host side): updates `readyState` and
+    /// invokes the `on*` handler plus matching
+    /// `addEventListener` listeners. The first handler
+    /// failure surfaces after all handlers ran.
+    pub fn deliver_websocket_event(
+        &mut self,
+        queue: &crate::builtins::fetch::PageNetworkQueue,
+        socket: &JsValue,
+        event: crate::builtins::fetch::WebSocketEvent,
+    ) -> VortexResult<usize> {
+        crate::builtins::fetch::deliver_event(&mut self.interpreter, queue, socket, event)
+            .map_err(|err| self.interpreter.flow_to_engine_error(err))
+    }
+
     /// Fire due timers and drain microtasks (event-loop pump
     /// for hosts that drive the runtime incrementally, e.g.
     /// the renderer's page-script lifecycle). Returns how

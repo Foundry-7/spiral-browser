@@ -1421,3 +1421,79 @@ async fn cors_streaming_redirect_taints_origin_to_null_after_cross_origin_hop() 
          request sends Origin: null"
     );
 }
+
+#[tokio::test]
+async fn caller_header_fetch_preflights_and_sends_the_header() {
+    // M3-90: `request_with_headers` (the page fetch model) names
+    // a non-safelisted caller header in the preflight, requires
+    // its coverage, and sends it on the actual request beside
+    // the document `Origin`; the hop `Content-Type` comes from
+    // the caller header, not the `request` default.
+    let server = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "GET"),
+                    ("Access-Control-Allow-Headers", "x-custom, content-type"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", "http://example.com")],
+                "hdr-ok",
+            )
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+
+    let url = format!("{}/hdr", server.base());
+    let response = client
+        .request_with_headers(
+            "GET",
+            &url,
+            &[
+                ("X-Custom".to_string(), "yes".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            b"{}",
+        )
+        .await
+        .expect("caller-header fetch proceeds after its preflight");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"hdr-ok");
+    assert_eq!(
+        response.final_url, url,
+        "final URL after the (unredirected) chain"
+    );
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2, "preflight then actual: {recorded:?}");
+    assert_eq!(recorded[0].method, "OPTIONS");
+    assert_eq!(
+        recorded[0].header("access-control-request-headers"),
+        Some("content-type, x-custom"),
+        "both non-safelisted caller headers are named, sorted"
+    );
+    assert_eq!(recorded[1].method, "GET");
+    assert_eq!(
+        recorded[1].header("x-custom"),
+        Some("yes"),
+        "actual request carries the caller header (name lowercased)"
+    );
+    assert_eq!(
+        recorded[1].header("content-type"),
+        Some("application/json"),
+        "caller content type wins over the octet-stream default"
+    );
+    assert_eq!(
+        recorded[1].header("origin"),
+        Some("http://example.com"),
+        "actual request still carries the document Origin"
+    );
+    assert_eq!(recorded[1].body, b"{}");
+}
