@@ -14,6 +14,7 @@
 // server-errors in the bot; availability over snapshot reproducibility).
 const DEEPSEEK = { review_model: "openrouter/~deepseek/deepseek-flash-latest", review_maker: "deepseek" };
 const EMBER = { review_model: "openrouter/meta/muse-ember-1.1", review_maker: "meta" };
+const MISTRAL = { review_model: "openrouter/mistralai/mistral-5-flash", review_maker: "mistral" };
 
 function routeReview({ role, vendor: label, tier }) {
   const vendor = (label || "").trim().toLowerCase();
@@ -36,7 +37,21 @@ function routeReview({ role, vendor: label, tier }) {
     status_mode = "blocking-only";
     reason = "critical tier: the hourly review sweep (scripts/wave.sh sweep) gives the pass";
   }
-  return { author_maker, ...reviewer, status_mode, reason };
+  // Fallback for a primary run that yields no structured review:
+  // the first of Ember/Mistral/DeepSeek whose maker is neither the
+  // author's nor the primary reviewer's (owner 2026-12-27: OpenCode/
+  // OpenRouter models only — Ember, DeepSeek, Mistral).
+  const fallback = [EMBER, MISTRAL, DEEPSEEK].find(
+    (c) => c.review_maker !== author_maker && c.review_maker !== reviewer.review_maker,
+  );
+  return {
+    author_maker,
+    ...reviewer,
+    fallback_model: fallback?.review_model ?? "",
+    fallback_maker: fallback?.review_maker ?? "",
+    status_mode,
+    reason,
+  };
 }
 
 module.exports = { routeReview };
