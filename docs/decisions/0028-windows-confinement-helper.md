@@ -130,6 +130,8 @@ write is not O(1). See the 2026-12-23 amendment.)
   be reused as-is (the name is Spiral's alone in practice).
   Traverse ACEs granted on ancestors persist after the child
   exits (they grant the AppContainer SID traversal only).
+  (**Wrong** from the 2026-12-26 amendment below: entries are
+  revoked on exit.)
 - Linux remains fail-closed (`spawn_confined` errors, spawns
   nothing) until a Landlock/seccomp applicator task owns that
   surface, unchanged from M2-13.
@@ -169,3 +171,157 @@ Writable and readable roots keep the by-name call: their entry must
 reach files already inside. Setup now takes 14 to 47 ms.
 
 Entries still outlive the child; M3-48 owns removing them.
+
+## Amendment 2026-12-26 (M3-48): launch grants are revoked, edits serialised, residue swept
+
+Every launch grants its fresh AppContainer SID on the writable
+and readable roots, their ancestors, the program's ancestors and
+the program itself. Before this amendment nothing removed those
+entries: they piled up on the shared objects (the program binary
+above all) toward the access list's 64 KB ceiling — roughly
+1,300 entries — past which adding the binary grant fails, and
+with the grant gone, launches with it. The profile was deleted
+on exit, so the entries granted nobody else anything; they were
+pure accumulation.
+
+Removal now mirrors granting object for object, from one shared
+plan (`grant_targets` in the helper): roots revoke through the
+by-name call (refreshing inherited copies below them), ancestors
+and the program through the object-only call. Revocation rebuilds
+the DACL without this launch's ALLOW entries for its SID —
+byte-for-byte copies of everything else, in order — rather than
+trusting `REVOKE_ACCESS` matching on generic masks. It runs on
+every exit path, setup failure included, while the SID buffer is
+still alive, and never masks the child's result: a failed
+revocation is reported, and the profile and bookkeeping entry
+are kept so the next launch can retry.
+
+Grant and revoke are read-modify-write sequences, so two helpers
+editing one DACL at once could each read, add only their own SID,
+and write — the second write silently dropping the first entry.
+Edits now run under a named mutex serialising helpers in the
+browser's logon session, and every write is verified by
+re-reading the DACL afterwards; a lost update from any writer
+that did not take the lock is retried with backoff. The
+integration suite covers both with parallel launches against
+one root and binary, asserting no grant is lost mid-flight and
+no entry remains afterwards.
+
+A killed helper can do none of this. It leaves a registry entry
+(`%TEMP%\spiral-winlaunch-live\<helper-pid>-<profile>.txt`,
+written at profile creation — with the full grant plan, so a
+helper killed mid-grant is still sweepable, then narrowed to
+the grants actually made once granting finishes — and removed
+only after revocation and profile deletion) naming its
+profile, so
+the next launch can derive the dead SID and revoke it from the
+recorded objects that launch also touches, then retire the
+profile and entry once every recorded object has been covered.
+A launch touching only disjoint objects revokes nothing and
+retains the entry and profile for a launch that touches the
+recorded objects, instead of deleting the only record of them;
+it rewrites the retained record in place at the dead helper's
+own entry file — never under the sweeping helper's pid, which
+would leave the dead record at full width and leak a stray
+entry per sweep — to only the still-uncovered objects plus any
+target whose revocation failed, so covered objects stop
+costing work on later launches and the backlog drains
+monotonically. A sweep that revokes most of a dead launch
+therefore leaves a narrowed record naming only what remains,
+not the whole original list. A recorded object that no longer exists on disk
+counts as covered — its entries died with it, as the revoke
+paths already treat a missing object — which is what stops a
+`RendererHost` teardown (kill the helper, delete the per-renderer
+scratch root) from leaking the dead profile and entry forever:
+no later launch would ever touch the deleted root again.
+Entries written before recording existed carry no objects and
+are swept from the sweeping launch's targets but retained,
+since their remaining objects are unknowable. The bound: an
+object's stale entries come only from dead launches since the
+last launch against that object, and every launch sweeps its
+targets before granting — so after any launch, an object it
+touched carries only live launches' entries. Entries naming a
+live helper pid are never swept; only a proven-dead pid counts
+as stale (the sweeping helper's own pid reused, `OpenProcess`
+failing with `ERROR_INVALID_PARAMETER` as the HRESULT
+0x8007_0057, or the opened process already signalled exit —
+a terminated process still opens while another process holds
+a handle to it). Revoking from one object follows the by-name
+precedent of reading before writing: an object-only revocation
+asks for `WRITE_DAC` only when the DACL actually carries the
+SID, so an unwritable system ancestor (`C:\Users`) that never
+received the tuning grant revokes cleanly instead of blocking
+retirement of the dead launch. The same reading-first rule
+bounds the sweep's cost before readiness (the parent does not
+drain the helper's stderr until the child is running): a
+revocation whose SID is already absent takes no lock, the
+sweep emits one summary trace after its scan rather than one
+per entry, and — the structural bound — every helper
+diagnostic is held in a buffer and flushed only after the
+ready file is published (`OK`, or `ERR` on the failure path),
+so no per-target trace or failure report written before
+readiness can fill the unread stderr pipe and stall the
+helper inside a write, however large the retained backlog:
+measured on `test-windows`, where helpers timed out
+mid-sweep with the backlog still at full width. Residual risk, stated plainly: an
+object no
+later launch touches keeps a killed helper's entries until one
+does (and its registry entry and profile with them), and forced
+termination of the helper between revocation and profile
+deletion leaves the profile for the sweep to retire (the entries
+themselves are already gone). The `winlaunch_spawn` suite proves
+the sweep by killing a supervisor mid-sleep and asserting the
+next launch restores the ancestor, writable-root and program
+access lists.
+
+Goal 1's reproduction (the ceiling itself reasoned from the
+format, not re-measured at full size on a developer machine) is
+the suite's `full_access_list_fails_closed`: a throwaway copy of
+the probe binary, beside the probe itself in the target
+directory and outside every granted root, has its inherited
+access entries stripped (`icacls /inheritance:r`) before use,
+so no broad default grant from its directory reaches it. The
+setup then grants the current user explicit read+execute by SID
+(a correction from the round-5 head, whose `test-windows` run
+denied the control launch at `CreateProcessAsUserW` with
+`Access is denied` even though the helper trace showed its
+grant verified on the copy and every ancestor): stripping
+inheritance left the calling helper — which runs as that user
+and opens the image in the caller — with no data or execute
+entry at all, since ownership alone carries only the DACL
+rights. The current user's SID is not the per-launch
+AppContainer SID and does not appear in an AppContainer token,
+so the confined child still needs the helper's explicit program
+grant, and no broad inherited grant an AppContainer token could
+match survives on the copy. The program grant's rights were not
+changed: generic read+execute for a file already carries the
+specific read-data, execute, read-attributes, read-EA,
+synchronize and `READ_CONTROL` bits an image open requests, so
+the verified ACE was present and the missing entry was the
+caller's, removed by the strip. It is then filled natively
+until not one more entry fits under the ceiling (the suite asserts over
+65,000 bytes; the filler entries are smaller than a launch
+entry, so the headroom left when filling stops cannot fit
+one), and a confined launch of it must then fail closed with a
+typed error. The failure happens in setup, before process
+creation: the program grant is fatal, so a launch whose program
+grant could not be added is refused rather than proceeding on
+whatever default access the binary happens to carry. That
+fatality is a correction to this amendment's first version —
+the program grant was originally best-effort like the ancestor
+traverse grants, and the `test-windows` run on the round-4
+head showed the consequence: the refused grant on the filled
+copy was skipped, and the launch succeeded through the entries
+the copy had inherited from the target directory (the round-4
+claim that binaries there carry no default AppContainer grant
+is withdrawn; the filled copy's launch succeeding with its
+explicit grant refused is the evidence against it). The
+ancestor traverse grants stay best-effort — system ancestors
+are Everyone-traversable by default and their refusal changes
+nothing — but the program grant no longer shares that
+treatment. That failure mode is what unbounded accumulation
+would eventually have caused on the real binary.
+
+The earlier consequence bullet ("Traverse ACEs granted on
+ancestors persist after the child exits") is superseded by this
+amendment, as is the closing line of the 2026-12-23 amendment.

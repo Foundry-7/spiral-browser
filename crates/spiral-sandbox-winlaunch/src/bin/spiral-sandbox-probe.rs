@@ -15,6 +15,9 @@
 //!   wait; exit 0 if the child spawned and exited 0, 5 if the spawn
 //!   itself failed, 6 if the child exited non-zero.
 //! - `echo [text]` — print text (or `probe-ok`); always exit 0.
+//! - `sleep <ms>` — sleep that many milliseconds, then exit 0.
+//!   Keeps a confined child alive while a test kills its
+//!   supervisor (M3-48 killed-helper sweep).
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
@@ -84,6 +87,13 @@ fn main() -> ExitCode {
                 ExitCode::from(7)
             }
         }
+        Some("sleep") => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+            Some(ms) => {
+                std::thread::sleep(Duration::from_millis(ms));
+                ExitCode::SUCCESS
+            }
+            None => ExitCode::from(64),
+        },
         Some("echo") => {
             let text = args.get(1).map_or("probe-ok", String::as_str);
             let mut stdout = std::io::stdout().lock();
