@@ -164,6 +164,7 @@ describe('agent runner helpers', () => {
     assert.equal(makerOf('opencode-go/kimi-k3.1-pro', makers), 'moonshot');
     assert.equal(makerOf('opencode-go/glm-5.4', makers), 'zhipu');
     assert.equal(makerOf('openrouter/z-ai/glm-5.3-flash', makers), 'zhipu');
+    assert.equal(makerOf('openrouter/mistralai/mistral-5-flash', makers), 'mistral');
     assert.equal(makerOf('opencode-go/gpt-6-luna', makers), 'openai');
     assert.equal(makerOf('opencode-go/claude-haiku-5-5', makers), 'anthropic');
     assert.equal(makerOf('opencode-go/gemini-4-argon', makers), 'google');

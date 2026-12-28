@@ -4,11 +4,11 @@
 # Source URLs record where each snapshot in pages/ was taken
 # from (2026-12-22); title matching is case-insensitive and the
 # marker must be found by in-page find at least once.
-example	https://example.com	Example Domain	Example Domain
+example	https://example.com	Example Domain	documentation examples
 wikipedia	https://www.wikipedia.org	Wikipedia	Wikipedia
 gnu	https://www.gnu.org	GNU	Free Software
 kernel	https://www.kernel.org	Linux Kernel Archives	Linux Kernel
 python	https://www.python.org	Python	Python
 rust	https://www.rust-lang.org	Rust Programming Language	Rust
 debian	https://www.debian.org	Debian	Debian
-neverssl	http://neverssl.com	NeverSSL	NeverSSL
+neverssl	http://neverssl.com	NeverSSL — Getting you online	NeverSSL

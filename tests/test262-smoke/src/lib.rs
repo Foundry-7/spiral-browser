@@ -148,7 +148,8 @@ pub fn write_baseline(path: &Path, rows: &[AreaResult]) -> Result<(), String> {
     sorted.sort_by(|a, b| a.area.cmp(&b.area));
     let mut out = String::new();
     out.push_str(
-        "# Committed spiral-vortex Test262 smoke baseline (task M1-02). Columns:\n\
+        "# Committed spiral-vortex Test262 smoke baseline (M1-02; Tier A expansion\n\
+         # M3-46: 180/376, original 326-case subset 164/326). Columns:\n\
          # area<TAB>passed<TAB>total. The harness exits non-zero when an area\n\
          # drops below its row here or its total changes. Regenerate: --write-baseline\n",
     );

@@ -364,6 +364,71 @@
 # built-ins/JSON/stringify/space-string-range.js
 # built-ins/JSON/stringify/value-number-object.js
 #
+# --- M3-46 Tier A expansion (2026-12-27) ---
+#
+# Same upstream commit and licence as above. Method: per area, the
+# recursive *.js list at the pinned commit was sorted, already-vendored
+# paths excluded, and stride-sampled (index floor(i * n / add) over the
+# fresh list) to the add counts below — no outcome peeking, same
+# anti-cherry-pick rule as the original subset. Tier A per
+# docs/research/2026-12-measurement-closure.md: statements/expressions
+# semantics plus Error/JSON depth. Quotas after expansion:
+# language/expressions 65 (was 50), language/statements 50 (was 35),
+# built-ins/Error 25 (was 15), built-ins/JSON 20 (was 10); total 376
+# (was 326). Tier B/C remain ticketed (see the M3-46 research doc).
+#
+# Added files (upstream test/ relative paths):
+# built-ins/Error/cause_property.js
+# built-ins/Error/isError/error-subclass.js
+# built-ins/Error/isError/primitives.js
+# built-ins/Error/prototype/S15.11.3.1_A2_T1.js
+# built-ins/Error/prototype/constructor/prop-desc.js
+# built-ins/Error/prototype/stack/getter-error-prototype.js
+# built-ins/Error/prototype/stack/prop-desc.js
+# built-ins/Error/prototype/stack/setter-non-extensible-receiver.js
+# built-ins/Error/prototype/stack/setter-receiver-is-null-proto.js
+# built-ins/Error/prototype/toString/15.11.4.4-8-1.js
+# built-ins/JSON/15.12-0-2.js
+# built-ins/JSON/parse/15.12.1.1-0-8.js
+# built-ins/JSON/parse/15.12.1.1-g5-1.js
+# built-ins/JSON/parse/15.12.2-2-6.js
+# built-ins/JSON/parse/reviver-array-get-prop-from-prototype.js
+# built-ins/JSON/parse/reviver-object-non-configurable-prop-create.js
+# built-ins/JSON/rawJSON/not-a-constructor.js
+# built-ins/JSON/stringify/replacer-array-proxy-revoked.js
+# built-ins/JSON/stringify/space-number-object.js
+# built-ins/JSON/stringify/value-bigint.js
+# language/statements/async-function/await-as-binding-identifier-escaped.js
+# language/statements/class/async-gen-method-static/yield-star-getiter-async-returns-null-throw.js
+# language/statements/class/dstr/async-gen-meth-static-ary-ptrn-elem-ary-rest-iter.js
+# language/statements/class/dstr/gen-meth-static-ary-init-iter-no-close.js
+# language/statements/class/dstr/private-gen-meth-dflt-ary-ptrn-elision-exhausted.js
+# language/statements/class/elements/after-same-line-static-gen-private-names.js
+# language/statements/class/elements/new-sc-line-gen-rs-static-privatename-identifier-initializer.js
+# language/statements/class/elements/syntax/early-errors/grammar-privatename-whitespace-error-static-accessor-get-meth.js
+# language/statements/const/dstr/obj-ptrn-id-init-fn-name-arrow.js
+# language/statements/for-await-of/async-func-dstr-var-ary-ptrn-rest-init-ary.js
+# language/statements/for-await-of/async-gen-dstr-var-async-ary-ptrn-elem-ary-empty-init.js
+# language/statements/for-of/dstr/obj-empty-num.js
+# language/statements/for/dstr/var-ary-ptrn-elem-id-init-hole.js
+# language/statements/generators/dstr/ary-ptrn-rest-init-ary.js
+# language/statements/try/S12.14_A18_T3.js
+# language/expressions/addition/S11.6.1_A2.1_T1.js
+# language/expressions/assignment/dstr/obj-prop-elem-target-yield-ident-valid.js
+# language/expressions/async-generator/dstr/dflt-ary-ptrn-elem-ary-elision-init.js
+# language/expressions/call/spread-sngl-expr.js
+# language/expressions/class/dstr/async-gen-meth-static-dflt-ary-ptrn-elem-id-iter-val-array-prototype.js
+# language/expressions/class/dstr/meth-ary-ptrn-elem-id-init-fn-name-arrow.js
+# language/expressions/class/dstr/private-meth-obj-ptrn-prop-id.js
+# language/expressions/class/elements/multiple-definitions-rs-static-privatename-identifier-initializer.js
+# language/expressions/class/elements/syntax/early-errors/grammar-static-privatename-constructor.js
+# language/expressions/compound-assignment/btws-and-non-simple.js
+# language/expressions/dynamic-import/syntax/invalid/nested-async-arrow-function-return-await-import-defer-no-rest-param.js
+# language/expressions/function/dstr/ary-ptrn-elision-step-err.js
+# language/expressions/left-shift/bigint-errors.js
+# language/expressions/object/dstr/gen-meth-ary-ptrn-rest-ary-empty.js
+# language/expressions/object/method-definition/static-init-await-reference-normal.js
+#
 # --- Upstream licence (LICENSE, verbatim) ---
 #
 # Test262: ECMAScript Test Suite ("Software") is protected by copyright and is being 

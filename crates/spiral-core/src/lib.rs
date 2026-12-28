@@ -244,7 +244,14 @@ impl HelloMessage {
     /// Version 12 (M3-37): [`RendererToBrowser::NavigationRedirect`]
     /// reports a cross-origin navigation redirect so the browser
     /// swaps to the destination site's renderer.
-    pub const PROTOCOL_VERSION: u32 = 12;
+    ///
+    /// Version 13 (M3-71): [`BrowserToRenderer::Pump`] asks the
+    /// renderer to run one bounded step of the presented page's
+    /// retained event loop (due timers, then microtasks) and
+    /// repaint if anything changed. A version-12 renderer has no
+    /// retained loop and would drop the message, so the
+    /// handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 13;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -595,6 +602,18 @@ pub enum BrowserToRenderer {
         tab_id: TabId,
         /// Desired vertical scroll offset in logical pixels.
         scroll_y: f32,
+    },
+    /// Run one bounded step of the presented page's retained
+    /// event loop (M3-71): fire due timers and drain microtasks
+    /// under the renderer's per-callback deadline, then answer
+    /// with a repainted `Frame` when the page changed (or a
+    /// bare `NavigateComplete` when it did not, so the browser's
+    /// exchange resolves at once). The browser decides when
+    /// frames pump; the renderer never self-schedules timers
+    /// outside that cadence.
+    Pump {
+        /// Tab to pump.
+        tab_id: TabId,
     },
     /// Input event.
     InputEvent {
@@ -1548,6 +1567,17 @@ mod tests {
             IPCMessage::BrowserToRenderer(BrowserToRenderer::Resize { width, height, .. }) => {
                 assert_eq!(width, 1024.0);
                 assert_eq!(height, 768.5);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ipc_pump_round_trip() {
+        let msg = IPCMessage::BrowserToRenderer(BrowserToRenderer::Pump { tab_id: TabId(1) });
+        match round_trip(&msg) {
+            IPCMessage::BrowserToRenderer(BrowserToRenderer::Pump { tab_id }) => {
+                assert_eq!(tab_id, TabId(1));
             }
             other => panic!("unexpected variant: {other:?}"),
         }

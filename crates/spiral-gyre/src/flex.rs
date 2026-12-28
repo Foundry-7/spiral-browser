@@ -443,9 +443,13 @@ pub(crate) fn layout_flex(input: FlexInput) -> Result<FlexResult> {
         }
         if matches!(dom.get_node(*child_id), Some(Node::Text(_))) {
             // Whitespace-only text is not rendered and generates
-            // no flex item (Flexbox §4).
+            // no flex item (Flexbox §4). Preserved whitespace
+            // under `pre`-like modes is content.
             let whitespace_only = match dom.get_node(*child_id) {
-                Some(Node::Text(t)) => crate::measure::collapsed_words(&t.content).is_empty(),
+                Some(Node::Text(t)) => !crate::measure::white_space_has_content(
+                    &t.content,
+                    crate::measure::white_space_mode_for(dom, *child_id, ctx.stylesheet),
+                ),
                 _ => false,
             };
             if !whitespace_only {

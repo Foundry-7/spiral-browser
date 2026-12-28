@@ -1,19 +1,20 @@
-# Committed spiral-vortex Test262 smoke baseline (M1-02; refreshed for M2-05: 148/326). Columns:
+# Committed spiral-vortex Test262 smoke baseline (M1-02; Tier A expansion
+# M3-46: 180/376, original 326-case subset 164/326). Columns:
 # area<TAB>passed<TAB>total. The harness exits non-zero when an area
 # drops below its row here or its total changes. Regenerate: --write-baseline
-built-ins/Array	22	35
-built-ins/Boolean	5	15
-built-ins/Error	1	15
-built-ins/JSON	6	10
+built-ins/Array	23	35
+built-ins/Boolean	7	15
+built-ins/Error	2	25
+built-ins/JSON	11	20
 built-ins/Math	9	25
-built-ins/Number	9	25
+built-ins/Number	16	25
 built-ins/Object	14	25
-built-ins/String	10	25
-language/expressions	16	50
+built-ins/String	14	25
+language/expressions	21	65
 language/global-code	4	10
 language/identifiers	5	10
 language/keywords	10	10
 language/literals	9	15
 language/source-text	1	1
-language/statements	10	35
+language/statements	17	50
 language/types	17	20

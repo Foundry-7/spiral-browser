@@ -57,7 +57,7 @@ reviewers_for() { # $1 vendor, $2 tier
   local em="--agent opencode --model openrouter/meta/muse-ember-1.1 --timeout 40"
   local ds="--agent opencode --model openrouter/~deepseek/deepseek-flash-latest --timeout 40"
   local dg="--agent opencode --model opencode-go/deepseek-v4.1-flash --timeout 40"  # the same December Flash on the OpenCode Go subscription, for when the OpenRouter key is out of credit
-  local glm="--agent opencode --model openrouter/z-ai/glm-5.3-flash --timeout 40"
+  local ms="--agent opencode --model openrouter/mistralai/mistral-5-flash --timeout 40"
   local ag="--agent antigravity --ignore-budget --timeout 40"
   local cl="--agent claude --ignore-budget --timeout 40"
   local cx="--agent codex --ignore-budget --timeout 40"
@@ -66,21 +66,23 @@ reviewers_for() { # $1 vendor, $2 tier
   if [ "${SPIRAL_KEEP_BUDGET:-}" = 1 ]; then ag="${ag/ --ignore-budget/}"; cl="${cl/ --ignore-budget/}"; cx="${cx/ --ignore-budget/}"; agy="${agy/ --ignore-budget/}"; cdx="${cdx/ --ignore-budget/}"; fi
   if [ "$2" = review_critical ]; then
     case "$1" in
-      anthropic) printf '%s\n' "$agy" "$em" "$ds" "$dg" "$glm" ;;
-      deepseek)  printf '%s\n' "$agy" "$cl" "$em" "$glm" ;;
-      google)    printf '%s\n' "$cl" "$em" "$ds" "$dg" "$glm" ;;
-      meta)      printf '%s\n' "$agy" "$cl" "$ds" "$dg" "$glm" ;;
+      anthropic) printf '%s\n' "$agy" "$em" "$ds" "$dg" "$ms" ;;
+      deepseek)  printf '%s\n' "$agy" "$cl" "$em" "$ms" ;;
+      google)    printf '%s\n' "$cl" "$em" "$ds" "$dg" "$ms" ;;
+      meta)      printf '%s\n' "$agy" "$cl" "$ds" "$dg" "$ms" ;;
+      mistral)   printf '%s\n' "$agy" "$cl" "$em" "$ds" "$dg" ;;
       *)         printf '%s\n' "$agy" "$cl" "$em" "$ds" "$dg" ;;
     esac
     return
   fi
   case "$1" in
-    anthropic) printf '%s\n' "$em" "$ds" "$dg" "$glm" "$agy" ;;
+    anthropic) printf '%s\n' "$em" "$ds" "$dg" "$ms" "$agy" ;;
     deepseek)  printf '%s\n' "$em" "$cdx" "$agy" "$cl" ;;
     google)    printf '%s\n' "$em" "$ds" "$dg" "$cl" ;;
-    meta)      printf '%s\n' "$ds" "$dg" "$glm" "$agy" "$cl" ;;
-    zhipu)     printf '%s\n' "$em" "$ds" "$dg" "$agy" "$cl" ;;
-    *)         printf '%s\n' "$em" "$ds" "$dg" "$glm" "$agy" "$cl" ;;
+    meta)      printf '%s\n' "$ds" "$dg" "$ms" "$agy" "$cl" ;;
+    zhipu)     printf '%s\n' "$em" "$ds" "$dg" "$ms" "$agy" "$cl" ;;
+    mistral)   printf '%s\n' "$em" "$ds" "$dg" "$agy" "$cl" ;;
+    *)         printf '%s\n' "$em" "$ds" "$dg" "$ms" "$agy" "$cl" ;;
   esac
 }
 review() { # $1 pr; prints success|fallback|failure|nolabel|none (fallback: a critical PR approved by a cheap model)

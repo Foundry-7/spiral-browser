@@ -15,7 +15,7 @@
 
 [harnesses.claude-code]
 description = "Claude Code CLI. Reads AGENTS.md (see the CLAUDE.md pointer). Owner subscription: Claude."
-available = true
+available = false # owner-directed 2026-12-26: held for another project; auto-routing falls to opencode/antigravity-cli. Flip back to true to restore.
 vendor = "anthropic"
 cli = "claude"
 cli_package = "@anthropic-ai/claude-code"
@@ -63,7 +63,7 @@ headless = ["codex", "exec", "--model", "{model}", "-c", "model_reasoning_effort
 
 [harnesses.antigravity-cli]
 description = "Antigravity CLI (agy) on the owner's Google AI subscription: Gemini 4 models (and Claude, in a separate quota group). Reads AGENTS.md natively. Shares ~/.ll-agy and its login with the Last Light runner."
-available = true
+available = false # owner-directed 2026-12-27: no Gemini runs until owner says so; all work via OpenCode/OpenRouter. Flip back to true to restore.
 vendor = "by-model"
 # Tiers follow Last Light's M0-06g spec: the effort is baked into the model slug (agy models). review_critical must
 # differ from model_heavy, because heavyReviewRefusal refuses a review on the heavy model.
@@ -106,14 +106,14 @@ cli_version = "0.70.0"
 headless = ["gemini", "--approval-mode", "auto_edit", "-p", "{prompt}"]
 
 [harnesses.opencode]
-description = "opencode CLI using OpenRouter (owner's scoped key in CLI auth): preferred order Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash. Its vendor for the cross-vendor rule is the MODEL's maker (see [model_makers]), never 'opencode'."
+description = "opencode CLI using OpenRouter (owner's scoped key in CLI auth): preferred order Ember 1.1 > DeepSeek V4.1 Flash > Mistral 5 Flash. Its vendor for the cross-vendor rule is the MODEL's maker (see [model_makers]), never 'opencode'."
 available = true
 vendor = "by-model"
 # Tier picks and their rationale are kept in step with the Last Light toolchain (agents/toolchain.toml there).
 model_light = "openrouter/~deepseek/deepseek-flash-latest"
 # Owner 2026-12-17: OpenRouter is the provider of record for opencode dispatch, preferred order
-# Ember 1.1 > DeepSeek V4.1 Flash > GLM 5.3 Flash. Standard/review run Ember 1.1 (heavy falls back to `model`; no heavy alias, so heavyReviewRefusal never trips on normal reviews); light/docs
-# run DeepSeek Flash; GLM 5.3 Flash is the wave.sh fallback only, never a toolchain tier default.
+# Ember 1.1 > DeepSeek V4.1 Flash > Mistral 5 Flash. Standard/review run Ember 1.1 (heavy falls back to `model`; no heavy alias, so heavyReviewRefusal never trips on normal reviews); light/docs
+# run DeepSeek Flash; Mistral 5 Flash is the wave.sh fallback only, never a toolchain tier default.
 # OpenRouter is pay-as-you-go. Owner-directed 2026-12-25: an all-OpenRouter config counts as
 # unlimited for --agent auto (synthetic zero usage in usage.mjs), so the budget caps below now
 # ALSO set its synthetic headroom ceiling (the minimum cap) — removing them drops headroom to
@@ -162,6 +162,7 @@ near = 15
 prefer = ["opencode", "antigravity-cli", "codex-cli", "claude-code"]
 
 [model_makers]
+mistral = "mistral"
 gpt = "openai"
 claude = "anthropic"
 gemini = "google"
