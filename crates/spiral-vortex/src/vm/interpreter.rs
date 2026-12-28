@@ -1111,7 +1111,7 @@ impl Interpreter {
     }
 
     /// Convert an unwind signal to the public engine error.
-    fn flow_to_engine_error(&self, error: FlowError) -> VortexError {
+    pub(crate) fn flow_to_engine_error(&self, error: FlowError) -> VortexError {
         match error {
             FlowError::Engine(engine_error) => engine_error,
             FlowError::Throw(value) => {

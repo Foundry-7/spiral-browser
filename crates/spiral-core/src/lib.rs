@@ -1364,6 +1364,11 @@ pub struct HttpResponse {
     pub headers: HashMap<String, String>,
     /// Response body bytes.
     pub body: Vec<u8>,
+    /// URL of the final response after redirects (M3-90):
+    /// the canonical URL actually answered. Empty for
+    /// synthesised responses (`ok`/`with_status`); the
+    /// dialling client always fills it in.
+    pub final_url: String,
 }
 
 impl HttpResponse {
@@ -1377,6 +1382,7 @@ impl HttpResponse {
             status: 200,
             headers: HashMap::new(),
             body: Vec::new(),
+            final_url: String::new(),
         }
     }
 
@@ -1387,6 +1393,7 @@ impl HttpResponse {
             status,
             headers: HashMap::new(),
             body: Vec::new(),
+            final_url: String::new(),
         }
     }
 }
