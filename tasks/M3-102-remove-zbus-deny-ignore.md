@@ -14,6 +14,7 @@ owns:
   - CHANGELOG.md
 accept:
   - "cargo deny check advisories"
+  - "! grep -q RUSTSEC-2026-0724 deny.toml"
   - "just check"
 ---
 
