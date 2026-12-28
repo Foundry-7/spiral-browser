@@ -145,13 +145,16 @@ describe('wave.sh reviewer routing', { skip }, () => {
   });
 
   it('treats an unreadable file list as critical', () => {
+    // Gemini/Claude are held out of the runners (owner 2026-12-26/27),
+    // so the critical chain starts at the OpenRouter models.
     const r = wave(['review', '7'], {
       labels: ['vendor:meta'],
       files: [],
-      verdicts: { claude: 'failure' },
+      verdicts: { deepseek: 'failure' },
     });
     assert.equal(r.out, '#7: review failure');
-    assert.match(r.calls[0], /--effort review_critical/);
+    assert.match(r.calls[0], /deepseek.*--effort review_critical/);
+    assert.ok(r.calls.every((c) => !c.includes('--agent claude') && !c.includes('--agent antigravity')));
   });
 
   it('does not credit a crashed critical reviewer with an earlier status', () => {
@@ -203,7 +206,9 @@ describe('wave.sh sweep', { skip }, () => {
 
   it('keeps the usage caps', () => {
     const r = wave(['sweep'], { labels: ['vendor:meta'], files: [CRITICAL] });
-    assert.ok(r.calls.some((c) => c.includes('--agent claude')));
+    // Claude/Gemini held out (owner 2026-12-26/27): no sweep call may
+    // route to them while their toolchain entries are unavailable.
+    assert.ok(r.calls.every((c) => !c.includes('--agent claude') && !c.includes('--agent antigravity')));
     assert.ok(r.calls.every((c) => !c.includes('--ignore-budget')));
   });
 

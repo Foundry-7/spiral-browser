@@ -14,8 +14,8 @@ assert.notEqual(marker, -1, 'workflow writes review-message.md');
 const start = workflow.lastIndexOf("jq -Rrs '", marker);
 assert.notEqual(start, -1, 'extraction jq found');
 const programStart = start + "jq -Rrs '".length;
-const programEnd = workflow.indexOf("' \"$output\"", programStart);
-assert.notEqual(programEnd, -1, 'extraction jq ends at $output');
+const programEnd = workflow.indexOf("' \"$1\"", programStart);
+assert.notEqual(programEnd, -1, 'extraction jq ends at $1 (parameterised for the fallback retry)');
 const program = workflow.slice(programStart, programEnd);
 
 function extract(events) {
@@ -49,7 +49,7 @@ describe('review bot extraction (M3-67)', () => {
       text('msg_3', 'Let me double-check one more file.'),
     ]);
     assert.match(out, /<h3>Spiral review<\/h3>/);
-    assert.match(out, /spiral-review-meta/);
+    assert.ok(workflow.includes('grep -qF "$marker_prefix$REVIEW_HEAD_SHA"'));
     assert.doesNotMatch(out, /double-check/);
   });
 
@@ -126,5 +126,23 @@ describe('review bot extraction (M3-67)', () => {
     ]);
     assert.match(out, /Spiral review/);
     assert.doesNotMatch(out, /tool output/);
+  });
+});
+
+describe('review bot fallback retry wiring (M3-67 follow-up)', () => {
+  it('extract_review is parameterised and the fallback reruns extraction on its own output', () => {
+    assert.match(workflow, /extract_review\(\) \{ jq -Rrs /);
+    assert.match(workflow, /extract_review "\$output\.fallback"/);
+    // The jq input is the function's argument, never a hardcoded file.
+    assert.ok(workflow.includes(`end)' "$1"`), 'jq input is the function argument');
+    assert.ok(!workflow.includes(`end)' "$output"`), 'jq input is not hardcoded to $output');
+  });
+
+  it('retries only when no structured review for this head was produced, and reports the used model', () => {
+    assert.match(workflow, /REVIEW_FALLBACK_MODEL/);
+    assert.ok(workflow.includes('run_review_model "$REVIEW_FALLBACK_MODEL" "$output.fallback"'));
+    assert.ok(workflow.includes('grep -qF "$marker_prefix$REVIEW_HEAD_SHA"'));
+    assert.match(workflow, /used_model=/);
+    assert.match(workflow, /steps\.review-run\.outputs\.used_model/);
   });
 });
