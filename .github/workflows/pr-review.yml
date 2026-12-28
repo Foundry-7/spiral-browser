@@ -521,6 +521,8 @@ jobs:
           AUTHOR_TRUSTED: ${{ steps.author.outputs.trusted }}
           AUTHOR_MAKER: ${{ steps.author.outputs.author_maker }}
           REVIEW_MODEL: ${{ steps.author.outputs.review_model }}
+          REVIEW_FALLBACK_MODEL: ${{ steps.author.outputs.fallback_model }}
+          REVIEW_FALLBACK_MAKER: ${{ steps.author.outputs.fallback_maker }}
           PR_BASE_REF: ${{ steps.pr.outputs.base_ref }}
           PR_HEAD_REF: ${{ steps.pr.outputs.head_ref }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
@@ -533,8 +535,7 @@ jobs:
           echo "Review model: $REVIEW_MODEL (maker ${{ steps.author.outputs.review_maker }})"
           echo "Review timeout: $REVIEW_TIMEOUT"
           output="$RUNNER_TEMP/review.jsonl"
-          set +e
-          timeout --signal=TERM --kill-after=30s "$REVIEW_TIMEOUT" opencode run --format json --agent spiral-review-bot -m "$REVIEW_MODEL" "A pull request in the Spiral Browser repository needs one unified correctness, task-contract, repository-guidance, and evidence review. Its data is in .spiral-context/.
+          prompt="A pull request in the Spiral Browser repository needs one unified correctness, task-contract, repository-guidance, and evidence review. Its data is in .spiral-context/.
 
           This may be a repeated review request. Before writing a new review, inspect prior PR comments, bot comments, reviews, inline comments, and the commit timeline. Compare prior findings against commits pushed after those comments, then only repeat findings that still exist in the current diff/current file state.
 
@@ -554,8 +555,16 @@ jobs:
           Author maker: $AUTHOR_MAKER
           Base: $PR_BASE_REF
           Head: $PR_HEAD_REPO_OWNER:$PR_HEAD_REF
-          Required reviewed HEAD: $REVIEW_HEAD_SHA" | tee "$output"
-          review_status="${PIPESTATUS[0]}"
+          Required reviewed HEAD: $REVIEW_HEAD_SHA"
+          used_model="$REVIEW_MODEL"
+          used_maker="${{ steps.author.outputs.review_maker }}"
+          run_review_model() {
+            timeout --signal=TERM --kill-after=30s "$REVIEW_TIMEOUT" opencode run --format json --agent spiral-review-bot -m "$1" "$prompt" | tee "$2"
+            return "${PIPESTATUS[0]}"
+          }
+          set +e
+          run_review_model "$REVIEW_MODEL" "$output"
+          review_status=$?
           set -e
           # Extract the structured review message (M3-67): the agent's
           # final text is not always the review, so search earlier
@@ -568,7 +577,7 @@ jobs:
           # wins over earlier drafts, however its marker is spaced.
           # With no structured message the last message is used so
           # unstructured runs fail closed.
-          jq -Rrs '[split("\n")[] | fromjson? | select(.type == "text")] as $texts
+          extract_review() { jq -Rrs '[split("\n")[] | fromjson? | select(.type == "text")] as $texts
             | (reduce $texts[] as $t ([]; if index($t.part.messageID) then . else . + [$t.part.messageID] end)) as $ids
             | ([$ids[] as $id | [$texts[] | select(.part.messageID == $id) | .part.text] | join("\n\n")]) as $messages
             | def marker_ok: ((split("\n") | map(select(test("\\S"))) | last // "") | test("^<!-- spiral-review-meta \\{\"head\":\"" + ($ENV.REVIEW_HEAD_SHA // "") + "\""));
@@ -577,8 +586,27 @@ jobs:
               def attempts_review: ((split("\n") | any(startswith("<h3>Spiral review</h3>"))) or (split("\n") | any(test("^\\s*<!-- spiral-review-meta "))));
               (($messages | last) // "") as $final
             | (if (($final | final_shape) or ($final | attempts_review)) then $final
-               else ([$messages[] | select(strict_shape)] | last) // $final end)' "$output" \
-            > "$RUNNER_TEMP/review-message.md"
+               else ([$messages[] | select(strict_shape)] | last) // $final end)' "$1" \
+            > "$RUNNER_TEMP/review-message.md"; }
+          extract_review "$output"
+          # Retry once with the fallback model only when the primary
+          # produced no structured review for this head (heading plus
+          # its head-bound marker), mirroring the extraction shape.
+          marker_prefix='<!-- spiral-review-meta {"head":"'
+          if ! { grep -q '<h3>Spiral review</h3>' "$RUNNER_TEMP/review-message.md" && grep -qF "$marker_prefix$REVIEW_HEAD_SHA" "$RUNNER_TEMP/review-message.md"; }; then
+            if [ -n "$REVIEW_FALLBACK_MODEL" ]; then
+              echo "::warning::Primary review model yielded no structured review; retrying once with fallback $REVIEW_FALLBACK_MODEL (maker $REVIEW_FALLBACK_MAKER)"
+              set +e
+              run_review_model "$REVIEW_FALLBACK_MODEL" "$output.fallback"
+              review_status=$?
+              set -e
+              extract_review "$output.fallback"
+              used_model="$REVIEW_FALLBACK_MODEL"
+              used_maker="$REVIEW_FALLBACK_MAKER"
+            fi
+          fi
+          echo "used_model=$used_model" >> "$GITHUB_OUTPUT"
+          echo "used_maker=$used_maker" >> "$GITHUB_OUTPUT"
           review_duration="$(( $(date +%s) - review_started_epoch ))"
           echo "Review duration: ${review_duration}s"
           echo "duration_seconds=$review_duration" >> "$GITHUB_OUTPUT"
@@ -634,8 +662,8 @@ jobs:
           REVIEW_RUN_OUTCOME: ${{ steps.review-run.outcome }}
           REVIEW_TIMED_OUT: ${{ steps.review-run.outputs.timed_out }}
           REVIEW_DURATION_SECONDS: ${{ steps.review-run.outputs.duration_seconds }}
-          REVIEW_MODEL: ${{ steps.author.outputs.review_model }}
-          REVIEW_MAKER: ${{ steps.author.outputs.review_maker }}
+          REVIEW_MODEL: ${{ steps.review-run.outputs.used_model || steps.author.outputs.review_model }}
+          REVIEW_MAKER: ${{ steps.review-run.outputs.used_maker || steps.author.outputs.review_maker }}
           STATUS_MODE: ${{ steps.author.outputs.status_mode }}
           STATUS_REASON: ${{ steps.author.outputs.reason }}
           REACTION_ENDPOINT: ${{ steps.manual-reaction.outputs.endpoint }}

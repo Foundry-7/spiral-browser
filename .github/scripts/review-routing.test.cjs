@@ -44,6 +44,22 @@ test("label casing does not hide a shared maker", () => {
   assert.equal(r.review_maker, "meta");
 });
 
+test("fallback is the first OpenRouter model neither by the author nor the primary reviewer", () => {
+  // OpenCode/OpenRouter rotation only (owner 2026-12-26/27): Ember,
+  // DeepSeek, Mistral — no Claude/Gemini anywhere in bot routing.
+  assert.equal(route({ vendor: "deepseek" }).fallback_maker, "mistral");
+  assert.equal(route({ vendor: "meta" }).fallback_maker, "mistral");
+  assert.equal(route({ vendor: "mistral" }).fallback_maker, "meta");
+  assert.equal(route({ vendor: "anthropic" }).fallback_maker, "meta");
+  assert.equal(route({ vendor: "google" }).fallback_maker, "meta");
+  for (const vendor of ["deepseek", "meta", "mistral", "anthropic", "google"]) {
+    const r = route({ vendor });
+    assert.notEqual(r.fallback_maker, r.review_maker, vendor);
+    assert.notEqual(r.fallback_maker, r.author_maker, vendor);
+    assert.match(r.fallback_model, /^openrouter\//, vendor);
+  }
+});
+
 test("the bot agent's default model is the one routing picks", () => {
   const agent = readFileSync(join(__dirname, "..", "..", ".opencode", "agent", "spiral-review-bot.md"), "utf8");
   assert.ok(agent.includes(`\nmodel: ${route({}).review_model}\n`));
