@@ -1,9 +1,9 @@
 ---
 id: M3-86
 title: Profile the renderer on large real-world pages and fix the top hotspots
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-86
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-13
 owns:
