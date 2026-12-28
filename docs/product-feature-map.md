@@ -54,12 +54,12 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Agent trust from origin, MCP token | M3-20, M3-27, M3-45 | M3-73 |
 | Readable page text | M3-38, M3-39, M3-57, M3-41 | M3-69 |
 | Agent (MCP) server started from the browser | — | M3-61 |
-| Page JavaScript execution | M3-24, M3-45, M3-71 | M3-72, M3-74, M3-75, M3-91 |
+| Page JavaScript execution | M3-24, M3-45, M3-71, M3-90 | M3-72, M3-74, M3-75, M3-91, M3-103, M3-104 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | M3-05 | M3-88, M3-89 |
 | Measurement closure (corpus, layout WPT, Speedometer) | M3-06, M3-46 | M3-101, M3-100, M3-94, M3-95, M3-98 |
-| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47 | M3-62, M3-10, M3-78, M3-79, M3-12 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90 | M3-62, M3-10, M3-78, M3-79, M3-12 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | — | M3-31 |
 

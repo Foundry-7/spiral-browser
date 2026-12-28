@@ -130,7 +130,11 @@ via Gyre measure and draw, system fonts deferred to M3-69;
 M3-57),
 0048 WebDriver BiDi subset (loopback WebSocket behind the
 same gated outcome as MCP, per-launch bearer token, named
-command subset with by-name refusals; M3-05).
+command subset with by-name refusals; M3-05),
+0049 page fetch and WebSocket through the renderer Connect
+context (host-queue bridge from synchronous Vortex to the
+async renderer client, no new IPC, caller headers into
+preflight planning; M3-90).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

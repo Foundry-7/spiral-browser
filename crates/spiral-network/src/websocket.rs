@@ -267,88 +267,260 @@ impl WebSocket {
     }
 
     async fn send_frame(&mut self, opcode: Opcode, payload: &[u8]) -> Result<()> {
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | opcode.bits());
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | len as u8);
-        } else if len <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        let mut mask = [0u8; 4];
-        getrandom::fill(&mut mask)
-            .map_err(|e| Error::Network(format!("WebSocket mask generation failed: {e}")))?;
-        frame.extend_from_slice(&mask);
-        frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
-        self.stream
-            .write_all(&frame)
-            .await
-            .map_err(|e| Error::Network(format!("WebSocket send failed: {e}")))?;
-        self.stream
-            .flush()
-            .await
-            .map_err(|e| Error::Network(format!("WebSocket send failed: {e}")))?;
-        Ok(())
+        send_frame_to(&mut self.stream, opcode, payload).await
     }
 
     async fn read_frame(&mut self) -> Result<Option<(bool, Opcode, Vec<u8>)>> {
-        // Read the first header byte on its own so a clean EOF
-        // at a frame boundary (`Ok(None)`) is distinguishable
-        // from a truncated frame (an error).
-        let mut first = [0u8; 1];
-        let n = self
-            .stream
-            .read(&mut first)
-            .await
-            .map_err(|e| Error::Network(format!("WebSocket receive failed: {e}")))?;
-        if n == 0 {
-            return Ok(None);
+        read_frame_from(&mut self.stream).await
+    }
+}
+
+/// Write one masked client frame to `stream` (M3-90: shared by
+/// [`WebSocket`] and the split [`WebSocketWriter`]).
+async fn send_frame_to<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    opcode: Opcode,
+    payload: &[u8],
+) -> Result<()> {
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x80 | opcode.bits());
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mut mask = [0u8; 4];
+    getrandom::fill(&mut mask)
+        .map_err(|e| Error::Network(format!("WebSocket mask generation failed: {e}")))?;
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+    stream
+        .write_all(&frame)
+        .await
+        .map_err(|e| Error::Network(format!("WebSocket send failed: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::Network(format!("WebSocket send failed: {e}")))?;
+    Ok(())
+}
+
+/// Read one complete frame from `stream` (M3-90: shared by
+/// [`WebSocket`] and the split [`WebSocketReader`]).
+async fn read_frame_from<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Option<(bool, Opcode, Vec<u8>)>> {
+    // Read the first header byte on its own so a clean EOF at a
+    // frame boundary (`Ok(None)`) is distinguishable from a
+    // truncated frame (an error).
+    let mut first = [0u8; 1];
+    let n = stream
+        .read(&mut first)
+        .await
+        .map_err(|e| Error::Network(format!("WebSocket receive failed: {e}")))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut head = [first[0], 0u8];
+    read_exact_midframe(stream, &mut head[1..]).await?;
+    let fin = head[0] & 0x80 != 0;
+    if head[0] & 0x70 != 0 {
+        return Err(Error::Network(
+            "WebSocket protocol error: RSV bits set".to_string(),
+        ));
+    }
+    let opcode = Opcode::from_bits(head[0] & 0x0f)?;
+    if head[1] & 0x80 != 0 {
+        return Err(Error::Network(
+            "WebSocket protocol error: masked server frame".to_string(),
+        ));
+    }
+    let len7 = head[1] & 0x7f;
+    let payload_len: u64 = match len7 {
+        126 => {
+            let mut ext = [0u8; 2];
+            read_exact_midframe(stream, &mut ext).await?;
+            u16::from_be_bytes(ext) as u64
         }
-        let mut head = [first[0], 0u8];
-        self.read_exact_midframe(&mut head[1..]).await?;
-        let fin = head[0] & 0x80 != 0;
-        if head[0] & 0x70 != 0 {
-            return Err(Error::Network(
-                "WebSocket protocol error: RSV bits set".to_string(),
-            ));
+        127 => {
+            let mut ext = [0u8; 8];
+            read_exact_midframe(stream, &mut ext).await?;
+            u64::from_be_bytes(ext)
         }
-        let opcode = Opcode::from_bits(head[0] & 0x0f)?;
-        if head[1] & 0x80 != 0 {
-            return Err(Error::Network(
-                "WebSocket protocol error: masked server frame".to_string(),
-            ));
-        }
-        let len7 = head[1] & 0x7f;
-        let payload_len: u64 = match len7 {
-            126 => {
-                let mut ext = [0u8; 2];
-                self.read_exact_midframe(&mut ext).await?;
-                u16::from_be_bytes(ext) as u64
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                self.read_exact_midframe(&mut ext).await?;
-                u64::from_be_bytes(ext)
-            }
-            n => u64::from(n),
-        };
-        if payload_len > MAX_FRAME_PAYLOAD {
-            return Err(oversized_error());
-        }
-        let mut payload = vec![0u8; payload_len as usize];
-        self.read_exact_midframe(&mut payload).await?;
-        Ok(Some((fin, opcode, payload)))
+        n => u64::from(n),
+    };
+    if payload_len > MAX_FRAME_PAYLOAD {
+        return Err(oversized_error());
+    }
+    let mut payload = vec![0u8; payload_len as usize];
+    read_exact_midframe(stream, &mut payload).await?;
+    Ok(Some((fin, opcode, payload)))
+}
+
+async fn read_exact_midframe<R: AsyncRead + Unpin>(stream: &mut R, buf: &mut [u8]) -> Result<()> {
+    stream
+        .read_exact(buf)
+        .await
+        .map_err(|e| Error::Network(format!("WebSocket protocol error: truncated frame: {e}")))?;
+    Ok(())
+}
+
+/// The sending half of a split [`WebSocket`] (M3-90).
+///
+/// [`WebSocket::split`] separates the read and write paths so
+/// a host (the renderer's page-`WebSocket` drain) can receive
+/// on a spawned task while sending from its own loop —
+/// `recv` is then never cancelled mid-frame by a send.
+pub struct WebSocketWriter {
+    stream: tokio::io::WriteHalf<BufReader<Box<dyn WebSocketStream>>>,
+    close_sent: bool,
+}
+
+impl WebSocketWriter {
+    /// Send a text message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] on transport failure.
+    pub async fn send_text(&mut self, text: &str) -> Result<()> {
+        send_frame_to(&mut self.stream, Opcode::Text, text.as_bytes()).await
     }
 
-    async fn read_exact_midframe(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.stream.read_exact(buf).await.map_err(|e| {
-            Error::Network(format!("WebSocket protocol error: truncated frame: {e}"))
-        })?;
-        Ok(())
+    /// Send a binary message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] on transport failure.
+    pub async fn send_binary(&mut self, data: &[u8]) -> Result<()> {
+        send_frame_to(&mut self.stream, Opcode::Binary, data).await
+    }
+
+    /// Send a pong (the reply to a server ping; control
+    /// payloads are capped at 125 bytes, refused not truncated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] on transport failure or an
+    /// over-long payload.
+    pub async fn send_pong(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > 125 {
+            return Err(Error::Network(format!(
+                "WebSocket pong payload {} bytes exceeds the 125-byte control limit",
+                data.len()
+            )));
+        }
+        send_frame_to(&mut self.stream, Opcode::Pong, data).await
+    }
+
+    /// Send a close frame (status 1000, no reason) once; further
+    /// calls are no-ops returning `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] on transport failure.
+    pub async fn close(&mut self) -> Result<()> {
+        if self.close_sent {
+            return Ok(());
+        }
+        self.close_sent = true;
+        send_frame_to(&mut self.stream, Opcode::Close, &[0x03, 0xE8]).await
+    }
+}
+
+/// The receiving half of a split [`WebSocket`] (M3-90).
+///
+/// Unlike [`WebSocket::recv`], this half never replies on its
+/// own: pings and close frames are delivered as messages so
+/// the owning host can answer them through the
+/// [`WebSocketWriter`] half (pong / close echo) exactly once.
+pub struct WebSocketReader {
+    stream: tokio::io::ReadHalf<BufReader<Box<dyn WebSocketStream>>>,
+    fragmented: Option<(Opcode, Vec<u8>)>,
+}
+
+impl WebSocketReader {
+    /// Receive the next complete message; see
+    /// [`WebSocket::recv`] for the framing rules. Ping, pong
+    /// and close frames are returned to the caller instead of
+    /// being answered here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] on transport failure or any
+    /// framing/protocol violation.
+    pub async fn recv(&mut self) -> Result<Option<WebSocketMessage>> {
+        loop {
+            let Some(frame) = read_frame_from(&mut self.stream).await? else {
+                return Ok(None);
+            };
+            let (fin, opcode, payload) = frame;
+            match opcode {
+                Opcode::Ping => return Ok(Some(WebSocketMessage::Ping(payload))),
+                Opcode::Pong => return Ok(Some(WebSocketMessage::Pong(payload))),
+                Opcode::Close => {
+                    let parsed = parse_close_payload(&payload)?;
+                    return Ok(Some(WebSocketMessage::Close(parsed)));
+                }
+                Opcode::Continuation => {
+                    let (data_opcode, mut assembled) = self.fragmented.take().ok_or_else(|| {
+                        Error::Network(
+                            "WebSocket protocol error: continuation without a \
+                             fragmented message"
+                                .to_string(),
+                        )
+                    })?;
+                    assembled.extend_from_slice(&payload);
+                    if assembled.len() as u64 > MAX_FRAME_PAYLOAD {
+                        return Err(oversized_error());
+                    }
+                    if fin {
+                        return data_message(data_opcode, assembled).map(Some);
+                    }
+                    self.fragmented = Some((data_opcode, assembled));
+                }
+                Opcode::Text | Opcode::Binary => {
+                    if self.fragmented.is_some() {
+                        return Err(Error::Network(
+                            "WebSocket protocol error: new message during \
+                             fragmented message"
+                                .to_string(),
+                        ));
+                    }
+                    if fin {
+                        return data_message(opcode, payload).map(Some);
+                    }
+                    self.fragmented = Some((opcode, payload));
+                }
+            }
+        }
+    }
+}
+
+impl WebSocket {
+    /// Split this socket into independent receiving and
+    /// sending halves (M3-90): the reader can be driven to
+    /// completion on one task while the writer is used from
+    /// another, with no cancellation of a pending `recv`.
+    /// Bytes the handshake's buffered reader already pulled
+    /// past the header terminator stay with the reader half.
+    #[must_use]
+    pub fn split(self) -> (WebSocketReader, WebSocketWriter) {
+        let (read, write) = tokio::io::split(self.stream);
+        (
+            WebSocketReader {
+                stream: read,
+                fragmented: self.fragmented,
+            },
+            WebSocketWriter {
+                stream: write,
+                close_sent: self.close_sent,
+            },
+        )
     }
 }
 
@@ -913,6 +1085,49 @@ mod tests {
             .await
             .expect("handshake");
         let _server_end = handle.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn split_halves_send_and_receive_independently() {
+        // M3-90: the writer half sends while the reader half
+        // receives, and a ping is delivered to the reader (not
+        // auto-answered) so the host can pong through the
+        // writer — the concurrency the renderer's page
+        // WebSocket host is built on.
+        let (client_end, mut server_end) = tokio::io::duplex(8192);
+        let ws = WebSocket::from_stream(client_end);
+        let (mut reader, mut writer) = ws.split();
+        writer.send_text("out").await.expect("writer sends");
+        let (opcode, payload) = read_client_frame(&mut server_end).await;
+        assert_eq!(opcode, 1);
+        assert_eq!(payload, b"out");
+
+        server_end
+            .write_all(&server_frame(true, 9, b"pi"))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.recv().await.unwrap(),
+            Some(WebSocketMessage::Ping(b"pi".to_vec())),
+            "ping surfaces on the reader half, unanswered"
+        );
+        writer.send_pong(b"pi").await.expect("writer pongs");
+        let (opcode, payload) = read_client_frame(&mut server_end).await;
+        assert_eq!(opcode, 10);
+        assert_eq!(payload, b"pi");
+
+        server_end
+            .write_all(&server_frame(true, 1, b"in"))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.recv().await.unwrap(),
+            Some(WebSocketMessage::Text("in".into()))
+        );
+        writer.close().await.expect("writer closes");
+        let (opcode, payload) = read_client_frame(&mut server_end).await;
+        assert_eq!(opcode, 8);
+        assert_eq!(payload, &[0x03, 0xE8]);
     }
 
     #[tokio::test]
