@@ -251,7 +251,15 @@ impl HelloMessage {
     /// repaint if anything changed. A version-12 renderer has no
     /// retained loop and would drop the message, so the
     /// handshake refuses it.
-    pub const PROTOCOL_VERSION: u32 = 13;
+    ///
+    /// Version 14 (M3-87, ADR 0049): a navigation may send two
+    /// [`RendererToBrowser::Frame`] messages — an early frame
+    /// after first paint and a settled frame once images have
+    /// loaded — before its `NavigateComplete`, which still
+    /// arrives only at full settle. The shapes are unchanged,
+    /// but a version-13 browser would misread the second frame
+    /// as the next exchange's reply, so the handshake refuses it.
+    pub const PROTOCOL_VERSION: u32 = 14;
 }
 
 /// What a brokered connection is for (M3-34, ADR 0039). The
@@ -708,7 +716,9 @@ pub enum RendererToBrowser {
         /// Progress in `[0.0, 1.0]`.
         progress: f32,
     },
-    /// Navigation completed.
+    /// Navigation completed (full settle, ADR 0049): any early
+    /// and settled `Frame` messages for this navigation precede
+    /// it, and it is the only completion a navigation sends.
     NavigateComplete {
         /// Tab the event refers to.
         tab_id: TabId,
@@ -719,7 +729,11 @@ pub enum RendererToBrowser {
     },
     /// A finished frame for a navigation: the renderer's
     /// rasterised pixels, row-major top-down RGBA8. Sent before
-    /// the matching `NavigateComplete`. The browser validates the
+    /// the matching `NavigateComplete` — since protocol v14
+    /// (ADR 0049) a navigation may send an early frame after
+    /// first paint and a second, settled frame once late
+    /// subresources (images) have loaded, both before the one
+    /// completion. The browser validates the
     /// payload with [`validate_frame_rgba`] before any use; the
     /// per-message cap there keeps this far under the transport
     /// frame limit.

@@ -426,6 +426,7 @@ enum FrameFailure {
 type FrameResult = Result<PresentedFrame, FrameFailure>;
 
 /// A finished remote frame handed back by a navigation worker.
+#[derive(Clone)]
 struct PresentedFrame {
     url: String,
     title: String,
@@ -455,6 +456,17 @@ struct PresentedFrame {
 /// dispatched under, so a late reply for a superseded
 /// page is dropped instead of painting over it.
 const VIEW_TAG: u64 = 1 << 63;
+/// Frame-channel tag bit marking a navigation's early
+/// first-paint frame (M3-87, ADR 0049): the remaining bits
+/// carry the navigation generation, so the shell adopts it
+/// as that navigation's page while the navigation stays
+/// marked in flight until settle.
+const EARLY_TAG: u64 = 1 << 62;
+/// Frame-channel tag bit marking a navigation's settled
+/// repaint frame (M3-87): adopted like a pump repaint for
+/// the still-pending generation; the navigation's own
+/// result (plain generation) clears the in-flight state.
+const SETTLED_TAG: u64 = 1 << 61;
 /// Frame-channel tag for find repaint frames (round 2
 /// suggestion): adopted under the same guards as view
 /// frames but never counted against outstanding view
@@ -801,7 +813,15 @@ async fn host_command_loop(
                 initiator,
             } => {
                 let outcome = run_interruptible(
-                    drive_navigation(&mut host, &url, viewport, initiator, &mut last_site),
+                    drive_navigation(
+                        &mut host,
+                        &url,
+                        viewport,
+                        initiator,
+                        &mut last_site,
+                        &frame_tx,
+                        generation,
+                    ),
                     &mut cmd_rx,
                     &mut buffered,
                 )
@@ -980,6 +1000,7 @@ async fn host_command_loop(
                         y,
                         viewport,
                         &frame_tx,
+                        generation,
                     ),
                     &mut cmd_rx,
                     &mut buffered,
@@ -1131,6 +1152,8 @@ async fn host_command_loop(
                                 presented_url.as_deref(),
                                 plan,
                                 viewport,
+                                &frame_tx,
+                                generation,
                             ),
                             &mut cmd_rx,
                             &mut buffered,
@@ -1186,15 +1209,21 @@ async fn host_command_loop(
 }
 
 /// Drive one navigation to its frame: ensure the site's
-/// renderer, await the `Frame` (a bare completion is the
-/// renderer's failure answer, so it is asked why), and drain the trailing
-/// `NavigateComplete` so reuse never misreads it.
+/// renderer and await its frames (a bare completion before
+/// any frame is the renderer's failure answer, so it is
+/// asked why). The early first-paint frame is posted to the
+/// shell under `EARLY_TAG | generation` as soon as it
+/// arrives (M3-87, ADR 0049) so the user sees the page while
+/// subresources settle; this drive still returns only at
+/// `NavigateComplete`, with the settled frame when one came.
 async fn drive_navigation(
     host: &mut RendererHost,
     url: &str,
     viewport: (f32, f32, f32),
     initiator: Option<String>,
     last_site: &mut Option<String>,
+    frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
+    generation: u64,
 ) -> Result<PresentedFrame, McpSessionError> {
     host.set_viewport_scale(viewport.2);
     let outcome = host
@@ -1223,6 +1252,10 @@ async fn drive_navigation(
         (viewport.0, viewport.1),
         (0, initiator.clone()),
         None,
+        frame_tx,
+        generation,
+        initiator.clone(),
+        url.to_string(),
     )
     .await?;
     frame.initiator = initiator;
@@ -1230,12 +1263,29 @@ async fn drive_navigation(
     Ok(frame)
 }
 
-/// Await one navigation's `Frame` from `initial_site` (a
-/// bare completion is the renderer's failure answer, so it is
-/// asked why), swapping renderer processes on any
-/// `NavigationRedirect` (M3-37) up to the cumulative
-/// 5-redirect budget and draining the trailing
-/// `NavigateComplete` so reuse never misreads it.
+/// Await one navigation's frames from `initial_site`,
+/// swapping renderer processes on any `NavigationRedirect`
+/// (M3-37) up to the cumulative 5-redirect budget.
+///
+/// The early first-paint frame is posted to the shell under
+/// `EARLY_TAG | generation` and any settled repaint under
+/// `SETTLED_TAG | generation` as each arrives (M3-87, ADR
+/// 0049); this wait still returns only at that hop's
+/// `NavigateComplete`, so a late frame or completion can
+/// never be consumed by the next exchange. A bare
+/// completion before any frame is the renderer's failure
+/// answer, so it is asked why; a completion after a frame
+/// is the settle. The 30-second timeout bounds the wait
+/// for the first frame per hop; a separate 30-second bound
+/// covers settle, after which the renderer is stopped (so
+/// no stray message outlives the exchange) and the
+/// already-presented frame is kept. Frames posted early or
+/// settled carry `frame_initiator`/`frame_requested_url` —
+/// the browser-recorded values the caller stamps on the
+/// returned frame — because the shell records history from
+/// the early adoption (a click's initiator exists only
+/// here, never in the shell's pending state).
+#[allow(clippy::too_many_arguments)]
 async fn await_navigation_frame(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
@@ -1244,6 +1294,10 @@ async fn await_navigation_frame(
     viewport: (f32, f32),
     initial_chain: (usize, Option<String>),
     form_action: Option<(&[String], &str)>,
+    frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
+    generation: u64,
+    frame_initiator: Option<String>,
+    frame_requested_url: String,
 ) -> Result<PresentedFrame, McpSessionError> {
     let mut current_site = initial_site.to_string();
     let mut current_url = initial_url.to_string();
@@ -1260,11 +1314,34 @@ async fn await_navigation_frame(
             },
         }
         let wait = async {
+            let first_deadline = Instant::now() + Duration::from_secs(30);
+            let mut settle_deadline: Option<Instant> = None;
+            let mut latest: Option<PresentedFrame> = None;
             loop {
-                let msg = host
-                    .next_message(&site_for_wait)
-                    .await
-                    .map_err(|err| worker_error("renderer", &err))?;
+                let deadline = settle_deadline.unwrap_or(first_deadline);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let recv = tokio::time::timeout(remaining, host.next_message(&site_for_wait)).await;
+                let msg = match recv {
+                    Ok(Ok(msg)) => msg,
+                    Ok(Err(err)) => return Err(worker_error("renderer", &err)),
+                    Err(_) => {
+                        if let Some(frame) = latest {
+                            log::error!(
+                                "renderer navigation for {url_for_wait} did not settle within 30s of its first frame; stopping its renderer and keeping the presented frame"
+                            );
+                            let _ = host.stop_tab(SHELL_TAB_ID).await;
+                            return Ok(WaitStep::Frame(frame));
+                        }
+                        // No frame within the bound: stop the
+                        // renderer so its late frame/complete
+                        // can never be read as the next
+                        // exchange's reply.
+                        let _ = host.stop_tab(SHELL_TAB_ID).await;
+                        return Err(McpSessionError::Network(
+                            "renderer navigation timed out".to_string(),
+                        ));
+                    }
+                };
                 match msg {
                     IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
                         tab_id: _,
@@ -1276,12 +1353,7 @@ async fn await_navigation_frame(
                         page_height,
                         scroll_y,
                     }) => {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            host.next_message(&site_for_wait),
-                        )
-                        .await;
-                        return Ok(WaitStep::Frame(PresentedFrame {
+                        let frame = PresentedFrame {
                             url,
                             title,
                             width,
@@ -1289,9 +1361,20 @@ async fn await_navigation_frame(
                             rgba,
                             page_height,
                             scroll_y,
-                            initiator: None,
-                            requested_url: None,
-                        }));
+                            initiator: frame_initiator.clone(),
+                            requested_url: Some(frame_requested_url.clone()),
+                        };
+                        let tag = if settle_deadline.is_none() {
+                            EARLY_TAG
+                        } else {
+                            SETTLED_TAG
+                        };
+                        let _ = frame_tx.send((tag | generation, Ok(frame.clone())));
+                        if settle_deadline.is_none() {
+                            settle_deadline = Some(Instant::now() + Duration::from_secs(30));
+                        }
+                        latest = Some(frame);
+                        continue;
                     }
                     IPCMessage::RendererToBrowser(RendererToBrowser::NavigationRedirect {
                         url: next_url,
@@ -1299,15 +1382,26 @@ async fn await_navigation_frame(
                         hops,
                         ..
                     }) => {
-                        return Ok(WaitStep::Redirect {
-                            next_url,
-                            redirecting_url,
-                            hops,
-                        });
+                        if latest.is_none() {
+                            return Ok(WaitStep::Redirect {
+                                next_url,
+                                redirecting_url,
+                                hops,
+                            });
+                        }
+                        // A redirect after a frame is outside
+                        // the renderer contract (ADR 0049):
+                        // keep awaiting the settle, whose
+                        // deadline surfaces it instead of
+                        // silently swapping pages mid-present.
+                        continue;
                     }
                     IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
                         ..
                     }) => {
+                        if let Some(frame) = latest {
+                            return Ok(WaitStep::Frame(frame));
+                        }
                         return Err(last_navigation_error(
                             host,
                             SHELL_TAB_ID,
@@ -1320,14 +1414,7 @@ async fn await_navigation_frame(
                 }
             }
         };
-        let step = match tokio::time::timeout(Duration::from_secs(30), wait).await {
-            Ok(result) => result?,
-            Err(_) => {
-                return Err(McpSessionError::Network(
-                    "renderer navigation timed out".to_string(),
-                ));
-            }
-        };
+        let step = wait.await?;
         match step {
             WaitStep::Frame(frame) => {
                 host.note_document(SHELL_TAB_ID, &frame.url);
@@ -1450,6 +1537,7 @@ fn click_initiator(
 /// the link answer is forwarded under
 /// `CLICK_REPAINT_GENERATION` so the shell adopts it during
 /// the click exchange instead of dropping it as stale.
+#[allow(clippy::too_many_arguments)]
 async fn drive_click(
     host: &mut RendererHost,
     last_site: &mut Option<String>,
@@ -1458,6 +1546,7 @@ async fn drive_click(
     y: f32,
     viewport: (f32, f32, f32),
     frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
+    generation: u64,
 ) -> FrameResult {
     let miss = |error: McpSessionError| FrameFailure::Click {
         error,
@@ -1547,6 +1636,10 @@ async fn drive_click(
                         (viewport.0, viewport.1),
                         (0, Some(initiator.clone())),
                         None,
+                        frame_tx,
+                        generation,
+                        Some(initiator.clone()),
+                        url.clone(),
                     )
                     .await
                     .map_err(|error| FrameFailure::Click {
@@ -1777,6 +1870,8 @@ async fn drive_form_submit(
     presented_url: Option<&str>,
     plan: spiral_core::WindowSubmitPlan,
     viewport: (f32, f32, f32),
+    frame_tx: &std::sync::mpsc::Sender<(u64, FrameResult)>,
+    generation: u64,
 ) -> FrameResult {
     let fail = |host: &mut RendererHost, error: McpSessionError, url: String, initiator: String| {
         FrameFailure::Click {
@@ -1858,8 +1953,36 @@ async fn drive_form_submit(
                 Redirect { url: String, post_replay: bool },
             }
             let wait = async {
+                // First-paint/settle phases as in
+                // `await_navigation_frame` (M3-87, ADR 0049):
+                // the early frame presents immediately, this
+                // wait still ends only at `NavigateComplete`.
+                let first_deadline = Instant::now() + Duration::from_secs(30);
+                let mut settle_deadline: Option<Instant> = None;
+                let mut latest: Option<PresentedFrame> = None;
                 loop {
-                    let incoming = host.next_message(&dest).await.ok()?;
+                    let deadline = settle_deadline.unwrap_or(first_deadline);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let incoming = match tokio::time::timeout(remaining, host.next_message(&dest))
+                        .await
+                    {
+                        Ok(Ok(msg)) => msg,
+                        Ok(Err(_)) => return None,
+                        Err(_) => {
+                            if let Some(frame) = latest {
+                                log::error!(
+                                        "form POST for {current_url} did not settle within 30s of its first frame; stopping its renderer and keeping the presented frame"
+                                    );
+                                let _ = host.stop_tab(SHELL_TAB_ID).await;
+                                return Some(Ok(PostWait::Frame(frame)));
+                            }
+                            // As in `await_navigation_frame`:
+                            // stop the renderer so no late
+                            // message outlives this exchange.
+                            let _ = host.stop_tab(SHELL_TAB_ID).await;
+                            return None;
+                        }
+                    };
                     match incoming {
                         IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
                             url,
@@ -1871,12 +1994,7 @@ async fn drive_form_submit(
                             scroll_y,
                             ..
                         }) => {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(1),
-                                host.next_message(&dest),
-                            )
-                            .await;
-                            return Some(Ok(PostWait::Frame(PresentedFrame {
+                            let frame = PresentedFrame {
                                 url,
                                 title,
                                 width,
@@ -1884,15 +2002,38 @@ async fn drive_form_submit(
                                 rgba,
                                 page_height,
                                 scroll_y,
-                                initiator: None,
-                                requested_url: None,
-                            })));
+                                // Browser-recorded values the
+                                // caller stamps on the returned
+                                // frame, carried here too: the
+                                // shell records history from the
+                                // early adoption (see
+                                // `await_navigation_frame`).
+                                initiator: Some(initiator.clone()),
+                                requested_url: Some(current_url.clone()),
+                            };
+                            let tag = if settle_deadline.is_none() {
+                                EARLY_TAG
+                            } else {
+                                SETTLED_TAG
+                            };
+                            let _ = frame_tx.send((tag | generation, Ok(frame.clone())));
+                            if settle_deadline.is_none() {
+                                settle_deadline = Some(Instant::now() + Duration::from_secs(30));
+                            }
+                            latest = Some(frame);
+                            continue;
                         }
                         IPCMessage::RendererToBrowser(RendererToBrowser::FormRedirect {
                             url,
                             post_replay,
                             ..
                         }) => {
+                            if latest.is_some() {
+                                // Outside the renderer contract
+                                // after a frame (ADR 0049): the
+                                // settle deadline surfaces it.
+                                continue;
+                            }
                             // The replayed body is the
                             // browser's own (round 3): the
                             // redirecting renderer's copy
@@ -1902,6 +2043,9 @@ async fn drive_form_submit(
                         IPCMessage::RendererToBrowser(RendererToBrowser::NavigateComplete {
                             ..
                         }) => {
+                            if let Some(frame) = latest {
+                                return Some(Ok(PostWait::Frame(frame)));
+                            }
                             return Some(Err(last_navigation_error(
                                 host,
                                 SHELL_TAB_ID,
@@ -1914,12 +2058,12 @@ async fn drive_form_submit(
                     }
                 }
             };
-            let waited = match tokio::time::timeout(Duration::from_secs(30), wait).await {
-                Ok(Some(Ok(outcome))) => outcome,
-                Ok(Some(Err(err))) => {
+            let waited = match wait.await {
+                Some(Ok(outcome)) => outcome,
+                Some(Err(err)) => {
                     return Err(fail(host, err, current_url, initiator));
                 }
-                _ => {
+                None => {
                     return Err(fail(
                         host,
                         McpSessionError::Network("form submission timed out".to_string()),
@@ -2000,6 +2144,10 @@ async fn drive_form_submit(
                         (viewport.0, viewport.1),
                         (redirects, Some(initiator.clone())),
                         Some((&plan.csp_policies, &source_url)),
+                        frame_tx,
+                        generation,
+                        Some(initiator.clone()),
+                        url.clone(),
                     )
                     .await
                     {
@@ -2044,6 +2192,10 @@ async fn drive_form_submit(
         (viewport.0, viewport.1),
         (0, Some(initiator.clone())),
         Some((&plan.csp_policies, get_source_url)),
+        frame_tx,
+        generation,
+        Some(initiator.clone()),
+        url.clone(),
     )
     .await
     {
@@ -2248,6 +2400,13 @@ pub struct ShellApp {
     nav_generation: u64,
     /// Generation of the pending remote navigation, if any.
     pending_generation: Option<u64>,
+    /// Generation whose early first-paint frame has already
+    /// been adopted as the presented page (M3-87, ADR 0049),
+    /// while its navigation is still marked in flight until
+    /// settle. The navigation's own result then repaints
+    /// without recording a second history entry, and a
+    /// settle error does not replace the presented page.
+    early_presented_generation: Option<u64>,
     /// Scroll/resize view requests currently outstanding
     /// with the host worker (M3-53 round 1: at most one;
     /// later targets wait in the pending slots below so a
@@ -2544,6 +2703,7 @@ impl ShellApp {
             session_page_loads: 0,
             nav_generation: 0,
             pending_generation: None,
+            early_presented_generation: None,
             view_outstanding: 0,
             pending_scroll: None,
             pending_resize: None,
@@ -2670,6 +2830,7 @@ impl ShellApp {
         }
         self.navigation_in_flight = false;
         self.pending_generation = None;
+        self.early_presented_generation = None;
         self.nav_generation += 1;
         self.loading_history = false;
         self.pending_history_index = None;
@@ -3694,6 +3855,52 @@ impl ShellApp {
                         }
                     }
                 }
+                Ok((generation, result)) if generation & EARLY_TAG != 0 => {
+                    // Early first-paint frame (M3-87, ADR
+                    // 0049): adopt as the navigation's page
+                    // (chrome/history/scroll facts) while the
+                    // navigation stays marked in flight until
+                    // settle, so Stop still works and no second
+                    // navigation can race the settling load.
+                    let dispatched_for = generation & !EARLY_TAG;
+                    if self.pending_generation == Some(dispatched_for)
+                        && self.navigation_in_flight
+                        && self.kind == PageKind::Remote
+                        && !self.failure_shown
+                    {
+                        match result {
+                            Ok(frame) => {
+                                if self.adopt_frame(frame, true) {
+                                    self.early_presented_generation = Some(dispatched_for);
+                                    presented = true;
+                                }
+                            }
+                            Err(_) => {
+                                log::warn!(
+                                    "early frame for navigation generation {dispatched_for} carried no frame"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok((generation, result)) if generation & SETTLED_TAG != 0 => {
+                    // Settled repaint (M3-87): pixels/scroll
+                    // facts only, for the page whose early
+                    // frame is presented and whose navigation
+                    // is still settling.
+                    let dispatched_for = generation & !SETTLED_TAG;
+                    if self.pending_generation == Some(dispatched_for)
+                        && self.early_presented_generation == Some(dispatched_for)
+                        && self.kind == PageKind::Remote
+                        && !self.failure_shown
+                    {
+                        if let Ok(frame) = result {
+                            if self.remote_url.as_deref() == Some(frame.url.as_str()) {
+                                presented |= self.adopt_frame(frame, false);
+                            }
+                        }
+                    }
+                }
                 Ok((generation, result)) if generation & VIEW_TAG != 0 => {
                     self.view_outstanding = self.view_outstanding.saturating_sub(1);
                     // Adopt only the reply dispatched for the
@@ -3727,6 +3934,9 @@ impl ShellApp {
                 }
                 Ok((generation, result)) => {
                     if self.pending_generation != Some(generation) {
+                        if self.early_presented_generation == Some(generation) {
+                            self.early_presented_generation = None;
+                        }
                         // A newer navigation (fixture/`about:`/remote)
                         // superseded this one while it was in flight:
                         // drop the stale result, keep the current page.
@@ -3735,18 +3945,59 @@ impl ShellApp {
                     }
                     self.navigation_in_flight = false;
                     self.pending_generation = None;
+                    let early_presented = self.early_presented_generation == Some(generation);
+                    if early_presented {
+                        self.early_presented_generation = None;
+                    }
                     match result {
                         Ok(frame) => {
-                            presented |= self.adopt_frame(frame, true);
+                            if early_presented {
+                                // The early frame already
+                                // recorded this navigation
+                                // (history entry, chrome):
+                                // repaint pixels only, then
+                                // re-run a find typed during
+                                // the load, as adoption did.
+                                presented |= self.adopt_frame(frame, false);
+                                if self.mode == ChromeMode::Find && !self.chrome_text.is_empty() {
+                                    let query = self.chrome_text.clone();
+                                    let _ = self.find_text(&query);
+                                }
+                            } else {
+                                presented |= self.adopt_frame(frame, true);
+                            }
                         }
                         Err(FrameFailure::Navigation(McpSessionError::NoMatch(_))) => {
                             // Click miss/refusal (M3-54): the
                             // page simply stays presented.
                         }
                         Err(FrameFailure::Navigation(err)) => {
-                            self.show_failure(&err, None, true);
+                            if early_presented {
+                                // Settle failed after the page
+                                // was presented (ADR 0049 point
+                                // 6): keep it, loudly.
+                                log::error!(
+                                    "navigation settled with an error after its first frame was presented; keeping the presented page: {err}"
+                                );
+                            } else {
+                                self.show_failure(&err, None, true);
+                            }
                         }
                         Err(FrameFailure::Crash { kind, error }) => {
+                            if early_presented && self.pending_initiator.is_none() {
+                                // The early adoption consumed
+                                // `pending_initiator` into the
+                                // history entry it recorded
+                                // (M3-87): restore it from
+                                // there so the failure page's
+                                // retry reloads with the same
+                                // initiator, not as a typed
+                                // navigation.
+                                self.pending_initiator = self
+                                    .history_index
+                                    .and_then(|index| self.history_stack.get(index))
+                                    .and_then(|entry| entry.initiator.clone());
+                            }
                             self.show_failure(&error, Some(kind), true);
                         }
                         Err(FrameFailure::Click {
@@ -3755,19 +4006,33 @@ impl ShellApp {
                             url,
                             initiator,
                         }) => {
-                            // Round 4: only a validated, attempted
-                            // click records pending state (for the
-                            // failure page/download offer/retry);
-                            // misses and refusals carry neither
-                            // and leave the reload target intact.
-                            let retry_pending = url.is_some() && initiator.is_some();
-                            if let (Some(url), Some(initiator)) = (url, initiator) {
-                                self.pending_url = Some(url.clone());
-                                self.pending_entry_url = Some(url);
-                                self.pending_initiator = Some(initiator);
-                            }
-                            if !matches!(error, McpSessionError::NoMatch(_)) {
-                                self.show_failure(&error, crash, retry_pending);
+                            if early_presented && crash.is_none() {
+                                // As for a navigation settle
+                                // error above: the clicked page
+                                // was already presented, so keep
+                                // it and record no retry pending
+                                // state for a page now on screen.
+                                // A crash is different: the
+                                // renderer is gone, so the
+                                // failure page shows below.
+                                log::error!(
+                                    "click navigation settled with an error after its first frame was presented; keeping the presented page: {error}"
+                                );
+                            } else {
+                                // Round 4: only a validated, attempted
+                                // click records pending state (for the
+                                // failure page/download offer/retry);
+                                // misses and refusals carry neither
+                                // and leave the reload target intact.
+                                let retry_pending = url.is_some() && initiator.is_some();
+                                if let (Some(url), Some(initiator)) = (url, initiator) {
+                                    self.pending_url = Some(url.clone());
+                                    self.pending_entry_url = Some(url);
+                                    self.pending_initiator = Some(initiator);
+                                }
+                                if !matches!(error, McpSessionError::NoMatch(_)) {
+                                    self.show_failure(&error, crash, retry_pending);
+                                }
                             }
                         }
                     }
@@ -3777,6 +4042,7 @@ impl ShellApp {
                     if self.navigation_in_flight {
                         self.navigation_in_flight = false;
                         self.pending_generation = None;
+                        self.early_presented_generation = None;
                         self.show_failure(
                             &McpSessionError::Network(
                                 "renderer host worker vanished without a result".to_string(),

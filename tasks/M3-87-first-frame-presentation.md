@@ -1,7 +1,7 @@
 ---
 id: M3-87
 title: Present the first frame before subresource settle
-status: claimed
+status: done
 branch: task/M3-87
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -94,11 +94,126 @@ contract.
 
 ## Reachability
 
-`main.rs --window` → navigation → first frame painted
-while subresources stream → settled page. Covered by
-`window_first_frame.rs` through the user-driven window
-path (the §4.4 behavioural check), not only unit level.
+`main.rs --window` → `ShellApp::navigate_to` → host worker
+(`window.rs`) `drive_navigation`/`drive_click`/
+`drive_form_submit` → `RendererHost` IPC → `spiral-renderer`
+`serve_navigation`/`present_adopted_page` sends the early
+`Frame` after first paint; the host worker posts it to the
+shell under a generation-tagged early tag and the shell
+presents it while the renderer settles images and sends the
+settled `Frame` + `NavigateComplete`. Agent/MCP path:
+`AgentPageSession::navigate` → `drive_to_report` (`mcp.rs`)
+records frames and returns only at `NavigateComplete`.
+Covered by `window_first_frame.rs` through the user-driven
+window path and the agent session (the §4.4 behavioural
+check), not only unit level.
 
 ## Result
 
-_Not started._
+Implemented the two-phase navigation paint of ADR 0049
+(`docs/decisions/0049-first-frame-before-subresource-settle.md`,
+indexed in `docs/decisions/README.md`):
+
+- `spiral-renderer.rs`: `serve_navigation` and
+  `present_adopted_page` now load stylesheets, render and
+  send an early `Frame` with no images, then load images
+  through the same per-page loader and send a settled
+  `Frame` when anything decoded, then `NavigateComplete`.
+  Imageless pages send exactly one frame as before.
+  Rollback applies only before the first frame; a failed
+  settled repaint is logged and completes with the first
+  frame presented.
+- `window.rs`: the host worker keeps owning each navigation
+  until `NavigateComplete` but posts the early frame
+  (`EARLY_TAG | generation`) and settled repaint
+  (`SETTLED_TAG | generation`) to the shell as they arrive.
+  The shell adopts the early frame as the navigation
+  (history/chrome) while staying in flight, adopts the
+  settled frame as a repaint, and clears in-flight on the
+  navigation result, which repaints without a second
+  history entry. Frames posted from inside the waits carry
+  the browser-recorded initiator/requested URL, since the
+  shell records history from the early adoption and a
+  click's initiator exists only worker-side. The 30s
+  timeout bounds time-to-first-frame per hop; a separate
+  30s bound covers settle, and expiry of either stops the
+  tab's renderer so no stray message outlives the exchange
+  (keeping the presented frame after a first frame).
+  Stop/LeavePage interruption, crash handling and the
+  click/form paths go through the same waits.
+- `mcp.rs`: `drive_to_report` records early/settled frames
+  and returns only on the following `NavigateComplete`
+  (bare completion before any frame remains the failure
+  answer), with separate first-frame/settle bounds and the
+  renderer stopped on timeout.
+- `renderer_host.rs`: doc note only — grant completion in
+  `next_message` was already tied to `NavigateComplete`/
+  `NavigationRedirect` and stays so; early frames never
+  complete a grant, so late image loads keep riding it.
+- `spiral-core/src/lib.rs`: protocol version 13 → 14
+  (ordering change only, no new shapes), with `Frame`/
+  `NavigateComplete` docs recording the two-frame shape.
+- `crates/spiral-browser/tests/window_first_frame.rs`
+  (new): loopback server whose `/slow.png` response is
+  held on a test gate. The window test asserts the page
+  (title adopted, heading drawn, no image pixels) presents
+  while the image load is in flight, the image appears at
+  settle, and a following navigation plus scroll repaint
+  land cleanly (no leaked late messages). The agent test
+  asserts `AgentPageSession::navigate` is still pending
+  while the gate holds the image and completes after
+  release, with the settled page snapshot reading back.
+- `CHANGELOG.md`: Unreleased/Added entry.
+
+Commands run, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-browser --test window_first_frame`
+  — first run: agent test passed, window test failed its
+  final scroll-offset assertion (fixture page too short
+  for the 600px scroll; clamped to 460). Fixed the fixture
+  to 40 bands; re-run: **2 passed**.
+- `cargo check -p spiral-browser -p spiral-core` — clean.
+- `just check` — first run failed clippy
+  (`too_many_arguments` on the two widened window drives;
+  `#[allow]` added, matching `serve_navigation`) and two
+  test lints in the new test file (both fixed).
+  Second run failed two `renderer_lifetime` tests
+  (`reload_after_crash/stopping_click_preserves_history_and_initiator`):
+  the early-adoption clone carried no initiator, so the
+  history entry lost the cross-site initiator and
+  `SameSite=Strict` cookies were sent on back/reload.
+  Fixed by stamping the browser-recorded
+  initiator/requested URL on frames posted from inside
+  the waits (including the POST wait), restoring
+  `pending_initiator` from the recorded history entry on
+  the crash-after-first-frame path, and showing the
+  failure page when a click navigation crashes after
+  first paint. Third run: **ALL GREEN** (fmt, clippy,
+  full workspace tests, build, orphan-exports and
+  doc-drift audits).
+- After a review-hardening pass (stop the renderer on
+  first-frame timeout too, in the window, POST and agent
+  drives): `cargo test -p spiral-browser --test
+  window_first_frame --test renderer_lifetime --test
+  agent_session_isolation --test window_scroll --test
+  page_images` — all suites passed; then the accept
+  commands below were re-run in full.
+
+Acceptance:
+
+- `cargo test -p spiral-browser --test window_first_frame`
+  — 2 passed.
+- `just check` — ALL GREEN (see above; re-run after the
+  final hardening pass before hand-in).
+
+Decisions beyond the sketch: no new IPC shapes (protocol
+v14 records the ordering change); stylesheets stay
+render-blocking before first paint, as in browsers, while
+images settle after it; a settle timeout keeps the
+presented frame and stops the renderer instead of failing
+the navigation. Leftovers: none new. Host-worker commands
+made during settle queue behind it in the sequential
+worker, exactly as renderer IPC already queued behind the
+inline navigation before this task; that pre-existing
+ordering is unchanged and no task is raised for it here.

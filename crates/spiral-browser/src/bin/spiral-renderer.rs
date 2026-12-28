@@ -36,9 +36,11 @@
 //! dispatch and a bounded timer pump — all before
 //! layout/paint, so script mutations are what the shell
 //! presents. The finished
-//! RGBA pixels go back as `RendererToBrowser::Frame` followed
-//! by `NavigateComplete` carrying the final URL and document
-//! title. `Reload` re-runs the tab's current URL. Find runs
+//! RGBA pixels go back as an early `RendererToBrowser::Frame`
+//! after first paint, a settled `Frame` once the page's images
+//! have loaded (when any decoded), and finally
+//! `NavigateComplete` carrying the final URL and document
+//! title (M3-87, ADR 0049). `Reload` re-runs the tab's current URL. Find runs
 //! over IPC against the parsed DOM held here. A failed fetch
 //! or render, and a response that is a file, is answered with a
 //! bare `NavigateComplete` (no frame); the browser then asks why
@@ -3430,9 +3432,34 @@ async fn send_bare_complete(
     Ok(())
 }
 
+/// Send the one settle completion for a navigation that
+/// already presented a frame (M3-87, ADR 0049): the early
+/// (and any settled) `Frame` preceded it, and the browser's
+/// navigation grant completes only here.
+#[cfg(any(unix, windows))]
+async fn send_navigate_complete(
+    transport: &mut Box<dyn IpcTransport>,
+    tab_id: TabId,
+    url: &str,
+    title: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    transport
+        .send(&IPCMessage::RendererToBrowser(
+            RendererToBrowser::NavigateComplete {
+                tab_id,
+                url: url.to_string(),
+                title: title.to_string(),
+            },
+        ))
+        .await?;
+    Ok(())
+}
+
 /// Fetch, parse, lay out, paint and rasterise `url` in this
-/// process, then answer with `Frame` + `NavigateComplete`.
-/// Any failure along the way degrades to a bare completion.
+/// process, then answer with an early `Frame`, a settled
+/// `Frame` when images decoded, and `NavigateComplete`
+/// (M3-87, ADR 0049). Any failure before the first frame
+/// degrades to a bare completion.
 #[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 async fn serve_navigation(
@@ -3502,47 +3529,60 @@ async fn serve_navigation(
     session.persist_hsts(profile_dir);
     let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
     let title = session.document_title();
-    let rendered = {
+    let document_url = match Url::parse(&final_url) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            eprintln!("spiral-renderer: bad final URL {final_url:?} ({err}); no page styles");
+            None
+        }
+    };
+    // Page styles are collected here, after `navigate` has
+    // run the document's scripts, so styles they added or
+    // changed before this first paint count (M3-50 goal
+    // 4), and each block is judged by the document CSP
+    // installed for this navigation.
+    let mut loader = spiral_browser::subresource::SubresourceLoader::default();
+    let stylesheet = match &document_url {
+        Some(document_url) => {
+            let Some(dom) = session.dom.as_ref() else {
+                return send_bare_complete(transport, tab_id, url.to_string()).await;
+            };
+            page_stylesheet(session, dom, document_url, &mut loader).await
+        }
+        None => spiral_fmt::Stylesheet::default(),
+    };
+    let fragment = Url::parse(&final_url)
+        .ok()
+        .and_then(|parsed| parsed.fragment().map(str::to_string));
+    let view_for = |session: &RendererSession| spiral_browser::slice::PageView {
+        width: session.viewport.0,
+        height: session.viewport.1,
+        scroll_y: 0.0,
+        scale: session.scale,
+        fragment: fragment.clone(),
+    };
+    // First paint (M3-87, ADR 0049): render and send the
+    // early frame with no images yet, so a slow image cannot
+    // hide content the user could already read. Stylesheets
+    // above stay render-blocking, as in browsers; images
+    // settle below and repaint in place. Rollback to the
+    // previous page applies only until this frame is sent.
+    let mut first_images = spiral_browser::slice::RenderImages::default();
+    if let Some(document_url) = &document_url {
+        first_images.base_url = document_url.as_str().to_string();
+    }
+    let first_rendered = {
         let Some(dom) = session.dom.as_ref() else {
             return send_bare_complete(transport, tab_id, url.to_string()).await;
         };
-        // Page styles are collected here, after `navigate` has
-        // run the document's scripts, so styles they added or
-        // changed before this first paint count (M3-50 goal
-        // 4), and each block is judged by the document CSP
-        // installed for this navigation.
-        let mut loader = spiral_browser::subresource::SubresourceLoader::default();
-        let (stylesheet, images) = match Url::parse(&final_url) {
-            Ok(document_url) => {
-                let stylesheet = page_stylesheet(session, dom, &document_url, &mut loader).await;
-                let images =
-                    load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await;
-                (stylesheet, images)
-            }
-            Err(err) => {
-                eprintln!("spiral-renderer: bad final URL {final_url:?} ({err}); no page styles");
-                (
-                    spiral_fmt::Stylesheet::default(),
-                    spiral_browser::slice::RenderImages::default(),
-                )
-            }
-        };
-        let fragment = Url::parse(&final_url)
-            .ok()
-            .and_then(|parsed| parsed.fragment().map(str::to_string));
-        let view = spiral_browser::slice::PageView {
-            width: session.viewport.0,
-            height: session.viewport.1,
-            scroll_y: 0.0,
-            scale: session.scale,
-            fragment,
-        };
-        let rendered =
-            spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view);
-        (rendered, stylesheet, images)
+        spiral_browser::slice::render_dom_frame_view(
+            dom,
+            &stylesheet,
+            &first_images,
+            &view_for(session),
+        )
     };
-    let (rendered, stylesheet, images) = rendered;
-    let frame = match rendered {
+    let frame = match first_rendered {
         Ok(frame) => frame,
         Err(err) => {
             eprintln!("spiral-renderer: render {url} failed: {err}");
@@ -3569,8 +3609,8 @@ async fn serve_navigation(
     };
     session.scroll_y = frame.scroll_y;
     session.retained = Some(RetainedPage {
-        stylesheet,
-        images,
+        stylesheet: stylesheet.clone(),
+        images: first_images,
         layout: frame.layout.clone(),
     });
     let (width, height) = (frame.renderer.width(), frame.renderer.height());
@@ -3608,24 +3648,90 @@ async fn serve_navigation(
             scroll_y: frame.scroll_y,
         }))
         .await?;
+    // Settle (ADR 0049): load the page's images through the
+    // same loader instance the stylesheets used, then repaint
+    // once with them. When nothing decoded, the frame above
+    // is already the settled page and only the completion
+    // follows — imageless pages render exactly once.
+    let Some(document_url) = document_url else {
+        return send_navigate_complete(transport, tab_id, &final_url, &title).await;
+    };
+    let images = {
+        let Some(dom) = session.dom.as_ref() else {
+            eprintln!(
+                "spiral-renderer: no DOM to load images for {url} after first paint; completing with the first frame"
+            );
+            return send_navigate_complete(transport, tab_id, &final_url, &title).await;
+        };
+        load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await
+    };
+    if images.store.is_empty() && images.sizes.is_empty() {
+        return send_navigate_complete(transport, tab_id, &final_url, &title).await;
+    }
+    let settled_rendered = {
+        let Some(dom) = session.dom.as_ref() else {
+            eprintln!(
+                "spiral-renderer: no DOM to repaint {url} after image load; completing with the first frame"
+            );
+            return send_navigate_complete(transport, tab_id, &final_url, &title).await;
+        };
+        spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view_for(session))
+    };
+    // A settled repaint that fails after the first frame was
+    // presented keeps that frame (ADR 0049 point 6): the DOM
+    // held here is the new page either way, so there is no
+    // rollback to return to. The failure is logged, not hidden.
+    let settled = match settled_rendered {
+        Ok(frame) => frame,
+        Err(err) => {
+            eprintln!(
+                "spiral-renderer: settled repaint for {url} failed: {err}; keeping the first frame"
+            );
+            return send_navigate_complete(transport, tab_id, &final_url, &title).await;
+        }
+    };
+    session.scroll_y = settled.scroll_y;
+    session.retained = Some(RetainedPage {
+        stylesheet,
+        images,
+        layout: settled.layout.clone(),
+    });
+    let (width, height) = (settled.renderer.width(), settled.renderer.height());
+    let mut rgba = Vec::with_capacity(settled.renderer.pixels().len() * 4);
+    for pixel in settled.renderer.pixels() {
+        rgba.extend_from_slice(pixel);
+    }
+    if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        eprintln!(
+            "spiral-renderer: refusing settled frame for {url}: {err}; keeping the first frame"
+        );
+        return send_navigate_complete(transport, tab_id, &final_url, &title).await;
+    }
     transport
-        .send(&IPCMessage::RendererToBrowser(
-            RendererToBrowser::NavigateComplete {
-                tab_id,
-                url: final_url,
-                title,
-            },
-        ))
+        .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+            tab_id,
+            url: final_url.clone(),
+            title: title.clone(),
+            width,
+            height,
+            rgba,
+            page_height: settled.page_height,
+            scroll_y: settled.scroll_y,
+        }))
         .await?;
-    Ok(())
+    send_navigate_complete(transport, tab_id, &final_url, &title).await
 }
 
 /// Paint the session's just-adopted page (window POST,
-/// M3-55) and answer with the navigation `Frame` +
-/// `NavigateComplete` pair, mirroring `serve_navigation`'s
-/// tail: page styles and images load through the shared
-/// subresource loader, then the frame renders. Failures
-/// degrade to a bare completion like a failed navigation.
+/// M3-55) and answer with the navigation frames +
+/// `NavigateComplete`, mirroring `serve_navigation`'s tail
+/// (M3-87, ADR 0049): page styles load through the shared
+/// subresource loader, the early frame renders with no
+/// images, then images settle and repaint. Failures before
+/// the first frame degrade to a bare completion like a
+/// failed navigation (the caller rolls back); a settled
+/// repaint failure after the first frame is logged and the
+/// navigation completes with the first frame presented.
 #[cfg(any(unix, windows))]
 async fn present_adopted_page(
     transport: &mut Box<dyn IpcTransport>,
@@ -3635,40 +3741,45 @@ async fn present_adopted_page(
 ) -> Result<(), String> {
     let final_url = session.final_url.clone().unwrap_or_else(|| url.to_string());
     let title = session.document_title();
-    let rendered = {
+    let document_url = Url::parse(&final_url).ok();
+    let mut loader = spiral_browser::subresource::SubresourceLoader::default();
+    let stylesheet = match &document_url {
+        Some(document_url) => {
+            let Some(dom) = session.dom.as_ref() else {
+                return Err("no adopted page to present".to_string());
+            };
+            page_stylesheet(session, dom, document_url, &mut loader).await
+        }
+        None => spiral_fmt::Stylesheet::default(),
+    };
+    let fragment = Url::parse(&final_url)
+        .ok()
+        .and_then(|parsed| parsed.fragment().map(str::to_string));
+    let view_for = |session: &RendererSession| spiral_browser::slice::PageView {
+        width: session.viewport.0,
+        height: session.viewport.1,
+        scroll_y: 0.0,
+        scale: session.scale,
+        fragment: fragment.clone(),
+    };
+    // First paint, as in serve_navigation: no images yet.
+    let mut first_images = spiral_browser::slice::RenderImages::default();
+    if let Some(document_url) = &document_url {
+        first_images.base_url = document_url.as_str().to_string();
+    }
+    first_images.forms = session.forms.clone();
+    let first_rendered = {
         let Some(dom) = session.dom.as_ref() else {
             return Err("no adopted page to present".to_string());
         };
-        let mut loader = spiral_browser::subresource::SubresourceLoader::default();
-        let (stylesheet, mut images) = match Url::parse(&final_url) {
-            Ok(document_url) => {
-                let stylesheet = page_stylesheet(session, dom, &document_url, &mut loader).await;
-                let images =
-                    load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await;
-                (stylesheet, images)
-            }
-            Err(_) => (
-                spiral_fmt::Stylesheet::default(),
-                spiral_browser::slice::RenderImages::default(),
-            ),
-        };
-        images.forms = session.forms.clone();
-        let fragment = Url::parse(&final_url)
-            .ok()
-            .and_then(|parsed| parsed.fragment().map(str::to_string));
-        let view = spiral_browser::slice::PageView {
-            width: session.viewport.0,
-            height: session.viewport.1,
-            scroll_y: 0.0,
-            scale: session.scale,
-            fragment,
-        };
-        let rendered =
-            spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view);
-        (rendered, stylesheet, images)
+        spiral_browser::slice::render_dom_frame_view(
+            dom,
+            &stylesheet,
+            &first_images,
+            &view_for(session),
+        )
     };
-    let (rendered, stylesheet, images) = rendered;
-    let frame = match rendered {
+    let frame = match first_rendered {
         Ok(frame) => frame,
         Err(err) => {
             eprintln!("spiral-renderer: render adopted POST page {url} failed: {err}");
@@ -3677,8 +3788,8 @@ async fn present_adopted_page(
     };
     session.scroll_y = frame.scroll_y;
     session.retained = Some(RetainedPage {
-        stylesheet,
-        images,
+        stylesheet: stylesheet.clone(),
+        images: first_images,
         layout: frame.layout.clone(),
     });
     let (width, height) = (frame.renderer.width(), frame.renderer.height());
@@ -3702,17 +3813,87 @@ async fn present_adopted_page(
         }))
         .await
         .map_err(|err| err.to_string())?;
+    // Settle: images through the same loader, then repaint
+    // once when anything decoded (ADR 0049).
+    let Some(document_url) = document_url else {
+        return send_navigate_complete(transport, tab_id, &final_url, &title)
+            .await
+            .map_err(|err| err.to_string());
+    };
+    let mut images = {
+        let Some(dom) = session.dom.as_ref() else {
+            eprintln!(
+                "spiral-renderer: no DOM to load images for adopted POST page {url} after first paint; completing with the first frame"
+            );
+            return send_navigate_complete(transport, tab_id, &final_url, &title)
+                .await
+                .map_err(|err| err.to_string());
+        };
+        load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await
+    };
+    images.forms = session.forms.clone();
+    if images.store.is_empty() && images.sizes.is_empty() {
+        return send_navigate_complete(transport, tab_id, &final_url, &title)
+            .await
+            .map_err(|err| err.to_string());
+    }
+    let settled_rendered = {
+        let Some(dom) = session.dom.as_ref() else {
+            eprintln!(
+                "spiral-renderer: no DOM to repaint adopted POST page {url} after image load; completing with the first frame"
+            );
+            return send_navigate_complete(transport, tab_id, &final_url, &title)
+                .await
+                .map_err(|err| err.to_string());
+        };
+        spiral_browser::slice::render_dom_frame_view(dom, &stylesheet, &images, &view_for(session))
+    };
+    let settled = match settled_rendered {
+        Ok(frame) => frame,
+        Err(err) => {
+            eprintln!(
+                "spiral-renderer: settled repaint for adopted POST page {url} failed: {err}; keeping the first frame"
+            );
+            return send_navigate_complete(transport, tab_id, &final_url, &title)
+                .await
+                .map_err(|err| err.to_string());
+        }
+    };
+    session.scroll_y = settled.scroll_y;
+    session.retained = Some(RetainedPage {
+        stylesheet,
+        images,
+        layout: settled.layout.clone(),
+    });
+    let (width, height) = (settled.renderer.width(), settled.renderer.height());
+    let mut rgba = Vec::with_capacity(settled.renderer.pixels().len() * 4);
+    for pixel in settled.renderer.pixels() {
+        rgba.extend_from_slice(pixel);
+    }
+    if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        eprintln!(
+            "spiral-renderer: refusing settled frame for adopted POST page {url}: {err}; keeping the first frame"
+        );
+        return send_navigate_complete(transport, tab_id, &final_url, &title)
+            .await
+            .map_err(|err| err.to_string());
+    }
     transport
-        .send(&IPCMessage::RendererToBrowser(
-            RendererToBrowser::NavigateComplete {
-                tab_id,
-                url: final_url,
-                title,
-            },
-        ))
+        .send(&IPCMessage::RendererToBrowser(RendererToBrowser::Frame {
+            tab_id,
+            url: final_url.clone(),
+            title: title.clone(),
+            width,
+            height,
+            rgba,
+            page_height: settled.page_height,
+            scroll_y: settled.scroll_y,
+        }))
         .await
         .map_err(|err| err.to_string())?;
-    Ok(())
+    send_navigate_complete(transport, tab_id, &final_url, &title)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Repaint the session's retained page at its current
