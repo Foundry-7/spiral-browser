@@ -1497,3 +1497,94 @@ async fn caller_header_fetch_preflights_and_sends_the_header() {
     );
     assert_eq!(recorded[1].body, b"{}");
 }
+
+#[tokio::test]
+async fn preflight_cache_key_distinguishes_comma_containing_values() {
+    // Fix round (PR #207): the cache key must not serialise
+    // header pairs into one comma-joined string. The server
+    // grants only header `a` (with a long max-age) whatever the
+    // preflight names, so a grant cached for `{a: '1,b:2'}`
+    // must never cover the different header set
+    // `{a: '1', b: '2'}` — under the old joined-string key both
+    // serialised to `a:1,b:2` and the second fetch skipped its
+    // preflight, sending the never-granted header `b`.
+    let server = start(|req: &RecordedRequest| {
+        if req.method == "OPTIONS" {
+            raw_response(
+                "204 No Content",
+                &[
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                    ("Access-Control-Allow-Methods", "GET"),
+                    ("Access-Control-Allow-Headers", "a"),
+                    ("Access-Control-Max-Age", "600"),
+                ],
+                "",
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                &[("Access-Control-Allow-Origin", "http://example.com")],
+                "actual-ok",
+            )
+        }
+    });
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://example.com/page")));
+    let url = format!("{}/resource", server.base());
+
+    let response = client
+        .request_with_headers("GET", &url, &[("a".to_string(), "1,b:2".to_string())], b"")
+        .await
+        .expect("first fetch preflights, is granted `a`, and proceeds");
+    assert_eq!(response.body, b"actual-ok");
+
+    // The colliding header set: its own preflight must go on
+    // the wire (naming `a` and `b`) and be refused, because
+    // the server granted only `a` — no actual request is sent.
+    let err = match client
+        .request_with_headers(
+            "GET",
+            &url,
+            &[
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ],
+            b"",
+        )
+        .await
+    {
+        Ok(_) => panic!("second fetch must not reuse the first fetch's cached grant"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CORS preflight refused"),
+        "refusal is the preflight verdict, not a transport error: {err}"
+    );
+
+    // Repeating the first shape still hits its own cache entry.
+    let response = client
+        .request_with_headers("GET", &url, &[("a".to_string(), "1,b:2".to_string())], b"")
+        .await
+        .expect("repeat of the granted shape hits the cache");
+    assert_eq!(response.body, b"actual-ok");
+
+    let recorded = server.requests();
+    let options = recorded
+        .iter()
+        .filter(|r| r.method == "OPTIONS")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        options.len(),
+        2,
+        "one preflight per distinct header set; the repeat hits: {recorded:?}"
+    );
+    assert_eq!(
+        options[1].header("access-control-request-headers"),
+        Some("a, b")
+    );
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "GET").count(),
+        2,
+        "only the two granted fetches send actual requests: {recorded:?}"
+    );
+}

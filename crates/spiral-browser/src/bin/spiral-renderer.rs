@@ -1469,7 +1469,16 @@ fn exposed_fetch_response(
 }
 
 /// Deliver one WebSocket event, logging handler failures
-/// the way other host dispatch sites do (M3-90).
+/// the way other host dispatch sites do (M3-90, deadline
+/// fix round PR #207): the synchronous `on*` /
+/// `addEventListener` dispatch runs under a fresh
+/// `PAGE_EXEC_BUDGET` execution deadline, set immediately
+/// before and cleared immediately after, exactly like
+/// every other script dispatch in this renderer — a
+/// runaway handler aborts instead of wedging the renderer
+/// task, and no other call site in `drain_page_network`
+/// is unbounded either (fetch settling and the pump set
+/// their own fresh deadlines in the same way).
 #[cfg(any(unix, windows))]
 fn deliver_ws_event(
     vortex: &mut Vortex,
@@ -1478,7 +1487,10 @@ fn deliver_ws_event(
     event: WebSocketEvent,
     what: &str,
 ) {
-    if let Err(err) = vortex.deliver_websocket_event(queue, socket, event) {
+    vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
+    let result = vortex.deliver_websocket_event(queue, socket, event);
+    vortex.set_execution_deadline(None);
+    if let Err(err) = result {
         eprintln!("spiral-renderer: WebSocket {what} handler failed: {err:?}");
     }
 }
@@ -1490,7 +1502,16 @@ fn deliver_ws_event(
 /// microtasks between rounds so `.then` chains and event
 /// handlers that queue further work are followed — bounded
 /// to `MAX_ROUNDS` rounds so a self-chaining fetch loop
-/// cannot hold the navigation forever. Returns whether any
+/// cannot hold the navigation forever. Every synchronous
+/// script invocation in here — fetch Promise settling, the
+/// WebSocket handler dispatch in `deliver_ws_event`, and
+/// the microtask `pump` — runs under a fresh
+/// `PAGE_EXEC_BUDGET` deadline set immediately before it
+/// and cleared immediately after (fix round, PR #207), so
+/// no handler runs unbounded in any round (the retained
+/// pump's outer deadline covers only its first round, and
+/// the pump below clears it), while network waits between
+/// segments do not consume script budget. Returns whether any
 /// work was processed (retained pumps repaint on it).
 #[cfg(any(unix, windows))]
 async fn drain_page_network(
@@ -1523,12 +1544,23 @@ async fn drain_page_network(
                 {
                     Ok(response) => {
                         let data = exposed_fetch_response(document_url, &request.url, &response);
+                        // Settling runs script (the resolving
+                        // functions and their reactions enqueue
+                        // work): bound it like every other
+                        // dispatch (fix round, PR #207), set
+                        // after the network wait above so the
+                        // wait does not consume script budget.
+                        vortex.set_execution_deadline(Some(
+                            std::time::Instant::now() + PAGE_EXEC_BUDGET,
+                        ));
                         let value = vortex.create_fetch_response(data);
-                        if let Err(err) = vortex.call_value(
+                        let settled = vortex.call_value(
                             fetch.resolve.clone(),
                             JsValue::Undefined,
                             vec![value],
-                        ) {
+                        );
+                        vortex.set_execution_deadline(None);
+                        if let Err(err) = settled {
                             eprintln!(
                                 "spiral-renderer: settling fetch promise for {} failed: {err:?}",
                                 request.url
@@ -1536,12 +1568,17 @@ async fn drain_page_network(
                         }
                     }
                     Err(err) => {
+                        vortex.set_execution_deadline(Some(
+                            std::time::Instant::now() + PAGE_EXEC_BUDGET,
+                        ));
                         let reason = vortex.fetch_type_error(&err.to_string());
-                        if let Err(call_err) = vortex.call_value(
+                        let settled = vortex.call_value(
                             fetch.reject.clone(),
                             JsValue::Undefined,
                             vec![reason],
-                        ) {
+                        );
+                        vortex.set_execution_deadline(None);
+                        if let Err(call_err) = settled {
                             eprintln!(
                                 "spiral-renderer: rejecting fetch promise for {} failed: {call_err:?}",
                                 request.url
@@ -1836,6 +1873,9 @@ async fn drain_page_network(
         if !progress {
             break;
         }
+        // Microtasks queued by the handlers above run under
+        // their own fresh budget (fix round, PR #207), never
+        // an inherited or already-expired outer deadline.
         vortex.set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
         if let Err(err) = vortex.pump() {
             eprintln!("spiral-renderer: page network pump failed: {err:?}");

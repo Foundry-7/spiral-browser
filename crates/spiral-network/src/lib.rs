@@ -656,14 +656,17 @@ struct SecurityState {
 /// One cached-preflight identity (M3-47): a cached grant covers
 /// exactly the request it was fetched for — same origin, URL,
 /// credentials mode, method and caller headers — and nothing
-/// broader.
+/// broader. The header set stays a sorted vector of pairs, never
+/// a joined string: caller values may legally contain `,` and
+/// `:`, so serialising pairs into one string would let distinct
+/// header sets collide onto one key (fix round, PR #207).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PreflightCacheKey {
     origin: String,
     url: String,
     credentials: bool,
     method: String,
-    headers: String,
+    headers: Vec<(String, String)>,
 }
 
 /// Upper bound on cached preflights (M3-47): the earliest
@@ -1721,17 +1724,18 @@ impl<R: Resolver> Client<R> {
 
         // M3-47: a live cached grant for this exact identity
         // authorises the actual request with no wire preflight.
-        let mut cache_headers: Vec<String> = planned_headers
-            .iter()
-            .map(|(name, value)| format!("{name}:{value}"))
-            .collect();
+        // The sorted pair vector is the key itself (fix round,
+        // PR #207): joining serialised pairs into one string
+        // would collide distinct header sets whose values
+        // contain commas/colons (`a: 1,b:2` vs `a: 1` + `b: 2`).
+        let mut cache_headers = planned_headers.clone();
         cache_headers.sort();
         let cache_key = PreflightCacheKey {
             origin: origin.clone(),
             url: prepared.parsed.canonical.clone(),
             credentials,
             method: method_str.to_string(),
-            headers: cache_headers.join(","),
+            headers: cache_headers,
         };
         if self.preflight_cache_hit(&cache_key) {
             log::debug!("CORS preflight cache hit for {}", prepared.parsed.canonical);
@@ -2999,7 +3003,10 @@ mod tests {
                 url: "http://127.0.0.1/resource".to_string(),
                 credentials: false,
                 method: "PUT".to_string(),
-                headers: "content-type:application/octet-stream".to_string(),
+                headers: vec![(
+                    "content-type".to_string(),
+                    "application/octet-stream".to_string(),
+                )],
             }
         }
         let key = cache_key();

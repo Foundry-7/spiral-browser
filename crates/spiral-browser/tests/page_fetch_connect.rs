@@ -23,7 +23,10 @@
 //!   Strict-Transport-Security recording is M3-47's,
 //!   covered under `spiral-network`'s TLS tests — a
 //!   windowed `wss` server cannot present a cert the
-//!   renderer's webpki roots trust).
+//!   renderer's webpki roots trust);
+//! - a runaway `onmessage` handler aborts at the page
+//!   execution deadline and the shell navigates and
+//!   echoes again afterwards (fix round, PR #207).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -69,6 +72,16 @@ const REFUSED_SCRIPT: &str = "fetch('__B_ORIGIN__/data-no-grant', { method: 'PUT
 const WS_SCRIPT: &str = "const ws = new WebSocket('__B_WS__/echo'); \
     ws.onopen = () => { ws.send('hello-ws'); }; \
     ws.onmessage = (e) => { document.getElementById('app').textContent = 'WS:' + e.data; }; \
+    ws.onerror = () => { document.getElementById('app').textContent = 'WSError'; };";
+
+/// Fix round (PR #207): the message handler marks the page
+/// and then loops forever. Under the execution deadline it
+/// aborts after `PAGE_EXEC_BUDGET` and the renderer stays
+/// responsive; unbounded, it wedges the renderer task and
+/// the phases below time out instead of completing.
+const RUNAWAY_WS_SCRIPT: &str = "const ws = new WebSocket('__B_WS__/echo'); \
+    ws.onopen = () => { ws.send('runaway'); }; \
+    ws.onmessage = () => { document.getElementById('app').textContent = 'WSHandlerStarted'; while (true) {} }; \
     ws.onerror = () => { document.getElementById('app').textContent = 'WSError'; };";
 
 fn page_html(app_text: &str, script: &str) -> String {
@@ -445,6 +458,10 @@ fn cross_origin_fetch_preflights_and_sends_document_origin() {
                 &REFUSED_SCRIPT.replace("__B_ORIGIN__", &b_origin),
             ),
             "/ws-page" => page_html("Original", &WS_SCRIPT.replace("__B_WS__", &ws_origin)),
+            "/runaway-ws-page" => page_html(
+                "Original",
+                &RUNAWAY_WS_SCRIPT.replace("__B_WS__", &ws_origin),
+            ),
             _ => String::new(),
         };
         let status = if body.is_empty() {
@@ -622,6 +639,48 @@ fn cross_origin_fetch_preflights_and_sends_document_origin() {
         head.lines()
             .any(|line| line.to_ascii_lowercase().starts_with("upgrade: websocket")),
         "handshake is a WebSocket upgrade: {head:?}"
+    );
+    assert_eq!(app.navigation_error(), None);
+
+    // --- Runaway message handler aborts, renderer survives ---
+    // Fix round (PR #207): `onmessage` loops forever after
+    // marking the page. The handler must abort at the
+    // execution deadline — the marked frame presents, and
+    // the same shell then navigates and echoes again. An
+    // unbounded handler wedges the renderer task, so the
+    // drives below time out and fail rather than complete.
+    app.navigate_to(&format!("{}/runaway-ws-page", server_a.origin()))
+        .expect("navigate to runaway page");
+    drive_until_presented(&mut app);
+    let runaway_pixels = expected_frame(page_html(
+        "WSHandlerStarted",
+        &RUNAWAY_WS_SCRIPT.replace("__B_WS__", &ws_server.origin()),
+    ))
+    .pixels()
+    .to_vec();
+    pump_until(
+        &mut app,
+        |app| app.frame().pixels() == runaway_pixels.as_slice(),
+        "runaway handler abort presentation",
+    );
+
+    app.navigate_to(&format!("{}/ws-page", server_a.origin()))
+        .expect("navigate after runaway handler");
+    drive_until_presented(&mut app);
+    pump_until(
+        &mut app,
+        |app| app.frame().pixels() == expected_pixels.as_slice(),
+        "websocket echo after runaway handler",
+    );
+    let handshakes = ws_server
+        .handshakes
+        .lock()
+        .expect("handshakes lock")
+        .clone();
+    assert_eq!(
+        handshakes.len(),
+        3,
+        "normal, runaway and recovery dials: {handshakes:?}"
     );
     assert_eq!(app.navigation_error(), None);
 }

@@ -214,6 +214,66 @@ Commands run (each as its own call):
   (M3-90 listed shipped while `claimed`); after this status
   flip the rerun is fully green, doc-drift at 0 findings.
 
+Fix round (PR #207 review, 2026-12-29) — both blocking
+findings fixed, with regressions:
+
+- **WebSocket handlers ran outside the execution
+  deadline.** `deliver_ws_event` now sets a fresh
+  `PAGE_EXEC_BUDGET` deadline immediately before the
+  synchronous `on*`/`addEventListener` dispatch and clears
+  it after, so every `open`/`message`/`error`/`close`
+  delivery is bounded in every drain round (the retained
+  pump's outer deadline covers only round 1 and the
+  in-drain pump cleared it). Fetch Promise settling
+  (resolve and reject `call_value`s, plus response
+  construction) sets and clears the same fresh deadline,
+  set after each network wait so a slow hop does not
+  consume script budget; the microtask pump keeps its
+  own fresh per-round deadline. Regression: the windowed
+  test now ends with a runaway page whose `onmessage`
+  marks the DOM then loops forever — the handler aborts
+  (`Internal("script execution budget exceeded")` logged
+  by the renderer), the marked frame presents, and the
+  same shell navigates back and echoes again, proving
+  the renderer was not wedged.
+- **Preflight cache key collided across header sets.**
+  `PreflightCacheKey.headers` is now the sorted
+  `Vec<(String, String)>` itself instead of a
+  comma-joined `"{name}:{value}"` string, so distinct
+  caller header sets whose values contain commas/colons
+  (`{a: '1,b:2'}` vs `{a: '1', b: '2'}`) can never share
+  a key. Regression:
+  `preflight_cache_key_distinguishes_comma_containing_values`
+  grants only header `a` with `Max-Age: 600`, then proves
+  the colliding set preflights on the wire and is refused
+  (no actual request sent), while an exact repeat of the
+  granted shape still hits the cache.
+
+Fix-round commands run (each as its own call):
+
+- `cargo test -p spiral-network --test cors_preflight preflight_cache_key_distinguishes_comma_containing_values`
+  — 1 passed.
+- `cargo test -p spiral-browser --test page_fetch_connect`
+  — 1 passed (includes the runaway-handler phase; the
+  renderer logged the budget-exceeded abort above).
+- `cargo fmt --all` — applied; `git status --porcelain`
+  showed only the four touched files, all inside `owns:`.
+- `cargo test -p spiral-browser --test page_fetch_connect`
+  — 1 passed (post-fmt rerun).
+- `cargo test -p spiral-network --test cors_preflight`
+  — 31 passed (30 pre-existing + the new collision case).
+- `just check` — ALL GREEN (fmt, clippy, workspace tests,
+  build, orphan-exports, tool-coverage and doc-drift
+  audits at 0 findings).
+
+The review's non-blocking notes were left as recorded
+there (windowed `wss` STS assertion, the unreachable
+`connect_context` fallback, socket-map pruning, and
+M3-103's `owns:` list — that file is outside this task's
+`owns:`, so the feature-map path note belongs to whoever
+claims M3-103, per its own scope) — no new leftovers from
+this fix round.
+
 Leftovers (each named in the code/docs beside the gap):
 
 - Left open → M3-103 (`tasks/M3-103-page-fetch-depth.md`,
