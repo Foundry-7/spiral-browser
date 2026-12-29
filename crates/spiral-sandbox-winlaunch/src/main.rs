@@ -354,8 +354,10 @@ mod grant_logic {
     /// on the first line (kept verbatim, so punctuation the file
     /// name sanitises survives), then one `B\t<path>` (by-name) or
     /// `O\t<path>` (object-only) line per granted object, in
-    /// grant order. Win32 paths contain no control characters,
-    /// so a tab separator and one path per line are unambiguous.
+    /// grant order, then the completeness trailer from
+    /// [`append_live_entry_trailer`]. Win32 paths contain no
+    /// control characters, so a tab separator and one path per
+    /// line are unambiguous.
     pub(crate) fn format_live_entry(profile_name: &str, targets: &[LiveEntryTarget]) -> String {
         let mut out = String::from(profile_name);
         out.push('\n');
@@ -377,13 +379,16 @@ mod grant_logic {
             out.push_str(&target.path.to_string_lossy());
             out.push('\n');
         }
+        append_live_entry_trailer(&mut out);
         out
     }
 
     /// Inverse of [`format_live_entry`]: `(profile name, granted
     /// objects)`. A file with only the profile line (written by a
     /// helper predating recorded targets) yields an empty target
-    /// list, which the sweep treats as legacy.
+    /// list, which the sweep treats as legacy. The trailer line is
+    /// ignored here; [`live_entry_is_complete`] validates it where
+    /// an orphaned temporary would otherwise be promoted.
     pub(crate) fn parse_live_entry(contents: &str) -> (String, Vec<LiveEntryTarget>) {
         let mut lines = contents.lines();
         let profile = lines.next().unwrap_or_default().to_string();
@@ -406,6 +411,62 @@ mod grant_logic {
             }
         }
         (profile, targets)
+    }
+
+    /// FNV-1a-64 over a registry entry body: a stable corruption
+    /// check (not a cryptographic MAC), matching the pattern used
+    /// elsewhere in the workspace.
+    fn live_entry_checksum(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// Append the completeness trailer to an entry body: its byte
+    /// length and FNV-1a-64 checksum. A helper killed mid-write
+    /// leaves a temporary without a valid trailer; the temporary
+    /// sweep never promotes such a file into the authoritative
+    /// registry entry (M3-106 fix round).
+    fn append_live_entry_trailer(body: &mut String) {
+        let checksum = live_entry_checksum(body.as_bytes());
+        body.push_str(&format!("E\t{}\t{checksum:016x}\n", body.len()));
+    }
+
+    /// Whether `contents` carries a completeness trailer matching
+    /// its body. This is the explicit check the temporary sweep
+    /// requires before promoting an orphaned temporary: truncated
+    /// or corrupted files — including an empty prefix — fail.
+    /// Legacy entries written before the trailer existed are not
+    /// "complete" by this test even though [`parse_live_entry`]
+    /// still reads them.
+    pub(crate) fn live_entry_is_complete(contents: &str) -> bool {
+        let Some(stripped) = contents.strip_suffix('\n') else {
+            return false;
+        };
+        let Some(trailer_start) = stripped.rfind('\n').map(|i| i + 1) else {
+            return false;
+        };
+        let trailer = &stripped[trailer_start..];
+        let Some(rest) = trailer.strip_prefix("E\t") else {
+            return false;
+        };
+        let Some((len_str, checksum_str)) = rest.split_once('\t') else {
+            return false;
+        };
+        let Ok(declared_len) = len_str.parse::<usize>() else {
+            return false;
+        };
+        if checksum_str.len() != 16 || !checksum_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(declared_checksum) = u64::from_str_radix(checksum_str, 16) else {
+            return false;
+        };
+        let body = &contents[..trailer_start];
+        declared_len == body.len() && declared_checksum == live_entry_checksum(body.as_bytes())
     }
 
     /// Whether `path` no longer exists on disk. A recorded grant
@@ -523,7 +584,8 @@ mod grant_logic {
     }
 
     /// Write one registry entry file at `path`: the exact profile
-    /// name plus one line per recorded object. The caller picks
+    /// name plus one line per recorded object, followed by the
+    /// completeness trailer. The caller picks
     /// the path — a launch writes its own entry under its own pid,
     /// and a sweep rewrites a dead launch's entry in place at the
     /// dead helper's own file name, never under the sweeping
@@ -565,6 +627,132 @@ mod grant_logic {
             let _ = std::fs::remove_file(&tmp);
         }
         result
+    }
+
+    /// Name an incomplete stale temporary is moved to so later
+    /// sweeps leave it alone while its bytes remain available for
+    /// diagnosis (M3-106 fix round).
+    pub(crate) fn quarantine_temp_file_name(temp_name: &str) -> String {
+        format!("{temp_name}.invalid")
+    }
+
+    /// Sweep stale `<entry>.tmp-<writer-pid>` siblings in `dir`
+    /// before registry entries are processed (M3-106 fix round).
+    /// Processing temporaries first means a base entry retired
+    /// later in the same sweep cannot be resurrected by a
+    /// temporary that promotes after its deletion. A stale
+    /// temporary whose base still exists is redundant and
+    /// removed; an orphaned temporary is promoted only when its
+    /// completeness trailer validates, and otherwise quarantined
+    /// and reported. Returns the number of temporaries removed,
+    /// promoted or quarantined.
+    pub(crate) fn sweep_registry_temps(
+        dir: &Path,
+        sweeping_pid: u32,
+        pid_alive: &dyn Fn(u32) -> bool,
+        report: &mut dyn FnMut(String),
+    ) -> u32 {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut names: Vec<String> = read
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut swept = 0u32;
+        for name in names {
+            let Some((base, writer_pid)) = parse_registry_temp_file_name(&name) else {
+                continue;
+            };
+            if !registry_temp_is_stale(writer_pid, sweeping_pid, pid_alive(writer_pid)) {
+                continue;
+            }
+            if sweep_stale_temp_file(dir, &name, &base, report) {
+                swept += 1;
+            }
+        }
+        swept
+    }
+
+    fn sweep_stale_temp_file(
+        dir: &Path,
+        name: &str,
+        base: &str,
+        report: &mut dyn FnMut(String),
+    ) -> bool {
+        let tmp_path = dir.join(name);
+        let entry_path = dir.join(base);
+        if entry_path.exists() {
+            return match registry_retry(|| std::fs::remove_file(&tmp_path), registry_backoff) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    report(format!(
+                        "spiral-sandbox-winlaunch: stale registry temporary {name} could not be swept: {e}"
+                    ));
+                    false
+                }
+            };
+        }
+        let contents = match registry_retry(|| std::fs::read_to_string(&tmp_path), registry_backoff)
+        {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => {
+                report(format!(
+                    "spiral-sandbox-winlaunch: stale registry temporary {name} could not be read: {e}"
+                ));
+                return false;
+            }
+        };
+        if live_entry_is_complete(&contents) {
+            // A base may have appeared while the temporary was
+            // read; it is redundant again.
+            if entry_path.exists() {
+                return match registry_retry(|| std::fs::remove_file(&tmp_path), registry_backoff) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        report(format!(
+                            "spiral-sandbox-winlaunch: stale registry temporary {name} could not be swept: {e}"
+                        ));
+                        false
+                    }
+                };
+            }
+            match registry_retry(|| std::fs::rename(&tmp_path, &entry_path), registry_backoff) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    report(format!(
+                        "spiral-sandbox-winlaunch: complete stale registry temporary {name} could not be promoted: {e}"
+                    ));
+                    false
+                }
+            }
+        } else {
+            let quarantine_name = quarantine_temp_file_name(name);
+            let quarantine_path = dir.join(&quarantine_name);
+            match registry_retry(
+                || std::fs::rename(&tmp_path, &quarantine_path),
+                registry_backoff,
+            ) {
+                Ok(()) => {
+                    report(format!(
+                        "spiral-sandbox-winlaunch: incomplete stale registry temporary {name} quarantined as {quarantine_name}"
+                    ));
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    report(format!(
+                        "spiral-sandbox-winlaunch: incomplete stale registry temporary {name} could not be quarantined: {e}"
+                    ));
+                    false
+                }
+            }
+        }
     }
 
     /// The retained record after a sweep that revoked some or all
@@ -922,6 +1110,7 @@ mod grant_logic_tests {
             live_target("w/root", GrantKind::ByName),
         ];
         let contents = format_live_entry("spiral.renderer:1", &targets);
+        assert!(live_entry_is_complete(&contents));
         let (profile, parsed) = parse_live_entry(&contents);
         assert_eq!(profile, "spiral.renderer:1");
         assert_eq!(
@@ -937,6 +1126,130 @@ mod grant_logic_tests {
             ("spiral.renderer:1".to_string(), Vec::new())
         );
         assert_eq!(parse_live_entry(""), (String::new(), Vec::new()));
+        assert!(!live_entry_is_complete("spiral.renderer:1\n"));
+        assert!(!live_entry_is_complete(""));
+
+        // Truncating or corrupting the body breaks the trailer;
+        // removing the trailer altogether is incomplete too.
+        assert!(!live_entry_is_complete(&contents[..contents.len() - 1]));
+        let trailer_start = contents[..contents.len() - 1].rfind('\n').unwrap() + 1;
+        assert!(!live_entry_is_complete(&contents[..trailer_start]));
+        let cut = contents.find("w/root").unwrap() + 2;
+        assert!(!live_entry_is_complete(&contents[..cut]));
+        let mut corrupted = contents.clone().into_bytes();
+        let path_byte = contents.find("w/root").unwrap();
+        corrupted[path_byte] ^= 1;
+        let corrupted = String::from_utf8(corrupted).unwrap();
+        assert!(!live_entry_is_complete(&corrupted));
+    }
+
+    #[test]
+    fn sweep_removes_stale_temp_before_retiring_its_base_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "spiral-winlaunch-sweep-temp-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = live_entry_file_name(4242, "spiral.browser-renderer-1");
+        let temp = format!("{base}.tmp-99");
+        let base_path = dir.join(&base);
+        let temp_path = dir.join(&temp);
+        let recorded = vec![live_target("w/root", GrantKind::ByName)];
+        write_live_entry_at(&base_path, "spiral.browser-renderer-1", &recorded).unwrap();
+        std::fs::write(
+            &temp_path,
+            format_live_entry("spiral.browser-renderer-1", &recorded),
+        )
+        .unwrap();
+        let mut reports = Vec::new();
+        let mut report = |line: String| reports.push(line);
+        let swept = sweep_registry_temps(&dir, 5, &|_| false, &mut report);
+        assert_eq!(swept, 1);
+        assert!(
+            !temp_path.exists(),
+            "stale temp beside its base must be removed, not kept for promotion"
+        );
+        assert!(base_path.exists());
+        // The entry sweep retires the base later in the same launch;
+        // the already-swept temporary cannot resurrect it.
+        std::fs::remove_file(&base_path).unwrap();
+        assert_eq!(sweep_registry_temps(&dir, 5, &|_| false, &mut report), 0);
+        assert!(!base_path.exists());
+        drop(report);
+        assert!(reports.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_promotes_only_complete_orphan_temps_and_quarantines_truncated_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "spiral-winlaunch-sweep-temp-orphan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recorded = vec![live_target("w/root", GrantKind::ByName)];
+        let mut reports = Vec::new();
+
+        // A complete orphan temporary is promoted to its entry name
+        // for the entry phase to sweep.
+        let complete_base = live_entry_file_name(4343, "spiral.browser-renderer-2");
+        let complete_temp = format!("{complete_base}.tmp-99");
+        let complete_contents = format_live_entry("spiral.browser-renderer-2", &recorded);
+        std::fs::write(dir.join(&complete_temp), &complete_contents).unwrap();
+        assert_eq!(
+            sweep_registry_temps(&dir, 5, &|_| false, &mut |line| reports.push(line)),
+            1
+        );
+        assert!(!dir.join(&complete_temp).exists());
+        let promoted = dir.join(&complete_base);
+        assert_eq!(
+            std::fs::read_to_string(&promoted).unwrap(),
+            complete_contents
+        );
+
+        // A truncated orphan temporary is never promoted: it is
+        // quarantined under a non-registry name and reported.
+        let truncated_base = live_entry_file_name(4444, "spiral.browser-renderer-3");
+        let truncated_temp = format!("{truncated_base}.tmp-98");
+        let truncated_path = dir.join(&truncated_temp);
+        let full = format_live_entry("spiral.browser-renderer-3", &recorded);
+        let cut = full.find("w/root").unwrap() + 2;
+        std::fs::write(&truncated_path, &full[..cut]).unwrap();
+        assert_eq!(
+            sweep_registry_temps(&dir, 5, &|_| false, &mut |line| reports.push(line)),
+            1
+        );
+        assert!(!dir.join(&truncated_base).exists());
+        assert!(!truncated_path.exists());
+        let quarantined = dir.join(quarantine_temp_file_name(&truncated_temp));
+        assert_eq!(std::fs::read_to_string(&quarantined).unwrap(), &full[..cut]);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("quarantined"));
+
+        // An empty prefix is incomplete too: quarantined rather than
+        // promoted into an entry that would be retained forever.
+        let empty_base = live_entry_file_name(4545, "spiral.browser-renderer-4");
+        let empty_temp = format!("{empty_base}.tmp-97");
+        std::fs::write(dir.join(&empty_temp), "").unwrap();
+        assert_eq!(
+            sweep_registry_temps(&dir, 5, &|_| false, &mut |line| reports.push(line)),
+            1
+        );
+        assert!(!dir.join(&empty_base).exists());
+        assert!(!dir.join(&empty_temp).exists());
+        assert!(dir.join(quarantine_temp_file_name(&empty_temp)).exists());
+        assert_eq!(reports.len(), 2);
+
+        // A later sweep leaves the promoted entry and quarantined
+        // files alone.
+        assert_eq!(
+            sweep_registry_temps(&dir, 5, &|_| false, &mut |line| reports.push(line)),
+            0
+        );
+        assert!(promoted.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1163,10 +1476,10 @@ mod win {
 
     use crate::grant_logic::{
         ace_is_allow_for_sid, grant_targets, live_entry_file_name, live_entry_is_stale,
-        parse_live_entry, parse_live_entry_file_name, parse_registry_temp_file_name,
-        recorded_path_is_missing, registry_backoff, registry_retry, registry_temp_is_stale,
-        sweep_plan, sweep_retained_after, write_live_entry_at, DiagnosticBuffer, GrantKind,
-        GrantRights, GrantTarget, LiveEntryTarget,
+        parse_live_entry, parse_live_entry_file_name, recorded_path_is_missing, registry_backoff,
+        registry_retry, sweep_plan, sweep_registry_temps, sweep_retained_after,
+        write_live_entry_at, DiagnosticBuffer, GrantKind, GrantRights, GrantTarget,
+        LiveEntryTarget,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
@@ -2809,12 +3122,30 @@ mod win {
     /// was not read, then retained the entry forever); transient
     /// file-sharing failures on entry read, rewrite, removal and
     /// the scanning of stale `.tmp-<writer>` siblings a killed
-    /// helper left mid-write are retried with backoff; and the
-    /// write path never removes an entry before renaming its
-    /// replacement over it.
+    /// helper left mid-write are retried with backoff; the write
+    /// path never removes an entry before renaming its
+    /// replacement over it; and stale temporaries are swept
+    /// before entries (M3-106 fix round), so a base retired in
+    /// this pass cannot be resurrected by its temporary. An
+    /// orphaned temporary is promoted only after its completeness
+    /// trailer validates; incomplete temporaries are quarantined
+    /// and reported.
     unsafe fn sweep_stale_grants(targets: &[GrantTarget]) {
         let dir = live_registry_dir();
+        let sweeping_pid = std::process::id();
+        // Sweep temporaries first, then rescan entries, so a
+        // temporary belonging to a base retired later in this
+        // launch is already gone and a complete orphan promoted
+        // to its entry name is swept in the same launch.
+        let temps_swept = sweep_registry_temps(&dir, sweeping_pid, &pid_alive, &mut |line| {
+            report_line(line)
+        });
         let Ok(read) = std::fs::read_dir(&dir) else {
+            if temps_swept > 0 {
+                trace(&format!(
+                    "sweep: 0 stale entries scanned, 0 retired, 0 retained, {temps_swept} stale temps swept"
+                ));
+            }
             return; // First launch on this machine: nothing to sweep.
         };
         let mut names: Vec<String> = read
@@ -2822,23 +3153,11 @@ mod win {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        let sweeping_pid = std::process::id();
         let mut swept = 0u32;
         let mut retired = 0u32;
         let mut retained_count = 0u32;
-        let mut temps_swept = 0u32;
         for name in names {
             let Some((helper_pid, profile)) = parse_live_entry_file_name(&name) else {
-                if let Some((base, writer_pid)) = parse_registry_temp_file_name(&name) {
-                    sweep_stale_temp(
-                        &dir,
-                        &name,
-                        &base,
-                        writer_pid,
-                        sweeping_pid,
-                        &mut temps_swept,
-                    );
-                }
                 continue; // Not one of ours; leave it alone.
             };
             if !live_entry_is_stale(helper_pid, sweeping_pid, pid_alive(helper_pid)) {
@@ -2982,44 +3301,6 @@ mod win {
             trace(&format!(
                 "sweep: {swept} stale entries scanned, {retired} retired, {retained_count} retained, {temps_swept} stale temps swept"
             ));
-        }
-    }
-
-    /// Sweep one stale registry temporary (M3-106): a helper killed
-    /// while writing a registry entry leaves the sibling
-    /// `<entry>.tmp-<writer-pid>` behind, and the entry-name parser
-    /// never matches it, so without this pass it survives every
-    /// later sweep. Only a dead writer's temporary (or one naming
-    /// this sweeping process's own reused pid) is touched. When
-    /// the entry it was replacing still exists the temporary is
-    /// redundant and removed; when the entry is gone (a writer
-    /// killed while creating its entry, before the rename that
-    /// publishes it) the temporary is the only record, so it is
-    /// renamed into place for a later launch to sweep.
-    unsafe fn sweep_stale_temp(
-        dir: &Path,
-        name: &str,
-        base: &str,
-        writer_pid: u32,
-        sweeping_pid: u32,
-        temps_swept: &mut u32,
-    ) {
-        if !registry_temp_is_stale(writer_pid, sweeping_pid, pid_alive(writer_pid)) {
-            return;
-        }
-        let tmp_path = dir.join(name);
-        let entry_path = dir.join(base);
-        let outcome = if entry_path.exists() {
-            registry_retry(|| std::fs::remove_file(&tmp_path), registry_backoff)
-        } else {
-            registry_retry(|| std::fs::rename(&tmp_path, &entry_path), registry_backoff)
-        };
-        match outcome {
-            Ok(()) => *temps_swept += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => report_line(format!(
-                "spiral-sandbox-winlaunch: stale registry temporary {name} could not be swept: {e}"
-            )),
         }
     }
 

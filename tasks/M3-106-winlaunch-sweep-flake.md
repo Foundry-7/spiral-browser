@@ -1,7 +1,7 @@
 ---
 id: M3-106
 title: Winlaunch sweep test flake — killed-helper residue sometimes survives the next launch
-status: done
+status: blocked
 branch: task/M3-106
 agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
@@ -47,6 +47,24 @@ registration).
    wrong, M3-48's design gets the correction and this
    task records why.
 
+## Integration sketch
+
+`RendererHost::ensure_renderer` (`crates/spiral-browser/src/renderer_host.rs`)
+spawns each renderer through
+`spiral_sandbox::confinement::spawn::spawn_confined_child`, which launches
+`spiral-sandbox-winlaunch`; `setup_appcontainer` in
+`crates/spiral-sandbox-winlaunch/src/main.rs` calls `sweep_stale_grants`
+before registering the new launch's registry entry and granting its objects.
+Boundary crossed: browser process -> sandbox supervisor -> Windows
+filesystem ACLs on the renderer's scratch root, profile directory and program
+binary, plus the live registry directory under `%TEMP%`. Policy: only a
+launch whose registry entry names a proven-dead helper pid (or the sweeping
+process's own reused pid) may have its recorded SID revoked; live helpers'
+entries and foreign files are untouched, transient sharing failures are
+retried and reported rather than swallowed, and an orphaned temporary is
+promoted only when its completeness trailer validates (incomplete ones are
+quarantined and reported).
+
 ## Reachability
 
 `spiral-sandbox-winlaunch` launch path (Windows
@@ -58,8 +76,15 @@ Covered by `winlaunch_spawn` on Windows CI
 
 ## Result
 
-Completed in `crates/spiral-sandbox-winlaunch` (CHANGELOG entry added); no
-assertion was weakened and the M3-48 retained-entry design is kept.
+**Blocked:** the reviewed code defects are fixed on this branch, but Goal 1
+still requires Windows repetition with a recorded failure rate and Goal 2
+requires Windows root-cause evidence. This macOS host
+(`aarch64-apple-darwin`) cannot execute the `cfg(windows)` helper or
+`winlaunch_spawn`, so that evidence is not recorded and the task is not
+done. Next action: on Windows (a Windows host or the `test-windows` job) run
+`killed_helper_residue_is_swept_by_the_next_launch` repeatedly against the
+pre-fix head and this head, record both failure rates and the root-cause
+evidence, then update this Result and set `status: done`.
 
 - **Determination and test synchronisation.** The killed-helper test waited
   only for the supervisor (`confined.child.wait()`) and then launched the
@@ -75,36 +100,51 @@ assertion was weakened and the M3-48 retained-entry design is kept.
   waits on that handle (`WaitForSingleObject` with a 10 s bound) for the
   confined child to exit before the sweep launch — an observable condition,
   never a sleep. No assertion or registry filename expectation changed.
-- **Sweep hardening (separate real races in the product sweep).**
-  `registry_retry` gives registry reads, rewrites, removals and temp
-  clean-up five attempts with jittered 10–160 ms backoff while returning
-  `NotFound` at once for the caller to interpret; persistent failures are
-  reported, not swallowed. An unreadable dead entry is reported and left
-  for a later launch instead of `unwrap_or_default()` parsing it as an empty
-  legacy record and retaining it forever. `write_live_entry_at` again writes
-  a sibling temporary and renames it over the entry with bounded retry, and
-  no longer has a remove-then-rename fallback, so there is no delete/recreate
-  window (M3-48 retained entries stay atomic). A killed helper's
-  `<entry>.tmp-<writer-pid>` sibling is parsed and swept: a dead writer's
-  redundant temp is removed when its entry exists, and restored under the
-  entry name when the entry is absent. Colocated host tests cover temp-name
-  parsing/staleness (`registry_temp_names_round_trip_and_reject_foreign_files`)
-  and the retry policy (`registry_retry_retries_transient_failures_but_not_not_found`).
+- **Sweep hardening (fix round after review at `3c6971d`).** Registry entries
+  now carry a completeness trailer appended by `format_live_entry` (body
+  byte length and FNV-1a-64 checksum), and `live_entry_is_complete` validates
+  it before an orphaned temporary can be promoted. Stale temporaries are
+  swept in a separate first phase (`sweep_registry_temps`) before entries
+  are rescanned and processed, so a base entry retired in the same launch
+  cannot be resurrected by its temporary: a stale temp whose base exists is
+  removed, a complete orphan is promoted for the entry pass, and an
+  incomplete orphan (including an empty prefix or truncated body) is renamed
+  to `<temp>.invalid` and reported instead of becoming the authoritative
+  grant record. `registry_retry` gives registry reads, rewrites, removals
+  and temp clean-up five attempts with jittered 10–160 ms backoff while
+  returning `NotFound` at once for the caller to interpret; persistent
+  failures are reported, not swallowed. An unreadable dead entry is reported
+  and left for a later launch instead of `unwrap_or_default()` parsing it as
+  an empty legacy record and retaining it forever. `write_live_entry_at`
+  writes a sibling temporary and renames it over the entry with bounded
+  retry, with no remove-then-rename fallback, so there is no
+  delete/recreate window (M3-48 retained entries stay atomic). Colocated
+  host tests cover trailer completeness/truncation, temp-before-base
+  ordering with both a base and its stale temp
+  (`sweep_removes_stale_temp_before_retiring_its_base_entry`),
+  complete-orphan promotion plus truncated/empty-temp quarantine
+  (`sweep_promotes_only_complete_orphan_temps_and_quarantines_truncated_ones`),
+  temp-name parsing/staleness (`registry_temp_names_round_trip_and_reject_foreign_files`)
+  and the retry policy
+  (`registry_retry_retries_transient_failures_but_not_not_found`).
 - **Reproduction evidence gathered here vs Windows CI.** This is a macOS
-  host (`aarch64-apple-darwin`); the helper and `winlaunch_spawn` suite are
-  `cfg(windows)`, so no Windows runtime repetition or failure-rate loop was
-  run here, and no Windows pass is claimed. Host evidence is the reasoning
-  above plus the colocated unit tests (14 pass) and the Windows cross-checks
-  below (compile and clippy clean for `x86_64-pc-windows-msvc`). Repetition
-  of the single test under `test-windows` on Windows CI remains the
-  Windows-only confirmation on the pushed head.
+  host; the helper and `winlaunch_spawn` suite are `cfg(windows)`, so no
+  Windows runtime repetition or failure-rate loop was run here, and no
+  Windows pass is claimed. Host evidence is the reasoning above plus the
+  colocated unit tests (16 pass) and the Windows cross-checks below (compile
+  and clippy clean for `x86_64-pc-windows-msvc`). The first accept command
+  exits 0 with zero tests run on this host (`#![cfg(windows)]`); Windows
+  repetition under `test-windows` remains this host's boundary and the
+  next action above.
 
 Commands run on this Mac:
 
 - `bash scripts/doctor.sh` — healthy.
-- `cargo fmt --all -- --check` — clean, no output.
+- `cargo fmt --all -- --check` — initially reported formatting diffs; after
+  `cargo fmt --all`, `just check` confirmed formatting clean.
 - `cargo test -p spiral-sandbox-winlaunch --bin spiral-sandbox-winlaunch`
-  — 14 passed, 0 failed (including the two new M3-106 unit tests).
+  — 16 passed, 0 failed (including the new M3-106 temp-order and
+  truncated-temp tests).
 - `cargo check -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc`
   — clean (only pre-existing workspace-manifest warnings).
 - `cargo clippy -p spiral-sandbox-winlaunch --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
@@ -115,6 +155,5 @@ Commands run on this Mac:
 - `just check` — ALL GREEN (fmt, clippy, workspace tests, build,
   orphan-exports, tool-coverage, doc-drift: 0 findings).
 
-Leftovers: none in code. The only unrun verification is the Windows-only
-repetition/failure-rate loop in `test-windows`, recorded above as this
-host's boundary rather than a code leftover.
+Leftovers: the Windows-only repetition/failure-rate loop and Windows runtime
+evidence for Goals 1 and 2; no code leftover.
