@@ -215,7 +215,9 @@ different head with the same Git tree reuses the last bot verdict; and a
 different tree always reviews, regardless of the previous review's age.
 The script reads the latest `spiral-bot[bot]` metadata comment and the
 `commits/<sha>` tree SHAs, failing closed to a fresh review when metadata
-or a tree cannot be read.
+or a tree cannot be read. If the throttle process itself fails, the
+workflow logs the error and emits the same fresh-review decision rather
+than leaving the head without a verdict path.
 
 For reuse, the workflow writes a new structured bot comment whose marker
 names the current head and the reused verdict. The existing verify/enforce

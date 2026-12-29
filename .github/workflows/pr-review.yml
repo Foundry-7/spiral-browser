@@ -289,7 +289,15 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
           CURRENT_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
-          node .github/scripts/review-throttle.cjs >> "$GITHUB_OUTPUT"
+          throttle_output="$RUNNER_TEMP/review-throttle.out"
+          if node .github/scripts/review-throttle.cjs > "$throttle_output"; then
+            while IFS= read -r line; do
+              printf '%s\n' "$line" >> "$GITHUB_OUTPUT"
+            done < "$throttle_output"
+          else
+            echo "Review throttle failed; running a fresh review." >&2
+            printf '%s\n' 'decision=review' 'skip=false' 'verdict=' 'reuse_from=' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Mark review pending
         if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'

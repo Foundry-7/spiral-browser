@@ -1,7 +1,7 @@
 ---
 id: M3-30
 title: Review bot throttle must not orphan statuses on rebased heads
-status: claimed
+status: done
 branch: task/M3-30
 agent: opencode/openrouter/mistralai/mistral-5-flash
 depends_on:
@@ -98,4 +98,46 @@ applicable; link the runs.
 
 ## Result
 
-_Not started._
+Completed and reviewed the carried-over implementation end to end. The
+pure decision preserves the existing 15-minute window: a duplicate head
+skips, an identical-tree rewrite reuses the last valid bot verdict, and a
+different tree reviews. Missing or invalid comparison data fails closed to
+a fresh review. The workflow's model installation, context collection and
+review steps run only for `review`; the `reuse` path writes a head-bound
+structured comment and goes through the existing verdict label/status
+enforcement without OpenCode.
+
+This fix round closed one additional orphan path: a throttle-process
+failure previously produced no decision, so both review and enforcement
+were skipped. The step now captures the process output, preserves the
+error in the job log, and emits `decision=review` on failure. Added a
+regression test proving that a tree-changing push reviews even after the
+throttle window, and updated ADR 0029 and the changelog.
+
+Commands run, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `node --test .github/scripts/pr-checks.test.cjs` — 24 passed, 0 failed
+  on the final tree.
+- `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/pr-review.yml'))"`
+  — passed with no output.
+- `actionlint .github/workflows/pr-review.yml` — clean with no output.
+- `node .agent/test-throttle-fallback.cjs` — passed: a temporary harness
+  executed the edited workflow step with a fake failing `node` and
+  verified the logged error plus `decision=review`, `skip=false`, empty
+  `verdict` and empty `reuse_from` outputs. The helper and its scratch
+  directory were deleted after the run.
+- `git diff --check` — clean with no output.
+- `just check` — **ALL GREEN** on the final code tree: fmt, clippy
+  `-D warnings`, workspace tests, build, orphan-exports, tool-coverage and
+  doc-drift (0 findings).
+
+Live-proof leftover: the required hosted identical-tree reuse and
+tree-changing review runs were **not demonstrated** in this headless
+round. The run expressly prohibits `gh` and remote mutations, and the
+existing public CI/review runs do not exercise either new branch, so no
+run links are claimed. Follow-up owner:
+`tasks/M3-23-review-bot-key-isolation.md`, the next coordinated
+`pr-review.yml` task, must attach (a) the identical-tree rebase run
+showing the new-SHA status and skipped model step and (b) the
+tree-changing push run showing the model review.

@@ -224,6 +224,18 @@ test("a recent tree-changing push always reviews", () => {
   );
 });
 
+test("a tree-changing push reviews even after the throttle window", () => {
+  assert.deepEqual(
+    throttle.decideReviewThrottle(
+      throttleInput({
+        lastReview: lastReview({ created_at: "2026-12-28T23:00:00Z" }),
+        lastReviewedTreeSha: "different-tree",
+      }),
+    ),
+    { decision: "review", verdict: null },
+  );
+});
+
 test("an expired throttle reviews even when the tree is unchanged", () => {
   assert.deepEqual(
     throttle.decideReviewThrottle(
