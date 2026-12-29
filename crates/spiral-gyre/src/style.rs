@@ -1989,6 +1989,16 @@ fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
             };
             let limit = parse_media_resolution(raw)?;
             let actual = 1.0_f32;
+            if !limit.is_finite() {
+                // `resolution: infinite` compares
+                // exactly: 1dppx is below infinity,
+                // so only the `max-` form matches.
+                return Some(match feature {
+                    "resolution" => actual == limit,
+                    "min-resolution" => actual >= limit,
+                    _ => actual <= limit,
+                });
+            }
             let tolerance = 1e-6 * limit.max(actual).max(1.0);
             match feature {
                 "resolution" => (actual - limit).abs() <= tolerance,
@@ -2035,7 +2045,7 @@ fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
         },
         "dynamic-range" => match value {
             None | Some("standard") => true,
-            Some("high" | "highest") => false,
+            Some("high") => false,
             Some(_) => return None,
         },
         "inverted-colors" => match value {
@@ -2050,7 +2060,7 @@ fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
         },
         "environment-blending" => match value {
             None | Some("opaque") => true,
-            Some("additive" | "multiply") => false,
+            Some("additive" | "subtractive") => false,
             Some(_) => return None,
         },
         "prefers-reduced-transparency" => match value {
@@ -2060,22 +2070,15 @@ fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
         },
         "scan" => match value {
             None | Some("progressive") => true,
-            Some("interlaced") => false,
-            Some(_) => return None,
-        },
-        // Writing-mode queries take no value: this
-        // engine lays out in horizontal writing mode.
-        "horizontal" => match value {
-            None => true,
-            Some(_) => return None,
-        },
-        "vertical" => match value {
-            None => false,
+            Some("interlace") => false,
             Some(_) => return None,
         },
         // Every other feature (scripting, overflow-*,
-        // …) is unsupported: a well-formed condition
-        // over it is false.
+        // horizontal/vertical — no such media features
+        // exist; only the `*-viewport-segments` forms
+        // do, and those stay unsupported here), …) is
+        // unsupported: a well-formed condition over it
+        // is false.
         _ => false,
     })
 }
@@ -2188,10 +2191,14 @@ fn parse_media_ratio(text: &str) -> Option<(f32, f32)> {
 
 /// Parse a media resolution to dppx (device pixels
 /// per CSS pixel). `dpi` anchors at 96 per MQ spec;
-/// `x` is a synonym for `dppx`. Unitless and negative
+/// `x` is a synonym for `dppx`; `infinite` is the
+/// spec's unbounded value. Unitless and negative
 /// values are invalid.
 fn parse_media_resolution(text: &str) -> Option<f32> {
     let text = text.trim().to_ascii_lowercase();
+    if text == "infinite" {
+        return Some(f32::INFINITY);
+    }
     let bytes = text.as_bytes();
     let num_end = media_number_end(bytes)?;
     let (number, unit) = text.split_at(num_end);
@@ -2266,8 +2273,16 @@ impl RangeOp {
             RangeOp::Gt => lhs > rhs,
             RangeOp::Ge => lhs >= rhs,
             RangeOp::Eq => {
-                let tolerance = 0.01 + 1e-6 * lhs.abs().max(rhs.abs());
-                (lhs - rhs).abs() <= tolerance
+                if !lhs.is_finite() || !rhs.is_finite() {
+                    // An infinite operand (`resolution:
+                    // infinite`) equates only with itself;
+                    // a tolerance against infinity would
+                    // equate everything with it.
+                    lhs == rhs
+                } else {
+                    let tolerance = 0.01 + 1e-6 * lhs.abs().max(rhs.abs());
+                    (lhs - rhs).abs() <= tolerance
+                }
             }
         }
     }
@@ -2354,11 +2369,17 @@ fn media_range_condition_matches(cond: &str, media: &MediaContext) -> Option<boo
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
             && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
-    let feature_positions: Vec<usize> = trimmed
+    let mut feature_positions: Vec<usize> = trimmed
         .iter()
         .enumerate()
         .filter_map(|(idx, text)| is_name(text).then_some(idx))
         .collect();
+    // `infinite` is a resolution value, not a second
+    // feature: beside a `resolution` operand it parses
+    // as that feature's unbounded value.
+    if trimmed.iter().any(|text| text == "resolution") {
+        feature_positions.retain(|&idx| trimmed[idx] != "infinite");
+    }
     if feature_positions.len() != 1 {
         return None;
     }
@@ -5678,6 +5699,19 @@ mod tests {
         assert_eq!(yes("(max-resolution: 2dppx)"), Some(Value::Length(5.0)));
         assert_eq!(yes("(resolution > 1dppx)"), None);
         assert_eq!(yes("(resolution >= 1dppx)"), Some(Value::Length(5.0)));
+        // `infinite` is a valid resolution value: at
+        // 1dppx only the `max-` and less-than forms hold.
+        assert_eq!(yes("(resolution: infinite)"), None);
+        assert_eq!(yes("(min-resolution: infinite)"), None);
+        assert_eq!(yes("(max-resolution: infinite)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution < infinite)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution > infinite)"), None);
+        assert_eq!(yes("(resolution >= infinite)"), None);
+        assert_eq!(yes("(resolution = infinite)"), None);
+        assert_eq!(
+            width("@media not (resolution: infinite) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
         // Discrete features at this engine's values.
         assert_eq!(yes("(grid: 0)"), Some(Value::Length(5.0)));
         assert_eq!(yes("(grid: 1)"), None);
@@ -5691,19 +5725,47 @@ mod tests {
         assert_eq!(yes("(update: fast)"), Some(Value::Length(5.0)));
         assert_eq!(yes("(update: slow)"), None);
         assert_eq!(yes("(dynamic-range: standard)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(dynamic-range: high)"), None);
+        // `highest` is no `dynamic-range` value, so the
+        // query is malformed and `not` cannot rescue it.
+        assert_eq!(yes("(dynamic-range: highest)"), None);
+        assert_eq!(
+            width("@media not (dynamic-range: highest) { div { width: 5px; } }"),
+            None
+        );
         assert_eq!(yes("(inverted-colors: none)"), Some(Value::Length(5.0)));
         assert_eq!(yes("(forced-colors: none)"), Some(Value::Length(5.0)));
         assert_eq!(
             yes("(environment-blending: opaque)"),
             Some(Value::Length(5.0))
         );
+        assert_eq!(yes("(environment-blending: subtractive)"), None);
+        assert_eq!(
+            width("@media not (environment-blending: subtractive) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // `multiply` is no `environment-blending` value.
+        assert_eq!(yes("(environment-blending: multiply)"), None);
         assert_eq!(
             yes("(prefers-reduced-transparency: no-preference)"),
             Some(Value::Length(5.0))
         );
-        assert_eq!(yes("(horizontal)"), Some(Value::Length(5.0)));
+        // No `horizontal`/`vertical` media features
+        // exist: both are unsupported (false) and negate.
+        assert_eq!(yes("(horizontal)"), None);
         assert_eq!(yes("(vertical)"), None);
+        assert_eq!(
+            width("@media not (horizontal) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
         assert_eq!(yes("(scan: progressive)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(scan: interlace)"), None);
+        assert_eq!(
+            width("@media not (scan: interlace) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // `interlaced` is no `scan` value.
+        assert_eq!(yes("(scan: interlaced)"), None);
         // Deprecated device aliases track the viewport.
         assert_eq!(yes("(min-device-width: 600px)"), Some(Value::Length(5.0)));
         assert_eq!(yes("(max-device-height: 100px)"), None);

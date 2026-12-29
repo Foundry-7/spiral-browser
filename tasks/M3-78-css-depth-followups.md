@@ -87,7 +87,8 @@ selectors in the cascade, parses named grid lines and
 expands grid auto-repeats in `layout_grid`, then
 `spiral-paint` orders children by `z-index`/stacking
 layer and lets `fixed` subtrees escape overflow
-clips; software/tile raster draws the result. Measured
+clips while staying inside ancestor opacity
+groups; software/tile raster draws the result. Measured
 end to end by `tests/layout-wpt` through
 `spiral_browser::slice::render_dom_frame_with_stylesheet`
 (32/32 → 39/39; the seven new cases are
@@ -242,3 +243,59 @@ Leftovers, each owned by a new task file in this PR:
 - Grid auto-fit empty-track collapse, whole-list
   auto-repeat accounting, named-line fallback:
   `tasks/M3-119-grid-autofit-collapse.md`.
+
+Review fix round (PR #212, 2026-12-29; supersedes the
+media-feature and paint details above where they
+conflict):
+
+- **Fixed vs opacity layers** (`spiral-paint`):
+  escaped `fixed` painting now wraps back in a
+  `PushLayer`/`PopLayer` pair at each crossed opacity
+  ancestor, so it escapes overflow clips above that
+  ancestor while ancestor transparency still applies.
+  Group compositing with the ancestor's own painting
+  stays the per-subtree subset owned by M3-113.
+  Regression test `fixed_descendant_stays_in_opacity_layer`
+  (direct opacity parent, and opacity inside a
+  clipping ancestor: red inside the 0.5 layer and
+  outside every clip).
+- **Flex/grid `z-index: 0`** (`spiral-paint`):
+  `child_paint_key` now treats any applicable
+  `z-index` (`z.is_some()`, i.e. `Some(0)` at that
+  match arm) as stack level 0. Regression test
+  `grid_item_z_index_zero_paints_above_in_flow_sibling`
+  (overlapping later in-flow sibling paints first).
+- **Media feature table** (`spiral-gyre::style`):
+  `scan` value corrected to `interlace` (was
+  `interlaced`); `environment-blending` value
+  corrected to `subtractive` (was `multiply`);
+  `dynamic-range` value `highest` removed (malformed,
+  negates nothing); the non-standard `horizontal` /
+  `vertical` feature arms removed, so both evaluate
+  false as unsupported features (the real
+  `horizontal-viewport-segments` /
+  `vertical-viewport-segments` forms stay unsupported
+  with the M3-117 remainder); `resolution: infinite`
+  now parses (exact/`min-` false, `max-` true at
+  1dppx), including range forms such as
+  `(resolution < infinite)`, where `infinite` counts
+  as the resolution value rather than a second
+  feature, and range equality against infinity.
+  Tests cover `not (scan: interlace)`,
+  `not (environment-blending: subtractive)`,
+  `not (resolution: infinite)`, the removed
+  `horizontal` arm, and the malformed-value negations.
+
+Commands run in this round, with outcomes:
+
+- `cargo test -p spiral-paint --lib` — 23 passed
+  (incl. the two new regression tests above).
+- `cargo test -p spiral-gyre --lib media_` — 7 passed
+  (incl. the expanded
+  `media_range_and_remaining_features_evaluate`).
+- `cargo fmt --all` — applied.
+- Accept: `cargo run --release --manifest-path tests/layout-wpt/Cargo.toml`
+  — 39/39.
+- Accept: `just check` — ALL GREEN (fmt, clippy
+  `-D warnings`, workspace tests, build,
+  orphan-exports and doc-drift audits: 0 findings).
