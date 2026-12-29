@@ -12,7 +12,7 @@ Last wave: 2026-12-29 (model-tiering trial wave: #216 moved the standard impleme
   no deploy keys. One dead Codacy webhook came along and is retired with
   the bot infrastructure (see M0-03).
 - **Code inventory (2026-12-29, `main` after #219):** about
-  154,100 lines of Rust under `crates/*/src` in 23 crates; 2,123 test
+  154,100 lines of Rust under `crates/*/src` in 23 crates; 2,146 test
   functions. `unsafe` appears only in `spiral-sandbox-winlaunch` and
   the Windows half of `spiral-socket-handoff` (ADRs 0028, 0039).
 - **Honest capability status:** the window loads HTTPS pages and draws
