@@ -1,9 +1,9 @@
 ---
 id: M3-78
 title: Layout/CSS depth 3 (M3-13 remainder)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-78
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-13
 owns:
