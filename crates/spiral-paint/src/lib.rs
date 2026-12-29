@@ -13,16 +13,33 @@
 //! font size. An element with `opacity` below 1 wraps its
 //! subtree in a `PushLayer`/`PopLayer` pair.
 //!
-//! Painting order is tree order: an element's background
-//! and borders first, then its children's painting in
-//! document order. That is the simplification this engine
-//! has always made (no stacking contexts); in-flow boxes
-//! do not overlap, so the order is exact for them. An
-//! element whose `overflow` is not `visible` on either
-//! axis clips its descendants' painting to its padding
-//! box (M3-13; CSS Overflow 3 computes a `visible` axis
-//! paired with a non-visible one to `auto`, so either
-//! axis suppressing `visible` clips both).
+//! Painting order follows CSS stacking within each
+//! element's subtree (M3-78): negative `z-index`
+//! positioned children first (ascending), then in-flow
+//! content in tree order, then positioned `z-index:
+//! auto`/0 (and opacity-grouped) children in tree
+//! order, then positive `z-index` ascending. An
+//! element's background and borders paint before its
+//! children. This is a per-subtree ordering, not the
+//! full CSS2.1 Appendix E algorithm across
+//! non-stacking-context ancestors (recorded subset:
+//! a negative-`z-index` descendant still paints above
+//! a non-stacking ancestor's background). An element
+//! whose `overflow` is not `visible` on either axis
+//! clips its descendants' painting to its padding
+//! box (M3-13; CSS Overflow 3 computes a `visible`
+//! axis paired with a non-visible one to `auto`, so
+//! either axis suppressing `visible` clips both).
+//! `fixed` descendants escape that clip (M3-78):
+//! the spec clips them only when the clipping box
+//! establishes their containing block, and no
+//! containing-block-establishing feature (transform
+//! and kin) is modelled by Gyre layout yet, so a
+//! fixed subtree always paints outside overflow
+//! clips from its ancestors. Escaping a clip does
+//! not escape an ancestor's opacity group: escaped
+//! painting is wrapped back in each crossed
+//! `PushLayer`/`PopLayer` pair.
 //!
 //! The retained list supports the tiled renderer above the
 //! software rasteriser: [`RenderOp::bounds`] gives each
@@ -596,6 +613,98 @@ struct TextStyle {
     font: Option<spiral_gyre::TextFont>,
 }
 
+/// Painting produced by one subtree, split at the
+/// overflow-clip boundary (M3-78): `ops` are subject
+/// to clipping by ancestors, `escaped` are `fixed`
+/// subtrees that paint outside any ancestor clip
+/// (see the module docs). The split propagates up
+/// until the top-level list, where `escaped` appends
+/// after `ops` — fixed boxes therefore paint after
+/// in-flow content of the root stacking context.
+/// Crossing an opacity layer wraps `escaped` in a
+/// fresh `PushLayer`/`PopLayer` pair for that layer,
+/// so ancestor transparency still applies; the
+/// wrapped ops keep escaping clips above the layer
+/// element (group compositing with the layer
+/// element's own painting is the recorded
+/// per-subtree subset owned by M3-113).
+#[derive(Debug, Default)]
+struct PaintOut {
+    ops: Vec<RenderOp>,
+    escaped: Vec<RenderOp>,
+}
+
+impl PaintOut {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Fold this subtree's whole painting into
+    /// `escaped` (a `fixed` box boundary).
+    fn escaped_all(mut self) -> Self {
+        let mut escaped = std::mem::take(&mut self.ops);
+        escaped.extend(self.escaped);
+        Self {
+            ops: Vec::new(),
+            escaped,
+        }
+    }
+}
+
+/// A node's children in stacking paint order (M3-78):
+/// negative `z-index` first (ascending), then in-flow
+/// content, then positioned/`z-index: auto` and
+/// opacity-grouped boxes, then positive `z-index`
+/// (ascending). The sort is stable, so tree order
+/// breaks ties within a layer. `z-index` applies to
+/// positioned boxes and to flex/grid items (whose
+/// parent's display is `flex`/`grid`); elsewhere it
+/// is ignored, per spec.
+fn ordered_children<'a>(
+    dom: &Dom,
+    node: &'a LayoutNode,
+    parent_is_flex_or_grid: bool,
+    style_cache: &mut spiral_gyre::StyleCache<'_>,
+) -> Vec<&'a LayoutNode> {
+    let mut children: Vec<&LayoutNode> = node.children.iter().collect();
+    children.sort_by_cached_key(|child| {
+        child_paint_key(dom, child, parent_is_flex_or_grid, style_cache)
+    });
+    children
+}
+
+fn child_paint_key(
+    dom: &Dom,
+    child: &LayoutNode,
+    parent_is_flex_or_grid: bool,
+    style_cache: &mut spiral_gyre::StyleCache<'_>,
+) -> (u8, i32) {
+    let Some(Node::Element(_)) = dom.get_node(child.node_id) else {
+        // Text and anonymous content paint in-flow.
+        return (1, 0);
+    };
+    let style = style_cache.resolve(dom, child.node_id);
+    let positioned = matches!(
+        style.position.as_str(),
+        "relative" | "absolute" | "fixed" | "sticky"
+    );
+    let z = if positioned || parent_is_flex_or_grid {
+        style.z_index
+    } else {
+        None
+    };
+    match z {
+        Some(level) if level < 0 => (0, level),
+        Some(level) if level > 0 => (3, level),
+        // Stack level 0: positioned `z-index: auto`/0
+        // boxes, flex/grid items with `z-index: 0`
+        // (`z` is `Some(0)` here), and opacity-created
+        // stacking contexts.
+        _ if positioned || z.is_some() || style.opacity < 1.0 => (2, 0),
+        _ => (1, 0),
+    }
+}
+
 /// One decoded page image available to paint (M3-52):
 /// straight-alpha RGBA pixels at natural size.
 #[derive(Debug, Clone, PartialEq)]
@@ -686,13 +795,12 @@ impl PaintEngine {
         images: &ImageStore,
         forms: &FormState,
     ) -> Result<DisplayList> {
-        let mut ops = Vec::new();
         // One memoised resolver for the whole pass (M3-86):
         // paint re-resolves every element once here, and
         // the cache folds each ancestor chain once instead
         // of once per element.
         let mut style_cache = spiral_gyre::StyleCache::new(stylesheet);
-        self.paint_node(
+        let painted = self.paint_node(
             dom,
             layout,
             TextStyle::default(),
@@ -700,8 +808,9 @@ impl PaintEngine {
             images,
             forms,
             &mut style_cache,
-            &mut ops,
         );
+        let mut ops = painted.ops;
+        ops.extend(painted.escaped);
         Ok(DisplayList { ops })
     }
 
@@ -715,47 +824,57 @@ impl PaintEngine {
         images: &ImageStore,
         forms: &FormState,
         style_cache: &mut spiral_gyre::StyleCache<'_>,
-        ops: &mut Vec<RenderOp>,
-    ) {
+    ) -> PaintOut {
         match dom.get_node(node.node_id) {
             Some(Node::Text(_)) => {
                 let color = inherited.color.unwrap_or(Color::BLACK);
                 if color.a <= 0.0 {
-                    return;
+                    return PaintOut::empty();
                 }
-                ops.extend(node.lines.iter().map(|line| RenderOp::DrawText {
-                    x: line.x,
-                    y: line.y,
-                    text: line.text.clone(),
-                    font_size: line.font_size,
-                    // The element walk's resolved font is
-                    // authoritative (it folds the cascade
-                    // through styled ancestors); the line's
-                    // measured font covers text with no
-                    // styled ancestor.
-                    font: inherited.font.unwrap_or(line.font),
-                    color,
-                }));
+                PaintOut {
+                    ops: node
+                        .lines
+                        .iter()
+                        .map(|line| RenderOp::DrawText {
+                            x: line.x,
+                            y: line.y,
+                            text: line.text.clone(),
+                            font_size: line.font_size,
+                            // The element walk's resolved font is
+                            // authoritative (it folds the cascade
+                            // through styled ancestors); the line's
+                            // measured font covers text with no
+                            // styled ancestor.
+                            font: inherited.font.unwrap_or(line.font),
+                            color,
+                        })
+                        .collect(),
+                    escaped: Vec::new(),
+                }
             }
             Some(Node::Element(_)) => {
                 let style = style_cache.resolve(dom, node.node_id);
                 if style.display == "none" {
-                    return;
+                    return PaintOut::empty();
                 }
                 let own_color = style.color.as_ref().and_then(css_color);
                 let text_color = own_color.or(inherited.color);
                 let effective = text_color.unwrap_or(Color::BLACK);
                 let layer = style.opacity < 1.0;
+                let mut ops: Vec<RenderOp> = Vec::new();
+                let mut escaped: Vec<RenderOp> = Vec::new();
                 if layer {
                     ops.push(RenderOp::PushLayer {
                         opacity: style.opacity,
                     });
                 }
-                self.paint_background(&node.box_model, &style, ops);
-                self.paint_background_image(&node.box_model, &style, base_url, images, ops);
-                self.paint_borders(&node.box_model, &style, effective, ops);
-                self.paint_replaced_content(dom, node, &style, effective, base_url, images, ops);
-                self.paint_form_control(dom, node, &style, effective, forms, ops);
+                self.paint_background(&node.box_model, &style, &mut ops);
+                self.paint_background_image(&node.box_model, &style, base_url, images, &mut ops);
+                self.paint_borders(&node.box_model, &style, effective, &mut ops);
+                self.paint_replaced_content(
+                    dom, node, &style, effective, base_url, images, &mut ops,
+                );
+                self.paint_form_control(dom, node, &style, effective, forms, &mut ops);
                 let child_style = TextStyle {
                     color: text_color,
                     font: Some(style.text_font()),
@@ -777,28 +896,35 @@ impl PaintEngine {
                     // non-visible one computes to
                     // `auto`), so descendants paint
                     // into a `Clip` at the padding box.
-                    // `fixed` descendants are clipped
-                    // too — a recorded subset, since the
-                    // spec clips them only when this box
-                    // establishes their containing block.
+                    // `fixed` descendants escape the
+                    // clip instead (M3-78; see the
+                    // module docs): their painting
+                    // propagates up in `escaped`.
                     let clips = style.overflow_x != "visible" || style.overflow_y != "visible";
-                    let mut inner: Vec<RenderOp> = Vec::new();
+                    let container_is_flex_or_grid = matches!(
+                        style.display.as_str(),
+                        "flex" | "inline-flex" | "grid" | "inline-grid"
+                    );
+                    let mut clip_inner: Vec<RenderOp> = Vec::new();
+                    for child in ordered_children(dom, node, container_is_flex_or_grid, style_cache)
                     {
-                        let target: &mut Vec<RenderOp> = if clips { &mut inner } else { ops };
-                        for child in &node.children {
-                            self.paint_node(
-                                dom,
-                                child,
-                                child_style,
-                                base_url,
-                                images,
-                                forms,
-                                style_cache,
-                                target,
-                            );
+                        let child_out = self.paint_node(
+                            dom,
+                            child,
+                            child_style,
+                            base_url,
+                            images,
+                            forms,
+                            style_cache,
+                        );
+                        if clips {
+                            clip_inner.extend(child_out.ops);
+                        } else {
+                            ops.extend(child_out.ops);
                         }
+                        escaped.extend(child_out.escaped);
                     }
-                    if clips {
+                    if clips && !clip_inner.is_empty() {
                         let bm = &node.box_model;
                         let rect = PaintRect::new(
                             bm.content.x - bm.padding.left,
@@ -810,27 +936,51 @@ impl PaintEngine {
                         // skip the descendants entirely rather than
                         // emitting a zero-area Clip (a fractional
                         // origin would rasterise to a 1px sliver).
-                        if !inner.is_empty() && !rect.is_empty() {
+                        // Escaped (fixed) descendants still paint.
+                        if !rect.is_empty() {
                             ops.push(RenderOp::Clip {
                                 x: rect.x,
                                 y: rect.y,
                                 width: rect.width,
                                 height: rect.height,
-                                ops: inner,
+                                ops: clip_inner,
                             });
                         }
                     }
                 }
+                if layer && !escaped.is_empty() {
+                    // Fixed descendants escape overflow
+                    // clips, but not this opacity group:
+                    // wrap their escaped painting in this
+                    // layer so ancestor transparency still
+                    // applies. The wrapped ops keep their
+                    // `escaped` status, so clips above this
+                    // element still do not clip them.
+                    let mut wrapped = Vec::with_capacity(escaped.len() + 2);
+                    wrapped.push(RenderOp::PushLayer {
+                        opacity: style.opacity,
+                    });
+                    wrapped.extend(escaped);
+                    wrapped.push(RenderOp::PopLayer);
+                    escaped = wrapped;
+                }
                 if layer {
                     ops.push(RenderOp::PopLayer);
+                }
+                let out = PaintOut { ops, escaped };
+                if style.position == "fixed" {
+                    out.escaped_all()
+                } else {
+                    out
                 }
             }
             _ => {
                 // Document, comment and unresolvable
                 // nodes paint nothing themselves; their
                 // laid-out children still paint.
-                for child in &node.children {
-                    self.paint_node(
+                let mut out = PaintOut::empty();
+                for child in ordered_children(dom, node, false, style_cache) {
+                    let child_out = self.paint_node(
                         dom,
                         child,
                         inherited,
@@ -838,9 +988,11 @@ impl PaintEngine {
                         images,
                         forms,
                         style_cache,
-                        ops,
                     );
+                    out.ops.extend(child_out.ops);
+                    out.escaped.extend(child_out.escaped);
                 }
+                out
             }
         }
     }
@@ -1718,6 +1870,252 @@ mod tests {
             let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
             assert!(list.ops.is_empty(), "at {origin:?} got {:?}", list.ops);
         }
+    }
+
+    #[test]
+    fn z_index_orders_positioned_children() {
+        // Tree order: red (z 2), blue (z 1), green
+        // in-flow, black (z -1). Paint order must be
+        // black, green, blue, red (M3-78).
+        let mut dom = Dom::new();
+        let container = dom.create_element("div");
+        dom.append_child(dom.root, container).unwrap();
+        dom.set_attribute(
+            container,
+            "style",
+            "position: relative; width: 100px; height: 100px",
+        )
+        .unwrap();
+        for style in [
+            "position: absolute; left: 0px; top: 0px; width: 20px; height: 20px; z-index: 2; background-color: #ff0000",
+            "position: absolute; left: 0px; top: 0px; width: 20px; height: 20px; z-index: 1; background-color: #0000ff",
+            "height: 5px; background-color: #00ff00",
+            "position: absolute; left: 0px; top: 0px; width: 20px; height: 20px; z-index: -1; background-color: #000000",
+        ] {
+            let el = dom.create_element("div");
+            dom.append_child(container, el).unwrap();
+            dom.set_attribute(el, "style", style).unwrap();
+        }
+        let sheet = Stylesheet { rules: Vec::new() };
+        let layout = LayoutEngine::new(800.0, 600.0)
+            .layout(&dom, &sheet)
+            .unwrap();
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        let colours: Vec<(u8, u8, u8)> = list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RenderOp::FillRect { color, .. } => Some((color.r, color.g, color.b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            colours,
+            vec![(0, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 0)],
+            "ops: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn fixed_descendant_escapes_overflow_clip() {
+        // A fixed box inside an overflow:hidden ancestor
+        // paints unclipped (M3-78): its containing block
+        // is the viewport, not the ancestor.
+        fn red_fill_outside_clip(ops: &[RenderOp]) -> bool {
+            ops.iter().any(|op| {
+                matches!(op, RenderOp::FillRect { color, .. } if (color.r, color.g, color.b) == (255, 0, 0))
+            })
+        }
+        fn red_fill_inside_clip(ops: &[RenderOp]) -> bool {
+            ops.iter().any(|op| match op {
+                RenderOp::Clip { ops: inner, .. } => {
+                    red_fill_outside_clip(inner) || red_fill_inside_clip(inner)
+                }
+                RenderOp::Transform { ops: inner, .. } => red_fill_inside_clip(inner),
+                _ => false,
+            })
+        }
+        for wrap in [false, true] {
+            let mut dom = Dom::new();
+            let outer = dom.create_element("div");
+            dom.append_child(dom.root, outer).unwrap();
+            dom.set_attribute(
+                outer,
+                "style",
+                "overflow: hidden; width: 10px; height: 10px",
+            )
+            .unwrap();
+            let host = if wrap {
+                let middle = dom.create_element("div");
+                dom.append_child(outer, middle).unwrap();
+                middle
+            } else {
+                outer
+            };
+            let fixed = dom.create_element("div");
+            dom.append_child(host, fixed).unwrap();
+            dom.set_attribute(
+                fixed,
+                "style",
+                "position: fixed; left: 50px; top: 60px; width: 20px; height: 20px; background-color: #ff0000",
+            )
+            .unwrap();
+            let sheet = Stylesheet { rules: Vec::new() };
+            let layout = LayoutEngine::new(800.0, 600.0)
+                .layout(&dom, &sheet)
+                .unwrap();
+            let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+            assert!(
+                red_fill_outside_clip(&list.ops),
+                "wrap={wrap}: fixed red must paint unclipped: {:?}",
+                list.ops
+            );
+            assert!(
+                !red_fill_inside_clip(&list.ops),
+                "wrap={wrap}: fixed red must not sit in a Clip: {:?}",
+                list.ops
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_descendant_stays_in_opacity_layer() {
+        // Escaping an overflow clip must not escape an
+        // ancestor opacity group (M3-78 review): the
+        // fixed red fill paints between a
+        // `PushLayer { 0.5 }` and its `PopLayer`, and
+        // outside every `Clip`, in both layouts.
+        fn scan(
+            ops: &[RenderOp],
+            layers: &mut Vec<f32>,
+            in_clip: bool,
+            found: &mut Vec<(Vec<f32>, bool)>,
+        ) {
+            for op in ops {
+                match op {
+                    RenderOp::PushLayer { opacity } => layers.push(*opacity),
+                    RenderOp::PopLayer => {
+                        layers.pop();
+                    }
+                    RenderOp::Clip { ops: inner, .. } => {
+                        scan(inner, layers, true, found);
+                    }
+                    RenderOp::Transform { ops: inner, .. } => {
+                        scan(inner, layers, in_clip, found);
+                    }
+                    RenderOp::FillRect { color, .. }
+                        if (color.r, color.g, color.b) == (255, 0, 0) =>
+                    {
+                        found.push((layers.clone(), in_clip));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (outer style, middle style): direct opacity
+        // parent, and opacity inside a clipping ancestor.
+        for (outer_style, middle_style) in [
+            ("opacity: 0.5; width: 100px; height: 100px", None),
+            (
+                "overflow: hidden; width: 10px; height: 10px",
+                Some("opacity: 0.5; width: 100px; height: 100px"),
+            ),
+        ] {
+            let mut dom = Dom::new();
+            let outer = dom.create_element("div");
+            dom.append_child(dom.root, outer).unwrap();
+            dom.set_attribute(outer, "style", outer_style).unwrap();
+            let host = match middle_style {
+                Some(style) => {
+                    let middle = dom.create_element("div");
+                    dom.append_child(outer, middle).unwrap();
+                    dom.set_attribute(middle, "style", style).unwrap();
+                    middle
+                }
+                None => outer,
+            };
+            let fixed = dom.create_element("div");
+            dom.append_child(host, fixed).unwrap();
+            dom.set_attribute(
+                fixed,
+                "style",
+                "position: fixed; left: 10px; top: 10px; width: 20px; height: 20px; background-color: #ff0000",
+            )
+            .unwrap();
+            let sheet = Stylesheet { rules: Vec::new() };
+            let layout = LayoutEngine::new(800.0, 600.0)
+                .layout(&dom, &sheet)
+                .unwrap();
+            let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+            let mut found = Vec::new();
+            scan(&list.ops, &mut Vec::new(), false, &mut found);
+            assert_eq!(
+                found.len(),
+                1,
+                "outer={outer_style:?} middle={middle_style:?}: {:?}",
+                list.ops
+            );
+            let (layers, in_clip) = &found[0];
+            assert!(
+                layers.contains(&0.5),
+                "outer={outer_style:?} middle={middle_style:?}: red must sit \
+                 inside the 0.5 layer, layers={layers:?}: {:?}",
+                list.ops
+            );
+            assert!(
+                !in_clip,
+                "outer={outer_style:?} middle={middle_style:?}: red must \
+                 escape overflow clips: {:?}",
+                list.ops
+            );
+        }
+    }
+
+    #[test]
+    fn grid_item_z_index_zero_paints_above_in_flow_sibling() {
+        // A grid item with `z-index: 0` creates a
+        // stack-level-0 context, so it paints above a
+        // later in-flow sibling overlapping it even
+        // though it comes first in tree order (M3-78
+        // review).
+        let mut dom = Dom::new();
+        let container = dom.create_element("div");
+        dom.append_child(dom.root, container).unwrap();
+        dom.set_attribute(
+            container,
+            "style",
+            "display: grid; grid-template-columns: 50px; grid-template-rows: 50px; width: 50px; height: 50px",
+        )
+        .unwrap();
+        for style in [
+            "grid-column-start: 1; grid-row-start: 1; background-color: #ff0000; z-index: 0",
+            "grid-column-start: 1; grid-row-start: 1; background-color: #0000ff",
+        ] {
+            let el = dom.create_element("div");
+            dom.append_child(container, el).unwrap();
+            dom.set_attribute(el, "style", style).unwrap();
+        }
+        let sheet = Stylesheet { rules: Vec::new() };
+        let layout = LayoutEngine::new(800.0, 600.0)
+            .layout(&dom, &sheet)
+            .unwrap();
+        let list = PaintEngine::new().paint(&dom, &layout, &sheet).unwrap();
+        let colours: Vec<(u8, u8, u8)> = list
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RenderOp::FillRect { color, .. } => Some((color.r, color.g, color.b)),
+                _ => None,
+            })
+            .filter(|c| *c == (255, 0, 0) || *c == (0, 0, 255))
+            .collect();
+        assert_eq!(
+            colours,
+            vec![(0, 0, 255), (255, 0, 0)],
+            "in-flow blue must paint before the z-index: 0 red: {:?}",
+            list.ops
+        );
     }
 
     #[test]
