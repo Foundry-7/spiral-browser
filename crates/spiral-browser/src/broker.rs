@@ -56,7 +56,7 @@ use spiral_net::Resolver;
 use spiral_network::cookies::RequestInfo;
 use spiral_network::{
     ConnectError, ConnectErrorKind, ConnectFuture, ConnectPurpose, ConnectRequest, Connector,
-    CookieStore, DirectConnector, SendContext, DEFAULT_MAX_REDIRECTS,
+    CookieStore, DirectConnector, PermissionWait, SendContext, DEFAULT_MAX_REDIRECTS,
 };
 use spiral_network::{Origin, StorageKey};
 use spiral_socket_handoff::HandoffChannel;
@@ -883,7 +883,9 @@ impl BrokerClient {
     }
 
     /// Ask until the browser decides; a permission prompt can take
-    /// as long as the user does.
+    /// as long as the user does. While a prompt is unanswered the
+    /// wait is recorded (M3-36, [`PermissionWait`]) so the client's
+    /// request timeout excludes the deciding time.
     async fn connect(
         self: &Arc<Self>,
         tab_id: TabId,
@@ -895,6 +897,9 @@ impl BrokerClient {
             ConnectPurpose::WebSocket => BrokerPurpose::WebSocket,
         };
         let other = |e: Error| ConnectError::new(ConnectErrorKind::Other, e.to_string());
+        // One record per connect, from the first unanswered prompt
+        // until the connect resolves; dropping it records the wait.
+        let mut permission_wait: Option<PermissionWait> = None;
         loop {
             let (client, host, port, scheme) = (
                 Arc::clone(self),
@@ -915,6 +920,7 @@ impl BrokerClient {
             {
                 Ok(stream) => return Ok(stream),
                 Err((BrokerFailure::PermissionPending, _)) => {
+                    permission_wait.get_or_insert_with(PermissionWait::new);
                     tokio::time::sleep(PERMISSION_RETRY).await;
                 }
                 Err((kind, message)) => return Err(ConnectError::new(connect_kind(kind), message)),
@@ -1623,5 +1629,104 @@ mod tests {
             .contains("back=1"));
         app.grants.clear_dials(TabId(1));
         assert!(app.dials_for(TabId(1)).dialled.is_empty());
+    }
+
+    /// Resolves every name to loopback, like the integration suite.
+    #[derive(Clone)]
+    struct Loopback;
+
+    impl Resolver for Loopback {
+        async fn resolve(&self, _domain: &str) -> Result<Vec<std::net::IpAddr>> {
+            Ok(vec![std::net::IpAddr::from([127, 0, 0, 1])])
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn channel_pair() -> (HandoffChannel, HandoffChannel) {
+        #[cfg(unix)]
+        {
+            let (a, b) = tokio::net::UnixStream::pair().expect("unix pair");
+            (HandoffChannel::new(a), HandoffChannel::new(b))
+        }
+        #[cfg(windows)]
+        {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            (
+                HandoffChannel::new(a, Some(std::process::id())),
+                HandoffChannel::new(b, None),
+            )
+        }
+    }
+
+    /// M3-36: while the user decides a prompt, the waiting connect
+    /// records the time so the client's request timeout excludes
+    /// it (no other test in this binary drives a brokered connect,
+    /// so the process-wide record only this test moves).
+    #[tokio::test]
+    #[cfg(any(unix, windows))]
+    async fn a_permission_wait_is_recorded_for_the_request_timeout() {
+        use crate::local_network::PromptAnswer;
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        let policy = BrokerPolicy {
+            grants: NavigationGrants::default(),
+            initiator: Initiator::new("https://app.example:443"),
+            local_network: LocalNetworkAccess::interactive(None),
+            cookies: Arc::new(spiral_network::LocalCookieStore::new(
+                spiral_network::CookieJar::new(),
+            )),
+            site: Origin::parse("https://app.example"),
+        };
+        // A public document: loopback needs the user's permission.
+        policy
+            .initiator
+            .record_navigation("app.example", 443, "93.184.216.34".parse().unwrap());
+        policy.grants.open(TabId(1), None, None);
+        policy.grants.complete(TabId(1));
+        let token = new_token().unwrap();
+        let (browser, renderer) = channel_pair();
+        let served = {
+            let (policy, token) = (policy.clone(), token.clone());
+            tokio::spawn(async move {
+                serve_broker(browser, &token, policy, DirectConnector::new(Loopback)).await
+            })
+        };
+        let client = BrokerClient::hello(renderer, &token).await.unwrap();
+        let connector = BrokeredConnector::new(Arc::clone(&client), TabId(1));
+        let request = ConnectRequest {
+            host: "fixture.test".to_string(),
+            port,
+            scheme: "https".to_string(),
+            purpose: ConnectPurpose::Fetch { top_level: false },
+        };
+
+        let before = spiral_network::permission_wait_recorded();
+        let asking = tokio::spawn(async move { connector.connect(&request).await });
+        let prompt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(prompt) = policy.local_network.current_prompt() {
+                    return prompt;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the user is asked");
+        // The user thinks for a few retry cycles, then allows.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        policy.local_network.answer(&prompt, PromptAnswer::Allow);
+        asking.await.unwrap().expect("allowed connect dials");
+        let waited = spiral_network::permission_wait_recorded() - before;
+        assert!(
+            waited >= Duration::from_millis(500),
+            "the deciding time was recorded: {waited:?}"
+        );
+        served.abort();
     }
 }

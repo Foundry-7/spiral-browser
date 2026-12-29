@@ -60,8 +60,9 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
@@ -105,8 +106,115 @@ pub use websocket::{WebSocket, WebSocketMessage, WebSocketReader, WebSocketWrite
 /// Per-request deadline for connect + exchange. A buffered
 /// request that does not complete within this window fails with
 /// [`Error::Network`]; streamed bodies get the same budget per
-/// chunk read.
+/// chunk read. Time a broker connect spends waiting on an
+/// unanswered permission prompt does not count (M3-36, see
+/// [`PermissionWait`]).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a request at its timeout boundary re-checks for an
+/// unanswered permission prompt (M3-36).
+const PERMISSION_WAIT_POLL: Duration = Duration::from_millis(50);
+
+/// Nanoseconds broker connects have spent waiting on an
+/// unanswered Local Network Access prompt, process-wide (M3-36).
+static PERMISSION_WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
+/// Broker connects currently waiting on a prompt (M3-36).
+static PERMISSION_WAITS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// A broker connect's wait on an unanswered permission prompt
+/// (M3-36). Create it when a connect first waits on the user and
+/// drop it when the connect resolves: the wait's full duration is
+/// recorded process-wide, and the request timeout ([`Client::get`],
+/// [`Client::request`] and friends) excludes it, so the time the
+/// user spends deciding does not cut a fetch off. WebSocket dials
+/// already wait outside the timeout; fetches now do too.
+///
+/// The record is process-wide because the [`Connector`] trait
+/// carries no per-request state. Overlapping waits in one process
+/// each record their full duration, so while several prompts are
+/// unanswered at once a request may exclude more than the
+/// wall-clock wait time; that only ever extends a request's life,
+/// never shortens it.
+#[derive(Debug)]
+pub struct PermissionWait {
+    started: Instant,
+}
+
+impl PermissionWait {
+    /// Begin recording a permission-prompt wait.
+    #[must_use]
+    pub fn new() -> Self {
+        PERMISSION_WAITS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Default for PermissionWait {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PermissionWait {
+    fn drop(&mut self) {
+        PERMISSION_WAITS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        let nanos = self.started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        PERMISSION_WAIT_NANOS.fetch_add(nanos, Ordering::Relaxed);
+    }
+}
+
+/// The total time broker connects have spent waiting on
+/// unanswered permission prompts so far (M3-36). Request
+/// timeouts read the same record internally; it is exposed so
+/// tests can prove a wait was recorded.
+#[must_use]
+pub fn permission_wait_recorded() -> Duration {
+    Duration::from_nanos(PERMISSION_WAIT_NANOS.load(Ordering::Relaxed))
+}
+
+/// Run `fut` under a `budget` that pauses while a permission
+/// prompt is unanswered (M3-36): time recorded by
+/// [`PermissionWait`] does not count, and a request that reaches
+/// its boundary while a wait is active keeps waiting for it (or
+/// for the request to finish) instead of cutting the fetch off.
+/// `None` is the timeout.
+async fn with_budget<F, T>(budget: Duration, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut excluded = Duration::ZERO;
+    let mut seen = permission_wait_recorded();
+    let started = tokio::time::Instant::now();
+    tokio::pin!(fut);
+    loop {
+        // Re-account any permission wait recorded since the last
+        // pass: it does not count against the budget.
+        let recorded = permission_wait_recorded();
+        excluded += recorded.saturating_sub(seen);
+        seen = recorded;
+        let counted = started.elapsed().saturating_sub(excluded);
+        match budget.checked_sub(counted).filter(|left| !left.is_zero()) {
+            Some(left) => {
+                if let Ok(output) = timeout(left, &mut fut).await {
+                    return Some(output);
+                }
+            }
+            None => {
+                if PERMISSION_WAITS_ACTIVE.load(Ordering::Relaxed) == 0 {
+                    return None;
+                }
+                // A prompt is still unanswered: its time does not
+                // count, so wait for it rather than cut the fetch off.
+                tokio::select! {
+                    output = &mut fut => return Some(output),
+                    () = tokio::time::sleep(PERMISSION_WAIT_POLL) => {}
+                }
+            }
+        }
+    }
+}
 
 /// Default redirect budget (RFC 9110 §15.4 guidance; browsers
 /// commonly allow 20, M2-10 pins 5).
@@ -2745,7 +2853,7 @@ impl<R: Resolver> Client<R> {
         } else {
             Some("application/octet-stream")
         };
-        timeout(
+        with_budget(
             REQUEST_TIMEOUT,
             self.request_inner(
                 &parsed_method,
@@ -2756,7 +2864,7 @@ impl<R: Resolver> Client<R> {
             ),
         )
         .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+        .ok_or_else(|| Error::Network(format!("request to {url} timed out")))?
     }
 
     /// Perform a request with caller-supplied headers (M3-90,
@@ -2794,7 +2902,7 @@ impl<R: Resolver> Client<R> {
                 caller_headers.push((name.clone(), value.clone()));
             }
         }
-        timeout(
+        with_budget(
             REQUEST_TIMEOUT,
             self.request_inner(
                 &parsed_method,
@@ -2805,12 +2913,12 @@ impl<R: Resolver> Client<R> {
             ),
         )
         .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+        .ok_or_else(|| Error::Network(format!("request to {url} timed out")))?
     }
 
     /// Perform a buffered `POST` (see [`Client::request`]).
     pub async fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
-        timeout(
+        with_budget(
             REQUEST_TIMEOUT,
             self.request_inner(
                 &Method::POST,
@@ -2821,7 +2929,7 @@ impl<R: Resolver> Client<R> {
             ),
         )
         .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+        .ok_or_else(|| Error::Network(format!("request to {url} timed out")))?
     }
 
     /// Perform a buffered `POST` whose body is streamed as the
@@ -2829,7 +2937,7 @@ impl<R: Resolver> Client<R> {
     /// and stale-connection retries replay them identically.
     pub async fn post_chunks(&self, url: &str, chunks: &[&[u8]]) -> Result<HttpResponse> {
         let owned: Vec<Bytes> = chunks.iter().map(|c| Bytes::copy_from_slice(c)).collect();
-        timeout(
+        with_budget(
             REQUEST_TIMEOUT,
             self.request_inner(
                 &Method::POST,
@@ -2840,7 +2948,7 @@ impl<R: Resolver> Client<R> {
             ),
         )
         .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+        .ok_or_else(|| Error::Network(format!("request to {url} timed out")))?
     }
 
     /// Perform a `GET` request.
@@ -2850,12 +2958,12 @@ impl<R: Resolver> Client<R> {
     /// redirects (default max 5), stores response cookies, and
     /// returns the final response faithfully.
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
-        timeout(
+        with_budget(
             REQUEST_TIMEOUT,
             self.request_inner(&Method::GET, url, Vec::new(), None, Vec::new()),
         )
         .await
-        .map_err(|_| Error::Network(format!("request to {url} timed out")))?
+        .ok_or_else(|| Error::Network(format!("request to {url} timed out")))?
     }
 
     /// Perform a `GET` and return the response with a streaming
@@ -2886,12 +2994,12 @@ impl<R: Resolver> Client<R> {
         url: &str,
         kind_override: Option<policy::CspFetchKind>,
     ) -> Result<StreamingResponse> {
-        timeout(
+        with_budget(
             REQUEST_TIMEOUT,
             self.get_streaming_inner_kind(url, kind_override),
         )
         .await
-        .map_err(|_| {
+        .ok_or_else(|| {
             let host = parse_url(url).map(|parsed| parsed.host).unwrap_or_default();
             load_error(
                 LoadFailure::TimedOut,
@@ -3535,6 +3643,11 @@ where
 mod tests {
     use super::*;
 
+    /// The permission-wait record is process-wide (M3-36), so the
+    /// tests that exercise it hold this lock to run one at a time.
+    static PERMISSION_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[test]
     fn document_security_context_merges_meta_policies() {
         // M3-22: header CSP + meta CSP intersect (both kept);
@@ -3845,5 +3958,66 @@ mod tests {
             Some("https://example.com/a".to_string())
         );
         assert_eq!(client.hsts_upgrade_target("https://example.com/a"), None);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_pauses_while_a_permission_wait_is_active() {
+        // M3-36: a fetch whose connect waits on the user past the
+        // budget is not cut off; the deciding time does not count.
+        // The wait record is process-wide, so these tests serialise
+        // on one lock rather than run in parallel threads.
+        let _serial = PERMISSION_TEST_LOCK.lock().await;
+        let work = async {
+            let wait = PermissionWait::new();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(wait);
+            42
+        };
+        let started = Instant::now();
+        let out = with_budget(Duration::from_millis(100), work).await;
+        assert_eq!(out, Some(42));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn request_timeout_still_fires_without_a_permission_wait() {
+        let _serial = PERMISSION_TEST_LOCK.lock().await;
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            42
+        };
+        let started = Instant::now();
+        let out = with_budget(Duration::from_millis(50), work).await;
+        assert_eq!(out, None);
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn time_after_a_permission_wait_still_counts() {
+        // The wait is excluded, but the work around it is not: a
+        // request that overran its budget before the prompt and
+        // again after it still times out.
+        let _serial = PERMISSION_TEST_LOCK.lock().await;
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let wait = PermissionWait::new();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(wait);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            42
+        };
+        let out = with_budget(Duration::from_millis(100), work).await;
+        assert_eq!(out, None, "80 ms before + 80 ms after overran 100 ms");
+
+        // The same shape inside the budget completes.
+        let work = async {
+            let wait = PermissionWait::new();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(wait);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            42
+        };
+        let out = with_budget(Duration::from_millis(100), work).await;
+        assert_eq!(out, Some(42));
     }
 }
