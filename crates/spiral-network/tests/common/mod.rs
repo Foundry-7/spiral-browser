@@ -84,6 +84,15 @@ pub fn start<F>(handler: F) -> TestServer
 where
     F: Fn(&RecordedRequest) -> String + Send + Sync + 'static,
 {
+    start_bytes(move |request| handler(request).into_bytes())
+}
+
+/// Like [`start`], but the handler returns raw bytes — for
+/// `Content-Encoding` bodies (M3-62) that are not valid UTF-8.
+pub fn start_bytes<F>(handler: F) -> TestServer
+where
+    F: Fn(&RecordedRequest) -> Vec<u8> + Send + Sync + 'static,
+{
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback server");
     let port = listener.local_addr().expect("local addr").port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -110,7 +119,7 @@ where
                         .expect("requests lock")
                         .push(request.clone());
                     let response = handler(&request);
-                    if writer.write_all(response.as_bytes()).is_err() {
+                    if writer.write_all(&response).is_err() {
                         break;
                     }
                     let _ = writer.flush();

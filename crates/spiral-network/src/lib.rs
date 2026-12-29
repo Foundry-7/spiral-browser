@@ -46,8 +46,19 @@
 //! - **Egress confinement**: an optional
 //!   [`spiral_net::EgressPolicy`] (Miton lift, ADR-0009) checked
 //!   on the canonical URL and on every resolved address, per hop.
+//! - **Compression and cache (M3-62, ADR 0052)**: requests
+//!   advertise `Accept-Encoding` and gzip/deflate/brotli/zstd
+//!   bodies decode transparently on both the buffered and
+//!   streaming paths, under a decompressed-size limit
+//!   ([`Client::set_max_decompressed_bytes`]). A bounded
+//!   in-memory RFC 9111 cache ([`http_cache::HttpCache`],
+//!   partitioned by `StorageKey`, `Vary`-aware, revalidating
+//!   with `ETag`/`Last-Modified`) sits in front of the network
+//!   for GETs; [`Client::set_http_cache`] can replace or
+//!   disable it.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -65,9 +76,11 @@ use spiral_net::TlsConnector;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+pub mod compression;
 pub mod connector;
 pub mod cookies;
 pub mod document_type;
+pub mod http_cache;
 pub mod policy;
 pub mod pool;
 pub mod psl;
@@ -78,6 +91,7 @@ pub use connector::{
     DirectConnector,
 };
 pub use cookies::{CookieJar, CookieStore, LocalCookieStore, SendContext};
+pub use http_cache::HttpCache;
 pub use policy::{
     merge_hsts_snapshots, CoepDecision, CoopValue, CorpDecision, CrossOriginIsolation,
     CspDirective, CspFetchKind, CspPolicy, CspSourceExpression, CspVerdict, HstsPolicy,
@@ -258,6 +272,71 @@ fn set_cookie_values(headers: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a header list carries `name` (case-insensitive).
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// Decode a completed wire body when the response calls for
+/// it (M3-62): the stage list comes from `Content-Encoding`,
+/// HEAD answers and bodiless statuses stay wire-faithful, an
+/// empty wire body stays empty, and `skip_decode` (a caller
+/// `Range`, or a redirect response whose body nobody renders)
+/// leaves the bytes untouched. Returns the body and whether a
+/// transform actually ran (so the caller can strip the now
+/// false `Content-Encoding`/`Content-Length`).
+fn decode_wire_body(
+    status: u16,
+    is_head: bool,
+    headers: &[(String, String)],
+    wire: Vec<u8>,
+    max_decompressed: usize,
+    skip_decode: bool,
+) -> Result<(Vec<u8>, bool)> {
+    if skip_decode || is_head || wire.is_empty() || matches!(status, 204 | 205 | 304) {
+        return Ok((wire, false));
+    }
+    let stages = compression::parse_content_encoding_headers(headers)?;
+    if !compression::encodings_transform(&stages) {
+        return Ok((wire, false));
+    }
+    let decoded = compression::decode_all(&stages, &wire, max_decompressed)?;
+    Ok((decoded, true))
+}
+
+/// The caller-visible header map for a response: after a
+/// decode, `content-encoding` and `content-length` describe
+/// bytes the caller no longer has, so both are removed.
+fn response_headers_map(headers: &[(String, String)], decoded: bool) -> HashMap<String, String> {
+    let mut map = headers_to_map(headers);
+    if decoded {
+        map.remove("content-encoding");
+        map.remove("content-length");
+    }
+    map
+}
+
+/// Headers for a response served from the cache: the stored
+/// headers with `Age` refreshed to the entry's current age
+/// (RFC 9111 §5.1) and `Set-Cookie` removed — the cookie was
+/// applied when the entry was stored, and replaying it in
+/// the served headers would let a consumer apply it twice.
+fn cached_response_headers(
+    entry: &http_cache::CacheEntry,
+    now: SystemTime,
+) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = entry
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("age") && !name.eq_ignore_ascii_case("set-cookie")
+        })
+        .cloned()
+        .collect();
+    headers.push(("age".to_string(), entry.age_at(now).as_secs().to_string()));
+    headers
+}
+
 /// A failure to load from `host`, for a known reason.
 fn load_error(cause: LoadFailure, host: &str, detail: String) -> Error {
     Error::Load {
@@ -326,6 +405,9 @@ struct RawHop {
     body: Incoming,
     sender: pool::Sender,
     key: PoolKey,
+    /// When the response headers arrived (cache freshness
+    /// is judged from receipt, not body completion).
+    received_at: SystemTime,
 }
 
 /// Everything a hop needs, computed once per URL (initial or
@@ -360,6 +442,10 @@ struct HopOptions<'a> {
     content_type: Option<&'a str>,
     extra_headers: &'a [(String, String)],
     send_cookies: bool,
+    /// Advertise `Accept-Encoding` on this hop (M3-62):
+    /// every actual request unless it carries a caller
+    /// `Range`; never a CORS preflight.
+    advertise_encoding: bool,
 }
 
 /// The per-hop CORS snapshot (M3-47): the effective origin
@@ -395,7 +481,26 @@ pub struct StreamingResponse {
     body: Option<Incoming>,
     sender: Option<pool::Sender>,
     pool: Arc<ConnectionPool>,
-    key: PoolKey,
+    /// Boxed for size (see `memory`): the pool key's two
+    /// strings otherwise dominate this response's footprint
+    /// inside caller enums.
+    key: Box<PoolKey>,
+    /// A cache-served body: already-decoded bytes and the
+    /// cursor into them (`body`/`sender` are `None`). Boxed
+    /// to keep this response small enough to sit in caller
+    /// enums without a large-variant penalty.
+    memory: Option<Box<(Vec<u8>, usize)>>,
+    /// Live decode state for a `Content-Encoding` body
+    /// (M3-62): the pull decoder and the feed it drains. Raw
+    /// chunks are pulled from `body` into the feed on demand.
+    decoder: Option<Box<dyn std::io::Read + Send>>,
+    feed: Option<compression::SharedFeed>,
+    saw_wire: bool,
+    decoded_total: usize,
+    max_decompressed: usize,
+    /// Wire-body tee for the HTTP cache (M3-62), stored on
+    /// clean completion only. Boxed for size (see `memory`).
+    pending_store: Option<Box<http_cache::PendingStore>>,
 }
 
 impl StreamingResponse {
@@ -419,6 +524,9 @@ impl StreamingResponse {
 
     /// Read the next body chunk, or `None` at end of body.
     /// Each chunk read gets its own [`REQUEST_TIMEOUT`] budget.
+    /// A `Content-Encoding` body arrives already decoded (and
+    /// bounded by the client's decompressed-size limit); a
+    /// cache-served body arrives from memory.
     ///
     /// # Errors
     ///
@@ -426,6 +534,38 @@ impl StreamingResponse {
     /// timeout; the response is then dead (further calls return
     /// `Ok(None)` only after a clean end).
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        if let Some(mem) = &mut self.memory {
+            let (data, pos) = &mut **mem;
+            if *pos >= data.len() {
+                return Ok(None);
+            }
+            let end = (*pos + 16 * 1024).min(data.len());
+            let chunk = Bytes::copy_from_slice(&data[*pos..end]);
+            *pos = end;
+            return Ok(Some(chunk));
+        }
+        if self.decoder.is_some() {
+            return self.next_decoded_chunk().await;
+        }
+        match self.read_raw_chunk().await? {
+            Some(data) => {
+                if let Some(pending) = &mut self.pending_store {
+                    pending.push(&data);
+                }
+                Ok(Some(data))
+            }
+            None => {
+                self.finish_live();
+                Ok(None)
+            }
+        }
+    }
+
+    /// One raw wire chunk from the live body (trailers
+    /// skipped), without pool/store finalisation: `None` at
+    /// wire end, connection still held in `sender` for the
+    /// caller to pool on clean completion.
+    async fn read_raw_chunk(&mut self) -> Result<Option<Bytes>> {
         loop {
             let Some(body) = self.body.as_mut() else {
                 return Ok(None);
@@ -433,8 +573,7 @@ impl StreamingResponse {
             let frame = match timeout(REQUEST_TIMEOUT, body.frame()).await {
                 Ok(frame) => frame,
                 Err(_) => {
-                    self.body = None;
-                    self.sender = None;
+                    self.discard_live();
                     return Err(Error::Network("streamed body chunk timed out".to_string()));
                 }
             };
@@ -448,20 +587,140 @@ impl StreamingResponse {
                 }
                 None => {
                     self.body = None;
-                    if let Some(sender) = self.sender.take() {
-                        if !self.pool.checkin(self.key.clone(), sender) {
-                            log::debug!("streamed connection not pooled (closed or at cap)");
-                        }
-                    }
                     return Ok(None);
                 }
                 Some(Err(e)) => {
-                    self.body = None;
-                    self.sender = None;
+                    self.discard_live();
                     return Err(Error::Network(format!("reading streamed body failed: {e}")));
                 }
             }
         }
+    }
+
+    /// One decoded chunk (M3-62): pull decoder output, feeding
+    /// it raw wire chunks whenever it asks (`WouldBlock` from
+    /// the feed). Decoder end before wire end drains the wire
+    /// so trailing garbage is caught rather than pooled.
+    async fn next_decoded_chunk(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            let mut outbuf = [0u8; 8192];
+            let read = match self.decoder.as_mut() {
+                Some(decoder) => decoder.read(&mut outbuf),
+                None => return Ok(None),
+            };
+            match read {
+                Ok(0) => {
+                    while let Some(chunk) = match self.read_raw_chunk().await {
+                        Ok(chunk) => chunk,
+                        Err(e) => {
+                            self.discard_live();
+                            return Err(e);
+                        }
+                    } {
+                        self.tee_and_feed(&chunk);
+                    }
+                    self.feed_set_eof();
+                    if self.feed_pending() > 0 {
+                        self.discard_live();
+                        return Err(Error::Network(
+                            "trailing bytes after compressed stream end".to_string(),
+                        ));
+                    }
+                    self.decoder = None;
+                    self.feed = None;
+                    self.finish_live();
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    self.decoded_total = self.decoded_total.saturating_add(n);
+                    if self.max_decompressed > 0 && self.decoded_total > self.max_decompressed {
+                        let limit = self.max_decompressed;
+                        self.discard_live();
+                        return Err(Error::Network(format!(
+                            "decompressed response body exceeds the {limit}-byte limit"
+                        )));
+                    }
+                    return Ok(Some(Bytes::copy_from_slice(&outbuf[..n])));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    match self.read_raw_chunk().await {
+                        Ok(Some(chunk)) => self.tee_and_feed(&chunk),
+                        Ok(None) => {
+                            if !self.saw_wire {
+                                // An encoded claim on an empty
+                                // wire body decodes to empty.
+                                self.decoder = None;
+                                self.feed = None;
+                                self.finish_live();
+                                return Ok(None);
+                            }
+                            self.feed_set_eof();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => {
+                    self.discard_live();
+                    return Err(Error::Network(format!(
+                        "decoding streamed response body failed: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn tee_and_feed(&mut self, chunk: &[u8]) {
+        self.saw_wire = true;
+        if let Some(pending) = &mut self.pending_store {
+            pending.push(chunk);
+        }
+        if let Some(feed) = &self.feed {
+            let mut feed = feed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            feed.push(chunk);
+        }
+    }
+
+    fn feed_set_eof(&self) {
+        if let Some(feed) = &self.feed {
+            let mut feed = feed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            feed.set_eof();
+        }
+    }
+
+    fn feed_pending(&self) -> usize {
+        match &self.feed {
+            Some(feed) => feed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_len(),
+            None => 0,
+        }
+    }
+
+    /// Clean end of the live body: store any pending cache
+    /// candidate and return the connection to the pool.
+    fn finish_live(&mut self) {
+        if let Some(pending) = self.pending_store.take() {
+            pending.finish();
+        }
+        if let Some(sender) = self.sender.take() {
+            if !self.pool.checkin((*self.key).clone(), sender) {
+                log::debug!("streamed connection not pooled (closed or at cap)");
+            }
+        }
+    }
+
+    /// Dead live body: no pooling, no cache store.
+    fn discard_live(&mut self) {
+        self.body = None;
+        self.sender = None;
+        self.pending_store = None;
+        self.decoder = None;
+        self.feed = None;
     }
 
     /// Consume the whole body into an [`HttpResponse`].
@@ -548,6 +807,11 @@ pub struct Client<R: Resolver> {
     /// first-party navigation semantics (no mixed-content or
     /// CSP surface).
     security: Arc<Mutex<SecurityState>>,
+    /// HTTP cache (M3-62, ADR 0052): a private memory cache,
+    /// enabled by default; `None` disables lookup and store.
+    http_cache: Option<Arc<HttpCache>>,
+    /// Decompressed-size cap in bytes (M3-62); `0` unlimited.
+    max_decompressed_bytes: usize,
 }
 
 /// The embedding-document context installed for one fetch
@@ -747,6 +1011,8 @@ impl<R: Resolver> Client<R> {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             top_site: None,
             security: Arc::new(Mutex::new(SecurityState::new())),
+            http_cache: Some(Arc::new(HttpCache::new())),
+            max_decompressed_bytes: compression::DEFAULT_MAX_DECOMPRESSED_BYTES,
         }
     }
 
@@ -879,6 +1145,41 @@ impl<R: Resolver> Client<R> {
     /// behaviour). Pooled senders in the old pool are dropped.
     pub fn set_connection_pool(&mut self, pool: Arc<ConnectionPool>) {
         self.pool = pool;
+    }
+
+    /// The HTTP cache in use (M3-62), or `None` when disabled.
+    /// The returned `Arc` is the live cache: embedders may
+    /// inspect or clear it, but entries populate through
+    /// fetches.
+    #[must_use]
+    pub fn http_cache(&self) -> Option<Arc<HttpCache>> {
+        self.http_cache.clone()
+    }
+
+    /// Replace the HTTP cache (M3-62), or disable caching
+    /// entirely with `None`. A fresh
+    /// [`HttpCache::with_max_bytes`] gives a smaller budget;
+    /// install before first use (entries in the previous
+    /// cache stay there).
+    pub fn set_http_cache(&mut self, cache: Option<Arc<HttpCache>>) {
+        self.http_cache = cache;
+    }
+
+    /// The decompressed-size cap in bytes (M3-62); `0` means
+    /// unlimited.
+    #[must_use]
+    pub fn max_decompressed_bytes(&self) -> usize {
+        self.max_decompressed_bytes
+    }
+
+    /// Set the decompressed-size cap (M3-62): a response
+    /// whose decoded body would exceed it fails instead of
+    /// being handed over (buffered and streaming alike).
+    /// `0` disables the cap — only for embedders whose
+    /// consumers bound memory themselves. The default is
+    /// [`compression::DEFAULT_MAX_DECOMPRESSED_BYTES`].
+    pub fn set_max_decompressed_bytes(&mut self, max: usize) {
+        self.max_decompressed_bytes = max;
     }
 
     /// Number of cookies currently in the jar (as far as
@@ -1599,6 +1900,34 @@ impl<R: Resolver> Client<R> {
         cors_context.and_then(|context| context.actual_origin.clone())
     }
 
+    /// Add the wire `User-Agent`/`Referer` this hop will
+    /// actually send to an HTTP-cache request snapshot
+    /// (M3-62 review round): `build_request` always sends
+    /// the client's `User-Agent` and the policy-filtered
+    /// `prepared.referer`, neither of which caller/planned
+    /// headers contain, so `Vary: User-Agent`/`Vary: Referer`
+    /// selection without them compared every variant
+    /// against empty values and served the wrong one. A
+    /// caller-supplied value already in the snapshot wins
+    /// (it rides `extra_headers` after the builder's, so it
+    /// is the last value on the wire); an absent referer
+    /// stays absent, which `Vary` matching reads as empty on
+    /// both sides.
+    fn cache_snapshot_wire_headers(
+        &self,
+        snapshot: &mut Vec<(String, String)>,
+        prepared: &Prepared,
+    ) {
+        if !has_header(snapshot, "user-agent") {
+            snapshot.push(("user-agent".to_string(), self.user_agent.clone()));
+        }
+        if !has_header(snapshot, "referer") {
+            if let Some(referer) = &prepared.referer {
+                snapshot.push(("referer".to_string(), referer.clone()));
+            }
+        }
+    }
+
     /// The actual-response CORS check for one hop (M3-47,
     /// Fetch §3.2.5 CORS check, run by "HTTP fetch" before
     /// redirect handling): a preflighted request's actual
@@ -1765,6 +2094,7 @@ impl<R: Resolver> Client<R> {
                     content_type: None,
                     extra_headers: &extra_headers,
                     send_cookies: false,
+                    advertise_encoding: false,
                 },
             )
             .await?;
@@ -1885,6 +2215,7 @@ impl<R: Resolver> Client<R> {
                     content_type: options.content_type,
                     extra_headers: options.extra_headers,
                     version,
+                    advertise_encoding: options.advertise_encoding,
                 },
             )?;
             match active.send_request(request).await {
@@ -1904,6 +2235,7 @@ impl<R: Resolver> Client<R> {
                         body: response.into_body(),
                         sender: active,
                         key,
+                        received_at: SystemTime::now(),
                     });
                 }
                 Err(e) => {
@@ -2003,6 +2335,76 @@ impl<R: Resolver> Client<R> {
             if let Some(content_type) = content_type {
                 planned_headers.push(("content-type".to_string(), content_type.to_string()));
             }
+            // M3-62: the HTTP-cache consultation for this hop.
+            // The snapshot is the request as it will ride the
+            // wire (caller headers, content type, CORS-origin
+            // value, effective Accept-Encoding, and the
+            // builder's User-Agent / policy Referer added
+            // below) — the values `Vary` matching compares
+            // against. Ranges bypass the cache and the
+            // encoding advertisement (a range applies to the
+            // encoded representation); authorized requests
+            // bypass lookup.
+            let range_request = has_header(&caller_headers, "range");
+            let authorization_present = has_header(&caller_headers, "authorization");
+            let advertise_encoding = !range_request;
+            let mut cache_request_headers = planned_headers.clone();
+            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
+                cache_request_headers.push(("origin".to_string(), origin));
+            }
+            if !has_header(&cache_request_headers, "accept-encoding") && advertise_encoding {
+                cache_request_headers.push((
+                    "accept-encoding".to_string(),
+                    compression::ACCEPT_ENCODING_HEADER_VALUE.to_string(),
+                ));
+            }
+            // The builder's User-Agent and the policy
+            // `Referer` ride every actual request too;
+            // `Vary` selection must see the values sent.
+            self.cache_snapshot_wire_headers(&mut cache_request_headers, &prepared);
+            let request_cc = http_cache::parse_request_cache_control(&cache_request_headers);
+            let cache_active = self.http_cache.is_some()
+                && method == Method::GET
+                && chunks.iter().all(|chunk| chunk.is_empty())
+                && !range_request;
+            let cache_now = SystemTime::now();
+            let (mut fresh_entry, stale_entry) =
+                match if cache_active && !authorization_present && !request_cc.no_store {
+                    self.http_cache
+                        .as_ref()
+                        .expect("cache_active checked")
+                        .lookup(
+                            &prepared.storage_key,
+                            &prepared.parsed.canonical,
+                            &cache_request_headers,
+                            &request_cc,
+                            cache_now,
+                        )
+                } else {
+                    http_cache::CacheLookup::Miss
+                } {
+                    http_cache::CacheLookup::Fresh(key, entry) => (Some((key, entry)), None),
+                    http_cache::CacheLookup::Stale(key, entry) => (None, Some((key, entry))),
+                    http_cache::CacheLookup::Miss => (None, None),
+                };
+            if request_cc.only_if_cached && fresh_entry.is_none() {
+                return Ok(HttpResponse {
+                    status: 504,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                    final_url: current.canonical.clone(),
+                });
+            }
+            // A fresh cache serve still runs the preflight
+            // gate (review round): the preflight issues only
+            // the OPTIONS exchange (or hits the preflight
+            // cache), never the actual request the cache
+            // answer replaces, and the actual-response CORS
+            // check below judges the cached headers under the
+            // current context. Skipping it let a non-simple
+            // cross-origin fetch ride a fresh entry a simple
+            // fetch had stored, with no server grant for its
+            // method/headers.
             let preflighted = self
                 .maybe_cors_preflight(
                     &prepared,
@@ -2022,22 +2424,107 @@ impl<R: Resolver> Client<R> {
                 extra_headers.push(("origin".to_string(), origin));
             }
             extra_headers.extend(caller_headers.iter().cloned());
-            let hop = self
-                .hop(
-                    &prepared,
-                    &method,
-                    &chunks,
-                    &original,
-                    HopOptions {
-                        content_type,
-                        extra_headers: &extra_headers,
-                        send_cookies: true,
-                    },
+            // M3-62: revalidating a stale entry rides this hop
+            // as a conditional request (both validators when
+            // both are stored, per RFC 9111 §5.3).
+            if fresh_entry.is_none() {
+                if let Some((_, stale)) = &stale_entry {
+                    if let Some(etag) = &stale.etag {
+                        extra_headers.push(("if-none-match".to_string(), etag.clone()));
+                    }
+                    if let Some(last_modified) = &stale.last_modified {
+                        extra_headers
+                            .push(("if-modified-since".to_string(), last_modified.clone()));
+                    }
+                }
+            }
+            let mut hop_opt = if fresh_entry.is_some() {
+                None
+            } else {
+                Some(
+                    self.hop(
+                        &prepared,
+                        &method,
+                        &chunks,
+                        &original,
+                        HopOptions {
+                            content_type,
+                            extra_headers: &extra_headers,
+                            send_cookies: true,
+                            advertise_encoding,
+                        },
+                    )
+                    .await?,
                 )
-                .await?;
+            };
+            // M3-62: a 304 to our conditional request folds
+            // into the stale entry (RFC 9111 §4.3.4) and the
+            // refreshed entry serves this hop from cache. The
+            // merge is computed here but committed only after
+            // the CORS/COEP checks below accept the hop
+            // (review round), and the 304's own
+            // `Set-Cookie`/`Strict-Transport-Security` apply
+            // as a live answer's would (below) instead of
+            // being lost with the consumed hop.
+            let mut revalidation_headers: Option<Vec<(String, String)>> = None;
+            let mut pending_304_merge: Option<(
+                http_cache::CacheKey,
+                http_cache::CacheKey,
+                http_cache::CacheEntry,
+            )> = None;
+            let revalidated =
+                matches!(&hop_opt, Some(raw) if raw.status == 304) && stale_entry.is_some();
+            if revalidated {
+                let (skey, sentry) = stale_entry.clone().expect("stale checked");
+                let raw = hop_opt.take().expect("304 hop checked");
+                let RawHop {
+                    headers: headers_304,
+                    body,
+                    sender,
+                    key,
+                    received_at,
+                    ..
+                } = raw;
+                body.collect().await.map_err(|e| {
+                    Error::Network(format!(
+                        "reading revalidation body from {} failed: {e}",
+                        key.host()
+                    ))
+                })?;
+                if !self.pool.checkin(key.clone(), sender) {
+                    log::debug!("revalidation connection not pooled for {}", key.host());
+                }
+                let (new_key, refreshed) = http_cache::HttpCache::merge_after_304(
+                    &skey,
+                    &sentry,
+                    &headers_304,
+                    &cache_request_headers,
+                    received_at,
+                );
+                revalidation_headers = Some(headers_304);
+                pending_304_merge = Some((skey, new_key.clone(), refreshed.clone()));
+                fresh_entry = Some((new_key, refreshed));
+            }
+            // The hop's response, live or cache-served: headers
+            // and status converge from here, `live` carries the
+            // connection/body when the network answered.
+            let (outcome_status, outcome_headers, mut outcome_live, outcome_cached) =
+                match (fresh_entry, hop_opt) {
+                    (Some((_, entry)), _) => (
+                        entry.status,
+                        cached_response_headers(&entry, cache_now),
+                        None,
+                        Some(entry.body),
+                    ),
+                    (None, Some(raw)) => (raw.status, raw.headers.clone(), Some(raw), None),
+                    (None, None) => {
+                        return Err(Error::Network(
+                            "internal: hop produced no response".to_string(),
+                        ));
+                    }
+                };
 
-            let location = hop
-                .headers
+            let location = outcome_headers
                 .iter()
                 .find(|(name, _)| name == "location")
                 .map(|(_, value)| value.clone());
@@ -2045,7 +2532,7 @@ impl<R: Resolver> Client<R> {
             // responses faithfully" (manual mode); a positive
             // budget exceeded mid-chain is an error.
             let follow =
-                is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
+                is_redirect_status(outcome_status) && location.is_some() && self.max_redirects > 0;
             // M3-47: the actual-response CORS check runs on
             // every gated/CORS-mode response — a redirect that
             // will be followed included, checked at the hop
@@ -2058,14 +2545,37 @@ impl<R: Resolver> Client<R> {
             self.check_cors_actual_response(
                 &prepared,
                 &method,
-                &hop.headers,
+                &outcome_headers,
                 cors_context.as_ref(),
                 gated,
             )
             .await?;
-            self.store_cookies(&prepared, &hop.headers).await;
-            self.record_hsts_for_hop(&prepared, &hop.headers);
-            self.check_coep(&prepared, &hop.headers)?;
+            // Cookies and HSTS are recorded from live answers
+            // only: a cache serve already recorded them when
+            // the entry was stored, and replaying `Set-Cookie`
+            // would double-apply it. A 304 revalidation is a
+            // live answer too: its own headers (not the merged
+            // entry's, whose `Set-Cookie` already applied at
+            // store time) refresh the jar/HSTS exactly as a
+            // 200's would — a session cookie refreshed only
+            // on the 304 must not be lost with the hop.
+            if let Some(headers_304) = &revalidation_headers {
+                self.store_cookies(&prepared, headers_304).await;
+                self.record_hsts_for_hop(&prepared, headers_304);
+            } else if outcome_live.is_some() {
+                self.store_cookies(&prepared, &outcome_headers).await;
+                self.record_hsts_for_hop(&prepared, &outcome_headers);
+            }
+            self.check_coep(&prepared, &outcome_headers)?;
+            // Commit the 304 merge only now that the CORS and
+            // COEP checks have accepted the hop: a refused
+            // revalidation leaves the stored entry untouched.
+            if let Some((old_key, new_key, refreshed)) = &pending_304_merge {
+                self.http_cache
+                    .as_ref()
+                    .expect("revalidation implies an active cache")
+                    .commit_after_304(old_key, new_key, refreshed);
+            }
             if follow {
                 if redirects_done >= self.max_redirects {
                     return Err(Error::Network(format!(
@@ -2075,22 +2585,32 @@ impl<R: Resolver> Client<R> {
                 }
                 // Drain the redirect body so the connection can
                 // be pooled honestly, then rewrite and continue.
-                let RawHop {
-                    status,
-                    body,
-                    sender,
-                    key,
-                    ..
-                } = hop;
-                body.collect().await.map_err(|e| {
-                    Error::Network(format!(
-                        "reading redirect body from {} failed: {e}",
-                        key.host()
-                    ))
-                })?;
-                if !self.pool.checkin(key.clone(), sender) {
-                    log::debug!("redirect connection not pooled for {}", key.host());
-                }
+                // (Redirect hops are not cached: ADR 0052 owns
+                // the leftover, and `response_storable` refuses
+                // `Location` redirects outright, so a
+                // manual-mode redirect is fetched live too.)
+                let status = match outcome_live.take() {
+                    Some(raw) => {
+                        let RawHop {
+                            status,
+                            body,
+                            sender,
+                            key,
+                            ..
+                        } = raw;
+                        body.collect().await.map_err(|e| {
+                            Error::Network(format!(
+                                "reading redirect body from {} failed: {e}",
+                                key.host()
+                            ))
+                        })?;
+                        if !self.pool.checkin(key.clone(), sender) {
+                            log::debug!("redirect connection not pooled for {}", key.host());
+                        }
+                        status
+                    }
+                    None => outcome_status,
+                };
                 let next_url = Url::parse_with_base(
                     location.as_deref().expect("location checked"),
                     &current.url,
@@ -2139,24 +2659,75 @@ impl<R: Resolver> Client<R> {
                 continue;
             }
 
-            let status = hop.status;
-            let headers = hop.headers.clone();
-            let collected = hop.body.collect().await.map_err(|e| {
-                Error::Network(format!(
-                    "reading response body from {} failed: {e}",
-                    hop.key.host()
-                ))
-            })?;
-            let body = collected.to_bytes().to_vec();
-            if !self.pool.checkin(hop.key.clone(), hop.sender) {
-                log::debug!(
-                    "connection not pooled for {} (closed or at cap)",
-                    hop.key.host()
-                );
+            let status = outcome_status;
+            let headers = outcome_headers.clone();
+            let (wire_body, was_live, received_at) = match outcome_live.take() {
+                Some(raw) => {
+                    let received_at = raw.received_at;
+                    let collected = raw.body.collect().await.map_err(|e| {
+                        Error::Network(format!(
+                            "reading response body from {} failed: {e}",
+                            raw.key.host()
+                        ))
+                    })?;
+                    let wire = collected.to_bytes().to_vec();
+                    if !self.pool.checkin(raw.key.clone(), raw.sender) {
+                        log::debug!(
+                            "connection not pooled for {} (closed or at cap)",
+                            raw.key.host()
+                        );
+                    }
+                    (wire, true, received_at)
+                }
+                None => (
+                    outcome_cached.expect("cached outcome checked"),
+                    false,
+                    cache_now,
+                ),
+            };
+            let skip_decode = range_request || (is_redirect_status(status) && location.is_some());
+            // Decode before storing (review round): a wire
+            // body that fails to decode (unknown/corrupt
+            // `Content-Encoding`, over the limit) must not
+            // leave a poisoned entry behind — every later
+            // serve would replay the same failure from cache
+            // until expiry, long after the origin fixed its
+            // answer. The streaming path already discards on
+            // decode error; both paths now agree. The wire
+            // copy is kept only for a live, cacheable hop;
+            // the store still records the (still encoded)
+            // representation, and decode runs on every serve.
+            let cache_wire = if was_live && cache_active {
+                Some(wire_body.clone())
+            } else {
+                None
+            };
+            let (body, decoded) = decode_wire_body(
+                status,
+                method == Method::HEAD,
+                &headers,
+                wire_body,
+                self.max_decompressed_bytes,
+                skip_decode,
+            )?;
+            if let Some(wire) = &cache_wire {
+                if let Some(cache) = &self.http_cache {
+                    cache.store(
+                        &prepared.storage_key,
+                        &prepared.parsed.canonical,
+                        &cache_request_headers,
+                        status,
+                        &headers,
+                        wire,
+                        authorization_present,
+                        request_cc.no_store,
+                        received_at,
+                    );
+                }
             }
             return Ok(HttpResponse {
                 status,
-                headers: headers_to_map(&headers),
+                headers: response_headers_map(&headers, decoded),
                 body,
                 final_url: current.canonical.clone(),
             });
@@ -2351,9 +2922,42 @@ impl<R: Resolver> Client<R> {
                 kind_override,
                 redirected_cross_origin,
             );
-            // GET is always simple, so this preflights nothing
-            // today; it keeps the streaming entry point on the
+            // M3-62: the HTTP-cache consultation mirrors the
+            // buffered path (see `request_inner`): snapshot for
+            // `Vary`, lookup under this hop's `StorageKey`, a
+            // fresh serve still runs the preflight gate below
+            // and skips only the actual hop, a stale entry
+            // revalidates conditionally. GET is always simple,
+            // so the preflight call preflights nothing today;
+            // it keeps this entry point on the
             // same per-hop CORS gate as the buffered one.
+            let mut cache_request_headers: Vec<(String, String)> = Vec::new();
+            if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
+                cache_request_headers.push(("origin".to_string(), origin));
+            }
+            cache_request_headers.push((
+                "accept-encoding".to_string(),
+                compression::ACCEPT_ENCODING_HEADER_VALUE.to_string(),
+            ));
+            // As on the buffered path, the snapshot carries
+            // the wire User-Agent/Referer for `Vary`.
+            self.cache_snapshot_wire_headers(&mut cache_request_headers, &prepared);
+            let request_cc = http_cache::parse_request_cache_control(&cache_request_headers);
+            let cache_now = SystemTime::now();
+            let (mut fresh_entry, stale_entry) = match (&self.http_cache, request_cc.no_store) {
+                (Some(cache), false) => match cache.lookup(
+                    &prepared.storage_key,
+                    &prepared.parsed.canonical,
+                    &cache_request_headers,
+                    &request_cc,
+                    cache_now,
+                ) {
+                    http_cache::CacheLookup::Fresh(key, entry) => (Some((key, entry)), None),
+                    http_cache::CacheLookup::Stale(key, entry) => (None, Some((key, entry))),
+                    http_cache::CacheLookup::Miss => (None, None),
+                },
+                _ => (None, None),
+            };
             let preflighted = self
                 .maybe_cors_preflight(
                     &prepared,
@@ -2367,21 +2971,94 @@ impl<R: Resolver> Client<R> {
             if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
                 extra_headers.push(("origin".to_string(), origin));
             }
-            let hop = self
-                .hop(
-                    &prepared,
-                    &Method::GET,
-                    &[],
-                    &original,
-                    HopOptions {
-                        content_type: None,
-                        extra_headers: &extra_headers,
-                        send_cookies: true,
-                    },
+            if fresh_entry.is_none() {
+                if let Some((_, stale)) = &stale_entry {
+                    if let Some(etag) = &stale.etag {
+                        extra_headers.push(("if-none-match".to_string(), etag.clone()));
+                    }
+                    if let Some(last_modified) = &stale.last_modified {
+                        extra_headers
+                            .push(("if-modified-since".to_string(), last_modified.clone()));
+                    }
+                }
+            }
+            let mut hop_opt = if fresh_entry.is_some() {
+                None
+            } else {
+                Some(
+                    self.hop(
+                        &prepared,
+                        &Method::GET,
+                        &[],
+                        &original,
+                        HopOptions {
+                            content_type: None,
+                            extra_headers: &extra_headers,
+                            send_cookies: true,
+                            advertise_encoding: true,
+                        },
+                    )
+                    .await?,
                 )
-                .await?;
-            let location = hop
-                .headers
+            };
+            // As on the buffered path: merge now, commit
+            // after the CORS/COEP checks, and apply the
+            // 304's own cookies/HSTS as a live answer's.
+            let mut revalidation_headers: Option<Vec<(String, String)>> = None;
+            let mut pending_304_merge: Option<(
+                http_cache::CacheKey,
+                http_cache::CacheKey,
+                http_cache::CacheEntry,
+            )> = None;
+            let revalidated =
+                matches!(&hop_opt, Some(raw) if raw.status == 304) && stale_entry.is_some();
+            if revalidated {
+                let (skey, sentry) = stale_entry.clone().expect("stale checked");
+                let raw = hop_opt.take().expect("304 hop checked");
+                let RawHop {
+                    headers: headers_304,
+                    body,
+                    sender,
+                    key,
+                    received_at,
+                    ..
+                } = raw;
+                body.collect().await.map_err(|e| {
+                    Error::Network(format!(
+                        "reading revalidation body from {} failed: {e}",
+                        key.host()
+                    ))
+                })?;
+                if !self.pool.checkin(key.clone(), sender) {
+                    log::debug!("revalidation connection not pooled for {}", key.host());
+                }
+                let (new_key, refreshed) = http_cache::HttpCache::merge_after_304(
+                    &skey,
+                    &sentry,
+                    &headers_304,
+                    &cache_request_headers,
+                    received_at,
+                );
+                revalidation_headers = Some(headers_304);
+                pending_304_merge = Some((skey, new_key.clone(), refreshed.clone()));
+                fresh_entry = Some((new_key, refreshed));
+            }
+            let (outcome_status, outcome_headers, mut outcome_live, outcome_cached) =
+                match (fresh_entry, hop_opt) {
+                    (Some((_, entry)), _) => (
+                        entry.status,
+                        cached_response_headers(&entry, cache_now),
+                        None,
+                        Some(entry.body),
+                    ),
+                    (None, Some(raw)) => (raw.status, raw.headers.clone(), Some(raw), None),
+                    (None, None) => {
+                        return Err(Error::Network(
+                            "internal: hop produced no response".to_string(),
+                        ));
+                    }
+                };
+            let location = outcome_headers
                 .iter()
                 .find(|(name, _)| name == "location")
                 .map(|(_, value)| value.clone());
@@ -2389,7 +3066,7 @@ impl<R: Resolver> Client<R> {
             // responses faithfully" (manual mode); a positive
             // budget exceeded mid-chain is an error.
             let follow =
-                is_redirect_status(hop.status) && location.is_some() && self.max_redirects > 0;
+                is_redirect_status(outcome_status) && location.is_some() && self.max_redirects > 0;
             // M3-47: check every gated/CORS-mode response
             // before it is handed to the caller as a stream —
             // a followed redirect included, at its own hop
@@ -2399,14 +3076,25 @@ impl<R: Resolver> Client<R> {
             self.check_cors_actual_response(
                 &prepared,
                 &Method::GET,
-                &hop.headers,
+                &outcome_headers,
                 cors_context.as_ref(),
                 gated,
             )
             .await?;
-            self.store_cookies(&prepared, &hop.headers).await;
-            self.record_hsts_for_hop(&prepared, &hop.headers);
-            self.check_coep(&prepared, &hop.headers)?;
+            if let Some(headers_304) = &revalidation_headers {
+                self.store_cookies(&prepared, headers_304).await;
+                self.record_hsts_for_hop(&prepared, headers_304);
+            } else if outcome_live.is_some() {
+                self.store_cookies(&prepared, &outcome_headers).await;
+                self.record_hsts_for_hop(&prepared, &outcome_headers);
+            }
+            self.check_coep(&prepared, &outcome_headers)?;
+            if let Some((old_key, new_key, refreshed)) = &pending_304_merge {
+                self.http_cache
+                    .as_ref()
+                    .expect("revalidation implies an active cache")
+                    .commit_after_304(old_key, new_key, refreshed);
+            }
             if follow {
                 if redirects_done >= self.max_redirects {
                     return Err(load_error(
@@ -2415,14 +3103,16 @@ impl<R: Resolver> Client<R> {
                         format!("too many redirects (max {}) for {url}", self.max_redirects),
                     ));
                 }
-                hop.body.collect().await.map_err(|e| {
-                    Error::Network(format!(
-                        "reading redirect body from {} failed: {e}",
-                        hop.key.host()
-                    ))
-                })?;
-                if !self.pool.checkin(hop.key.clone(), hop.sender) {
-                    log::debug!("redirect connection not pooled for {}", hop.key.host());
+                if let Some(raw) = outcome_live.take() {
+                    raw.body.collect().await.map_err(|e| {
+                        Error::Network(format!(
+                            "reading redirect body from {} failed: {e}",
+                            raw.key.host()
+                        ))
+                    })?;
+                    if !self.pool.checkin(raw.key.clone(), raw.sender) {
+                        log::debug!("redirect connection not pooled for {}", raw.key.host());
+                    }
                 }
                 let location = location.expect("location checked");
                 let next_url = Url::parse_with_base(&location, &current.url).map_err(|e| {
@@ -2442,16 +3132,107 @@ impl<R: Resolver> Client<R> {
                 continue;
             }
             let final_url = current.canonical.clone();
-            let headers = headers_to_map(&hop.headers);
-            return Ok(StreamingResponse {
-                status: hop.status,
-                headers,
-                final_url,
-                body: Some(hop.body),
-                sender: Some(hop.sender),
-                pool: Arc::clone(&self.pool),
-                key: hop.key,
-            });
+            match outcome_live.take() {
+                Some(raw) => {
+                    // M3-62: decode live-when-encoded (never
+                    // for a manual-mode redirect response, whose
+                    // body nobody renders), strip the encoding
+                    // headers the decoded body no longer
+                    // matches, and tee the wire body into the
+                    // cache on clean completion. An unknown
+                    // `Content-Encoding` fails here, at header
+                    // time, before the caller reads a byte.
+                    let redirect_answered =
+                        is_redirect_status(outcome_status) && location.is_some();
+                    let stages = if redirect_answered || matches!(outcome_status, 204 | 205 | 304) {
+                        Vec::new()
+                    } else {
+                        compression::parse_content_encoding_headers(&outcome_headers)?
+                    };
+                    let transform = compression::encodings_transform(&stages);
+                    let (decoder, feed) = if transform {
+                        let feed = compression::new_shared_feed();
+                        let decoder =
+                            compression::build_streaming_decoder(&stages, Arc::clone(&feed))?;
+                        (Some(decoder), Some(feed))
+                    } else {
+                        (None, None)
+                    };
+                    let pending_store = match &self.http_cache {
+                        Some(cache)
+                            if http_cache::response_storable(
+                                outcome_status,
+                                &outcome_headers,
+                                false,
+                                request_cc.no_store,
+                            ) =>
+                        {
+                            Some(Box::new(http_cache::PendingStore::new(
+                                Arc::clone(cache),
+                                prepared.storage_key.clone(),
+                                current.canonical.clone(),
+                                cache_request_headers.clone(),
+                                outcome_status,
+                                outcome_headers.clone(),
+                                raw.received_at,
+                                false,
+                                request_cc.no_store,
+                            )))
+                        }
+                        _ => None,
+                    };
+                    return Ok(StreamingResponse {
+                        status: outcome_status,
+                        headers: response_headers_map(&outcome_headers, transform),
+                        final_url,
+                        body: Some(raw.body),
+                        sender: Some(raw.sender),
+                        pool: Arc::clone(&self.pool),
+                        key: Box::new(raw.key),
+                        memory: None,
+                        decoder,
+                        feed,
+                        saw_wire: false,
+                        decoded_total: 0,
+                        max_decompressed: self.max_decompressed_bytes,
+                        pending_store,
+                    });
+                }
+                None => {
+                    // Cache serve: decode the stored wire body
+                    // under the same limit and serve from memory.
+                    let wire = outcome_cached.expect("cached outcome checked");
+                    let skip_decode = is_redirect_status(outcome_status) && location.is_some();
+                    let (decoded, was_decoded) = decode_wire_body(
+                        outcome_status,
+                        false,
+                        &outcome_headers,
+                        wire,
+                        self.max_decompressed_bytes,
+                        skip_decode,
+                    )?;
+                    return Ok(StreamingResponse {
+                        status: outcome_status,
+                        headers: response_headers_map(&outcome_headers, was_decoded),
+                        final_url,
+                        body: None,
+                        sender: None,
+                        pool: Arc::clone(&self.pool),
+                        key: Box::new(PoolKey::new(
+                            &prepared.parsed.scheme,
+                            &prepared.parsed.host,
+                            prepared.parsed.port,
+                        )),
+                        memory: Some(Box::new((decoded, 0))),
+                        decoder: None,
+                        feed: None,
+                        saw_wire: false,
+                        decoded_total: 0,
+                        max_decompressed: self.max_decompressed_bytes,
+                        pending_store: None,
+                    });
+                }
+            }
         }
     }
 
@@ -2638,6 +3419,7 @@ struct RequestSpec<'a> {
     content_type: Option<&'a str>,
     extra_headers: &'a [(String, String)],
     version: Version,
+    advertise_encoding: bool,
 }
 
 /// Build one hyper request for a hop.
@@ -2654,6 +3436,7 @@ fn build_request(
         content_type,
         extra_headers,
         version,
+        advertise_encoding,
     } = spec;
     let host_value = host_header(&parsed.host, parsed.port, parsed.secure);
     let path = if parsed.path.starts_with('/') {
@@ -2688,6 +3471,16 @@ fn build_request(
     }
     if let Some(content_type) = content_type {
         builder = builder.header("content-type", content_type);
+    }
+    // M3-62: advertise the decodable encodings unless the
+    // caller already sent an `Accept-Encoding` of their own
+    // (which then rides along in `extra_headers` below).
+    if advertise_encoding
+        && !extra_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+    {
+        builder = builder.header("accept-encoding", compression::ACCEPT_ENCODING_HEADER_VALUE);
     }
     // Caller-supplied exchange headers (CORS preflight, M3-07):
     // appended after the standard set; names/values are

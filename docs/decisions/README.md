@@ -144,7 +144,11 @@ staging, confined fetch for manifest and artefact, macOS
 bundle swap on restart with first-launch self-check and
 local-only rollback; release keys CI-held per the
 2026-12-28 owner decision and baked in at build time,
-empty pinned set refuses all checks; M3-31).
+empty pinned set refuses all checks; M3-31);
+0052 compressed responses and the HTTP cache (Accept-Encoding
+negotiation with fail-closed decode under a size limit on
+buffered and streaming paths, a private partitioned RFC 9111
+memory cache with revalidation, and no disk tier yet; M3-62).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
