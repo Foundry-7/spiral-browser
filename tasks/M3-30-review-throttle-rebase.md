@@ -1,9 +1,9 @@
 ---
 id: M3-30
 title: Review bot throttle must not orphan statuses on rebased heads
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-30
+agent: opencode/openrouter/mistralai/mistral-5-flash
 depends_on:
   - M3-17
 owns:
