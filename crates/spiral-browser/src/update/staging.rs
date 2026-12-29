@@ -239,15 +239,45 @@ pub(crate) fn sibling(current: &Path, tag: &str) -> PathBuf {
     current.with_file_name(format!("{stem}.{tag}{extension}"))
 }
 
+/// Undo preparing `prepared` after a failed swap, whatever
+/// could have failed. A copied tree is deleted; a renamed tree
+/// (same filesystem, so the original staged path no longer
+/// exists) is renamed back to `staged`. Cleanup failures are
+/// logged — the primary swap error is what the caller returns.
+fn cleanup_prepared(prepared: &Path, staged: &Path, copied: bool) {
+    if copied {
+        if let Err(err) = remove_path(prepared) {
+            log::warn!(
+                "removing prepared copy {} failed: {err}",
+                prepared.display()
+            );
+        }
+        return;
+    }
+    if prepared.symlink_metadata().is_err() {
+        return;
+    }
+    if let Err(err) = std::fs::rename(prepared, staged) {
+        log::warn!(
+            "restoring staged bundle to {} from prepared {} failed: {err}; prepared bundle kept",
+            staged.display(),
+            prepared.display()
+        );
+    }
+}
+
 /// Swap the staged bundle into `current`'s place, keeping the
 /// replaced build at `backup` for a possible rollback.
 ///
 /// `staged` is first brought next to `current` (rename when on
 /// the same filesystem, copy otherwise), then two renames
 /// inside that directory perform the swap: `current` →
-/// `backup`, prepared → `current`. Any failure after the first
-/// rename attempts to put `backup` back; the caller records
-/// the outcome either way — nothing is silently lost.
+/// `backup`, prepared → `current`. Any failure after preparing
+/// (including a partial cross-filesystem copy) restores or
+/// removes the prepared tree either way, so a failed swap
+/// never strands a sibling that blocks the next attempt; the
+/// caller records the outcome either way — nothing is silently
+/// lost.
 pub(crate) fn swap_bundles(
     current: &Path,
     staged: &Path,
@@ -285,18 +315,23 @@ pub(crate) fn swap_bundles(
     // and only the final in-directory renames are load-bearing.
     let copied = match std::fs::rename(staged, &prepared) {
         Ok(()) => false,
-        Err(_) => {
-            copy_tree(staged, &prepared)?;
-            true
-        }
-    };
-    let rollback_prepared = |prepared: &Path, copied: bool| {
-        if copied {
-            let _ = remove_path(prepared);
-        }
+        Err(_) => match copy_tree(staged, &prepared) {
+            Ok(()) => true,
+            Err(err) => {
+                // A partial copy must not survive to block the
+                // next swap attempt at the prepared sibling.
+                if let Err(cleanup_err) = remove_path(&prepared) {
+                    log::warn!(
+                        "removing partial prepared copy {} failed: {cleanup_err}",
+                        prepared.display()
+                    );
+                }
+                return Err(err);
+            }
+        },
     };
     if let Err(err) = std::fs::rename(current, backup) {
-        rollback_prepared(&prepared, copied);
+        cleanup_prepared(&prepared, staged, copied);
         return Err(UpdateError::Swap(format!(
             "cannot move current bundle {} aside: {err}",
             current.display()
@@ -305,7 +340,7 @@ pub(crate) fn swap_bundles(
     if let Err(err) = std::fs::rename(&prepared, current) {
         // Put the previous build back before reporting.
         let restored = std::fs::rename(backup, current);
-        rollback_prepared(&prepared, copied);
+        cleanup_prepared(&prepared, staged, copied);
         return Err(UpdateError::Swap(format!(
             "cannot install staged bundle at {}: {err} (restore previous bundle: {})",
             current.display(),
@@ -537,6 +572,52 @@ mod tests {
         assert_eq!(
             std::fs::read(current.join("marker")).expect("untouched"),
             b"old"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_failure_after_preparing_restores_the_staged_bundle() {
+        // Failure injection: the backup's parent directory does
+        // not exist, so the first in-directory rename fails
+        // after the staged tree was already renamed next to the
+        // current bundle. The prepared sibling must be put
+        // back at the staged path — not stranded — so a retry
+        // with a reachable backup succeeds.
+        let root = temp_dir("swap-failure");
+        let current = root.join("Spiral.app");
+        let staged = root.join("incoming").join("Spiral.app");
+        std::fs::create_dir_all(current.join("Contents/MacOS")).expect("current");
+        std::fs::write(current.join("Contents/MacOS/spiral-browser"), b"old").expect("old");
+        std::fs::create_dir_all(staged.join("Contents/MacOS")).expect("staged");
+        std::fs::write(staged.join("Contents/MacOS/spiral-browser"), b"new").expect("new");
+        let prepared = sibling(&current, "update-staged-0.2.0");
+        let unreachable_backup = root.join("missing-dir").join("Spiral.app.backup-0.2.0");
+
+        match swap_bundles(&current, &staged, &unreachable_backup, "0.2.0") {
+            Err(UpdateError::Swap(_)) => {}
+            other => panic!("expected Swap refusal, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(current.join("Contents/MacOS/spiral-browser")).expect("still old"),
+            b"old",
+            "current bundle untouched by the failed swap"
+        );
+        assert_eq!(
+            std::fs::read(staged.join("Contents/MacOS/spiral-browser")).expect("staged restored"),
+            b"new",
+            "prepared tree restored to the staged path"
+        );
+        assert!(
+            !prepared.exists(),
+            "no prepared sibling stranded to block the next attempt"
+        );
+
+        let backup = root.join("Spiral.app.backup-0.2.0");
+        swap_bundles(&current, &staged, &backup, "0.2.0").expect("retry succeeds");
+        assert_eq!(
+            std::fs::read(current.join("Contents/MacOS/spiral-browser")).expect("new"),
+            b"new"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

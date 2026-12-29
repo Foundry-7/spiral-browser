@@ -18,6 +18,7 @@ owns:
   - tasks/M3-31-auto-update.md
 accept:
   - "cargo test -p spiral-browser --test auto_update"
+  - "SPIRAL_UPDATE_PINNED_KEYS=test-a=197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61 cargo test -p spiral-browser --test auto_update binary_"
   - "bash scripts/audit-doc-drift.sh"
   - "just check"
 ---
@@ -27,7 +28,10 @@ accept:
 Gate M3 (`gates/M3.md`) lists auto-update as an exit criterion
 ("sandboxed, auto-updated") and requires it ticketed or waived
 before M3 closes; `docs/product-feature-map.md` §9 records the
-direction. Exit: the windowed shell can check a user-configured,
+direction. Exit: the browser — through its user-driven
+`--update-configure` / `--update-status` / `--update-check` /
+`--update-preflight` CLI modes (the settings surface) and the
+`--window` startup preflight — can check a user-configured,
 signed update manifest, verify its signature with a vetted crate
 before staging anything, stage the update without executing
 unsigned code, apply it on restart, and roll back if the new build
@@ -61,7 +65,9 @@ integration waves.
 
 ## Integration sketch
 
-- **Call path:** shell startup/settings → update checker in the
+- **Call path:** `--update-configure` / `--update-status` /
+  `--update-check` / `--update-preflight` CLI modes and the
+  `--window` startup preflight → update checker in the
   browser process (`spiral-browser`) → confined fetch of the
   manifest from the configured source → signature verification →
   staged download to the profile update dir → apply-on-restart →
@@ -90,9 +96,9 @@ integration waves.
 
 ## Reachability
 
-`spiral-browser` binary (`--window` shell and the
-`--update-configure` / `--update-status` / `--update-check`
-modes in `main.rs`) → update checker in the browser process
+`spiral-browser` binary (`--window` shell, its startup
+preflight, and the `--update-configure` / `--update-status` /
+`--update-check` / `--update-preflight` modes in `main.rs`) → update checker in the browser process
 (`spiral_browser::update`, confined client) → signature
 verification → staged bundle under `<profile>/updates` →
 bundle swap by the `--window` startup preflight on the next
@@ -196,3 +202,77 @@ Commands run, with outcomes:
   line) with no new deny ignore. Licence warnings for
   allowances no crate currently matches are pre-existing
   config warnings, not failures.
+
+Fix round (PR #214 review, `.agent/fix.md` issues 1–5):
+
+1. Persisted rotations now store the full signed manifest as
+   evidence; `effective_pinned_keys` re-verifies each entry,
+   chained in stored order from the compiled-in keys, on every
+   load. Evidence-free or self-signed forged entries refuse
+   with `StateCorrupt` (regression tests: colocated
+   `forged_rotation_without_signed_evidence_refuses` and
+   integration `forged_persisted_rotation_is_refused`).
+2. The startup preflight no longer trusts state-supplied
+   paths. Pending current/backup paths must equal the running
+   bundle and its derived backup sibling; staged bundle and
+   artefact paths must equal the derived staging locations
+   (`staging/staged-<version>/…`, symlinks refused). Before
+   any swap the stored signed manifest is re-verified against
+   the effective pinned set at launch time, the kept artefact
+   archive (`staged-<version>.artefact.tar.gz`, written at
+   staging time) is re-hashed to the signed digest, and the
+   bundle swapped in is freshly extracted from that archive.
+   Refusals clear the offending entry and touch no path it
+   named (regressions: forged staged path, forged pending
+   backup path, tampered artefact — colocated plus binary).
+3. `swap_bundles` cleans up its prepared tree on every failure
+   path: a partial cross-filesystem copy is removed, and a
+   same-filesystem renamed tree is renamed back to the staged
+   path (failure-injection test
+   `swap_failure_after_preparing_restores_the_staged_bundle`,
+   whose retry then succeeds).
+4. Acceptance now drives the binary: a new
+   `SPIRAL_UPDATE_PINNED_KEYS=test-a=… cargo test … binary_`
+   accept entry runs the `binary_*` tests, which execute the
+   real `spiral-browser` binary through `--update-configure`,
+   `--update-status`, `--update-check` and the new
+   `--update-preflight` mode (same preflight `--window` runs,
+   without opening a window) from inside a fake bundle —
+   proving signed apply then local rollback through the
+   binary when `test-a` is pinned at compile time, and
+   fail-closed refusal with no pinned keys otherwise. The
+   Exit/call-path wording now names these CLI modes as the
+   settings surface instead of claiming a windowed settings
+   page.
+5. A failed outcome-record save no longer replaces the
+   primary check result: it logs at warn and the primary
+   result is returned (regression:
+   `primary_refusal_is_returned_when_recording_it_fails`,
+   read-only state directory, `BadSignature` preserved). The
+   immediate rotation persist likewise logs and continues.
+
+State-file format note: staged entries and rotations written
+by the pre-fix build lack the new required fields and refuse
+to load (`StateCorrupt`) rather than being trusted; no
+production build ever shipped that format (no keys were
+pinned), and affected users simply re-check.
+
+Commands run in this fix round, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-browser --lib update` — 28 passed
+  (23 before, +5: swap failure injection, three forged-state
+  preflight refusals, forged rotation).
+- `cargo test -p spiral-browser --test auto_update` — 12
+  passed (7 before, +5: forged rotation, primary-error
+  preservation, three `binary_*` tests in their fail-closed
+  branch).
+- `SPIRAL_UPDATE_PINNED_KEYS=test-a=197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61 cargo test -p spiral-browser --test auto_update binary_` — 3 passed, with the test asserting the pinned key really is compiled in, so the signed apply/rollback branch through the binary ran.
+- `cargo clippy --locked -p spiral-browser --all-targets -- -D warnings` — clean.
+- `cargo fmt -p spiral-browser` — applied.
+- `bash scripts/audit-orphan-exports.sh` — OK, 0 orphans.
+- `bash scripts/audit-doc-drift.sh` — OK, 0 findings across
+  19 checks.
+- `just check` — ALL GREEN.
+- `just deny` — advisories, bans, licences, sources all ok
+  (pre-existing config warnings only).

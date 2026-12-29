@@ -1,7 +1,7 @@
 # ADR 0051 — Auto-update: signed manifests, staged install, rollback
 
 - **Date:** 2026-12-29
-- **Status:** Accepted (implemented on branch `task/M3-31` for owner review; not yet merged)
+- **Status:** Accepted (owner custody decision 2026-12-28; implemented on branch `task/M3-31` in PR #214, pending the owner's `owner:approved` label there; not yet merged)
 - **Task:** M3-31
 - **Builds on:** ADR 0017 (fail-closed egress classification),
   M3-21 (download placement and the confined agent client),
@@ -72,10 +72,15 @@ an empty pinned set, and provisioning becomes a follow-up task
 4. **Rotation is a signed statement.** A manifest may carry
    `rotate_to`, signed by the current pinned key because the
    signature covers the whole body. A verified new key is
-   persisted in the profile update directory and extends the
-   pinned set for later checks (the integration test proves a
-   successor-signed manifest staging under a checker that
-   still pins only the predecessor at construction). A rotation
+   persisted in the profile update directory together with
+   the full signed manifest that carried it, and on every load
+   that evidence is re-verified, chained from a compiled-in
+   key, before the successor extends the pinned set — a
+   `rotated_keys` entry with no such evidence (or evidence
+   signed by the successor itself) refuses (the integration
+   test proves a successor-signed manifest staging under a
+   checker that still pins only the predecessor at
+   construction, and a forged persisted rotation refusing). A rotation
    renaming a pinned id to different key bytes refuses the
    whole manifest. Compiled-in keys are never removed by a
    rotation; retiring a key ships in a new binary.
@@ -116,7 +121,19 @@ an empty pinned set, and provisioning becomes a follow-up task
    and CLI builds) apply is skipped and the build stays
    staged. A rollback aborts that launch with instructions to
    relaunch; other preflight failures log loudly and launch
-   continues on the installed build.
+   continues on the installed build. The persisted state is
+   never authoritative for the paths this touches: a pending
+   entry's current and backup paths must equal the running
+   bundle and its derived backup sibling, a staged entry's
+   paths must equal the derived staging locations under the
+   profile update directory, symlinks there refuse, and
+   before any swap the stored signed manifest is re-verified
+   against the pinned set at launch time, the kept artefact
+   archive is re-hashed against the signed digest, and the
+   bundle swapped in is freshly extracted from that archive —
+   never the already-extracted tree. A failed swap restores
+   or removes its prepared tree on every path, so it cannot
+   strand a sibling that blocks the next attempt.
 8. **Off until configured, browser-process only.** The source
    URL is user-configured (`--update-configure`, persisted in
    the profile update directory, shown verbatim by
@@ -144,18 +161,28 @@ an empty pinned set, and provisioning becomes a follow-up task
   verified manifest, fetch and staging code with their own
   swap mechanics (M3-120).
 - A compromised profile update directory can replace the
-  configured source, the persisted rotations and the staged
-  bundle — but not the compiled-in pinned keys, so it cannot
-  make the checker trust a new signer. That is the same trust
-  domain as the persistent cookie store.
+  configured source and delete or corrupt staged material
+  (denial of updates) — but not the compiled-in pinned keys,
+  and not trust: a persisted rotation is honoured only with
+  signed evidence chaining from those keys, re-verified on
+  every load, and the preflight derives and validates every
+  install path and re-verifies the signed manifest and
+  artefact digest before swapping, so forged state cannot
+  point the swap at an arbitrary bundle or make the checker
+  trust a new signer. That is the same trust domain as the
+  persistent cookie store, narrowed to denial.
 
 ## Wiring
 
 M3-31 (`crates/spiral-browser/src/update/`, `--update-status` /
-`--update-configure` / `--update-check` modes and the `--window`
-startup preflight in `main.rs`); behavioural proof in
+`--update-configure` / `--update-check` / `--update-preflight`
+modes and the `--window` startup preflight in `main.rs`);
+behavioural proof in
 `crates/spiral-browser/tests/auto_update.rs` (signed staging,
 digest/signature/expiry/unknown-signer/downgrade refusals,
-signed rotation, confined-client loopback refusal, unconfigured
-refusal) with colocated unit tests for verification, extraction,
-swap/rollback and the preflight state machine.
+signed rotation, forged persisted rotation, confined-client
+loopback refusal, unconfigured refusal, and the `binary_*`
+tests driving the `spiral-browser` binary's update modes and
+preflight) with colocated unit tests for verification,
+extraction, swap/rollback, forged preflight state and the
+preflight state machine.

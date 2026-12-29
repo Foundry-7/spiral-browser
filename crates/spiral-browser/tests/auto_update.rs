@@ -10,18 +10,26 @@
 //! diverge, verification fails here. A verified newer manifest
 //! stages its bundle without executing anything; tampered,
 //! expired, wrongly-signed, downgrade and unknown-signer
-//! manifests all refuse and stage nothing.
+//! manifests all refuse and stage nothing. The `binary_*`
+//! tests drive the `spiral-browser` binary itself through its
+//! update modes and its startup preflight, the path a user
+//! drives; when the test binary was built with the
+//! `test-a` key pinned (`SPIRAL_UPDATE_PINNED_KEYS`), the
+//! preflight test proves a signed apply and rollback through
+//! the binary, and otherwise proves the same binary fails
+//! closed with no pinned keys.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::Serialize;
 use spiral_browser::{
-    configure_update_source, update_settings_view, CheckOutcome, PinnedKey, UpdateChecker,
-    UpdateError, UpdateVersion,
+    configure_update_source, production_pinned_keys, update_settings_view, CheckOutcome, PinnedKey,
+    UpdateChecker, UpdateError, UpdateVersion,
 };
 use spiral_crypto::Crypto;
 use spiral_net::{DnsResolver, EgressPolicy};
@@ -487,5 +495,353 @@ async fn unconfigured_checker_refuses_without_any_fetch() {
         Err(UpdateError::NotConfigured) => {}
         other => panic!("expected NotConfigured, got {other:?}"),
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn forged_persisted_rotation_is_refused() {
+    // Regression: a `rotated_keys` entry written straight into
+    // `update-state.json` by whoever can write the profile must
+    // never mint trust in a new signer. The forged entry here
+    // even carries self-signed "evidence" from the attacker's
+    // own key; it does not chain from the pinned `test-a`, so
+    // the checker refuses before fetching anything the
+    // attacker signed.
+    let artefact = bundle_tar_gz(b"evil binary");
+    let server = UpdateServer::start(Vec::new(), artefact.clone());
+    let dir = temp_state_dir("forged-rotation");
+    configure_update_source(&dir, &server.manifest_url()).expect("configure");
+
+    let mut evidence_body = body_for(&server, "0.2.0", &artefact, "test-b", NOW + 3600);
+    evidence_body.rotate_to = Some(TestRotation {
+        key_id: "test-b".to_string(),
+        public_key_hex: hex_encode(&signer_b().verifying_key().to_bytes()),
+    });
+    let evidence = String::from_utf8(sign(&evidence_body, &signer_b())).expect("evidence utf8");
+    let state_path = dir.join("update-state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).expect("state")).expect("state json");
+    state["rotated_keys"] = serde_json::json!([{
+        "key_id": "test-b",
+        "public_key_hex": hex_encode(&signer_b().verifying_key().to_bytes()),
+        "evidence": evidence,
+    }]);
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("state serialises"),
+    )
+    .expect("forge state");
+
+    server.set_manifest(sign(
+        &body_for(&server, "0.2.0", &artefact, "test-b", NOW + 3600),
+        &signer_b(),
+    ));
+    let mut update = checker(&server, &dir, vec![pinned(&signer_a(), "test-a")]);
+    match update.check_and_stage(NOW).await {
+        Err(UpdateError::StateCorrupt(_)) => {}
+        other => panic!("expected StateCorrupt refusal for forged rotation, got {other:?}"),
+    }
+    let view = update_settings_view(&dir, &installed());
+    assert_eq!(view.staged_version, None, "forged rotation staged nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn primary_refusal_is_returned_when_recording_it_fails() {
+    // Regression: with the state directory read-only, recording
+    // the check outcome fails — the caller must still see the
+    // primary refusal (BadSignature), not the secondary I/O
+    // error from the failed save.
+    use std::os::unix::fs::PermissionsExt as _;
+    let artefact = bundle_tar_gz(b"new binary");
+    let server = UpdateServer::start(Vec::new(), artefact.clone());
+    let mut manifest = sign(
+        &body_for(&server, "0.2.0", &artefact, "test-a", NOW + 3600),
+        &signer_a(),
+    );
+    let text = String::from_utf8(manifest.clone()).expect("utf8");
+    manifest = text
+        .replacen("\"signature\":\"", "\"signature\":\"0", 1)
+        .into_bytes();
+    server.set_manifest(manifest);
+    let dir = temp_state_dir("primary-error");
+    configure_update_source(&dir, &server.manifest_url()).expect("configure");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+        .expect("make state dir read-only");
+    let mut update = checker(&server, &dir, vec![pinned(&signer_a(), "test-a")]);
+    let result = update.check_and_stage(NOW).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore state dir permissions");
+    match result {
+        Err(UpdateError::BadSignature) => {}
+        other => panic!("expected primary BadSignature, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn binary_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_spiral-browser"))
+}
+
+fn run_binary(binary: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(binary)
+        .args(args)
+        .output()
+        .expect("spawn spiral-browser binary")
+}
+
+fn output_text(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Whether this test build pinned the `test-a` signer at
+/// compile time (the binary accept command sets
+/// `SPIRAL_UPDATE_PINNED_KEYS` for it).
+fn binary_has_test_key() -> bool {
+    let expected = signer_a().verifying_key().to_bytes();
+    production_pinned_keys()
+        .expect("production keys parse")
+        .iter()
+        .any(|key| key.key_id == "test-a" && key.public_key == expected)
+}
+
+/// Whether the accept command asked for the `test-a` key to
+/// be pinned at compile time. The test process inherits the
+/// invoking environment, so this must agree with
+/// [`binary_has_test_key`] or the build is stale.
+fn binary_expects_test_key() -> bool {
+    std::env::var("SPIRAL_UPDATE_PINNED_KEYS")
+        .map(|value| {
+            value
+                .split(',')
+                .any(|entry| entry.trim().starts_with("test-a="))
+        })
+        .unwrap_or(false)
+}
+
+fn fake_bundle_at(path: &Path, marker: &[u8]) {
+    std::fs::create_dir_all(path.join("Contents/MacOS")).expect("bundle dirs");
+    std::fs::write(path.join("Contents/MacOS/spiral-browser"), marker).expect("marker");
+}
+
+#[test]
+fn binary_update_modes_configure_status_and_refuse() {
+    // The user-driven path: configure a source through the
+    // binary, see it in `--update-status`, then `--update-check`
+    // against a loopback source. The production binary confines
+    // egress, so the check refuses (and records the refusal)
+    // rather than staging anything from loopback.
+    let artefact = bundle_tar_gz(b"new binary");
+    let server = UpdateServer::start(Vec::new(), artefact.clone());
+    server.set_manifest(sign(
+        &body_for(&server, "0.2.0", &artefact, "test-a", NOW + 3600),
+        &signer_a(),
+    ));
+    let dir = temp_state_dir("binary-modes");
+    let update_dir = dir.to_string_lossy().into_owned();
+
+    let configured = run_binary(
+        &binary_path(),
+        &[
+            "--update-configure",
+            &server.manifest_url(),
+            "--update-dir",
+            &update_dir,
+        ],
+    );
+    assert!(configured.status.success(), "{}", output_text(&configured));
+    assert!(output_text(&configured).contains("update source configured"));
+
+    let status = run_binary(
+        &binary_path(),
+        &["--update-status", "--update-dir", &update_dir],
+    );
+    assert!(status.status.success(), "{}", output_text(&status));
+    assert!(output_text(&status).contains(&server.manifest_url()));
+
+    let check = run_binary(
+        &binary_path(),
+        &["--update-check", "--update-dir", &update_dir],
+    );
+    assert!(
+        !check.status.success(),
+        "loopback check must refuse: {}",
+        output_text(&check)
+    );
+    let view = update_settings_view(&dir, &installed());
+    assert_eq!(
+        view.source_url.as_deref(),
+        Some(server.manifest_url().as_str())
+    );
+    assert_eq!(view.staged_version, None, "refused check staged nothing");
+    assert!(
+        view.last_outcome.expect("outcome").contains("refused"),
+        "refusal recorded for the settings view"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seed a legitimate staged `0.2.0` under `dir` (signed by
+/// `test-a`) plus a fake install bundle holding a copy of the
+/// real binary; return the copied binary's path inside the
+/// bundle.
+fn seed_binary_preflight(dir: &Path) -> PathBuf {
+    let install = dir.join("install").join("Spiral.app");
+    fake_bundle_at(&install, b"old binary");
+    let exe = install.join("Contents/MacOS/spiral-browser");
+    std::fs::copy(binary_path(), &exe).expect("copy binary into fake bundle");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
+            .expect("make copied binary executable");
+    }
+    let version = UpdateVersion::parse("0.2.0").expect("version");
+    let staging_root = dir.join("staging").join(format!("staged-{version}"));
+    fake_bundle_at(&staging_root.join("Spiral.app"), b"new binary");
+    let artefact = bundle_tar_gz(b"new binary");
+    let artefact_path = dir
+        .join("staging")
+        .join(format!("staged-{version}.artefact.tar.gz"));
+    std::fs::write(&artefact_path, &artefact).expect("artefact");
+    let body = TestBody {
+        version: "0.2.0".to_string(),
+        artefact_url: "https://updates.example.org/artefact.tar.gz".to_string(),
+        artefact_sha256: Crypto::new().sha256_hex(&artefact),
+        artefact_len: artefact.len() as u64,
+        expires_at_unix: 4_000_000_000,
+        key_id: "test-a".to_string(),
+        rotate_to: None,
+    };
+    let manifest = sign(&body, &signer_a());
+    let state = serde_json::json!({
+        "source_url": "https://updates.example.org/manifest.json",
+        "rotated_keys": [],
+        "last_outcome": null,
+        "staged": {
+            "version": "0.2.0",
+            "bundle_path": staging_root.join("Spiral.app").to_string_lossy(),
+            "artefact_path": artefact_path.to_string_lossy(),
+            "artefact_sha256": body.artefact_sha256,
+            "manifest": String::from_utf8(manifest).expect("manifest utf8"),
+        },
+        "pending": null,
+    });
+    std::fs::write(
+        dir.join("update-state.json"),
+        serde_json::to_vec_pretty(&state).expect("state serialises"),
+    )
+    .expect("seed state");
+    exe
+}
+
+#[test]
+fn binary_preflight_applies_and_rolls_back_through_the_binary() {
+    // Drive the startup preflight through the binary running
+    // from a bundle. Built with `test-a` pinned (the accept
+    // command), the first run applies the staged build and the
+    // second rolls it back because the bundled binary still
+    // reports the installed version, not the applied one.
+    // Built without pinned keys (ordinary `just check`), the
+    // same binary must fail closed and touch nothing.
+    let dir = temp_state_dir("binary-preflight");
+    let exe = seed_binary_preflight(&dir);
+    let install = dir.join("install").join("Spiral.app");
+    let original_binary = std::fs::read(&exe).expect("copied binary");
+    let update_dir = dir.to_string_lossy().into_owned();
+
+    let first = run_binary(&exe, &["--update-preflight", "--update-dir", &update_dir]);
+    assert_eq!(
+        binary_has_test_key(),
+        binary_expects_test_key(),
+        "compile-time pinned keys disagree with the invoking environment; the build is stale — rebuild under the same SPIRAL_UPDATE_PINNED_KEYS"
+    );
+    if binary_has_test_key() {
+        assert!(first.status.success(), "{}", output_text(&first));
+        assert!(
+            output_text(&first).contains("applied"),
+            "{}",
+            output_text(&first)
+        );
+        let marker = install.join("Contents/MacOS/spiral-browser");
+        assert_eq!(
+            std::fs::read(&marker).expect("applied marker"),
+            b"new binary"
+        );
+
+        // The applied build in production would be the real new
+        // binary; restore the running binary so the next launch
+        // executes, then preflight decides keep-or-roll-back.
+        std::fs::copy(binary_path(), &marker).expect("restore applied binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+        let second = run_binary(
+            &marker,
+            &["--update-preflight", "--update-dir", &update_dir],
+        );
+        assert!(!second.status.success(), "{}", output_text(&second));
+        assert_eq!(
+            std::fs::read(install.join("Contents/MacOS/spiral-browser")).expect("rolled back"),
+            original_binary,
+            "previous build restored by rollback"
+        );
+    } else {
+        assert!(!first.status.success(), "{}", output_text(&first));
+        assert_eq!(
+            std::fs::read(&exe).expect("untouched binary"),
+            original_binary,
+            "fail-closed preflight touched nothing"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_preflight_refuses_a_forged_staged_path() {
+    // The binary counterpart of the library forged-state test:
+    // a staged bundle_path outside the derived staging area
+    // refuses through `--update-preflight`, in every build.
+    let dir = temp_state_dir("binary-forged");
+    let exe = seed_binary_preflight(&dir);
+    let original_binary = std::fs::read(&exe).expect("copied binary");
+    let attacker = dir.join("attacker").join("Spiral.app");
+    fake_bundle_at(&attacker, b"evil binary");
+    let state_path = dir.join("update-state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).expect("state")).expect("state json");
+    state["staged"]["bundle_path"] =
+        serde_json::Value::String(attacker.to_string_lossy().into_owned());
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("state serialises"),
+    )
+    .expect("forge state");
+    let update_dir = dir.to_string_lossy().into_owned();
+
+    let run = run_binary(&exe, &["--update-preflight", "--update-dir", &update_dir]);
+    assert!(
+        !run.status.success(),
+        "forged preflight must refuse: {}",
+        output_text(&run)
+    );
+    assert_eq!(
+        std::fs::read(&exe).expect("untouched binary"),
+        original_binary,
+        "running bundle untouched"
+    );
+    assert_eq!(
+        std::fs::read(attacker.join("Contents/MacOS/spiral-browser")).expect("attacker marker"),
+        b"evil binary",
+        "attacker bundle untouched"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
