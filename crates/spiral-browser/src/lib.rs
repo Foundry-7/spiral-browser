@@ -22,6 +22,7 @@ pub mod slice;
 pub mod subresource;
 pub mod tab;
 pub mod theme;
+pub mod update;
 pub mod window;
 
 pub use agent::{default_browser_tools, AgentRuntime, AgentRuntimeError, DEFAULT_ASK_BUDGET};
@@ -51,6 +52,11 @@ pub use slice::{
 };
 pub use tab::{TabRegistry, TabState};
 pub use theme::BrowserTheme;
+pub use update::{
+    configure_update_source, current_app_bundle, production_pinned_keys, startup_update_preflight,
+    update_settings_view, CheckOutcome, PinnedKey, StartupOutcome, UpdateChecker, UpdateError,
+    UpdateSettingsView, UpdateVersion,
+};
 pub use window::{
     fixture_by_name, render_fixture_frame, run_window, screenshot_png, ShellApp, WindowConfig,
     WindowError, WindowResult, FIXTURE_CORPUS,

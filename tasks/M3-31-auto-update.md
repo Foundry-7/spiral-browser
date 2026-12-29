@@ -1,7 +1,7 @@
 ---
 id: M3-31
 title: Auto-update — signed manifests, staged install, rollback
-status: claimed
+status: done
 branch: task/M3-31
 agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
@@ -90,14 +90,109 @@ integration waves.
 
 ## Reachability
 
-`spiral-browser` binary (`--window` shell) → settings surface →
-update checker → staged apply on next launch. Signing-key custody
-and the release pipeline that produces manifests are owner
-operations recorded in the implementation ADR this task writes
-before code; if key custody cannot be settled inside this task's
-`owns:`, the task stops and records the blocker rather than
-shipping unsigned updates.
+`spiral-browser` binary (`--window` shell and the
+`--update-configure` / `--update-status` / `--update-check`
+modes in `main.rs`) → update checker in the browser process
+(`spiral_browser::update`, confined client) → signature
+verification → staged bundle under `<profile>/updates` →
+bundle swap by the `--window` startup preflight on the next
+launch → first-launch self-check → commit or local rollback.
+Renderer and agent/MCP surfaces have no path to this module.
+Trust-anchor provisioning (the compiled-in pinned keys, set
+from `SPIRAL_UPDATE_PINNED_KEYS` at build time) is the
+release job's step, owned by M3-121; until it lands,
+production builds pin no keys and every check refuses
+(fail closed, ADR 0051).
 
 ## Result
 
-_Not started._
+Implemented ADR 0051 (`docs/decisions/0051-auto-update-signing.md`):
+a new `crates/spiral-browser/src/update/` module (manifest
+verification, confined fetch, bundle extraction, checker,
+state, startup preflight) wired into `lib.rs` re-exports and
+`main.rs` (`--update-status`, `--update-configure`,
+`--update-check`, `--window` preflight), plus the hermetic
+gate suite `crates/spiral-browser/tests/auto_update.rs`.
+
+What it does, per the integration sketch: a user-configured
+source (off until configured, shown verbatim in the settings
+view) serves an Ed25519-signed manifest; verification
+(unknown signer, bad signature, expiry, downgrade/replay)
+refuses before anything is staged; manifest and artefact
+fetch through the egress-confined client with size caps;
+the artefact's length and SHA-256 must match the signed
+manifest before a link-free, single-bundle tar.gz is
+extracted as data (never executed). Apply swaps the macOS
+`.app` bundle in place on the next windowed launch, keeping
+the previous build as a sibling backup; the following
+launch's self-check (version match + render smoke, attempts
+persisted before each try, cap 3) commits or locally rolls
+back — rollback never fetches. Signed key rotation persists
+in the profile update state and lets a successor key sign
+the next manifest. Corrupt state refuses and surfaces; no
+error is swallowed (secondary failures log at warn with the
+primary error returned, mirroring the downloads precedent).
+
+Key custody: settled by the owner 2026-12-28 (STATE.md) —
+CI-held in a protected environment, release job only. The
+mechanism is complete (`SPIRAL_UPDATE_PINNED_KEYS` baked in
+at build time); no keypair exists yet, so current builds pin
+no keys and refuse every check, as the dev-build CLI smoke
+below shows. Provisioning the keypair and signer is owned by
+`tasks/M3-121-update-release-signing.md` (owner-gated).
+Windows/Linux apply paths are owned by
+`tasks/M3-120-windows-linux-update-apply.md`; folding the
+direct `ed25519-dalek` use and whole-buffer hashing into the
+`spiral-crypto` facade (outside this task's owns:) is owned
+by `tasks/M3-122-crypto-facade-ed25519.md`.
+
+Deviations from owns:, all recorded per AGENTS.md §4:
+`gates/M3.md` auto-update row and the
+`docs/product-feature-map.md` §2 auto-update row corrected
+(the audit-doc-drift lines this completion makes untrue —
+the audit failed on exactly those two lines before the
+correction); `docs/decisions/README.md` index entry (inside
+owns: `docs/decisions/`); `CHANGELOG.md` Unreleased entry
+(always allowed); the three follow-up task files above
+(required by the leftover rule).
+
+Commands run, with outcomes:
+
+- `bash scripts/doctor.sh` — healthy (before any work).
+- `cargo test -p spiral-browser --lib update` — 23 passed
+  (colocated manifest/staging/preflight suites; two fix
+  rounds on the way: tar fixture checksums, one WHATWG URL
+  expectation corrected).
+- `cargo test -p spiral-browser --test auto_update` — 7
+  passed (staged happy path, digest/signature/expiry/
+  unknown-signer refusals, equal-version up-to-date and
+  downgrade refusal, signed rotation to a successor-signed
+  manifest, confined-client loopback refusal, unconfigured
+  refusal).
+- `./target/debug/spiral-browser --update-status` then
+  `--update-configure https://updates.example.org/manifest.json`
+  then `--update-status` — source persisted and shown.
+- `./target/debug/spiral-browser --update-check` (dev build,
+  no baked-in keys) — refused `NoPinnedKeys`, exit 1, outcome
+  recorded in state and shown by `--update-status`.
+- `cargo clippy --locked -p spiral-browser --all-targets -- -D warnings`
+  — clean after three lint fixes in the new module
+  (`is_multiple_of`, `as_chunks`, redundant closure).
+- `cargo fmt -p spiral-browser` — applied; changed files
+  stayed inside the scope above.
+- `bash scripts/audit-orphan-exports.sh` — OK, 0 orphans
+  (every new public item has a consumer in `main.rs`, the
+  integration suite, or colocated tests).
+- `bash scripts/audit-doc-drift.sh` — clean after the status
+  flip and the two audit-named row corrections (the first run
+  failed only on the not-yet-done status).
+- `just check` — ALL GREEN (twice: before and after the
+  `ed25519-dalek` 2→3 bump described next; final tree green,
+  including the workspace test suite and both audits).
+- `just deny` — advisories, bans, licences, sources all ok.
+  The first run failed on RUSTSEC-2026-0620 (curve25519-dalek
+  4.x, pulled in by `ed25519-dalek` 2); fixed by moving to
+  `ed25519-dalek` 3 (curve25519-dalek 5.1.1, the patched
+  line) with no new deny ignore. Licence warnings for
+  allowances no crate currently matches are pre-existing
+  config warnings, not failures.
