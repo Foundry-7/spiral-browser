@@ -218,15 +218,10 @@ fn showable_type(
     Ok(found)
 }
 
-/// Plain text as a document: one block per line, built node by node
-/// so that nothing in it is ever read as markup. Layout collapses
-/// spaces, so indentation becomes padding.
+/// Plain text as a document: one preserved block per line, built
+/// node by node so that nothing in it is ever read as markup.
 fn text_document(text: &str) -> spiral_core::Result<spiral_dom::Dom> {
-    /// Width of a character and height of a line at the default
-    /// font size.
-    const CHAR_WIDTH: usize = 8;
     const LINE_HEIGHT: usize = 20;
-    const TAB: usize = 8;
     let mut dom = spiral_dom::Dom::new();
     let html = dom.create_element("html");
     dom.append_child(dom.root, html)?;
@@ -235,20 +230,13 @@ fn text_document(text: &str) -> spiral_core::Result<spiral_dom::Dom> {
     for line in text.lines() {
         let block = dom.create_element("div");
         if line.trim().is_empty() {
-            dom.set_attribute(block, "style", &format!("height: {LINE_HEIGHT}px"))?;
+            dom.set_attribute(
+                block,
+                "style",
+                &format!("height: {LINE_HEIGHT}px; white-space: pre"),
+            )?;
         } else {
-            let indent = line
-                .chars()
-                .map_while(|ch| match ch {
-                    ' ' => Some(1),
-                    '\t' => Some(TAB),
-                    _ => None,
-                })
-                .fold(0, |column, width| (column / width + 1) * width);
-            if indent > 0 {
-                let padding = format!("padding-left: {}px", indent * CHAR_WIDTH);
-                dom.set_attribute(block, "style", &padding)?;
-            }
+            dom.set_attribute(block, "style", "white-space: pre")?;
         }
         let content = dom.create_text(line);
         dom.append_child(block, content)?;

@@ -1,7 +1,7 @@
 ---
 id: M3-92
 title: Plain-text pages use white-space instead of padding for indentation
-status: claimed
+status: done
 branch: task/M3-92
 agent: opencode/openrouter/mistralai/mistral-5-flash
 depends_on:
@@ -46,11 +46,32 @@ runs of spaces inside a line of plain text still collapse
 
 ## Reachability
 
-`main.rs` (PNG slice and `--window`) → `slice::read_document`
-→ `document_from_response` → `text_document`, for every
-`text/*` response, then Gyre layout with the M3-41
-`white-space` handling.
+`main.rs` headless → `fetch_render_and_write` → `fetch_and_render` →
+`document_from_response` → `text_document` → `render_dom_core`.
+`main.rs --window` → `run_window`/`RendererHost` → `spiral-renderer`
+navigation → `slice::read_document` → `document_from_response` →
+`text_document` → `render_dom_frame_view`. Both rendering paths call
+Gyre `LayoutEngine` with the M3-41 `white-space` handling for every
+`text/*` response.
 
 ## Result
 
-_Not started._
+Implemented per-line `white-space: pre` in `text_document`, removing
+the fixed 8px indentation and tab padding while retaining node-by-node
+text construction and the existing blank-line heights. Added a
+`document_types` regression that drives a `text/plain` response through
+document construction, Gyre layout, paint and rasterisation. It asserts
+preserved leading and interior spaces, 8-column tab expansion, literal
+markup text, zero left padding and common line origins.
+
+Verification:
+
+- `bash scripts/doctor.sh` — passed; `doctor: healthy`.
+- `cargo fmt --all` — passed.
+- `cargo test -p spiral-browser --test document_types` — passed;
+  8 passed, 0 failed.
+- `just check` — passed; `=== just check: ALL GREEN ===` (formatting,
+  clippy, workspace tests and build, orphan-export and doc-drift audits).
+- `git diff --check` — passed.
+
+Leftovers: none.

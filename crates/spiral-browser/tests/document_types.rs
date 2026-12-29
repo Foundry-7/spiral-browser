@@ -195,6 +195,55 @@ fn only_html_is_parsed_and_scripted() {
 }
 
 #[test]
+fn plain_text_preserves_space_runs_and_tabs_in_laid_out_lines() {
+    let headers =
+        std::collections::HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+    let dom = spiral_browser::slice::document_from_response(
+        200,
+        &headers,
+        b"root\n  indented   run\n\ttabbed\n\t\tdeep <b>&amp;\n",
+    )
+    .expect("plain-text document");
+    let frame = spiral_browser::slice::render_dom_frame_view(
+        &dom,
+        &spiral_fmt::Stylesheet::default(),
+        &spiral_browser::slice::RenderImages::default(),
+        &spiral_browser::slice::PageView::default(),
+    )
+    .expect("render plain text");
+
+    fn collect<'a>(
+        node: &'a spiral_gyre::LayoutNode,
+        lines: &mut Vec<&'a spiral_gyre::TextLine>,
+        left_paddings: &mut Vec<f32>,
+    ) {
+        lines.extend(node.lines.iter());
+        left_paddings.push(node.box_model.padding.left);
+        for child in &node.children {
+            collect(child, lines, left_paddings);
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut left_paddings = Vec::new();
+    collect(&frame.layout, &mut lines, &mut left_paddings);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "root",
+            "  indented   run",
+            "        tabbed",
+            "                deep <b>&amp;",
+        ]
+    );
+    assert!(left_paddings.into_iter().all(|padding| padding == 0.0));
+    assert!(lines.iter().all(|line| line.x == lines[0].x));
+}
+
+#[test]
 fn the_encoding_comes_from_the_mark_the_header_or_meta() {
     let port = start_server();
     let mut app = shell(None);
