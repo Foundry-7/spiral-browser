@@ -1,9 +1,9 @@
 ---
 id: M3-62
 title: Compressed responses and an HTTP cache
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-62
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-07
 owns:
