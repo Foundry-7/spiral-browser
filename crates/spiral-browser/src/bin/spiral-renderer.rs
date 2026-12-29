@@ -1188,18 +1188,19 @@ async fn load_page_images(
 /// (WOFF/WOFF2/EOT/SVG until M3-128) skip to the next
 /// candidate, and a refused fetch (CSP `font-src`, mixed
 /// content, limits, integrity, unparseable bytes — each
-/// named in the log) likewise falls through. Relative
-/// URLs resolve against the owning sheet's base, as CSS
-/// requires. The budget mirrors the subresource loader's
-/// limits (M3-131 moves font fetches into the loader).
+/// named in the log) likewise falls through. `data:`
+/// candidates decode inline under the same budget after
+/// the document CSP judges them. Relative URLs resolve
+/// against the owning sheet's base, as CSS requires. The
+/// budget mirrors the subresource loader's limits (M3-131
+/// moves font fetches into the loader).
 #[cfg(any(unix, windows))]
 async fn load_page_fonts(
     session: &RendererSession,
     requests: &[(spiral_gyre::fonts::FontFaceSource, Url)],
     loader: &spiral_browser::subresource::SubresourceLoader,
 ) -> Vec<spiral_gyre::fonts::WebFontFace> {
-    let mut budget =
-        spiral_browser::slice::WebFontFetchBudget::from_limits(loader.limits());
+    let mut budget = spiral_browser::slice::WebFontFetchBudget::from_limits(loader.limits());
     let mut faces = Vec::new();
     for (source, base) in requests {
         let mut downloaded: Option<Vec<u8>> = None;
@@ -1217,25 +1218,56 @@ async fn load_page_fonts(
                 .to_ascii_lowercase()
                 .starts_with("data:")
             {
-                eprintln!(
-                    "spiral-renderer: @font-face src data: URL for {:?} skipped (M3-131)",
-                    source.family
-                );
+                // An inline font spends the same budget
+                // as a fetched one, and the document CSP
+                // judges its `data:` URL under `font-src`
+                // before decoding (ADR 0054).
+                let allowed = match session.client.security_context() {
+                    Some(context) => Url::parse(reference.trim()).is_ok_and(|request| {
+                        context
+                            .document_headers
+                            .csp_allows(
+                                spiral_network::policy::CspFetchKind::Font,
+                                &context.document_url,
+                                &request,
+                            )
+                            .is_allowed()
+                    }),
+                    None => true,
+                };
+                if !allowed {
+                    eprintln!(
+                        "spiral-renderer: @font-face data: URL for {:?} refused by the document CSP (font-src)",
+                        source.family
+                    );
+                    continue;
+                }
+                match spiral_browser::slice::decode_data_font(&mut budget, reference.trim()) {
+                    Ok(bytes) => {
+                        downloaded = Some(bytes);
+                        break;
+                    }
+                    Err(refusal) => {
+                        eprintln!(
+                            "spiral-renderer: @font-face data: URL for {:?} skipped: {refusal}",
+                            source.family
+                        );
+                    }
+                }
                 continue;
             }
             let resolved = match Url::parse_with_base(reference.trim(), base) {
                 Ok(resolved) => resolved,
                 Err(err) => {
-                    eprintln!(
-                        "spiral-renderer: unresolvable @font-face src {reference:?}: {err}"
-                    );
+                    eprintln!("spiral-renderer: unresolvable @font-face src {reference:?}: {err}");
                     continue;
                 }
             };
+            let resolved_url = resolved.as_str();
             match spiral_browser::slice::fetch_web_font(
                 &session.client,
                 &mut budget,
-                resolved.as_str(),
+                &resolved_url,
                 None,
             )
             .await
@@ -4336,6 +4368,7 @@ async fn serve_navigation(
     }
     let first_rendered = {
         let Some(dom) = session.dom.as_ref() else {
+            spiral_gyre::fonts::set_page_web_fonts(previous_web_fonts.clone());
             return send_bare_complete(transport, tab_id, url.to_string()).await;
         };
         spiral_browser::slice::render_dom_frame_view(
@@ -5192,6 +5225,15 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             .await?;
                     }
                     Ok(WindowPostOutcome::Adopted) => {
+                        // The adopted page's web fonts replace
+                        // the registry inside present_adopted_page
+                        // (M3-69); snapshot the current faces so
+                        // a presented-then-rolled-back adoption
+                        // (any error after the first frame) can
+                        // restore the previous page's registry,
+                        // as the DOM rollback below restores its
+                        // page.
+                        let previous_fonts = spiral_gyre::fonts::page_web_fonts();
                         let presented = match sessions.get_mut(&tab_id) {
                             Some(session) => {
                                 present_adopted_page(&mut transport, session, tab_id, &url).await
@@ -5230,6 +5272,9 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                                         session.status = status;
                                         session.client.set_security_context(context);
                                         session.forms = forms;
+                                        spiral_gyre::fonts::set_page_web_fonts(
+                                            previous_fonts.clone(),
+                                        );
                                     }
                                     None => {
                                         // Fresh destination session (round 2):
@@ -5246,6 +5291,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                                         session.status = 0;
                                         session.client.set_security_context(None);
                                         session.forms = spiral_paint::FormState::default();
+                                        spiral_gyre::fonts::set_page_web_fonts(previous_fonts);
                                     }
                                 }
                                 session.last_navigation_error =

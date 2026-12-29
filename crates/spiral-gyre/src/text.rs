@@ -494,10 +494,7 @@ mod tests {
     fn unicode_range_gates_face_coverage() {
         // M3-69: a face whose ranges exclude 'A' does not
         // shape it even though its charmap covers it — the
-        // run falls to the next face (here, none covers, so
-        // the first font shapes `.notdef`... instead assert
-        // the gate by ordering: the gated face first must
-        // not win the run).
+        // run falls to the next face.
         let gated = tiny_font();
         let plain = tiny_font();
         let faces = [
@@ -512,10 +509,26 @@ mod tests {
         ];
         let glyphs = shape_with_faces("A", &faces, 1000);
         assert_eq!(glyphs.len(), 1);
-        assert_eq!(glyphs[0].font_index, 1, "'A' must skip the range-gated face");
+        assert_eq!(
+            glyphs[0].font_index, 1,
+            "'A' must skip the range-gated face"
+        );
         assert_eq!(glyphs[0].glyph_id, 1);
-        // Inside the range, the gated face wins.
+        // With only the gated face, 'A' joins its run
+        // (no face covers it, so the first font shapes it);
+        // the gate's effect is the choice above, where a
+        // covering face exists. In the full fallback list
+        // the bundled faces always follow a web face, so a
+        // gated-out character still reaches a covering face.
         let glyphs = shape_with_faces("A", &faces[..1], 1000);
-        assert_eq!(glyphs[0].glyph_id, 0, "'A' outside the only face's range is .notdef");
+        assert_eq!(glyphs[0].font_index, 0);
+        // Inside its range, an admitting face wins.
+        let admitting = [ShapeFace {
+            bytes: &gated[..],
+            unicode_ranges: &[(0x41, 0x41)], // 'A' only
+        }];
+        let glyphs = shape_with_faces("A", &admitting, 1000);
+        assert_eq!(glyphs[0].font_index, 0);
+        assert_eq!(glyphs[0].glyph_id, 1);
     }
 }

@@ -240,7 +240,11 @@ fn normalise_family_name(name: &str) -> String {
     } else {
         trimmed.trim_matches('"').trim_matches('\'')
     };
-    unquoted.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    unquoted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn known_family(lower: &str) -> Option<GenericFamily> {
@@ -468,6 +472,19 @@ pub fn clear_page_web_fonts() {
     let _ = set_page_web_fonts(Vec::new());
 }
 
+/// Snapshot of the current page registry's faces (M3-69),
+/// for a caller that must restore them after a failed
+/// navigation it rolls back itself (the renderer's
+/// adopted-POST path): `set_page_web_fonts(page_web_fonts())`
+/// re-installs exactly this registry.
+#[must_use]
+pub fn page_web_fonts() -> Vec<WebFontFace> {
+    match web_font_registry().lock() {
+        Ok(guard) => guard.source.clone(),
+        Err(poisoned) => poisoned.into_inner().source.clone(),
+    }
+}
+
 fn registry_family_id(normalised_name: &str) -> Option<u32> {
     web_font_registry()
         .lock()
@@ -550,20 +567,18 @@ pub fn parse_font_face_block(css: &str) -> Option<FontFaceSource> {
     // Leading comments/whitespace before the at-keyword.
     loop {
         rest = rest.trim_start();
-        match rest.strip_prefix("/*") {
-            Some(after_open) => match after_open.find("*/") {
-                Some(close) => rest = &after_open[close + 2..],
-                None => return None,
-            },
-            None => break,
-        }
+        let Some(after_open) = rest.strip_prefix("/*") else {
+            break;
+        };
+        let close = after_open.find("*/")?;
+        rest = &after_open[close + 2..];
     }
     let after_keyword = rest.get("@font-face".len()..)?;
     if !after_keyword.starts_with(|c: char| c.is_whitespace() || c == '{') {
         return None;
     }
     let open = after_keyword.find('{')?;
-    let body = after_keyword[open + 1..].strip_suffix('}')?;
+    let body = after_keyword[open + 1..].trim_end().strip_suffix('}')?;
     let mut family: Option<String> = None;
     let mut srcs: Vec<FontSrcCandidate> = Vec::new();
     let mut weight: u16 = 400;
@@ -591,13 +606,9 @@ pub fn parse_font_face_block(css: &str) -> Option<FontFaceSource> {
             }
             "font-weight" => weight = parse_face_weight(value),
             "font-style" => {
-                italic = value
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|token| {
-                        token.eq_ignore_ascii_case("italic")
-                            || token.eq_ignore_ascii_case("oblique")
-                    });
+                italic = value.split_whitespace().next().is_some_and(|token| {
+                    token.eq_ignore_ascii_case("italic") || token.eq_ignore_ascii_case("oblique")
+                });
             }
             "unicode-range" => unicode_ranges = parse_unicode_ranges(value),
             _ => {}
@@ -674,8 +685,7 @@ fn unquote_css_string(value: &str) -> String {
 
 fn parse_src_candidate(item: &str) -> Option<FontSrcCandidate> {
     let lower = item.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("url(") {
-        let _ = rest;
+    if lower.starts_with("url(") {
         let (url, after) = extract_parenthesised(item)?;
         let format = extract_format_hint(after);
         return Some(FontSrcCandidate {
@@ -728,10 +738,7 @@ fn extract_parenthesised(item: &str) -> Option<(String, &str)> {
         }
     }
     let end = end?;
-    Some((
-        unquote_css_string(&item[start..end]),
-        &item[end + 1..],
-    ))
+    Some((unquote_css_string(&item[start..end]), &item[end + 1..]))
 }
 
 fn extract_format_hint(after: &str) -> Option<String> {
@@ -778,14 +785,14 @@ fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
     let mut ranges = Vec::new();
     for item in value.split(',') {
         let item = item.trim();
-        let Some(hex) = item
-            .strip_prefix("U+")
-            .or_else(|| item.strip_prefix("u+"))
-        else {
+        let Some(hex) = item.strip_prefix("U+").or_else(|| item.strip_prefix("u+")) else {
             continue;
         };
         if let Some((lo, hi)) = hex.split_once('-') {
-            if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(lo.trim(), 16), u32::from_str_radix(hi.trim(), 16)) {
+            if let (Ok(lo), Ok(hi)) = (
+                u32::from_str_radix(lo.trim(), 16),
+                u32::from_str_radix(hi.trim(), 16),
+            ) {
                 if lo <= hi && hi <= 0x10_FFFF {
                     ranges.push((lo, hi));
                 }
@@ -865,8 +872,9 @@ pub fn ascent_descent_em(font: TextFont) -> (f32, f32) {
 /// bytes' identity (bounded; cleared wholesale when full).
 fn web_face_extents_em(bytes: &[u8]) -> (f32, f32) {
     use skrifa::MetadataProvider;
-    fn cache() -> &'static Mutex<HashMap<(usize, usize), (f32, f32)>> {
-        static CACHE: OnceLock<Mutex<HashMap<(usize, usize), (f32, f32)>>> = OnceLock::new();
+    type ExtentsCache = HashMap<(usize, usize), (f32, f32)>;
+    fn cache() -> &'static Mutex<ExtentsCache> {
+        static CACHE: OnceLock<Mutex<ExtentsCache>> = OnceLock::new();
         CACHE.get_or_init(|| Mutex::new(HashMap::new()))
     }
     let key = (bytes.as_ptr() as usize, bytes.len());
@@ -933,10 +941,7 @@ pub fn shaped_width_em(text: &str, font: TextFont) -> f32 {
     let width = glyphs
         .iter()
         .map(|glyph| {
-            let upem = upems
-                .get(glyph.font_index)
-                .copied()
-                .unwrap_or(UNITS_PER_EM);
+            let upem = upems.get(glyph.font_index).copied().unwrap_or(UNITS_PER_EM);
             glyph.advance_x as f32 / upem
         })
         .sum();
@@ -950,8 +955,12 @@ pub fn shaped_width_em(text: &str, font: TextFont) -> f32 {
     width
 }
 
-fn width_cache() -> &'static Mutex<HashMap<(usize, u32), HashMap<String, f32>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, u32), HashMap<String, f32>>>> = OnceLock::new();
+/// Shaped-width cache, keyed by (bundled face index, web
+/// family id) then text.
+type ShapedWidthCache = HashMap<(usize, u32), HashMap<String, f32>>;
+
+fn width_cache() -> &'static Mutex<ShapedWidthCache> {
+    static CACHE: OnceLock<Mutex<ShapedWidthCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1199,7 +1208,7 @@ mod tests {
         // One sequential test owns the global registry:
         // parallel registry tests would race each other.
         clear_page_web_fonts();
-        let serif_bytes: Arc<[u8]> = Arc::from(&SERIF[..]);
+        let serif_bytes: Arc<[u8]> = Arc::from(SERIF);
         let previous = set_page_web_fonts(vec![WebFontFace {
             family: "Registry Test Face".to_string(),
             weight: 400,
@@ -1227,11 +1236,7 @@ mod tests {
             },
         ]);
         assert_eq!(displaced.len(), 1, "prior registry returns for restore");
-        let broken = TextFont::from_values(
-            Some(&Value::String("Broken".to_string())),
-            None,
-            None,
-        );
+        let broken = TextFont::from_values(Some(&Value::String("Broken".to_string())), None, None);
         assert_eq!(broken.webfont_id, 0, "refused faces never resolve");
 
         let resolved = TextFont::from_values(
@@ -1242,13 +1247,20 @@ mod tests {
             None,
             None,
         );
-        assert_ne!(resolved.webfont_id, 0, "registered family resolves: {resolved:?}");
-        assert_eq!(resolved.family, GenericFamily::Sans, "generic fallback kept");
+        assert_ne!(
+            resolved.webfont_id, 0,
+            "registered family resolves: {resolved:?}"
+        );
+        assert_eq!(
+            resolved.family,
+            GenericFamily::Sans,
+            "generic fallback kept"
+        );
         // The web face (Noto Serif bytes) shapes first:
         // width and extents match the serif face measured
         // directly, not the sans bundle default.
         let faces = resolved.fallback_faces();
-        assert_eq!(faces[0].as_slice(), &SERIF[..]);
+        assert_eq!(faces[0].as_slice(), SERIF);
         let serif_font = TextFont {
             family: GenericFamily::Serif,
             ..TextFont::default()
@@ -1257,14 +1269,9 @@ mod tests {
             shaped_width_em("Hamburgefonstiv", resolved),
             shaped_width_em("Hamburgefonstiv", serif_font),
         );
-        assert_eq!(
-            ascent_descent_em(resolved),
-            ascent_descent_em(serif_font),
-        );
-        // A family later in the list beats an earlier
-        // generic when the earlier name is unregistered
-        // padding? No: list order rules — a generic first
-        // wins over a later web family.
+        assert_eq!(ascent_descent_em(resolved), ascent_descent_em(serif_font),);
+        // List order rules: a generic named first wins
+        // over a later web family.
         let generic_first = TextFont::from_values(
             Some(&Value::List(vec![
                 Value::Keyword("serif".to_string()),
@@ -1282,7 +1289,10 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(after_clear.webfont_id, 0, "cleared registry resolves nothing");
+        assert_eq!(
+            after_clear.webfont_id, 0,
+            "cleared registry resolves nothing"
+        );
         // Restoring the snapshot re-registers (rollback path).
         let _ = set_page_web_fonts(displaced);
         let restored = TextFont::from_values(
@@ -1291,6 +1301,7 @@ mod tests {
             None,
         );
         assert_ne!(restored.webfont_id, 0);
+        assert_eq!(page_web_fonts().len(), 1, "snapshot names the live faces");
         clear_page_web_fonts();
     }
 }

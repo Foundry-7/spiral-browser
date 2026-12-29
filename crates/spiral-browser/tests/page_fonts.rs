@@ -220,3 +220,372 @@ fn capture_fonts_screenshot() {
     std::fs::write(&out, png).expect("screenshot written");
     assert!(!ink_pixels(&frame).is_empty());
 }
+
+// ---------------------------------------------------------------------
+// Downloaded web fonts through the real renderer (M3-69, ADR 0054):
+// drives the shell (browser process + sandboxed renderer) against a
+// loopback server, as `page_styles` does. The served font bytes are
+// the bundled Noto Serif faces, so a page whose `@font-face` family
+// wins must draw pixel-for-pixel the page that asks for `serif`
+// directly, and a refused download must draw the bundled sans page.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
+use spiral_gyre::{GenericFamily, TextFont};
+
+fn bundled(family: GenericFamily, bold: bool) -> Vec<u8> {
+    TextFont {
+        family,
+        bold,
+        ..TextFont::default()
+    }
+    .face_bytes()
+    .to_vec()
+}
+
+fn font_page(head: &str, paragraph_style: &str, text: &str) -> Vec<u8> {
+    format!(
+        "<html><head><title>Fonts</title>{head}</head>\
+         <body style=\"margin: 0\"><p style=\"{paragraph_style}\">{text}</p></body></html>"
+    )
+    .into_bytes()
+}
+
+fn font_face_rule(src: &str, extra: &str) -> String {
+    format!("@font-face {{ font-family: 'Probe Face'; src: {src}; {extra} }}")
+}
+
+/// Test-only standard base64 encoder for the inline
+/// `data:` fixture page (RFC 4648 alphabet with padding).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((b[0] & 0x3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b[1] & 0xF) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(b[2] & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+struct FontServer {
+    port: u16,
+}
+
+fn start_font_server() -> FontServer {
+    let serif = Arc::new(bundled(GenericFamily::Serif, false));
+    let serif_bold = Arc::new(bundled(GenericFamily::Serif, true));
+    let serif_encoded = Arc::new(base64_encode(&serif));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&received).into_owned();
+            let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, headers, body) = font_respond(&path, &serif, &serif_bold, &serif_encoded);
+            let head = format!(
+                "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    FontServer { port }
+}
+
+fn font_respond(
+    path: &str,
+    serif: &[u8],
+    serif_bold: &[u8],
+    serif_encoded: &str,
+) -> (&'static str, String, Vec<u8>) {
+    let ok = "200 OK";
+    let html = "content-type: text/html\r\n";
+    let text = "Hamburgefonstiv";
+    let probe = "font-family: 'Probe Face', sans-serif; font-size: 40px";
+    match path {
+        "/serif.ttf" | "/css/serif.ttf" => {
+            (ok, "content-type: font/ttf\r\n".to_string(), serif.to_vec())
+        }
+        "/serif-bold.ttf" => (
+            ok,
+            "content-type: font/ttf\r\n".to_string(),
+            serif_bold.to_vec(),
+        ),
+        "/css/fonts.css" => (
+            ok,
+            "content-type: text/css\r\n".to_string(),
+            font_face_rule("url(serif.ttf) format('truetype')", "").into_bytes(),
+        ),
+        "/webfont" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/serif.ttf) format('truetype')", "")
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-linked" => (
+            ok,
+            html.to_string(),
+            font_page(
+                "<link rel=\"stylesheet\" href=\"/css/fonts.css\">",
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-data" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule(
+                        &format!("url(data:font/ttf;base64,{serif_encoded}) format('truetype')"),
+                        ""
+                    )
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-data-csp" => (
+            ok,
+            "content-type: text/html\r\ncontent-security-policy: font-src 'none'\r\n".to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule(
+                        &format!("url(data:font/ttf;base64,{serif_encoded}) format('truetype')"),
+                        ""
+                    )
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-bold" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule(
+                        "url(/serif-bold.ttf) format('truetype')",
+                        "font-weight: 700;"
+                    )
+                ),
+                "font-family: 'Probe Face', sans-serif; font-weight: bold; font-size: 40px",
+                text,
+            ),
+        ),
+        "/webfont-csp" => (
+            ok,
+            "content-type: text/html\r\ncontent-security-policy: font-src 'none'\r\n".to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/serif.ttf) format('truetype')", "")
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-missing" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/nope.ttf) format('truetype')", "")
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-local" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("local('Probe Face')", "")
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-ranged" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule(
+                        "url(/serif.ttf) format('truetype')",
+                        "unicode-range: U+0400-04FF;"
+                    )
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/serif" => (
+            ok,
+            html.to_string(),
+            font_page("", "font-family: serif; font-size: 40px", text),
+        ),
+        "/serif-bold" => (
+            ok,
+            html.to_string(),
+            font_page(
+                "",
+                "font-family: serif; font-weight: bold; font-size: 40px",
+                text,
+            ),
+        ),
+        "/sans" => (ok, html.to_string(), font_page("", "font-size: 40px", text)),
+        _ => ("404 Not Found", String::new(), Vec::new()),
+    }
+}
+
+fn font_shell() -> ShellApp {
+    ShellApp::new(
+        WindowConfig {
+            ephemeral: true,
+            ..WindowConfig::default()
+        },
+        fixture_by_name("alpha").expect("alpha fixture"),
+    )
+    .expect("shell app")
+}
+
+fn open_font_page(app: &mut ShellApp, port: u16, path: &str) -> Vec<(u32, u32)> {
+    app.navigate_to(&format!("http://127.0.0.1:{port}{path}"))
+        .expect("navigate");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.navigation_in_flight() {
+        let _ = app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "navigation to {path} did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.navigation_error(), None, "{path}");
+    let ink = ink_pixels(app.frame());
+    assert!(!ink.is_empty(), "{path} must draw ink");
+    ink
+}
+
+#[test]
+fn downloaded_web_fonts_join_selection_and_refusals_fall_back() {
+    let server = start_font_server();
+    let mut app = font_shell();
+    let port = server.port;
+
+    let serif = open_font_page(&mut app, port, "/serif");
+    let sans = open_font_page(&mut app, port, "/sans");
+    let serif_bold = open_font_page(&mut app, port, "/serif-bold");
+    assert_ne!(serif, sans, "serif and sans pages differ (harness sanity)");
+
+    // Inline `@font-face`: the downloaded serif bytes are
+    // the face the probe family resolves to, for both
+    // measurement and drawing.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont"),
+        serif,
+        "downloaded @font-face draws exactly the serif face"
+    );
+    // A linked stylesheet's `@font-face`, its relative
+    // `src` resolved against the stylesheet URL.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-linked"),
+        serif,
+        "linked-stylesheet @font-face draws the serif face"
+    );
+    // Weight joins selection: a bold request picks the
+    // family's bold face.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-bold"),
+        serif_bold,
+        "bold web font draws exactly the bold serif face"
+    );
+
+    // CSP `font-src 'none'` refuses the fetch per hop in
+    // the client: the bundled sans fallback draws.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-csp"),
+        sans,
+        "CSP font-src refusal falls back to the bundle"
+    );
+    // An inline `data:` font decodes under the same
+    // budget and draws the downloaded face; the same CSP
+    // refusal applies to it.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-data"),
+        serif,
+        "inline data: web font draws exactly the serif face"
+    );
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-data-csp"),
+        sans,
+        "CSP font-src refusal applies to data: fonts too"
+    );
+    // A 404 font is skipped the same way.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-missing"),
+        sans,
+        "missing font falls back to the bundle"
+    );
+    // `local(...)` is never honoured: a page supplies font
+    // bytes only through the loader, never by naming a
+    // local file.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-local"),
+        sans,
+        "local() candidates are never honoured"
+    );
+    // `unicode-range` gates the face: Latin text is
+    // outside the Cyrillic-only range, so it draws the
+    // bundled fallback, not the downloaded face.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-ranged"),
+        sans,
+        "unicode-range excludes gated-out Latin text"
+    );
+}

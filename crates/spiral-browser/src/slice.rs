@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use log::info;
 use thiserror::Error;
@@ -431,6 +431,10 @@ pub enum WebFontFetchRefusal {
     /// WOFF2 payloads land here until M3-128).
     #[error("web font bytes do not parse as a font")]
     InvalidFont,
+    /// A `data:` URL whose header or payload is malformed
+    /// (not base64 where declared, bad percent escapes).
+    #[error("web font data URL is malformed")]
+    InvalidDataUrl,
 }
 
 /// Fetch one web font through `client` (with the document
@@ -491,6 +495,151 @@ pub async fn fetch_web_font<R: Resolver>(
         return Err(WebFontFetchRefusal::InvalidFont);
     }
     Ok(body)
+}
+
+/// Decode one `data:` URL web font (M3-69, ADR 0054) under
+/// the same budget as a network fetch: the count, byte and
+/// time gates are charged identically, so an inline font
+/// cannot spend more page resources than a fetched one.
+/// The caller judges the document CSP (`font-src` verdict
+/// for the `data:` URL) before calling, as the client's
+/// per-hop judgement does for network URLs. A `;base64`
+/// payload decodes forgivingly (whitespace removed,
+/// missing padding supplied); any other payload is
+/// percent-decoded. Malformed payloads refuse by name.
+pub fn decode_data_font(
+    budget: &mut WebFontFetchBudget,
+    reference: &str,
+) -> Result<Vec<u8>, WebFontFetchRefusal> {
+    if budget.fetches_used >= budget.limits.max_fetches {
+        return Err(WebFontFetchRefusal::FetchCountLimit(
+            budget.limits.max_fetches,
+        ));
+    }
+    if budget.bytes_used >= budget.limits.max_total_bytes {
+        return Err(WebFontFetchRefusal::TotalByteLimit(
+            budget.limits.max_total_bytes,
+        ));
+    }
+    let total_remaining = budget.limits.max_total_bytes - budget.bytes_used;
+    let started = *budget.started.get_or_insert_with(Instant::now);
+    budget
+        .limits
+        .time_budget
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+        .ok_or(WebFontFetchRefusal::TimeLimit)?;
+    budget.fetches_used += 1;
+    let trimmed = reference.trim();
+    let Some(rest) = trimmed
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &trimmed[5..])
+    else {
+        return Err(WebFontFetchRefusal::InvalidDataUrl);
+    };
+    let Some((header, payload)) = rest.split_once(',') else {
+        return Err(WebFontFetchRefusal::InvalidDataUrl);
+    };
+    let is_base64 = header
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let decoded = if is_base64 {
+        base64_decode_forgiving(payload)
+    } else {
+        percent_decode(payload)
+    }
+    .ok_or(WebFontFetchRefusal::InvalidDataUrl)?;
+    budget.bytes_used += decoded.len();
+    if decoded.len() > budget.limits.max_bytes_per_fetch.min(total_remaining) {
+        return Err(if total_remaining <= budget.limits.max_bytes_per_fetch {
+            WebFontFetchRefusal::TotalByteLimit(budget.limits.max_total_bytes)
+        } else {
+            WebFontFetchRefusal::PerFetchByteLimit(budget.limits.max_bytes_per_fetch)
+        });
+    }
+    if !spiral_gyre::fonts::is_valid_font_bytes(&decoded) {
+        return Err(WebFontFetchRefusal::InvalidFont);
+    }
+    Ok(decoded)
+}
+
+/// Forgiving base64 decode (the WHATWG `atob` shape):
+/// ASCII whitespace is removed, trailing padding may be
+/// missing, and anything else malformed is `None`. A small
+/// strict decoder lives here because `spiral-browser` has
+/// no base64 dependency of its own; it is a codec, not a
+/// cryptographic primitive, and its tests pin the RFC 4648
+/// vectors and the rejection cases.
+fn base64_decode_forgiving(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut body: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    while body.last() == Some(&b'=') {
+        body.pop();
+    }
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(body.len());
+    for &byte in &body {
+        values.push(value(byte)?);
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4 + 3);
+    for chunk in values.chunks(4) {
+        match chunk {
+            [a, b, c, d] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+                out.push(((b << 4) | (c >> 2)) as u8);
+                out.push(((c << 6) | d) as u8);
+            }
+            [a, b, c] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+                out.push(((b << 4) | (c >> 2)) as u8);
+            }
+            [a, b] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Percent-decode a `data:` URL payload (`%XX` escapes;
+/// `+` is a literal plus here, as in data URLs).
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1)?;
+            let lo = *bytes.get(i + 2)?;
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            out.push((hex(hi)? << 4) | hex(lo)?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 async fn fetch_web_font_within<R: Resolver>(
@@ -864,6 +1013,8 @@ pub fn slice_config() -> BrowserConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -1054,5 +1205,95 @@ mod tests {
             matches!(refused, Err(WebFontFetchRefusal::InvalidFont)),
             "got {refused:?}: non-sfnt payloads refuse by name"
         );
+    }
+
+    /// Test-only standard base64 encoder (the decoder's
+    /// mirror for fixtures; RFC 4648 alphabet with padding).
+    fn base64_encode_for_test(data: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+            out.push(ALPHABET[(((b[0] & 0x3) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(((b[1] & 0xF) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[(b[2] & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn data_url_fonts_decode_under_the_same_budget() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        // RFC 4648 vectors pin the decoder independently
+        // of the encoder used to build the fixture below.
+        assert_eq!(base64_decode_forgiving(""), Some(Vec::new()));
+        assert_eq!(base64_decode_forgiving("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(base64_decode_forgiving("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(base64_decode_forgiving("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(base64_decode_forgiving("Zm9vYg=="), Some(b"foob".to_vec()));
+        assert_eq!(
+            base64_decode_forgiving(" Zm9v\nYmFy "),
+            Some(b"foobar".to_vec()),
+            "whitespace is forgiven"
+        );
+        assert_eq!(base64_decode_forgiving("Z"), None, "length 1 mod 4 refuses");
+        assert_eq!(base64_decode_forgiving("Zm9v!"), None);
+        assert_eq!(
+            base64_decode_forgiving("Zg==Zg=="),
+            None,
+            "interior padding refuses"
+        );
+
+        let encoded = base64_encode_for_test(bytes);
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits::default());
+        let decoded = decode_data_font(&mut budget, &format!("data:font/ttf;base64,{encoded}"))
+            .expect("inline font decodes");
+        assert_eq!(decoded.as_slice(), bytes);
+
+        // The per-fetch cap refuses an oversized inline
+        // font by the same name as a fetched one.
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits {
+            max_bytes_per_fetch: 16,
+            ..SubresourceLimits::default()
+        });
+        let refused = decode_data_font(&mut budget, &format!("data:font/ttf;base64,{encoded}"));
+        assert!(
+            matches!(refused, Err(WebFontFetchRefusal::PerFetchByteLimit(16))),
+            "got {refused:?}"
+        );
+        // Malformed payloads refuse by name, never decode
+        // to something the registry would then accept.
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits::default());
+        assert!(matches!(
+            decode_data_font(&mut budget, "data:font/ttf;base64,%%%"),
+            Err(WebFontFetchRefusal::InvalidDataUrl)
+        ));
+        assert!(matches!(
+            decode_data_font(&mut budget, "data:font/ttf;base64"),
+            Err(WebFontFetchRefusal::InvalidDataUrl)
+        ));
+        // Percent-encoded non-font bytes decode, then the
+        // sfnt check refuses them.
+        assert!(matches!(
+            decode_data_font(&mut budget, "data:font/ttf,not%20a%20font"),
+            Err(WebFontFetchRefusal::InvalidFont)
+        ));
+        assert!(matches!(
+            decode_data_font(&mut budget, "data:font/ttf,bad%zz"),
+            Err(WebFontFetchRefusal::InvalidDataUrl)
+        ));
     }
 }
