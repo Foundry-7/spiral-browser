@@ -1,4 +1,4 @@
-//! Integration tests for M3-62 (ADR 0051): `Content-Encoding`
+//! Integration tests for M3-62 (ADR 0052): `Content-Encoding`
 //! negotiation and transparent decode (gzip/deflate/brotli/
 //! zstd, buffered and streaming, under a decompressed-size
 //! limit) plus the RFC 9111 memory cache (freshness, ETag /
@@ -9,10 +9,13 @@
 mod common;
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use common::{loopback_client, start, start_bytes, TestServer};
-use spiral_network::{HttpCache, Origin};
+use spiral_core::Url;
+use spiral_network::policy::{CspFetchKind, ResponseSecurityHeaders};
+use spiral_network::{HttpCache, Origin, SecurityContext};
 
 const PLAIN: &[u8] = b"hello compressed world, hello compressed world, hello!";
 
@@ -54,6 +57,22 @@ fn raw(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
 
 fn path_count(server: &TestServer, path: &str) -> usize {
     server.paths().iter().filter(|p| *p == path).count()
+}
+
+/// A non-navigation document context for the review-round
+/// tests below (referer sender, CORS gate): `unsafe-url`
+/// sends the full document URL as `Referer`, so two pages of
+/// one site send distinct referers for the same target.
+fn doc_context(document: &str, kind: CspFetchKind) -> SecurityContext {
+    let mut context = SecurityContext {
+        document_url: Url::parse(document).expect("document url"),
+        document_headers: ResponseSecurityHeaders::default(),
+        is_navigation: false,
+        fetch_kind: kind,
+        navigation_initiator: None,
+    };
+    context.document_headers.referrer_policy = Some("unsafe-url".to_string());
+    context
 }
 
 async fn accept_language_request(
@@ -539,4 +558,364 @@ async fn disabling_the_cache_and_tiny_budgets_never_store() {
     tiny.get(&url).await.expect("third");
     tiny.get(&url).await.expect("fourth");
     assert_eq!(path_count(&server, "/page"), 4);
+}
+
+// --- Review round on PR #211: Vary on wire headers, 304
+// cookie application, decode-failure poisoning, and the CORS
+// preflight gate on fresh cache hits. ---
+
+#[tokio::test]
+async fn vary_referer_selects_by_the_referer_actually_sent() {
+    let server = start_bytes(|request| {
+        let referer = request.header("referer").unwrap_or("none");
+        let body = format!("referer:{referer}");
+        raw(
+            "200 OK",
+            &[("Cache-Control", "max-age=60"), ("Vary", "Referer")],
+            body.as_bytes(),
+        )
+    });
+    let url = format!("{}/widget", server.base());
+    let client = loopback_client();
+    // Two pages of one top-level site load the same URL:
+    // same cache partition, distinct wire Referers.
+    client.set_security_context(Some(doc_context("http://a.test/one", CspFetchKind::Img)));
+    let one = client.get(&url).await.expect("from /one");
+    assert_eq!(one.body, b"referer:http://a.test/one");
+    client.set_security_context(Some(doc_context("http://a.test/two", CspFetchKind::Img)));
+    let two = client.get(&url).await.expect("from /two");
+    assert_eq!(
+        two.body, b"referer:http://a.test/two",
+        "the /one variant must not serve a /two load"
+    );
+    assert_eq!(path_count(&server, "/widget"), 2, "the /two load fetched");
+    client.set_security_context(Some(doc_context("http://a.test/one", CspFetchKind::Img)));
+    let one_again = client.get(&url).await.expect("from /one again");
+    assert_eq!(one_again.body, b"referer:http://a.test/one");
+    assert_eq!(
+        path_count(&server, "/widget"),
+        2,
+        "the /one variant serves from cache"
+    );
+}
+
+#[tokio::test]
+async fn vary_referer_selects_on_the_streaming_path_too() {
+    let server = start_bytes(|request| {
+        let referer = request.header("referer").unwrap_or("none");
+        let body = format!("referer:{referer}");
+        raw(
+            "200 OK",
+            &[("Cache-Control", "max-age=60"), ("Vary", "Referer")],
+            body.as_bytes(),
+        )
+    });
+    let url = format!("{}/widget", server.base());
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context("http://a.test/one", CspFetchKind::Img)));
+    let one = client
+        .get_streaming(&url)
+        .await
+        .expect("stream from /one")
+        .collect()
+        .await
+        .expect("collect /one");
+    assert_eq!(one.body, b"referer:http://a.test/one");
+    client.set_security_context(Some(doc_context("http://a.test/two", CspFetchKind::Img)));
+    let two = client
+        .get_streaming(&url)
+        .await
+        .expect("stream from /two")
+        .collect()
+        .await
+        .expect("collect /two");
+    assert_eq!(two.body, b"referer:http://a.test/two");
+    assert_eq!(path_count(&server, "/widget"), 2);
+}
+
+#[tokio::test]
+async fn vary_user_agent_selects_by_the_clients_user_agent() {
+    let server = start_bytes(|request| {
+        let agent = request.header("user-agent").unwrap_or("none");
+        let body = format!("ua:{agent}");
+        raw(
+            "200 OK",
+            &[("Cache-Control", "max-age=60"), ("Vary", "User-Agent")],
+            body.as_bytes(),
+        )
+    });
+    let url = format!("{}/page", server.base());
+    let shared = Arc::new(HttpCache::new());
+    let mut first = spiral_network::Client::with_user_agent(
+        common::FixedResolver(std::net::IpAddr::from([127, 0, 0, 1])),
+        "AgentOne",
+    );
+    first.set_http_cache(Some(Arc::clone(&shared)));
+    let mut second = spiral_network::Client::with_user_agent(
+        common::FixedResolver(std::net::IpAddr::from([127, 0, 0, 1])),
+        "AgentTwo",
+    );
+    second.set_http_cache(Some(shared));
+    assert_eq!(
+        first.get(&url).await.expect("AgentOne").body,
+        b"ua:AgentOne"
+    );
+    assert_eq!(
+        second.get(&url).await.expect("AgentTwo").body,
+        b"ua:AgentTwo",
+        "AgentOne's variant must not serve AgentTwo"
+    );
+    assert_eq!(path_count(&server, "/page"), 2);
+    assert_eq!(
+        first.get(&url).await.expect("AgentOne again").body,
+        b"ua:AgentOne"
+    );
+    assert_eq!(
+        path_count(&server, "/page"),
+        2,
+        "AgentOne's variant serves from the shared cache"
+    );
+}
+
+/// The 304-cookie server: `/page` is revalidated with a
+/// `Set-Cookie` refresh on the 304; `/echo` stores nothing,
+/// so the cookie it arrives with is observable server-side.
+fn cookie_304_server() -> TestServer {
+    start_bytes(|request| match request.path.as_str() {
+        "/page" => {
+            if request.header("if-none-match") == Some("\"v1\"") {
+                raw(
+                    "304 Not Modified",
+                    &[
+                        ("Cache-Control", "max-age=60"),
+                        ("ETag", "\"v1\""),
+                        ("Set-Cookie", "session=two; Path=/"),
+                    ],
+                    &[],
+                )
+            } else {
+                raw(
+                    "200 OK",
+                    &[
+                        ("Cache-Control", "max-age=0"),
+                        ("ETag", "\"v1\""),
+                        ("Set-Cookie", "session=one; Path=/"),
+                    ],
+                    b"version-one",
+                )
+            }
+        }
+        _ => raw("200 OK", &[("Cache-Control", "no-store")], b"echoed"),
+    })
+}
+
+#[tokio::test]
+async fn revalidation_304_set_cookie_reaches_the_jar_buffered() {
+    let server = cookie_304_server();
+    let client = loopback_client();
+    let page = format!("{}/page", server.base());
+    assert_eq!(client.get(&page).await.expect("first").body, b"version-one");
+    assert_eq!(client.cookie_count(), 1);
+    assert_eq!(
+        client.get(&page).await.expect("revalidated").body,
+        b"version-one"
+    );
+    client
+        .get(&format!("{}/echo", server.base()))
+        .await
+        .expect("echo fetch");
+    let recorded = server.requests();
+    let echo = recorded
+        .iter()
+        .rev()
+        .find(|r| r.path == "/echo")
+        .expect("echo seen");
+    assert_eq!(
+        echo.header("cookie"),
+        Some("session=two"),
+        "the 304's Set-Cookie replaced the stored one: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn revalidation_304_set_cookie_reaches_the_jar_streaming() {
+    let server = cookie_304_server();
+    let client = loopback_client();
+    let page = format!("{}/page", server.base());
+    let first = client
+        .get_streaming(&page)
+        .await
+        .expect("stream opens")
+        .collect()
+        .await
+        .expect("first collect");
+    assert_eq!(first.body, b"version-one");
+    let second = client
+        .get_streaming(&page)
+        .await
+        .expect("revalidating stream opens")
+        .collect()
+        .await
+        .expect("revalidated collect");
+    assert_eq!(second.body, b"version-one");
+    client
+        .get(&format!("{}/echo", server.base()))
+        .await
+        .expect("echo fetch");
+    let recorded = server.requests();
+    let echo = recorded
+        .iter()
+        .rev()
+        .find(|r| r.path == "/echo")
+        .expect("echo seen");
+    assert_eq!(echo.header("cookie"), Some("session=two"));
+}
+
+#[tokio::test]
+async fn decode_failure_does_not_poison_the_cache() {
+    let fixed = Arc::new(AtomicBool::new(false));
+    let handler_fixed = Arc::clone(&fixed);
+    let server = start_bytes(move |_| {
+        if handler_fixed.load(Ordering::SeqCst) {
+            raw("200 OK", &[("Cache-Control", "max-age=60")], b"fixed-body")
+        } else {
+            raw(
+                "200 OK",
+                &[
+                    ("Cache-Control", "max-age=600"),
+                    ("Content-Encoding", "gzip"),
+                ],
+                b"this is not gzip",
+            )
+        }
+    });
+    let url = format!("{}/page", server.base());
+    let client = loopback_client();
+    let err = client
+        .get(&url)
+        .await
+        .map(|_| ())
+        .expect_err("corrupt gzip must fail");
+    assert!(err.to_string().contains("decoding"), "got: {err}");
+    // The origin fixes its answer: the next GET must reach
+    // the network again, not replay the failure from cache.
+    fixed.store(true, Ordering::SeqCst);
+    let healed = client.get(&url).await.expect("healed fetch");
+    assert_eq!(healed.body, b"fixed-body");
+    assert_eq!(path_count(&server, "/page"), 2, "the healed fetch dialled");
+    // And the good answer caches normally.
+    let cached = client.get(&url).await.expect("cached healed fetch");
+    assert_eq!(cached.body, b"fixed-body");
+    assert_eq!(path_count(&server, "/page"), 2);
+}
+
+/// A CORS server whose actual GET grants `http://example.com`
+/// and is fresh-cacheable; its OPTIONS either grant
+/// `X-Admin` (`grant`) or refuse by carrying no grants.
+fn cors_cache_server(grant: bool) -> TestServer {
+    start_bytes(move |request| {
+        if request.method == "OPTIONS" {
+            if grant {
+                raw(
+                    "204 No Content",
+                    &[
+                        ("Access-Control-Allow-Origin", "http://example.com"),
+                        ("Access-Control-Allow-Methods", "GET"),
+                        ("Access-Control-Allow-Headers", "x-admin"),
+                    ],
+                    &[],
+                )
+            } else {
+                raw("200 OK", &[], &[])
+            }
+        } else {
+            raw(
+                "200 OK",
+                &[
+                    ("Cache-Control", "max-age=60"),
+                    ("Access-Control-Allow-Origin", "http://example.com"),
+                ],
+                b"cors-data",
+            )
+        }
+    })
+}
+
+#[tokio::test]
+async fn fresh_cache_hit_still_runs_the_cors_preflight_gate() {
+    let server = cors_cache_server(false);
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context(
+        "http://example.com/page",
+        CspFetchKind::Connect,
+    )));
+    let url = format!("{}/data", server.base());
+    // A simple CORS-mode GET stores the fresh entry.
+    assert_eq!(
+        client.get(&url).await.expect("simple first").body,
+        b"cors-data"
+    );
+    // A non-simple GET to the same URL must preflight — and
+    // this server refuses — even though the entry is fresh.
+    let err = client
+        .request_with_headers(
+            "GET",
+            &url,
+            &[("x-admin".to_string(), "1".to_string())],
+            &[],
+        )
+        .await
+        .map(|_| ())
+        .expect_err("refused preflight must fail the cache-riding fetch");
+    assert!(
+        err.to_string().contains("CORS preflight refused"),
+        "got: {err}"
+    );
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "OPTIONS").count(),
+        1,
+        "the preflight ran on the fresh hit: {recorded:?}"
+    );
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "GET").count(),
+        1,
+        "no actual second GET was sent: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn fresh_cache_hit_serves_after_a_granted_preflight() {
+    let server = cors_cache_server(true);
+    let client = loopback_client();
+    client.set_security_context(Some(doc_context(
+        "http://example.com/page",
+        CspFetchKind::Connect,
+    )));
+    let url = format!("{}/data", server.base());
+    assert_eq!(
+        client.get(&url).await.expect("simple first").body,
+        b"cors-data"
+    );
+    let second = client
+        .request_with_headers(
+            "GET",
+            &url,
+            &[("x-admin".to_string(), "1".to_string())],
+            &[],
+        )
+        .await
+        .expect("granted preflight lets the cache serve");
+    assert_eq!(second.body, b"cors-data");
+    let recorded = server.requests();
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "OPTIONS").count(),
+        1,
+        "the preflight ran before the serve: {recorded:?}"
+    );
+    assert_eq!(
+        recorded.iter().filter(|r| r.method == "GET").count(),
+        1,
+        "the serve itself came from cache: {recorded:?}"
+    );
 }

@@ -172,19 +172,95 @@ fn read_limited<R: Read>(reader: &mut R, max: usize) -> Result<Vec<u8>> {
 }
 
 /// One buffered decode stage over an in-memory wire slice.
+///
+/// Trailing bytes after a finished stream are an error on
+/// every format, but the decoders do not all report that
+/// themselves: the gzip multi-member and zstd decoders try to
+/// parse a further member/frame and fail on garbage, the
+/// zlib decoder stops at its stream end (its `total_in`
+/// exposes the exact consumption), and the Brotli decoder
+/// neither errors nor reports consumption — its internal
+/// buffer gulps whatever one `read` hands it. Brotli is
+/// therefore fed one byte at a time through
+/// [`ByteAtATimeReader`]: the decoder stops calling `read`
+/// the moment its stream ends, so bytes it never pulled are
+/// exactly the trailing garbage. (The same one-byte cap
+/// wraps the streaming feed for Brotli/deflate in
+/// [`build_streaming_decoder`].)
 fn decode_stage(stage: ContentEncoding, wire: &[u8], max: usize) -> Result<Vec<u8>> {
-    let cursor = Cursor::new(wire);
-    let mut decoder: Box<dyn Read + Send> = match stage {
-        ContentEncoding::Gzip => Box::new(flate2::read::MultiGzDecoder::new(cursor)),
-        ContentEncoding::Deflate => Box::new(flate2::read::ZlibDecoder::new(cursor)),
-        ContentEncoding::Brotli => Box::new(brotli::Decompressor::new(cursor, 4096)),
-        ContentEncoding::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(cursor)
-                .map_err(|e| Error::Network(format!("zstd decoder initialisation failed: {e}")))?,
-        ),
-        ContentEncoding::Identity => return Ok(wire.to_vec()),
-    };
-    read_limited(&mut decoder, max)
+    match stage {
+        ContentEncoding::Gzip => {
+            let mut decoder = flate2::read::MultiGzDecoder::new(Cursor::new(wire));
+            let out = read_limited(&mut decoder, max)?;
+            if decoder.get_ref().position() != wire.len() as u64 {
+                return Err(Error::Network(
+                    "trailing bytes after compressed stream end".to_string(),
+                ));
+            }
+            Ok(out)
+        }
+        ContentEncoding::Deflate => {
+            let mut decoder = flate2::bufread::ZlibDecoder::new(Cursor::new(wire));
+            let out = read_limited(&mut decoder, max)?;
+            if decoder.total_in() != wire.len() as u64 {
+                return Err(Error::Network(
+                    "trailing bytes after compressed stream end".to_string(),
+                ));
+            }
+            Ok(out)
+        }
+        ContentEncoding::Brotli => {
+            let reader = ByteAtATimeReader { wire, pos: 0 };
+            let mut decoder = brotli::Decompressor::new(reader, 4096);
+            let out = read_limited(&mut decoder, max)?;
+            if decoder.into_inner().pos != wire.len() {
+                return Err(Error::Network(
+                    "trailing bytes after compressed stream end".to_string(),
+                ));
+            }
+            Ok(out)
+        }
+        ContentEncoding::Zstd => {
+            let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(wire))
+                .map_err(|e| Error::Network(format!("zstd decoder initialisation failed: {e}")))?;
+            read_limited(&mut decoder, max)
+        }
+        ContentEncoding::Identity => Ok(wire.to_vec()),
+    }
+}
+
+/// A reader over a complete wire body that hands out at most
+/// one byte per `read` (see [`decode_stage`]: a decoder that
+/// buffers whole reads can otherwise swallow trailing
+/// garbage into its input buffer, indistinguishable from
+/// stream bytes). `pos` after the decode is the exact count
+/// the decoder pulled.
+struct ByteAtATimeReader<'a> {
+    wire: &'a [u8],
+    pos: usize,
+}
+
+impl Read for ByteAtATimeReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = (self.wire.len() - self.pos).min(out.len()).min(1);
+        out[..n].copy_from_slice(&self.wire[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Cap an underlying reader at one byte per `read`: the
+/// streaming counterpart of [`ByteAtATimeReader`], so a
+/// finished single-stream decoder (deflate/Brotli) leaves
+/// trailing wire bytes unconsumed in the feed where the
+/// caller's pending check can reject them.
+struct SingleByteReader<R>(R);
+
+impl<R: Read> Read for SingleByteReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let capped = out.len().min(1);
+        self.0.read(&mut out[..capped])
+    }
 }
 
 /// The push side of a streaming decode: wire chunks are fed
@@ -284,7 +360,23 @@ pub fn build_streaming_decoder(
     stages: &[ContentEncoding],
     feed: SharedFeed,
 ) -> Result<Box<dyn Read + Send>> {
-    let mut current: Box<dyn Read + Send> = Box::new(SharedFeedReader(feed));
+    // A single-stream outermost stage (deflate/Brotli) stops
+    // at its stream end without pulling further input, but
+    // its buffering can gulp a whole fed chunk — trailing
+    // garbage included — past the end. Capping the feed at
+    // one byte per read keeps unconsumed bytes in the feed,
+    // where the caller's pending check rejects them (the
+    // gzip/zstd decoders instead fail on garbage themselves,
+    // so their fast path stays uncapped).
+    let outermost = stages.iter().rev().find(|stage| stage.is_transform());
+    let mut current: Box<dyn Read + Send> = if matches!(
+        outermost,
+        Some(ContentEncoding::Brotli | ContentEncoding::Deflate)
+    ) {
+        Box::new(SingleByteReader(SharedFeedReader(feed)))
+    } else {
+        Box::new(SharedFeedReader(feed))
+    };
     for stage in stages.iter().rev() {
         current = match stage {
             ContentEncoding::Gzip => Box::new(flate2::read::MultiGzDecoder::new(current)),
@@ -420,6 +512,37 @@ mod tests {
         assert!(decode_all(&[ContentEncoding::Gzip], b"not gzip at all", 0).is_err());
         assert!(decode_all(&[ContentEncoding::Brotli], b"\xff\xff\xff", 0).is_err());
         assert!(decode_all(&[ContentEncoding::Zstd], b"not zstd at all", 0).is_err());
+    }
+
+    #[test]
+    fn decode_all_rejects_trailing_garbage_every_format() {
+        // Bytes after a finished stream are an error, never a
+        // silently accepted prefix (review round: buffered
+        // deflate/Brotli used to accept them while gzip/zstd
+        // failed, so `get` and `get_streaming` disagreed).
+        for (stage, mut wire) in [
+            (ContentEncoding::Gzip, gz(PLAIN)),
+            (ContentEncoding::Deflate, zlib(PLAIN)),
+            (ContentEncoding::Brotli, br(PLAIN)),
+            (ContentEncoding::Zstd, zstd(PLAIN)),
+        ] {
+            wire.extend_from_slice(b"GARBAGE");
+            let err = decode_all(&[stage], &wire, 0)
+                .expect_err("trailing garbage must fail the buffered decode");
+            assert!(
+                err.to_string().contains("trailing") || err.to_string().contains("decoding"),
+                "{stage:?} trailing-garbage error must name the failure, got: {err}"
+            );
+        }
+        // The exact streams without the suffix still decode.
+        assert_eq!(
+            decode_all(&[ContentEncoding::Deflate], &zlib(PLAIN), 0).unwrap(),
+            PLAIN
+        );
+        assert_eq!(
+            decode_all(&[ContentEncoding::Brotli], &br(PLAIN), 0).unwrap(),
+            PLAIN
+        );
     }
 
     #[test]
@@ -559,5 +682,40 @@ mod tests {
             "truncated gzip must error at EOF, got {} bytes",
             sink.len()
         );
+    }
+
+    #[test]
+    fn streaming_bridge_rejects_trailing_garbage_every_format() {
+        // Fed whole (the chunking a loopback `get_streaming`
+        // actually delivers), trailing garbage must surface
+        // either as a decode error (gzip/zstd parse a further
+        // member/frame) or as bytes left pending in the feed
+        // (deflate/Brotli stop at their stream end; the
+        // caller's pending check rejects those) — never as a
+        // clean success with everything consumed.
+        for (stage, mut wire) in [
+            (ContentEncoding::Gzip, gz(PLAIN)),
+            (ContentEncoding::Deflate, zlib(PLAIN)),
+            (ContentEncoding::Brotli, br(PLAIN)),
+            (ContentEncoding::Zstd, zstd(PLAIN)),
+        ] {
+            wire.extend_from_slice(b"GARBAGE");
+            let feed = new_shared_feed();
+            let mut decoder = build_streaming_decoder(&[stage], Arc::clone(&feed)).unwrap();
+            feed.lock().unwrap().push(&wire);
+            feed.lock().unwrap().set_eof();
+            let mut sink = Vec::new();
+            let result = decoder.read_to_end(&mut sink);
+            let pending = feed.lock().unwrap().pending_len();
+            assert!(
+                result.is_err() || pending == b"GARBAGE".len(),
+                "{stage:?}: trailing garbage must error or stay pending \
+                 (result={result:?}, pending={pending}, out={} bytes)",
+                sink.len()
+            );
+            if result.is_ok() {
+                assert_eq!(sink, PLAIN, "{stage:?} decoded prefix before the garbage");
+            }
+        }
     }
 }

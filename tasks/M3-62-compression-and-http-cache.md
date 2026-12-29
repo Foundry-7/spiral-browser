@@ -142,6 +142,78 @@ Verification (exact commands, final code):
 - `just check` — **ALL GREEN** (fmt, clippy `-D warnings`,
   full test suite, build, both audits).
 
+Fix round (PR #211 cross-vendor review, REQUEST CHANGES;
+all six blocking items plus the two cheap suggestions):
+
+- **Vary on wire headers** (`lib.rs`): the cache snapshot
+  in both request loops now carries the effective
+  `User-Agent` (the client's, unless the caller supplied
+  one) and `Referer` (`prepared.referer`, unless the
+  caller supplied one) via `cache_snapshot_wire_headers`,
+  so `Vary: Referer`/`Vary: User-Agent` select on the
+  values actually sent instead of empty strings.
+- **304 live headers** (`lib.rs`, `http_cache.rs`): a
+  revalidation's own `Set-Cookie`/`Strict-Transport-Security`
+  now reach `store_cookies`/`record_hsts_for_hop` (the
+  merged entry's stored `Set-Cookie` is not replayed). The
+  §4.3.4 merge is split into `merge_after_304` (pure;
+  re-keys on the merged `Vary` valued from the conditional
+  request) and `commit_after_304` (installs it, or evicts
+  on `no-store`/`Vary: *`/`Vary: Cookie`); both loops
+  commit only after the CORS actual-response and COEP
+  checks accept the hop, so a refused revalidation leaves
+  the stored entry untouched.
+- **No cache poisoning** (`lib.rs` buffered path): the
+  wire body is decoded before storing; a decode failure
+  returns the error without storing, so a healed origin is
+  reached again on the next GET.
+- **Trailing garbage** (`compression.rs`): buffered
+  decode now requires exact consumption on every format —
+  deflate via the bufread decoder's `total_in` (its
+  `read` decoder's `BufReader` gulps trailing bytes, so an
+  underlying-cursor position check cannot detect them;
+  verified by probe), Brotli via a one-byte-at-a-time
+  reader whose pulled count must equal the wire length
+  (Brotli exposes no consumed count; the cost is one
+  `read` call per wire byte on the buffered Brotli path),
+  gzip via cursor position (garbage already errors), zstd
+  via its own frame error. The streaming feed is capped
+  at one byte per read when the outermost stage is
+  deflate/Brotli, so their trailing bytes stay pending
+  for the existing pending check instead of being gulped.
+- **CORS gate on fresh hits** (`lib.rs`, both loops): a
+  fresh cache serve still runs `maybe_cors_preflight`
+  (OPTIONS only, or the preflight cache); a refused
+  preflight fails the fetch instead of serving the entry.
+- **`parse_http_date` panic** (`http_cache.rs`):
+  `month_number` matches on `lower.get(..3)` instead of
+  slicing, so non-ASCII months reject as `None`.
+  Suggestions also taken: `remove_key` drops the key from
+  the LRU list, and the integration-test header now cites
+  ADR 0052. The review's PR-size note stands from the
+  original PR; a fix round lands on this branch and does
+  not restructure it.
+- **Tests**: +2 colocated compression (buffered and
+  streaming trailing garbage, all four formats), +1
+  colocated cache (304 merge re-keying, deferred commit,
+  `Vary: *` eviction; non-ASCII dates folded into the
+  existing date test), +8 integration (`vary_referer`
+  buffered and streaming, `vary_user_agent`,
+  `revalidation_304_set_cookie` buffered and streaming,
+  `decode_failure_does_not_poison_the_cache`,
+  `fresh_cache_hit_still_runs_the_cors_preflight_gate`,
+  `fresh_cache_hit_serves_after_a_granted_preflight`).
+
+Fix-round verification (exact commands):
+
+- `cargo test -p spiral-network --test compression_and_cache`
+  — **27 passed, 0 failed** (19 pre-existing + 8 new;
+  accept command 1).
+- `cargo test -p spiral-network --lib` — **152 passed,
+  0 failed** (149 pre-existing + 3 new colocated).
+- `just check` — **ALL GREEN** (fmt, clippy `-D warnings`,
+  full test suite, build, both audits; accept command 2).
+
 Leftovers, each with its own task (ADR 0052 decision 5):
 
 - `tasks/M3-123-persistent-http-cache.md` — the disk tier

@@ -394,6 +394,9 @@ impl CacheInner {
     }
 
     fn remove_key(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
         if let Some(entry) = self.entries.remove(key) {
             self.total_bytes = self
                 .total_bytes
@@ -585,22 +588,26 @@ impl HttpCache {
         true
     }
 
-    /// Fold a 304 response into `stale` (RFC 9111 §4.3.4):
-    /// stored headers are replaced by the 304's except
-    /// hop-by-hop fields and `Content-Length`/
-    /// `Content-Encoding` (the stored wire body does not
-    /// change), freshness is recomputed from the merged
-    /// headers at `now`, and the refreshed entry replaces
-    /// the stored one under `key` unless it now says
-    /// `no-store`. The refreshed entry is returned either
-    /// way so the caller can serve it once.
-    pub(crate) fn update_after_304(
-        &self,
+    /// Fold a 304 response into `stale` (RFC 9111 §4.3.4)
+    /// without touching the cache: stored headers are
+    /// replaced by the 304's except hop-by-hop fields and
+    /// `Content-Length`/`Content-Encoding` (the stored wire
+    /// body does not change), freshness is recomputed from
+    /// the merged headers at `now`, and the entry is
+    /// re-keyed on the merged `Vary` fields valued from
+    /// `request_headers` (the snapshot the conditional
+    /// request rode on). Returns the new key and the
+    /// refreshed entry; [`Self::commit_after_304`] installs
+    /// them once the caller has accepted the response, so a
+    /// refused revalidation (CORS/COEP) leaves the stored
+    /// entry untouched.
+    pub(crate) fn merge_after_304(
         key: &CacheKey,
         stale: &CacheEntry,
         headers_304: &[(String, String)],
+        request_headers: &[(String, String)],
         now: SystemTime,
-    ) -> CacheEntry {
+    ) -> (CacheKey, CacheEntry) {
         let excluded = |name: &str| {
             matches!(
                 name,
@@ -636,6 +643,15 @@ impl HttpCache {
         let cc = ResponseCacheControl::parse(&merged);
         let etag = header_last(&merged, "etag");
         let last_modified = header_last(&merged, "last-modified");
+        // Re-key on the merged Vary: a 304 may add, drop or
+        // change the fields, and the values are this
+        // request's (the conditional request matched the
+        // stale variant under the old fields).
+        let mut vary: Vec<(String, String)> = vary_fields(&merged)
+            .into_iter()
+            .map(|field| (field.clone(), request_header_value(request_headers, &field)))
+            .collect();
+        vary.sort();
         let refreshed = CacheEntry {
             status: stale.status,
             headers: merged,
@@ -647,17 +663,47 @@ impl HttpCache {
             no_cache: cc.no_cache,
             etag,
             last_modified,
-            vary: stale.vary.clone(),
+            vary: vary.clone(),
         };
+        let new_key = CacheKey {
+            storage_key: key.storage_key.clone(),
+            url: key.url.clone(),
+            vary,
+        };
+        (new_key, refreshed)
+    }
+
+    /// Install a [`Self::merge_after_304`] result: the
+    /// refreshed entry replaces the stale one under its new
+    /// key, unless the merged headers say `no-store` or
+    /// carry an unusable `Vary` (`*`/`Cookie`, refused by
+    /// [`response_storable`] at store time), in which case
+    /// the stale entry is dropped. A stale entry evicted in
+    /// the meantime is not resurrected.
+    pub(crate) fn commit_after_304(
+        &self,
+        old_key: &CacheKey,
+        new_key: &CacheKey,
+        refreshed: &CacheEntry,
+    ) {
+        let cc = ResponseCacheControl::parse(&refreshed.headers);
+        let unusable_vary = vary_fields(&refreshed.headers)
+            .iter()
+            .any(|field| field == "*" || field == "cookie");
         let mut inner = self.lock();
-        if cc.no_store {
-            inner.remove_key(key);
-        } else if inner.entries.contains_key(key)
+        if cc.no_store || unusable_vary {
+            inner.remove_key(old_key);
+            if new_key != old_key {
+                inner.remove_key(new_key);
+            }
+        } else if inner.entries.contains_key(old_key)
             && entry_size(&refreshed.headers, refreshed.body.len()) <= inner.max_bytes
         {
-            inner.insert(key.clone(), refreshed.clone());
+            if new_key != old_key {
+                inner.remove_key(old_key);
+            }
+            inner.insert(new_key.clone(), refreshed.clone());
         }
-        refreshed
     }
 }
 
@@ -876,19 +922,21 @@ fn parse_hms(token: &str) -> Option<(u32, u32, u32)> {
 
 fn month_number(name: &str) -> Option<u32> {
     let lower = name.trim().to_ascii_lowercase();
-    match &lower[..lower.len().min(3)] {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
+    // `get`, not indexing: a non-ASCII month token (`óóv`)
+    // must read as `None`, never panic on a char boundary.
+    match lower.get(..3) {
+        Some("jan") => Some(1),
+        Some("feb") => Some(2),
+        Some("mar") => Some(3),
+        Some("apr") => Some(4),
+        Some("may") => Some(5),
+        Some("jun") => Some(6),
+        Some("jul") => Some(7),
+        Some("aug") => Some(8),
+        Some("sep") => Some(9),
+        Some("oct") => Some(10),
+        Some("nov") => Some(11),
+        Some("dec") => Some(12),
         _ => None,
     }
 }
@@ -978,6 +1026,14 @@ mod tests {
         assert_eq!(parse_http_date("Sun, 31 Feb 1994 08:49:37 GMT"), None);
         assert_eq!(parse_http_date("Sun, 29 Feb 1994 08:49:37 GMT"), None);
         assert!(parse_http_date("Sun, 29 Feb 2000 08:49:37 GMT").is_some());
+        // Non-ASCII month tokens must reject, never panic on
+        // a char boundary (review round).
+        assert_eq!(parse_http_date("Sun, 06 óóv 1994 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun óóv 6 08:49:37 1994"), None);
+        assert_eq!(
+            parse_http_date("éé, 06 Nov 1994 08:49:37 GMT"),
+            Some(expected)
+        );
     }
 
     #[test]
@@ -1525,7 +1581,7 @@ mod tests {
             other => panic!("expected stale, got {other:?}"),
         };
         let later = now + Duration::from_secs(3600);
-        let refreshed = cache.update_after_304(
+        let (merged_key, refreshed) = HttpCache::merge_after_304(
             &entry_key,
             &stale,
             &headers(&[
@@ -1535,8 +1591,10 @@ mod tests {
                 ("content-length", "999"),
                 ("etag", "\"m1\""),
             ]),
+            &[],
             later,
         );
+        cache.commit_after_304(&entry_key, &merged_key, &refreshed);
         assert_eq!(refreshed.body, b"body");
         assert_eq!(
             header_last(&refreshed.headers, "x-old").as_deref(),
@@ -1571,6 +1629,105 @@ mod tests {
                 later + Duration::from_secs(61)
             ),
             CacheLookup::Stale(..)
+        ));
+    }
+
+    #[test]
+    fn merge_304_rekeys_on_the_merged_vary_and_commit_is_deferred() {
+        let cache = HttpCache::new();
+        let sk = fp("http://a.test/");
+        let now = at(1_700_000_000);
+        let en = headers(&[("accept-language", "en"), ("user-agent", "AgentOne")]);
+        assert!(cache.store(
+            &sk,
+            "http://a.test/v",
+            &en,
+            200,
+            &headers(&[
+                ("cache-control", "max-age=0"),
+                ("etag", "\"v1\""),
+                ("vary", "Accept-Language"),
+            ]),
+            b"v-body",
+            false,
+            false,
+            now,
+        ));
+        let cc = RequestCacheControl::default();
+        let (entry_key, stale) = match cache.lookup(
+            &sk,
+            "http://a.test/v",
+            &en,
+            &cc,
+            now + Duration::from_millis(1),
+        ) {
+            CacheLookup::Stale(k, e) => (k, e),
+            other => panic!("expected stale, got {other:?}"),
+        };
+        let later = now + Duration::from_secs(10);
+        // The 304 widens Vary to User-Agent too.
+        let headers_304 = headers(&[
+            ("cache-control", "max-age=60"),
+            ("vary", "Accept-Language, User-Agent"),
+            ("etag", "\"v1\""),
+        ]);
+        let (new_key, refreshed) =
+            HttpCache::merge_after_304(&entry_key, &stale, &headers_304, &en, later);
+        assert_eq!(
+            refreshed.vary,
+            vec![
+                ("accept-language".to_string(), "en".to_string()),
+                ("user-agent".to_string(), "AgentOne".to_string()),
+            ]
+        );
+        // Merge alone must not mutate the cache: the stale
+        // entry still sits there for a refused revalidation
+        // to fall back on.
+        assert!(matches!(
+            cache.lookup(&sk, "http://a.test/v", &en, &cc, later),
+            CacheLookup::Stale(..)
+        ));
+        cache.commit_after_304(&entry_key, &new_key, &refreshed);
+        // Committed: the widened Vary now selects.
+        assert!(matches!(
+            cache.lookup(&sk, "http://a.test/v", &en, &cc, later),
+            CacheLookup::Fresh(..)
+        ));
+        let other_ua = headers(&[("accept-language", "en"), ("user-agent", "AgentTwo")]);
+        assert!(matches!(
+            cache.lookup(&sk, "http://a.test/v", &other_ua, &cc, later),
+            CacheLookup::Miss
+        ));
+
+        // A 304 answering `Vary: *` evicts instead of storing.
+        let (star_key, star_stale) = match cache.lookup(
+            &sk,
+            "http://a.test/v",
+            &en,
+            &cc,
+            later + Duration::from_secs(61),
+        ) {
+            CacheLookup::Stale(k, e) => (k, e),
+            other => panic!("expected stale again, got {other:?}"),
+        };
+        let (star_new_key, refreshed) = HttpCache::merge_after_304(
+            &star_key,
+            &star_stale,
+            &headers(&[("cache-control", "max-age=60"), ("vary", "*")]),
+            &en,
+            later + Duration::from_secs(62),
+        );
+        cache.commit_after_304(&star_key, &star_new_key, &refreshed);
+        assert_eq!(refreshed.body, b"v-body", "served once from the merge");
+        assert!(matches!(
+            cache.lookup(
+                &sk,
+                "http://a.test/v",
+                &en,
+                &cc,
+                later + Duration::from_secs(62)
+            ),
+            CacheLookup::Miss
         ));
     }
 

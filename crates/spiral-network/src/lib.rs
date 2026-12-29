@@ -1896,6 +1896,34 @@ impl<R: Resolver> Client<R> {
         cors_context.and_then(|context| context.actual_origin.clone())
     }
 
+    /// Add the wire `User-Agent`/`Referer` this hop will
+    /// actually send to an HTTP-cache request snapshot
+    /// (M3-62 review round): `build_request` always sends
+    /// the client's `User-Agent` and the policy-filtered
+    /// `prepared.referer`, neither of which caller/planned
+    /// headers contain, so `Vary: User-Agent`/`Vary: Referer`
+    /// selection without them compared every variant
+    /// against empty values and served the wrong one. A
+    /// caller-supplied value already in the snapshot wins
+    /// (it rides `extra_headers` after the builder's, so it
+    /// is the last value on the wire); an absent referer
+    /// stays absent, which `Vary` matching reads as empty on
+    /// both sides.
+    fn cache_snapshot_wire_headers(
+        &self,
+        snapshot: &mut Vec<(String, String)>,
+        prepared: &Prepared,
+    ) {
+        if !has_header(snapshot, "user-agent") {
+            snapshot.push(("user-agent".to_string(), self.user_agent.clone()));
+        }
+        if !has_header(snapshot, "referer") {
+            if let Some(referer) = &prepared.referer {
+                snapshot.push(("referer".to_string(), referer.clone()));
+            }
+        }
+    }
+
     /// The actual-response CORS check for one hop (M3-47,
     /// Fetch §3.2.5 CORS check, run by "HTTP fetch" before
     /// redirect handling): a preflighted request's actual
@@ -2306,11 +2334,13 @@ impl<R: Resolver> Client<R> {
             // M3-62: the HTTP-cache consultation for this hop.
             // The snapshot is the request as it will ride the
             // wire (caller headers, content type, CORS-origin
-            // value, effective Accept-Encoding) — the values
-            // `Vary` matching compares against. Ranges bypass
-            // the cache and the encoding advertisement (a
-            // range applies to the encoded representation);
-            // authorized requests bypass lookup.
+            // value, effective Accept-Encoding, and the
+            // builder's User-Agent / policy Referer added
+            // below) — the values `Vary` matching compares
+            // against. Ranges bypass the cache and the
+            // encoding advertisement (a range applies to the
+            // encoded representation); authorized requests
+            // bypass lookup.
             let range_request = has_header(&caller_headers, "range");
             let authorization_present = has_header(&caller_headers, "authorization");
             let advertise_encoding = !range_request;
@@ -2324,6 +2354,10 @@ impl<R: Resolver> Client<R> {
                     compression::ACCEPT_ENCODING_HEADER_VALUE.to_string(),
                 ));
             }
+            // The builder's User-Agent and the policy
+            // `Referer` ride every actual request too;
+            // `Vary` selection must see the values sent.
+            self.cache_snapshot_wire_headers(&mut cache_request_headers, &prepared);
             let request_cc = http_cache::parse_request_cache_control(&cache_request_headers);
             let cache_active = self.http_cache.is_some()
                 && method == Method::GET
@@ -2357,21 +2391,25 @@ impl<R: Resolver> Client<R> {
                     final_url: current.canonical.clone(),
                 });
             }
-            // A fresh cache serve skips the wire preflight; the
-            // actual-response CORS check below still judges the
-            // cached headers under the current context.
-            let preflighted = if fresh_entry.is_some() {
-                false
-            } else {
-                self.maybe_cors_preflight(
+            // A fresh cache serve still runs the preflight
+            // gate (review round): the preflight issues only
+            // the OPTIONS exchange (or hits the preflight
+            // cache), never the actual request the cache
+            // answer replaces, and the actual-response CORS
+            // check below judges the cached headers under the
+            // current context. Skipping it let a non-simple
+            // cross-origin fetch ride a fresh entry a simple
+            // fetch had stored, with no server grant for its
+            // method/headers.
+            let preflighted = self
+                .maybe_cors_preflight(
                     &prepared,
                     &method,
                     &planned_headers,
                     &original,
                     cors_context.as_ref(),
                 )
-                .await?
-            };
+                .await?;
             // M3-47: the actual request carries `Origin` for
             // CORS-mode and non-GET/HEAD requests under a
             // document context (navigations and no-context
@@ -2417,15 +2455,23 @@ impl<R: Resolver> Client<R> {
             };
             // M3-62: a 304 to our conditional request folds
             // into the stale entry (RFC 9111 §4.3.4) and the
-            // refreshed entry serves this hop from cache.
+            // refreshed entry serves this hop from cache. The
+            // merge is computed here but committed only after
+            // the CORS/COEP checks below accept the hop
+            // (review round), and the 304's own
+            // `Set-Cookie`/`Strict-Transport-Security` apply
+            // as a live answer's would (below) instead of
+            // being lost with the consumed hop.
+            let mut revalidation_headers: Option<Vec<(String, String)>> = None;
+            let mut pending_304_merge: Option<(
+                http_cache::CacheKey,
+                http_cache::CacheKey,
+                http_cache::CacheEntry,
+            )> = None;
             let revalidated =
                 matches!(&hop_opt, Some(raw) if raw.status == 304) && stale_entry.is_some();
             if revalidated {
                 let (skey, sentry) = stale_entry.clone().expect("stale checked");
-                let cache = self
-                    .http_cache
-                    .clone()
-                    .expect("revalidation implies an active cache");
                 let raw = hop_opt.take().expect("304 hop checked");
                 let RawHop {
                     headers: headers_304,
@@ -2444,8 +2490,16 @@ impl<R: Resolver> Client<R> {
                 if !self.pool.checkin(key.clone(), sender) {
                     log::debug!("revalidation connection not pooled for {}", key.host());
                 }
-                let refreshed = cache.update_after_304(&skey, &sentry, &headers_304, received_at);
-                fresh_entry = Some((skey, refreshed));
+                let (new_key, refreshed) = http_cache::HttpCache::merge_after_304(
+                    &skey,
+                    &sentry,
+                    &headers_304,
+                    &cache_request_headers,
+                    received_at,
+                );
+                revalidation_headers = Some(headers_304);
+                pending_304_merge = Some((skey, new_key.clone(), refreshed.clone()));
+                fresh_entry = Some((new_key, refreshed));
             }
             // The hop's response, live or cache-served: headers
             // and status converge from here, `live` carries the
@@ -2495,12 +2549,29 @@ impl<R: Resolver> Client<R> {
             // Cookies and HSTS are recorded from live answers
             // only: a cache serve already recorded them when
             // the entry was stored, and replaying `Set-Cookie`
-            // would double-apply it.
-            if outcome_live.is_some() {
+            // would double-apply it. A 304 revalidation is a
+            // live answer too: its own headers (not the merged
+            // entry's, whose `Set-Cookie` already applied at
+            // store time) refresh the jar/HSTS exactly as a
+            // 200's would — a session cookie refreshed only
+            // on the 304 must not be lost with the hop.
+            if let Some(headers_304) = &revalidation_headers {
+                self.store_cookies(&prepared, headers_304).await;
+                self.record_hsts_for_hop(&prepared, headers_304);
+            } else if outcome_live.is_some() {
                 self.store_cookies(&prepared, &outcome_headers).await;
                 self.record_hsts_for_hop(&prepared, &outcome_headers);
             }
             self.check_coep(&prepared, &outcome_headers)?;
+            // Commit the 304 merge only now that the CORS and
+            // COEP checks have accepted the hop: a refused
+            // revalidation leaves the stored entry untouched.
+            if let Some((old_key, new_key, refreshed)) = &pending_304_merge {
+                self.http_cache
+                    .as_ref()
+                    .expect("revalidation implies an active cache")
+                    .commit_after_304(old_key, new_key, refreshed);
+            }
             if follow {
                 if redirects_done >= self.max_redirects {
                     return Err(Error::Network(format!(
@@ -2609,25 +2680,23 @@ impl<R: Resolver> Client<R> {
                     cache_now,
                 ),
             };
-            // M3-62: store the wire representation (still
-            // encoded; decode happens on every serve, live or
-            // cached, so `Vary` semantics stay exact).
-            if was_live && cache_active {
-                if let Some(cache) = &self.http_cache {
-                    cache.store(
-                        &prepared.storage_key,
-                        &prepared.parsed.canonical,
-                        &cache_request_headers,
-                        status,
-                        &headers,
-                        &wire_body,
-                        authorization_present,
-                        request_cc.no_store,
-                        received_at,
-                    );
-                }
-            }
             let skip_decode = range_request || (is_redirect_status(status) && location.is_some());
+            // Decode before storing (review round): a wire
+            // body that fails to decode (unknown/corrupt
+            // `Content-Encoding`, over the limit) must not
+            // leave a poisoned entry behind — every later
+            // serve would replay the same failure from cache
+            // until expiry, long after the origin fixed its
+            // answer. The streaming path already discards on
+            // decode error; both paths now agree. The wire
+            // copy is kept only for a live, cacheable hop;
+            // the store still records the (still encoded)
+            // representation, and decode runs on every serve.
+            let cache_wire = if was_live && cache_active {
+                Some(wire_body.clone())
+            } else {
+                None
+            };
             let (body, decoded) = decode_wire_body(
                 status,
                 method == Method::HEAD,
@@ -2636,6 +2705,21 @@ impl<R: Resolver> Client<R> {
                 self.max_decompressed_bytes,
                 skip_decode,
             )?;
+            if let Some(wire) = &cache_wire {
+                if let Some(cache) = &self.http_cache {
+                    cache.store(
+                        &prepared.storage_key,
+                        &prepared.parsed.canonical,
+                        &cache_request_headers,
+                        status,
+                        &headers,
+                        wire,
+                        authorization_present,
+                        request_cc.no_store,
+                        received_at,
+                    );
+                }
+            }
             return Ok(HttpResponse {
                 status,
                 headers: response_headers_map(&headers, decoded),
@@ -2836,10 +2920,11 @@ impl<R: Resolver> Client<R> {
             // M3-62: the HTTP-cache consultation mirrors the
             // buffered path (see `request_inner`): snapshot for
             // `Vary`, lookup under this hop's `StorageKey`, a
-            // fresh serve skips the wire preflight and the hop,
-            // a stale entry revalidates conditionally. GET is
-            // always simple, so the preflight call preflights
-            // nothing today; it keeps this entry point on the
+            // fresh serve still runs the preflight gate below
+            // and skips only the actual hop, a stale entry
+            // revalidates conditionally. GET is always simple,
+            // so the preflight call preflights nothing today;
+            // it keeps this entry point on the
             // same per-hop CORS gate as the buffered one.
             let mut cache_request_headers: Vec<(String, String)> = Vec::new();
             if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
@@ -2849,6 +2934,9 @@ impl<R: Resolver> Client<R> {
                 "accept-encoding".to_string(),
                 compression::ACCEPT_ENCODING_HEADER_VALUE.to_string(),
             ));
+            // As on the buffered path, the snapshot carries
+            // the wire User-Agent/Referer for `Vary`.
+            self.cache_snapshot_wire_headers(&mut cache_request_headers, &prepared);
             let request_cc = http_cache::parse_request_cache_control(&cache_request_headers);
             let cache_now = SystemTime::now();
             let (mut fresh_entry, stale_entry) = match (&self.http_cache, request_cc.no_store) {
@@ -2865,18 +2953,15 @@ impl<R: Resolver> Client<R> {
                 },
                 _ => (None, None),
             };
-            let preflighted = if fresh_entry.is_some() {
-                false
-            } else {
-                self.maybe_cors_preflight(
+            let preflighted = self
+                .maybe_cors_preflight(
                     &prepared,
                     &Method::GET,
                     &[],
                     &original,
                     cors_context.as_ref(),
                 )
-                .await?
-            };
+                .await?;
             let mut extra_headers: Vec<(String, String)> = Vec::new();
             if let Some(origin) = Self::cors_actual_origin_header(cors_context.as_ref()) {
                 extra_headers.push(("origin".to_string(), origin));
@@ -2911,14 +2996,19 @@ impl<R: Resolver> Client<R> {
                     .await?,
                 )
             };
+            // As on the buffered path: merge now, commit
+            // after the CORS/COEP checks, and apply the
+            // 304's own cookies/HSTS as a live answer's.
+            let mut revalidation_headers: Option<Vec<(String, String)>> = None;
+            let mut pending_304_merge: Option<(
+                http_cache::CacheKey,
+                http_cache::CacheKey,
+                http_cache::CacheEntry,
+            )> = None;
             let revalidated =
                 matches!(&hop_opt, Some(raw) if raw.status == 304) && stale_entry.is_some();
             if revalidated {
                 let (skey, sentry) = stale_entry.clone().expect("stale checked");
-                let cache = self
-                    .http_cache
-                    .clone()
-                    .expect("revalidation implies an active cache");
                 let raw = hop_opt.take().expect("304 hop checked");
                 let RawHop {
                     headers: headers_304,
@@ -2937,8 +3027,16 @@ impl<R: Resolver> Client<R> {
                 if !self.pool.checkin(key.clone(), sender) {
                     log::debug!("revalidation connection not pooled for {}", key.host());
                 }
-                let refreshed = cache.update_after_304(&skey, &sentry, &headers_304, received_at);
-                fresh_entry = Some((skey, refreshed));
+                let (new_key, refreshed) = http_cache::HttpCache::merge_after_304(
+                    &skey,
+                    &sentry,
+                    &headers_304,
+                    &cache_request_headers,
+                    received_at,
+                );
+                revalidation_headers = Some(headers_304);
+                pending_304_merge = Some((skey, new_key.clone(), refreshed.clone()));
+                fresh_entry = Some((new_key, refreshed));
             }
             let (outcome_status, outcome_headers, mut outcome_live, outcome_cached) =
                 match (fresh_entry, hop_opt) {
@@ -2978,11 +3076,20 @@ impl<R: Resolver> Client<R> {
                 gated,
             )
             .await?;
-            if outcome_live.is_some() {
+            if let Some(headers_304) = &revalidation_headers {
+                self.store_cookies(&prepared, headers_304).await;
+                self.record_hsts_for_hop(&prepared, headers_304);
+            } else if outcome_live.is_some() {
                 self.store_cookies(&prepared, &outcome_headers).await;
                 self.record_hsts_for_hop(&prepared, &outcome_headers);
             }
             self.check_coep(&prepared, &outcome_headers)?;
+            if let Some((old_key, new_key, refreshed)) = &pending_304_merge {
+                self.http_cache
+                    .as_ref()
+                    .expect("revalidation implies an active cache")
+                    .commit_after_304(old_key, new_key, refreshed);
+            }
             if follow {
                 if redirects_done >= self.max_redirects {
                     return Err(load_error(
