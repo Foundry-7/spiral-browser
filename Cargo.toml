@@ -184,6 +184,14 @@ zenjxl-decoder = "0.4"
 avif-rust = "0.3"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 flate2 = "1"
+# Content compression (M3-62): gzip via flate2 (already vetted for
+# .svgz in spiral-imagedecoder), Brotli via the pure-Rust `brotli`
+# crate, and zstd via the `zstd` crate wrapping the reference C
+# library through zstd-safe. All three are decode-side production
+# deps of spiral-network; encoders exist in the same crates and are
+# exercised by spiral-network's integration tests.
+brotli = "8"
+zstd = "0.13"
 
 # Sandbox
 rustix = { version = "1.1", features = ["process", "thread", "time"] }

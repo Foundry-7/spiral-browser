@@ -51,6 +51,12 @@ spiral-crypto.workspace = true
 # M3-07: public-suffix-list registrable-domain reduction (eTLD+1)
 # for cookie `Domain=`, same-site tests and top-site computation.
 psl.workspace = true
+# M3-62: content compression (gzip/br/zstd decode, Accept-Encoding)
+# and the HTTP cache that stores wire representations. Encoders in
+# the same crates serve the integration tests.
+flate2.workspace = true
+brotli.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 spiral-filter.workspace = true

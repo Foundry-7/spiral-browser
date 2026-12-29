@@ -138,7 +138,11 @@ preflight planning; M3-90);
 0050 first frame before subresource settle (a navigation
 may send an early Frame after first paint and a settled
 Frame before NavigateComplete; agent waits and broker
-grants still complete only at settle; protocol v14; M3-87).
+grants still complete only at settle; protocol v14; M3-87),
+0052 compressed responses and the HTTP cache (Accept-Encoding
+negotiation with fail-closed decode under a size limit on
+buffered and streaming paths, a private partitioned RFC 9111
+memory cache with revalidation, and no disk tier yet; M3-62).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
