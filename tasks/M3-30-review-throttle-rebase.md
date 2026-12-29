@@ -77,13 +77,17 @@ together.
 ## Reachability
 
 Workflow-only, no binary path: push/rebase on a ready PR branch
-→ `pr-review` synchronize → throttle decision (`review-throttle`
-script) → status on the head SHA. Live proof required in the
-Result: on a scratch or stacked PR, (a) force-push a rebase with
-an identical tree within 15 minutes of a bot verdict → status
-appears on the new SHA with the model step skipped in the job
-log; (b) push a tree-changing commit within 15 minutes → model
-runs and posts. Screenshots are not applicable; link the runs.
+→ `pr-review` synchronize → `Decide review throttle`
+(`.github/scripts/review-throttle.cjs`, reading the latest bot marker and
+both commit tree SHAs) → either the existing model review or the unchanged-
+tree reuse comment → `Verify and enforce review verdict` → the verdict
+label and permitted `review/cross-vendor` status on the current head SHA.
+The reuse branch does not install or invoke OpenCode. Live proof required in
+the Result: on a scratch or stacked PR, (a) force-push a rebase with an
+identical tree within 15 minutes of a bot verdict → status appears on the
+new SHA with the model step skipped in the job log; (b) push a tree-changing
+commit within 15 minutes → model runs and posts. Screenshots are not
+applicable; link the runs.
 
 ## Out of scope
 

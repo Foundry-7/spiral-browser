@@ -205,6 +205,25 @@ merges, `wave.sh` falls back to the cheap models when Gemini and
 Claude give no verdict, and says so on its final line, so the owner
 knows before applying `owner:approved`.
 
+## Amendment (2026-12-29, M3-30 rebase throttle)
+
+Rule 5's push throttle now makes a tree-aware decision in
+`.github/scripts/review-throttle.cjs`. Outside the existing 15-minute
+window, or when the comparison data is unavailable, a synchronize reviews
+normally. Within the window, the same head SHA skips as a duplicate; a
+different head with the same Git tree reuses the last bot verdict; and a
+different tree always reviews, regardless of the previous review's age.
+The script reads the latest `spiral-bot[bot]` metadata comment and the
+`commits/<sha>` tree SHAs, failing closed to a fresh review when metadata
+or a tree cannot be read.
+
+For reuse, the workflow writes a new structured bot comment whose marker
+names the current head and the reused verdict. The existing verify/enforce
+step then applies the same verdict label and `review/cross-vendor` status
+policy to that head. OpenCode installation, context collection and the
+model call are skipped, so reuse spends no model tokens. Contributor,
+critical-tier and same-maker status restrictions are unchanged.
+
 ## Provenance
 
 Workflow structure, gate/safety/throttle patterns, and the
