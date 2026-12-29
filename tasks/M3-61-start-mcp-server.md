@@ -1,9 +1,9 @@
 ---
 id: M3-61
 title: Start the agent (MCP) server from the browser
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-61
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-20
   - M3-27
