@@ -40,7 +40,7 @@
 //! above and BiDi formats as a success/error response — one
 //! enforcement path behind both local automation surfaces.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -655,6 +655,36 @@ pub struct AgentRendererConfig {
     /// `None` gives the session its own memory-only store,
     /// separate from the user's browser store.
     pub cookie_store: Option<std::sync::Arc<dyn spiral_network::CookieStore>>,
+}
+
+impl std::fmt::Debug for AgentRendererConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRendererConfig")
+            .field("program", &self.program)
+            .field("runtime_dir", &self.runtime_dir)
+            .field("profile_dir", &self.profile_dir)
+            .field("broker_egress", &self.broker_egress)
+            .field("cookie_store", &self.cookie_store.is_some())
+            .finish()
+    }
+}
+
+impl AgentRendererConfig {
+    /// The production agent-session renderer configuration: the
+    /// located renderer binary, a unique runtime directory, the
+    /// confined broker egress policy, and `profile_dir` (the
+    /// profile passed by the shell) as a browser-owned subdirectory
+    /// renderers may read and write.
+    #[must_use]
+    pub fn production(profile_dir: Option<PathBuf>) -> Self {
+        Self {
+            program: located_renderer_program(),
+            runtime_dir: agent_runtime_dir(),
+            profile_dir: profile_dir.map(|dir| dir.join("agent-renderer")),
+            broker_egress: Some(EgressPolicy::confined()),
+            cookie_store: None,
+        }
+    }
 }
 
 /// Commands from an [`AgentPageSession`] to its worker
@@ -1719,6 +1749,30 @@ impl Default for HttpListenConfig {
     }
 }
 
+/// One Ask decision waiting for the browser operator (M3-61):
+/// the exact action and parameters the agent asked to run, plus
+/// the gate's plain-language summary and reason. The browser
+/// prompt shows tool and parameters verbatim so the person
+/// approves the action that will actually execute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingApproval {
+    /// Opaque approval reference released by `operator_grant`.
+    pub reference: String,
+    /// Tool the agent asked to run.
+    pub tool: String,
+    /// Exact parameters the approval token binds.
+    pub parameters: Value,
+    /// Gate's plain-language summary.
+    pub summary: String,
+    /// Gate's reason for asking.
+    pub reason: String,
+}
+
+struct PendingEntry {
+    approval: PendingApproval,
+    token: ApprovalToken,
+}
+
 /// The outcome of one gated tool call, transport-neutral
 /// (M3-05): the MCP handler formats it as an MCP tool
 /// result and the WebDriver BiDi server (`crate::bidi`)
@@ -1771,8 +1825,13 @@ pub struct McpBridge {
     /// normalises each entry through the URL parser).
     trusted_origins: Vec<String>,
     mode: AgentMode,
-    pending: Mutex<HashMap<String, ApprovalToken>>,
+    /// Whether an operator (the browser window) can answer Asks.
+    /// Headless servers have nobody to ask and refuse Asks
+    /// fail-closed.
+    operator_available: bool,
+    pending: Mutex<Vec<PendingEntry>>,
     released: Mutex<HashSet<String>>,
+    refused: Mutex<HashSet<String>>,
 }
 
 impl McpBridge {
@@ -1791,13 +1850,31 @@ impl McpBridge {
         trusted_origins: Vec<String>,
         mode: AgentMode,
     ) -> Arc<Self> {
+        Self::new_with_operator_channel(runtime, session, trusted_origins, mode, true)
+    }
+
+    /// A bridge with an explicit operator channel (M3-61): a
+    /// browser window sets `operator_available = true` (the shell
+    /// shows and answers prompts); a headless server sets it
+    /// `false`, so every Ask is refused immediately because nobody
+    /// can approve it.
+    #[must_use]
+    pub fn new_with_operator_channel(
+        runtime: Arc<AgentRuntime>,
+        session: AgentPageSession,
+        trusted_origins: Vec<String>,
+        mode: AgentMode,
+        operator_available: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             runtime,
             session: Arc::new(tokio::sync::Mutex::new(session)),
             trusted_origins,
             mode,
-            pending: Mutex::new(HashMap::new()),
+            operator_available,
+            pending: Mutex::new(Vec::new()),
             released: Mutex::new(HashSet::new()),
+            refused: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1818,7 +1895,8 @@ impl McpBridge {
             .pending
             .lock()
             .expect("pending lock")
-            .contains_key(reference)
+            .iter()
+            .any(|entry| entry.approval.reference == reference)
         {
             return false;
         }
@@ -1827,6 +1905,50 @@ impl McpBridge {
             .expect("released lock")
             .insert(reference.to_string());
         true
+    }
+
+    /// Browser-process operator refusal: withdraw the pending
+    /// approval and remember the refusal, so presenting that
+    /// reference executes nothing and retries are denied until a
+    /// fresh Ask mints a new reference.
+    pub fn operator_refuse(&self, reference: &str) -> bool {
+        let removed = {
+            let mut pending = self.pending.lock().expect("pending lock");
+            match pending
+                .iter()
+                .position(|entry| entry.approval.reference == reference)
+            {
+                Some(index) => {
+                    pending.remove(index);
+                    true
+                }
+                None => false,
+            }
+        };
+        if removed {
+            self.released
+                .lock()
+                .expect("released lock")
+                .remove(reference);
+            self.refused
+                .lock()
+                .expect("refused lock")
+                .insert(reference.to_string());
+        }
+        removed
+    }
+
+    /// The oldest pending Ask, in arrival order, for the browser
+    /// approval prompt (M3-61).
+    #[must_use]
+    pub fn pending_approval(&self) -> Option<PendingApproval> {
+        let released = self.released.lock().expect("released lock").clone();
+        self.pending
+            .lock()
+            .expect("pending lock")
+            .iter()
+            .find(|entry| !released.contains(&entry.approval.reference))
+            .map(|entry| entry.approval.clone())
     }
 
     /// Whether any approval is pending release.
@@ -1948,6 +2070,16 @@ impl McpBridge {
         // would mint a fresh token whose hash no longer
         // matches the released reference.
         if let Some(reference) = &approval_ref {
+            if self
+                .refused
+                .lock()
+                .expect("refused lock")
+                .contains(reference)
+            {
+                return GatedCallOutcome::Denied(
+                    "the operator refused this approval; a fresh Ask is required".to_string(),
+                );
+            }
             let released = self
                 .released
                 .lock()
@@ -1986,14 +2118,15 @@ impl McpBridge {
                 }
                 let outcome = {
                     let mut pending = self.pending.lock().expect("pending lock");
-                    match pending.get(reference) {
+                    match pending
+                        .iter()
+                        .position(|entry| entry.approval.reference == *reference)
+                    {
                         None => ReleasedOutcome::Absent,
-                        Some(token) if token.tool != name => {
-                            ReleasedOutcome::Mismatch(token.tool.clone())
+                        Some(index) if pending[index].token.tool != name => {
+                            ReleasedOutcome::Mismatch(pending[index].token.tool.clone())
                         }
-                        Some(_) => ReleasedOutcome::Token(
-                            pending.remove(reference).expect("present under this guard"),
-                        ),
+                        Some(index) => ReleasedOutcome::Token(pending.remove(index).token),
                     }
                 };
                 match outcome {
@@ -2036,6 +2169,15 @@ impl McpBridge {
                 }
             }
         }
+        if !self.operator_available {
+            gate.broker().sweep(now);
+            if gate.broker().pending_count() >= MAX_PENDING_APPROVALS {
+                return GatedCallOutcome::Denied(
+                    "approval queue full: too many pending approvals; denied fail-closed"
+                        .to_string(),
+                );
+            }
+        }
         let decision = gate.authorize(AuthorizeCall {
             tool: name,
             params: &params,
@@ -2063,20 +2205,49 @@ impl McpBridge {
                 summary,
                 reason,
             } => {
+                if !self.operator_available {
+                    return GatedCallOutcome::Denied(format!(
+                        "{reason}; no operator is available to approve it"
+                    ));
+                }
                 let reference = token.hash.clone();
+                let rendered_summary = summary.render();
+                let approval = PendingApproval {
+                    reference: reference.clone(),
+                    tool: name.to_string(),
+                    parameters: params.clone(),
+                    summary: rendered_summary.clone(),
+                    reason: reason.clone(),
+                };
+                self.released
+                    .lock()
+                    .expect("released lock")
+                    .remove(&reference);
+                self.refused
+                    .lock()
+                    .expect("refused lock")
+                    .remove(&reference);
                 {
                     let mut pending = self.pending.lock().expect("pending lock");
-                    if pending.len() >= MAX_PENDING_APPROVALS {
-                        return GatedCallOutcome::Failed(
-                            "approval queue full: too many pending approvals; denied fail-closed"
-                                .to_string(),
-                        );
+                    if let Some(existing) = pending
+                        .iter_mut()
+                        .find(|entry| entry.approval.reference == reference)
+                    {
+                        existing.approval = approval;
+                        existing.token = token;
+                    } else {
+                        if pending.len() >= MAX_PENDING_APPROVALS {
+                            return GatedCallOutcome::Failed(
+                                "approval queue full: too many pending approvals; denied fail-closed"
+                                    .to_string(),
+                            );
+                        }
+                        pending.push(PendingEntry { approval, token });
                     }
-                    pending.insert(reference.clone(), token);
                 }
                 GatedCallOutcome::ApprovalRequired {
                     reference,
-                    summary: summary.render(),
+                    summary: rendered_summary,
                     reason,
                 }
             }
@@ -2230,6 +2401,274 @@ impl McpBridge {
         let running = rmcp::serve_server(McpHandler(self), (stdin, stdout)).await?;
         running.waiting().await?;
         Ok(())
+    }
+}
+
+/// Which transport starts the browser's MCP server (M3-61, ADR
+/// 0053). Both are off unless an explicit option names one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpTransport {
+    /// Newline-delimited JSON-RPC over standard input/output.
+    Stdio,
+    /// Streamable HTTP on loopback (port 0 binds an ephemeral
+    /// port), with the per-launch bearer token printed once to
+    /// stderr at startup.
+    LoopbackHttp {
+        /// Loopback port, or 0 for an ephemeral one.
+        port: u16,
+    },
+}
+
+/// Everything needed to start a browser-owned MCP server (M3-61).
+#[derive(Clone, Debug)]
+pub struct McpServerConfig {
+    /// Transport to serve on.
+    pub transport: McpTransport,
+    /// Gate operating mode.
+    pub mode: AgentMode,
+    /// Operator-enrolled origins.
+    pub trusted_origins: Vec<String>,
+    /// Hash-chained egress ledger path.
+    pub ledger_path: PathBuf,
+    /// Agent page-session renderer configuration.
+    pub renderer: AgentRendererConfig,
+    /// Whether the browser window can answer approval prompts.
+    /// `false` refuses every Ask immediately (nobody to ask).
+    pub operator_available: bool,
+    /// Remove `ledger_path` when the server stops (ephemeral
+    /// profiles and unconfigured runs never keep a ledger file).
+    pub remove_ledger_on_stop: bool,
+}
+
+/// A running browser-owned MCP server (M3-61, ADR 0053). The
+/// server lives on its own thread and runtime so the window's
+/// event loop and the stdio/HTTP transports never share a
+/// runtime. Dropping the handle (or calling [`Self::stop`]) stops
+/// the transport promptly.
+pub struct RunningMcpServer {
+    bridge: Option<Arc<McpBridge>>,
+    transport: McpTransport,
+    bound: Option<std::net::SocketAddr>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    ledger_path: PathBuf,
+    remove_ledger_on_stop: bool,
+}
+
+impl RunningMcpServer {
+    /// Start the server described by `config` and wait until its
+    /// transport is ready (or startup failed). Startup failures
+    /// are returned synchronously, never hidden behind a running
+    /// handle.
+    pub fn start(config: McpServerConfig) -> Result<Self, McpSessionError> {
+        let McpServerConfig {
+            transport,
+            mode,
+            trusted_origins,
+            ledger_path,
+            renderer,
+            operator_available,
+            remove_ledger_on_stop,
+        } = config;
+        let thread_ledger = ledger_path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<
+            Result<(Arc<McpBridge>, Option<std::net::SocketAddr>), McpSessionError>,
+        >();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let join = std::thread::Builder::new()
+            .name("spiral-mcp-server".to_string())
+            .spawn(move || {
+                let setup = (|| -> Result<(tokio::runtime::Runtime, Arc<McpBridge>), McpSessionError> {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|err| {
+                            McpSessionError::InvalidConfig(format!("MCP runtime: {err}"))
+                        })?;
+                    let bridge = {
+                        let _entered = runtime.enter();
+                        let session = AgentPageSession::with_config(renderer)?;
+                        let runtime_handle = Arc::new(AgentRuntime::open(&thread_ledger).map_err(
+                            |err| McpSessionError::InvalidConfig(format!("agent ledger: {err}")),
+                        )?);
+                        McpBridge::new_with_operator_channel(
+                            runtime_handle,
+                            session,
+                            trusted_origins,
+                            mode,
+                            operator_available,
+                        )
+                    };
+                    Ok((runtime, bridge))
+                })();
+                let (runtime, bridge) = match setup {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                match transport {
+                    McpTransport::Stdio => {
+                        let _ = ready_tx.send(Ok((bridge.clone(), None)));
+                        let result = runtime.block_on(async move {
+                            let (stdin, stdout) = rmcp::transport::io::stdio();
+                            let running = rmcp::serve_server(McpHandler(bridge), (stdin, stdout))
+                                .await?;
+                            let cancellation = running.cancellation_token();
+                            let waiting = running.waiting();
+                            tokio::pin!(waiting);
+                            let mut stop_rx = stop_rx;
+                            tokio::select! {
+                                result = &mut waiting => {
+                                    result.map_err(|err| {
+                                        format!("MCP stdio server stopped: {err}")
+                                    })?;
+                                }
+                                _ = &mut stop_rx => {
+                                    cancellation.cancel();
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        &mut waiting,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                        });
+                        if let Err(err) = result {
+                            log::error!("{err}");
+                        }
+                    }
+                    McpTransport::LoopbackHttp { port } => {
+                        runtime.block_on(async move {
+                            match bridge
+                                .serve_http_loopback(HttpListenConfig::loopback(port))
+                                .await
+                            {
+                                Err(err) => {
+                                    let _ = ready_tx.send(Err(err));
+                                }
+                                Ok((addr, _token, mut task)) => {
+                                    let _ = ready_tx.send(Ok((bridge.clone(), Some(addr))));
+                                    let mut stop_rx = stop_rx;
+                                    tokio::select! {
+                                        _ = &mut stop_rx => {
+                                            task.abort();
+                                            let _ = task.await;
+                                        }
+                                        result = &mut task => {
+                                            match result {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(err)) => {
+                                                    log::error!("MCP HTTP server failed: {err}");
+                                                }
+                                                Err(err) => {
+                                                    log::error!("MCP HTTP server task failed: {err}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            })
+            .map_err(|err| {
+                McpSessionError::InvalidConfig(format!("spawn MCP server thread: {err}"))
+            })?;
+        let (bridge, bound) = match ready_rx.recv() {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                let _ = join.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = join.join();
+                return Err(McpSessionError::InvalidConfig(
+                    "MCP server thread stopped before starting".to_string(),
+                ));
+            }
+        };
+        Ok(Self {
+            bridge: Some(bridge),
+            transport,
+            bound,
+            stop: Some(stop_tx),
+            join: Some(join),
+            ledger_path,
+            remove_ledger_on_stop,
+        })
+    }
+
+    /// The bridge every tool call goes through, while running.
+    #[must_use]
+    pub fn bridge(&self) -> Option<Arc<McpBridge>> {
+        self.bridge.clone()
+    }
+
+    /// The transport this server was started with.
+    #[must_use]
+    pub fn transport(&self) -> McpTransport {
+        self.transport
+    }
+
+    /// The bound loopback address for HTTP transports.
+    #[must_use]
+    pub fn bound_addr(&self) -> Option<std::net::SocketAddr> {
+        self.bound
+    }
+
+    /// Whether the server thread is still alive.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| !join.is_finished())
+    }
+
+    /// Stop the transport and wait for the server thread to exit.
+    pub fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        self.bridge = None;
+        self.bound = None;
+        self.cleanup_ledger();
+    }
+
+    /// Block until the server thread exits on its own (stdio
+    /// client disconnect; HTTP stays up until stopped or the
+    /// process ends), then release resources.
+    pub fn wait(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        self.stop = None;
+        self.bridge = None;
+        self.bound = None;
+        self.cleanup_ledger();
+    }
+
+    fn cleanup_ledger(&mut self) {
+        if self.remove_ledger_on_stop {
+            match std::fs::remove_file(&self.ledger_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => log::warn!(
+                    "could not remove temporary agent ledger {}: {err}",
+                    self.ledger_path.display()
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for RunningMcpServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -2464,5 +2903,120 @@ mod tests {
             session.snapshot(None),
             Err(McpSessionError::NoPage)
         ));
+    }
+
+    #[test]
+    fn production_agent_renderer_config_scopes_profile() {
+        let config = AgentRendererConfig::production(Some(PathBuf::from("/profile")));
+        assert_eq!(
+            config.profile_dir,
+            Some(PathBuf::from("/profile/agent-renderer"))
+        );
+        assert!(
+            config
+                .broker_egress
+                .as_ref()
+                .is_some_and(|policy| !policy.allows_loopback()),
+            "agent server starts confined"
+        );
+        assert_eq!(AgentRendererConfig::production(None).profile_dir, None);
+    }
+
+    fn approval_test_session() -> AgentPageSession {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut session = AgentPageSession::with_config(AgentRendererConfig {
+            program: PathBuf::from("spiral-renderer"),
+            runtime_dir: std::env::temp_dir()
+                .join(format!("spiral-m361-approval-{}-{seq}", std::process::id())),
+            profile_dir: None,
+            broker_egress: None,
+            cookie_store: None,
+        })
+        .expect("agent session");
+        session.url = Some("https://shop.example/".to_string());
+        session.final_url = Some("https://shop.example/".to_string());
+        session.has_page = true;
+        session
+    }
+
+    fn approval_test_runtime(name: &str) -> (Arc<AgentRuntime>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("spiral-m361-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let runtime = Arc::new(AgentRuntime::open(dir.join("ledger.jsonl")).expect("runtime"));
+        (runtime, dir)
+    }
+
+    #[tokio::test]
+    async fn pending_approval_shows_exact_action_and_operator_decisions() {
+        let (runtime, dir) = approval_test_runtime("operator-decisions");
+        let bridge = McpBridge::new(
+            runtime,
+            approval_test_session(),
+            vec!["https://shop.example".to_string()],
+            AgentMode::Act,
+        );
+        let ask = bridge
+            .call_tool_gated("click", json!({"selector": "#buy"}), None)
+            .await;
+        let reference = match ask {
+            GatedCallOutcome::ApprovalRequired { reference, .. } => reference,
+            other => panic!("expected an approval Ask, got {other:?}"),
+        };
+        let pending = bridge.pending_approval().expect("pending approval");
+        assert_eq!(pending.reference, reference);
+        assert_eq!(pending.tool, "click");
+        assert_eq!(pending.parameters, json!({"selector": "#buy"}));
+        assert_eq!(bridge.pending_count(), 1);
+
+        assert!(bridge.operator_grant(&reference));
+        let mismatch = bridge
+            .call_tool_gated(
+                "submit_form",
+                json!({"selector": "#login"}),
+                Some(reference.clone()),
+            )
+            .await;
+        match mismatch {
+            GatedCallOutcome::Failed(text) => {
+                assert!(text.contains("issued for tool \"click\""), "{text}");
+            }
+            other => panic!("expected tool mismatch failure, got {other:?}"),
+        }
+        assert!(bridge.operator_refuse(&reference));
+        assert_eq!(bridge.pending_count(), 0);
+        let refused = bridge
+            .call_tool_gated("click", json!({"selector": "#buy"}), Some(reference))
+            .await;
+        assert!(
+            matches!(refused, GatedCallOutcome::Denied(ref text) if text.contains("operator refused")),
+            "{refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn no_operator_available_refuses_asks_fail_closed() {
+        let (runtime, dir) = approval_test_runtime("no-operator");
+        let bridge = McpBridge::new_with_operator_channel(
+            runtime,
+            approval_test_session(),
+            vec!["https://shop.example".to_string()],
+            AgentMode::Act,
+            false,
+        );
+        let outcome = bridge
+            .call_tool_gated("click", json!({"selector": "#buy"}), None)
+            .await;
+        match outcome {
+            GatedCallOutcome::Denied(text) => {
+                assert!(text.contains("no operator is available"), "{text}");
+            }
+            other => panic!("expected immediate refusal, got {other:?}"),
+        }
+        assert_eq!(bridge.pending_count(), 0);
+        assert!(bridge.pending_approval().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

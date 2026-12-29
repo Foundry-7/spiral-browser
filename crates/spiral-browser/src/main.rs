@@ -7,6 +7,7 @@
 //! spiral-browser [--out <path>] [--url <url> | <url>]
 //!                [--window [--fixture <alpha|beta>]]
 //!                [--agent-settings]
+//!                [--mcp-stdio | --mcp-http <port>]
 //!                [--update-status | --update-configure <url> |
 //!                 --update-check | --update-preflight]
 //!                [--update-dir <path>]
@@ -34,6 +35,18 @@
 //! (models.dev provider picker over the bundled snapshot) and
 //! exits — the same view the windowed settings surface renders.
 //!
+//! The agent (MCP) server is off by default and started by an
+//! explicit option (M3-61, ADR 0053): `--mcp-stdio` serves
+//! newline-delimited JSON-RPC on standard input/output, and
+//! `--mcp-http <port>` serves Streamable HTTP on loopback with
+//! the per-launch bearer token printed once to stderr (port 0
+//! binds an ephemeral port). With `--window` the server runs
+//! beside the window: the status strip says so, offers Stop MCP,
+//! and approval prompts appear over the page for the person at
+//! the browser to answer. Headless, nobody can answer, so Asks
+//! are refused fail-closed. `--history-dir` supplies the profile
+//! (`agent-server.json` settings and the persistent ledger).
+//!
 //! The update modes (M3-31, ADR 0051) are the settings surface
 //! for auto-update: `--update-status` prints the persisted
 //! source/outcome state, `--update-configure <url>` records the
@@ -50,6 +63,8 @@
 
 use std::path::{Path, PathBuf};
 
+use spiral_browser::mcp::{AgentRendererConfig, McpServerConfig, McpTransport, RunningMcpServer};
+use spiral_browser::settings::{agent_ledger_location, AgentServerSettings};
 use spiral_browser::{
     configure_update_source, fetch_render_and_write, fixture_by_name, production_pinned_keys,
     provider_picker, run_window, startup_update_preflight, update_settings_view, BrowserShell,
@@ -81,6 +96,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut update_configure: Option<String> = None;
     let mut update_check = false;
     let mut update_preflight = false;
+    let mut mcp_stdio = false;
+    let mut mcp_http: Option<u16> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -88,6 +105,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--hello" => hello = true,
             "--window" => window = true,
             "--agent-settings" => agent_settings = true,
+            "--mcp-stdio" => mcp_stdio = true,
+            "--mcp-http" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--mcp-http requires a port (0 for ephemeral)".into());
+                }
+                let port: u16 = args[i]
+                    .parse()
+                    .map_err(|_| format!("--mcp-http needs a port 0..=65535, got {:?}", args[i]))?;
+                mcp_http = Some(port);
+            }
             "--fixture" => {
                 i += 1;
                 if i >= args.len() {
@@ -147,6 +175,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => url = Some(other.to_string()),
         }
         i += 1;
+    }
+
+    let mcp_transport = match (mcp_stdio, mcp_http) {
+        (true, Some(_)) => {
+            return Err("--mcp-stdio and --mcp-http cannot be combined".into());
+        }
+        (true, None) => Some(McpTransport::Stdio),
+        (false, Some(port)) => Some(McpTransport::LoopbackHttp { port }),
+        (false, None) => None,
+    };
+    if mcp_transport.is_some()
+        && (hello
+            || agent_settings
+            || update_status
+            || update_configure.is_some()
+            || update_check
+            || update_preflight)
+    {
+        return Err("--mcp-stdio/--mcp-http run on their own (optionally with --window)".into());
     }
 
     if agent_settings {
@@ -279,6 +326,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let mcp_config = match mcp_transport {
+        Some(transport) => Some(build_mcp_config(
+            transport,
+            history_dir.as_deref(),
+            ephemeral,
+            window,
+        )?),
+        None => None,
+    };
+
+    if !window {
+        if let Some(config) = mcp_config.clone() {
+            let mut server = RunningMcpServer::start(config)
+                .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+            log::info!("MCP server started");
+            server.wait();
+            return Ok(());
+        }
+    }
+
     if window {
         // winit owns the main thread and blocks; no async work
         // happens before this point in window mode.
@@ -333,6 +400,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             history_dir,
             downloads_dir,
             ephemeral,
+            mcp: mcp_config,
             ..WindowConfig::default()
         };
         run_window(config, fixture)
@@ -368,6 +436,30 @@ fn now_unix() -> Result<u64, Box<dyn std::error::Error>> {
 /// updates inert — never the working directory.
 fn resolve_update_dir(flag: Option<PathBuf>, history_dir: Option<&Path>) -> Option<PathBuf> {
     flag.or_else(|| history_dir.map(|dir| dir.join("updates")))
+}
+
+/// Build the browser-owned MCP server configuration (M3-61):
+/// profile settings (mode, enrolled origins), ledger location,
+/// confined renderer session, and whether an operator can answer
+/// approval prompts (only when a window is open).
+fn build_mcp_config(
+    transport: McpTransport,
+    history_dir: Option<&Path>,
+    ephemeral: bool,
+    operator_available: bool,
+) -> Result<McpServerConfig, Box<dyn std::error::Error>> {
+    let profile_dir = if ephemeral { None } else { history_dir };
+    let settings = AgentServerSettings::load(profile_dir)?;
+    let (ledger_path, remove_ledger_on_stop) = agent_ledger_location(profile_dir, ephemeral);
+    Ok(McpServerConfig {
+        transport,
+        mode: settings.mode,
+        trusted_origins: settings.trusted_origins,
+        ledger_path,
+        renderer: AgentRendererConfig::production(profile_dir.map(Path::to_path_buf)),
+        operator_available,
+        remove_ledger_on_stop,
+    })
 }
 
 async fn run_headless(
