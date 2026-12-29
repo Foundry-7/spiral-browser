@@ -183,11 +183,10 @@ pub struct ResolvedStyle {
     /// `background-color` value. Not inherited; `None`
     /// initial is transparent.
     pub background_color: Option<Value>,
-    /// `background-image` URL reference, extracted from a
-    /// quoted `url("…")` in the longhand or the `background`
-    /// shorthand (M3-52). Not inherited. Unquoted `url(…)`
-    /// references fail in the CSS parser and never reach
-    /// here (recorded subset, M3-13).
+    /// `background-image` URL reference, extracted from
+    /// a `url("…")` or unquoted `url(…)` in the longhand
+    /// or the `background` shorthand (M3-52; unquoted
+    /// forms tokenise since M3-78). Not inherited.
     pub background_image: Option<String>,
     /// `border-top-color` value. Not inherited; `None`
     /// initial is `currentColor`.
@@ -203,6 +202,11 @@ pub struct ResolvedStyle {
     pub border_left_color: Option<Value>,
     /// `opacity` (not inherited; 1.0 is fully opaque).
     pub opacity: f32,
+    /// `z-index` integer (`None` is `auto`; not
+    /// inherited, initial `auto`). Paint consumes it
+    /// for stacking order (M3-78); layout reads it for
+    /// nothing (positioning already resolved).
+    pub z_index: Option<i32>,
 }
 
 impl Default for ResolvedStyle {
@@ -276,6 +280,7 @@ impl Default for ResolvedStyle {
             border_bottom_color: None,
             border_left_color: None,
             opacity: 1.0,
+            z_index: None,
         }
     }
 }
@@ -1074,6 +1079,7 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "justify-self",
     "justify-items",
     "order",
+    "z-index",
     "gap",
     "row-gap",
     "column-gap",
@@ -1862,19 +1868,21 @@ fn media_type_matches(media_type: &str) -> bool {
 }
 
 /// Evaluate one parenthesised media condition. Returns
-/// `None` for malformed or unsupported syntax (range
-/// comparisons such as `(width > 600px)`), which makes
-/// the whole query not match; a well-formed condition
-/// over an unsupported feature is simply false.
+/// `None` for malformed or unsupported syntax, which
+/// makes the whole query not match; a well-formed
+/// condition over an unsupported feature is simply
+/// false. Range comparisons (`(width > 600px)`,
+/// `(400px < width < 800px)`) evaluate in the range
+/// arms below (M3-78).
 fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
     let cond = cond.trim();
     if cond.is_empty() {
         return None;
     }
-    // Range syntax (`(width > 600px)`, `(400px < width)`)
-    // is well-formed MQ4 but not evaluated here.
+    // Range syntax (`(width > 600px)`, `(400px < width)`,
+    // chained `(400px <= width < 800px)`).
     if cond.bytes().any(|b| matches!(b, b'<' | b'>' | b'=')) {
-        return None;
+        return media_range_condition_matches(cond, media);
     }
     let (feature, raw_value) = match split_first_top_level_colon(cond) {
         Some((name, raw)) => (name.trim(), Some(raw.trim())),
@@ -1957,9 +1965,120 @@ fn media_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
                 _ => bits >= 8.0,
             }
         }
-        // Every other feature (resolution, grid,
-        // update, colour-gamut, …) is unsupported: a
-        // well-formed condition over it is false.
+        // Deprecated MQ3 device-* aliases evaluate
+        // against the viewport, as browsers keep them.
+        "device-width" => return media_length_feature("", media.width, value, media),
+        "min-device-width" => {
+            return media_length_feature("min-", media.width, value, media);
+        }
+        "max-device-width" => {
+            return media_length_feature("max-", media.width, value, media);
+        }
+        "device-height" => return media_length_feature("", media.height, value, media),
+        "min-device-height" => {
+            return media_length_feature("min-", media.height, value, media);
+        }
+        "max-device-height" => {
+            return media_length_feature("max-", media.height, value, media);
+        }
+        // Resolution: layout works in CSS pixels at
+        // the 96dpi anchor, so the density is 1dppx.
+        "resolution" | "min-resolution" | "max-resolution" => {
+            let Some(raw) = value else {
+                return Some(feature == "resolution");
+            };
+            let limit = parse_media_resolution(raw)?;
+            let actual = 1.0_f32;
+            if !limit.is_finite() {
+                // `resolution: infinite` compares
+                // exactly: 1dppx is below infinity,
+                // so only the `max-` form matches.
+                return Some(match feature {
+                    "resolution" => actual == limit,
+                    "min-resolution" => actual >= limit,
+                    _ => actual <= limit,
+                });
+            }
+            let tolerance = 1e-6 * limit.max(actual).max(1.0);
+            match feature {
+                "resolution" => (actual - limit).abs() <= tolerance,
+                "min-resolution" => actual + tolerance >= limit,
+                _ => actual <= limit + tolerance,
+            }
+        }
+        // Bit-depth features this engine renders at
+        // zero: not monochrome, no colour index.
+        "monochrome" | "min-monochrome" | "max-monochrome" | "color-index" | "min-color-index"
+        | "max-color-index" => {
+            let Some(raw) = value else {
+                return Some(false);
+            };
+            let bits: f32 = raw.trim().parse().ok()?;
+            if bits < 0.0 || !bits.is_finite() {
+                return None;
+            }
+            match feature {
+                "monochrome" | "color-index" => bits == 0.0,
+                s if s.starts_with("min-") => bits <= 0.0,
+                _ => bits >= 0.0,
+            }
+        }
+        // Discrete features with a single known value
+        // for this engine (M3-78). A bare feature is
+        // the boolean-context form: true when the
+        // engine's value is neither `none` nor `0`.
+        "grid" => match value {
+            None => false,
+            Some("0") => true,
+            Some("1") => false,
+            Some(_) => return None,
+        },
+        "color-gamut" => match value {
+            None | Some("srgb") => true,
+            Some("p3" | "rec2020") => false,
+            Some(_) => return None,
+        },
+        "update" => match value {
+            None | Some("fast") => true,
+            Some("slow" | "none") => false,
+            Some(_) => return None,
+        },
+        "dynamic-range" => match value {
+            None | Some("standard") => true,
+            Some("high") => false,
+            Some(_) => return None,
+        },
+        "inverted-colors" => match value {
+            Some("none") => true,
+            None | Some("inverted") => false,
+            Some(_) => return None,
+        },
+        "forced-colors" => match value {
+            Some("none") => true,
+            None | Some("active") => false,
+            Some(_) => return None,
+        },
+        "environment-blending" => match value {
+            None | Some("opaque") => true,
+            Some("additive" | "subtractive") => false,
+            Some(_) => return None,
+        },
+        "prefers-reduced-transparency" => match value {
+            None | Some("no-preference") => true,
+            Some("reduce") => false,
+            Some(_) => return None,
+        },
+        "scan" => match value {
+            None | Some("progressive") => true,
+            Some("interlace") => false,
+            Some(_) => return None,
+        },
+        // Every other feature (scripting, overflow-*,
+        // horizontal/vertical — no such media features
+        // exist; only the `*-viewport-segments` forms
+        // do, and those stay unsupported here), …) is
+        // unsupported: a well-formed condition over it
+        // is false.
         _ => false,
     })
 }
@@ -2068,6 +2187,254 @@ fn parse_media_ratio(text: &str) -> Option<(f32, f32)> {
     } else {
         None
     }
+}
+
+/// Parse a media resolution to dppx (device pixels
+/// per CSS pixel). `dpi` anchors at 96 per MQ spec;
+/// `x` is a synonym for `dppx`; `infinite` is the
+/// spec's unbounded value. Unitless and negative
+/// values are invalid.
+fn parse_media_resolution(text: &str) -> Option<f32> {
+    let text = text.trim().to_ascii_lowercase();
+    if text == "infinite" {
+        return Some(f32::INFINITY);
+    }
+    let bytes = text.as_bytes();
+    let num_end = media_number_end(bytes)?;
+    let (number, unit) = text.split_at(num_end);
+    let value: f32 = number.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let dppx = match unit.trim() {
+        "dppx" | "x" => value,
+        "dpi" => value / 96.0,
+        "dpcm" => value * 2.54 / 96.0,
+        _ => return None,
+    };
+    Some(dppx)
+}
+
+/// Byte index just past the numeric prefix of a media
+/// value (optional sign, digits, fraction, exponent),
+/// or `None` when no digit is present. Shared by the
+/// resolution parser; `parse_media_length` keeps its
+/// inline copy.
+fn media_number_end(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut has_digit = i > digits_start;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let fraction_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_digit |= i > fraction_start;
+    }
+    if !has_digit {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    Some(i)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RangeOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl RangeOp {
+    fn apply(self, lhs: f32, rhs: f32) -> bool {
+        match self {
+            RangeOp::Lt => lhs < rhs,
+            RangeOp::Le => lhs <= rhs,
+            RangeOp::Gt => lhs > rhs,
+            RangeOp::Ge => lhs >= rhs,
+            RangeOp::Eq => {
+                if !lhs.is_finite() || !rhs.is_finite() {
+                    // An infinite operand (`resolution:
+                    // infinite`) equates only with itself;
+                    // a tolerance against infinity would
+                    // equate everything with it.
+                    lhs == rhs
+                } else {
+                    let tolerance = 0.01 + 1e-6 * lhs.abs().max(rhs.abs());
+                    (lhs - rhs).abs() <= tolerance
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate a range media condition such as
+/// `(width > 600px)`, `(600px < width)` or the chained
+/// `(400px <= width < 800px)`. Exactly one operand is
+/// the feature name (the exact, unprefixed name, per
+/// MQ4); a well-formed range over an unsupported
+/// feature is false, and malformed syntax (no feature,
+/// two features, a prefixed feature, an unparseable
+/// value) never matches.
+fn media_range_condition_matches(cond: &str, media: &MediaContext) -> Option<bool> {
+    // Split into operands and operators at nesting
+    // depth zero.
+    let mut operands: Vec<String> = Vec::new();
+    let mut ops: Vec<RangeOp> = Vec::new();
+    let chars: Vec<char> = cond.chars().collect();
+    let mut current = String::new();
+    let mut depth: i32 = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' | ']' => {
+                depth -= 1;
+                current.push(c);
+            }
+            '<' | '>' | '=' if depth == 0 => {
+                let op = match (c, chars.get(i + 1)) {
+                    ('<', Some('=')) => {
+                        i += 2;
+                        RangeOp::Le
+                    }
+                    ('>', Some('=')) => {
+                        i += 2;
+                        RangeOp::Ge
+                    }
+                    ('<', _) => {
+                        i += 1;
+                        RangeOp::Lt
+                    }
+                    ('>', _) => {
+                        i += 1;
+                        RangeOp::Gt
+                    }
+                    _ => {
+                        i += 1;
+                        RangeOp::Eq
+                    }
+                };
+                operands.push(std::mem::take(&mut current));
+                ops.push(op);
+                continue;
+            }
+            _ => current.push(c),
+        }
+        i += 1;
+    }
+    operands.push(current);
+    if ops.is_empty() || operands.len() != ops.len() + 1 {
+        return None;
+    }
+    let trimmed: Vec<String> = operands
+        .iter()
+        .map(|operand| operand.trim().to_ascii_lowercase())
+        .collect();
+    if trimmed.iter().any(|operand| operand.is_empty()) {
+        return None;
+    }
+    // The feature operand is the one bare name (a
+    // single ident token); every other operand must be
+    // a value for that feature.
+    let is_name = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    let mut feature_positions: Vec<usize> = trimmed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, text)| is_name(text).then_some(idx))
+        .collect();
+    // `infinite` is a resolution value, not a second
+    // feature: beside a `resolution` operand it parses
+    // as that feature's unbounded value.
+    if trimmed.iter().any(|text| text == "resolution") {
+        feature_positions.retain(|&idx| trimmed[idx] != "infinite");
+    }
+    if feature_positions.len() != 1 {
+        return None;
+    }
+    let feature_idx = feature_positions[0];
+    let feature = trimmed[feature_idx].as_str();
+    if feature.starts_with("min-") || feature.starts_with("max-") {
+        // Range syntax uses the exact feature name.
+        return None;
+    }
+    // The feature's own numeric value.
+    let feature_value = |name: &str| -> Option<f32> {
+        match name {
+            "width" => Some(media.width),
+            "height" => Some(media.height),
+            "aspect-ratio" => {
+                if media.height > 0.0 {
+                    Some(media.width / media.height)
+                } else {
+                    None
+                }
+            }
+            "resolution" => Some(1.0),
+            _ => None,
+        }
+    };
+    let Some(feature_value) = feature_value(feature) else {
+        // Well-formed over an unsupported feature.
+        return Some(false);
+    };
+    let other_value = |text: &str| -> Option<f32> {
+        match feature {
+            "width" | "height" => parse_media_length(text, media),
+            "aspect-ratio" => {
+                let (a, b) = parse_media_ratio(text)?;
+                Some(a / b)
+            }
+            _ => parse_media_resolution(text),
+        }
+    };
+    let values: Vec<f32> = trimmed
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            if idx == feature_idx {
+                Some(feature_value)
+            } else {
+                other_value(text)
+            }
+        })
+        .collect::<Option<Vec<f32>>>()?;
+    Some(
+        ops.iter()
+            .enumerate()
+            .all(|(idx, op)| op.apply(values[idx], values[idx + 1])),
+    )
 }
 
 /// The first `:` at nesting depth zero, as byte halves
@@ -3196,6 +3563,17 @@ fn build_style(pool: &[DeclEntry], parent: &ResolvedStyle, tag: &str) -> Resolve
         parent.order as f32,
         defaults.order as f32,
     ) as i32;
+    // `z-index` is not inherited and its initial is
+    // `auto` (no stacking level); an explicit
+    // `inherit` takes the parent's level.
+    style.z_index = match effective_folded(pool, "z-index", false) {
+        EffectiveValue::Concrete(value) => match &value {
+            Value::Number(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i32),
+            _ => None,
+        },
+        EffectiveValue::Inherited => parent.z_index,
+        EffectiveValue::Initial => None,
+    };
 
     style.row_gap = plain_value(
         effective_folded(pool, "row-gap", false),
@@ -3979,8 +4357,9 @@ fn sibling_position(siblings: &[NodeId], node_id: NodeId, from_end: bool) -> Opt
 /// argument fails to parse and the pseudo-class does not
 /// match). `:not()` / `:is()` / `:where()` evaluate
 /// their selector-list argument against the element
-/// itself (M3-13); `:has()` is not evaluated and never
-/// matches statically.
+/// itself (M3-13); `:has()` evaluates its relative
+/// selector list against the element's descendants and
+/// following siblings (M3-78).
 fn matches_pseudo_class(dom: &Dom, node_id: NodeId, name: &str, arg: Option<&str>) -> bool {
     // ASCII-lowercased dispatch without allocating: every
     // recognised pseudo-class name fits the buffer, and a
@@ -4057,8 +4436,125 @@ fn matches_pseudo_class(dom: &Dom, node_id: NodeId, name: &str, arg: Option<&str
                 any
             }
         }
+        "has" => {
+            // Relative selector list (M3-78): each
+            // alternative is anchored at this element
+            // (`:scope` in spec terms) — an implicit
+            // descendant combinator, or the leading
+            // explicit combinator the argument carries.
+            let Some(arg) = arg else {
+                return false;
+            };
+            let Ok(list) = spiral_fmt::parse_selector_list_str(arg) else {
+                return false;
+            };
+            list.alternatives
+                .iter()
+                .any(|selector| matches_relative_selector(dom, node_id, selector))
+        }
         _ => false,
     }
+}
+
+/// Whether an element related to `anchor` by `combinator`
+/// matches the tail of a `:has()` relative selector,
+/// walking the remaining steps outward from the anchor.
+fn matches_relative_selector(dom: &Dom, anchor: NodeId, selector: &ComplexSelector) -> bool {
+    let steps = &selector.steps;
+    if steps.is_empty() {
+        return false;
+    }
+    // The selector parser stores a leading explicit
+    // combinator (`:has(> .a)`) as a phantom first step
+    // with an empty compound and the combinator joining
+    // it to the next step. An argument without one
+    // scopes implicitly by descendant.
+    let (leading, first) = match steps.first() {
+        Some(step)
+            if step.compound == CompoundSelector::default()
+                && step.combinator.is_some()
+                && steps.len() > 1 =>
+        {
+            (step.combinator.unwrap_or(Combinator::Descendant), 1)
+        }
+        _ => (Combinator::Descendant, 0),
+    };
+    has_chain_matches(dom, anchor, steps, first, leading)
+}
+
+fn has_chain_matches(
+    dom: &Dom,
+    from: NodeId,
+    steps: &[ComplexSelectorStep],
+    idx: usize,
+    combinator: Combinator,
+) -> bool {
+    for candidate in related_elements(dom, from, combinator) {
+        if !matches_compound(dom, candidate, &steps[idx].compound) {
+            continue;
+        }
+        if idx + 1 == steps.len() {
+            return true;
+        }
+        let next = steps[idx].combinator.unwrap_or(Combinator::Descendant);
+        if has_chain_matches(dom, candidate, steps, idx + 1, next) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Element nodes related to `node_id` by one combinator
+/// step, in document order.
+fn related_elements(dom: &Dom, node_id: NodeId, combinator: Combinator) -> Vec<NodeId> {
+    let is_element = |id: NodeId| matches!(dom.get_node(id), Some(spiral_dom::Node::Element(_)));
+    match combinator {
+        Combinator::Child => dom
+            .get_children(node_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| is_element(*id))
+            .collect(),
+        Combinator::Descendant => {
+            // Iterative pre-order walk: depth here is
+            // capped by the DOM, not the call stack.
+            let mut out = Vec::new();
+            let mut stack: Vec<NodeId> = dom.get_children(node_id).unwrap_or_default();
+            stack.reverse();
+            while let Some(id) = stack.pop() {
+                let mut children = dom.get_children(id).unwrap_or_default();
+                children.reverse();
+                stack.extend(children);
+                if is_element(id) {
+                    out.push(id);
+                }
+            }
+            out
+        }
+        Combinator::NextSibling => match get_next_sibling_element(dom, node_id) {
+            Some(sibling) => vec![sibling],
+            None => Vec::new(),
+        },
+        Combinator::SubsequentSibling => {
+            let mut out = Vec::new();
+            let mut curr = get_next_sibling_element(dom, node_id);
+            while let Some(sibling) = curr {
+                out.push(sibling);
+                curr = get_next_sibling_element(dom, sibling);
+            }
+            out
+        }
+    }
+}
+
+fn get_next_sibling_element(dom: &Dom, node_id: NodeId) -> Option<NodeId> {
+    let parent_id = dom.get_parent(node_id)?;
+    let children = dom.get_children(parent_id)?;
+    let pos = children.iter().position(|&id| id == node_id)?;
+    children[pos + 1..]
+        .iter()
+        .copied()
+        .find(|&sibling_id| matches!(dom.get_node(sibling_id), Some(spiral_dom::Node::Element(_))))
 }
 
 /// Parse an `An+B` micro-syntax argument (`odd`, `even`,
@@ -4766,8 +5262,72 @@ mod tests {
         assert!(!matches_pseudo_class(&dom, p, "not", None));
         assert!(!matches_pseudo_class(&dom, p, "is", Some("")));
         assert!(!matches_pseudo_class(&dom, p, "not", Some(".a,,")));
-        // :has() is not evaluated statically.
+        // :has() over a childless element matches
+        // nothing (there is no descendant or sibling).
         assert!(!matches_pseudo_class(&dom, p, "has", Some("*")));
+    }
+
+    #[test]
+    fn has_pseudo_class_matches_relatives() {
+        // section > (h2, div.wrap > span.deep, p.next)
+        let mut dom = Dom::new();
+        let section = dom.create_element("section");
+        dom.append_child(dom.root, section).unwrap();
+        let heading = dom.create_element("h2");
+        dom.append_child(section, heading).unwrap();
+        let wrap = dom.create_element("div");
+        dom.append_child(section, wrap).unwrap();
+        dom.set_attribute(wrap, "class", "wrap").expect("class");
+        let deep = dom.create_element("span");
+        dom.append_child(wrap, deep).unwrap();
+        dom.set_attribute(deep, "class", "deep").expect("class");
+        let next = dom.create_element("p");
+        dom.append_child(section, next).unwrap();
+        dom.set_attribute(next, "class", "next").expect("class");
+
+        // Implicit descendant scope, child scope, and
+        // chained compounds through a descendant.
+        assert!(matches_pseudo_class(&dom, section, "has", Some(".deep")));
+        assert!(matches_pseudo_class(&dom, section, "has", Some("> .wrap")));
+        assert!(matches_pseudo_class(
+            &dom,
+            section,
+            "has",
+            Some(".wrap .deep")
+        ));
+        assert!(!matches_pseudo_class(&dom, section, "has", Some("> .deep")));
+        // The anchor itself is not its own descendant:
+        // `.wrap` on the anchor does not satisfy a
+        // descendant `.wrap` requirement.
+        assert!(matches_pseudo_class(&dom, wrap, "has", Some(".deep")));
+        assert!(!matches_pseudo_class(
+            &dom,
+            wrap,
+            "has",
+            Some(".wrap .deep")
+        ));
+        // Sibling scopes from the heading.
+        assert!(matches_pseudo_class(&dom, heading, "has", Some("+ .wrap")));
+        assert!(matches_pseudo_class(&dom, heading, "has", Some("~ .next")));
+        assert!(!matches_pseudo_class(&dom, heading, "has", Some("+ .next")));
+        // Selector lists and unparseable arguments.
+        assert!(matches_pseudo_class(
+            &dom,
+            section,
+            "has",
+            Some(".missing, > .wrap")
+        ));
+        assert!(!matches_pseudo_class(&dom, section, "has", Some(".a,,")));
+        assert!(!matches_pseudo_class(&dom, section, "has", None));
+        // Through the cascade: only the section with a
+        // matching descendant takes the declaration.
+        let sheet = spiral_fmt::parse_css(
+            "section:has(> .wrap) { width: 7px; } section:has(.missing) { height: 9px; }",
+        )
+        .expect("css");
+        let style = ResolvedStyle::resolve(&dom, section, &sheet);
+        assert_eq!(style.width, Some(Value::Length(7.0)));
+        assert_eq!(style.height, None);
     }
 
     #[test]
@@ -4962,14 +5522,56 @@ mod tests {
             ),
             None
         );
-        // Range syntax is unsupported and never matches.
+        // Range syntax evaluates against the viewport
+        // (M3-78): value-first, feature-first and
+        // chained forms, plus `not` negation.
         assert_eq!(
             at(
                 "@media (width > 600px) { div { width: 5px; } }",
                 1024.0,
                 768.0
             ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (width > 2000px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
             None
+        );
+        assert_eq!(
+            at(
+                "@media (600px < width) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (400px <= width < 1200px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(
+            at(
+                "@media (400px <= width < 1000px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "@media not (width > 2000px) { div { width: 5px; } }",
+                1024.0,
+                768.0
+            ),
+            Some(Value::Length(5.0))
         );
         // Unknown features are false (and negate cleanly).
         assert_eq!(
@@ -5070,6 +5672,115 @@ mod tests {
                 1024.0,
                 768.0
             ),
+            Some(Value::Length(5.0))
+        );
+    }
+
+    #[test]
+    fn media_range_and_remaining_features_evaluate() {
+        let width = |css: &str| styled_media(css, 1024.0, 768.0).width;
+        let yes = |cond: &str| width(&format!("@media {} {{ div {{ width: 5px; }} }}", cond));
+        // Height, equality, reversed-chained and
+        // aspect-ratio ranges.
+        assert_eq!(yes("(height >= 768px)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(height > 768px)"), None);
+        assert_eq!(yes("(width = 1024px)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(1200px > width > 400px)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(aspect-ratio > 1/1)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(aspect-ratio < 1/1)"), None);
+        // Compact spelling without spaces.
+        assert_eq!(yes("(width>600px)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(width<=600px)"), None);
+        // Resolution at the 96dpi anchor.
+        assert_eq!(yes("(resolution: 1dppx)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution: 96dpi)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution: 2dppx)"), None);
+        assert_eq!(yes("(min-resolution: 2dppx)"), None);
+        assert_eq!(yes("(max-resolution: 2dppx)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution > 1dppx)"), None);
+        assert_eq!(yes("(resolution >= 1dppx)"), Some(Value::Length(5.0)));
+        // `infinite` is a valid resolution value: at
+        // 1dppx only the `max-` and less-than forms hold.
+        assert_eq!(yes("(resolution: infinite)"), None);
+        assert_eq!(yes("(min-resolution: infinite)"), None);
+        assert_eq!(yes("(max-resolution: infinite)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution < infinite)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(resolution > infinite)"), None);
+        assert_eq!(yes("(resolution >= infinite)"), None);
+        assert_eq!(yes("(resolution = infinite)"), None);
+        assert_eq!(
+            width("@media not (resolution: infinite) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // Discrete features at this engine's values.
+        assert_eq!(yes("(grid: 0)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(grid: 1)"), None);
+        assert_eq!(yes("(grid)"), None);
+        assert_eq!(yes("(monochrome: 0)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(min-monochrome: 1)"), None);
+        assert_eq!(yes("(color-index: 0)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(color-gamut: srgb)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(color-gamut: p3)"), None);
+        assert_eq!(yes("(color-gamut)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(update: fast)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(update: slow)"), None);
+        assert_eq!(yes("(dynamic-range: standard)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(dynamic-range: high)"), None);
+        // `highest` is no `dynamic-range` value, so the
+        // query is malformed and `not` cannot rescue it.
+        assert_eq!(yes("(dynamic-range: highest)"), None);
+        assert_eq!(
+            width("@media not (dynamic-range: highest) { div { width: 5px; } }"),
+            None
+        );
+        assert_eq!(yes("(inverted-colors: none)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(forced-colors: none)"), Some(Value::Length(5.0)));
+        assert_eq!(
+            yes("(environment-blending: opaque)"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(yes("(environment-blending: subtractive)"), None);
+        assert_eq!(
+            width("@media not (environment-blending: subtractive) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // `multiply` is no `environment-blending` value.
+        assert_eq!(yes("(environment-blending: multiply)"), None);
+        assert_eq!(
+            yes("(prefers-reduced-transparency: no-preference)"),
+            Some(Value::Length(5.0))
+        );
+        // No `horizontal`/`vertical` media features
+        // exist: both are unsupported (false) and negate.
+        assert_eq!(yes("(horizontal)"), None);
+        assert_eq!(yes("(vertical)"), None);
+        assert_eq!(
+            width("@media not (horizontal) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        assert_eq!(yes("(scan: progressive)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(scan: interlace)"), None);
+        assert_eq!(
+            width("@media not (scan: interlace) { div { width: 5px; } }"),
+            Some(Value::Length(5.0))
+        );
+        // `interlaced` is no `scan` value.
+        assert_eq!(yes("(scan: interlaced)"), None);
+        // Deprecated device aliases track the viewport.
+        assert_eq!(yes("(min-device-width: 600px)"), Some(Value::Length(5.0)));
+        assert_eq!(yes("(max-device-height: 100px)"), None);
+        // Malformed ranges never match, `not` included;
+        // a prefixed feature in range syntax is
+        // malformed; an unknown feature is false and
+        // negates.
+        assert_eq!(yes("(width >)"), None);
+        assert_eq!(yes("(> 600px)"), None);
+        assert_eq!(yes("(min-width > 600px)"), None);
+        assert_eq!(yes("(width > height)"), None);
+        assert_eq!(width("@media not (width >) { div { width: 5px; } }"), None);
+        assert_eq!(yes("(unknown-thing > 5px)"), None);
+        assert_eq!(
+            width("@media not (unknown-thing > 5px) { div { width: 5px; } }"),
             Some(Value::Length(5.0))
         );
     }
@@ -5370,6 +6081,28 @@ mod tests {
         assert_eq!(style.background_image, None);
         let (_, _, style) = styled("div { color: red; }");
         assert_eq!(style.background_image, None);
+        // Unquoted url() reaches the cascade too (M3-78).
+        let (_, _, style) = styled("div { background-image: url(/x.png); }");
+        assert_eq!(style.background_image.as_deref(), Some("/x.png"));
+        let (_, _, style) = styled("div { background: url(images/y.png) red; }");
+        assert_eq!(style.background_image.as_deref(), Some("images/y.png"));
+    }
+
+    #[test]
+    fn z_index_resolves_integer_auto_and_inherit() {
+        let (_, _, style) = styled("div { z-index: -3; }");
+        assert_eq!(style.z_index, Some(-3));
+        let (_, _, style) = styled("div { z-index: auto; }");
+        assert_eq!(style.z_index, None);
+        let (_, _, style) = styled("div { width: 1px; }");
+        assert_eq!(style.z_index, None);
+        // Not inherited by default; explicit inherit
+        // takes the parent's level.
+        let (dom, _, child, sheet) =
+            two_elements("div { z-index: 4; } p { z-index: inherit; }", "div", "p");
+        assert_eq!(ResolvedStyle::resolve(&dom, child, &sheet).z_index, Some(4));
+        let (dom, _, child, sheet) = two_elements("div { z-index: 4; }", "div", "p");
+        assert_eq!(ResolvedStyle::resolve(&dom, child, &sheet).z_index, None);
     }
 
     #[test]

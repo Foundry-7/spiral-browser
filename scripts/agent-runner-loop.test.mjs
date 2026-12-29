@@ -440,15 +440,19 @@ describe('hand-in', () => {
 });
 
 describe('claimingPrs', () => {
-  it('only open or merged PRs hold a claim; a closed one lets the task be re-run', () => {
+  it('only open PRs hold a claim; closed or merged letting the task be re-run', () => {
+    // A merged PR whose task file is still `todo` is a planning slice
+    // (PR #125 created the M3-31 ticket and merged), not a claim: the
+    // claim check separately refuses any status other than `todo`.
     assert.deepEqual(claimingPrs([{ number: 12, state: 'CLOSED' }]), []);
+    assert.deepEqual(claimingPrs([{ number: 9, state: 'MERGED' }]), []);
     assert.deepEqual(
       claimingPrs([
         { number: 12, state: 'CLOSED' },
         { number: 13, state: 'OPEN' },
         { number: 9, state: 'MERGED' },
       ]),
-      [13, 9],
+      [13],
     );
   });
 });

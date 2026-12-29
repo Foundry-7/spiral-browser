@@ -4,14 +4,23 @@
 //! dense), content-based track sizing, container and item
 //! alignment, gaps, and `subgrid` track inheritance.
 //!
-//! Approximations recorded in the M2-07 task Result: named grid
-//! lines are treated as `auto`, `repeat(auto-fill/auto-fit)`
-//! expands once, spanning-item deficit distributes equally over
-//! flexible tracks in the span, and the CSS parser in
-//! `spiral-fmt` currently rejects commas and slashes in values,
-//! so `repeat()`/`minmax()`/slash shorthands are reachable from
+//! Approximations recorded in the M2-07 task Result:
+//! spanning-item deficit distributes equally over flexible
+//! tracks in the span, and the CSS parser in `spiral-fmt`
+//! currently rejects commas and slashes in values, so
+//! `repeat()`/`minmax()`/slash shorthands are reachable from
 //! programmatically built values while the longhand placement
 //! properties work end to end from parsed CSS.
+//!
+//! M3-78 updates two of those: named lines (`[name]` groups
+//! recorded by the fmt parser as keyword parts, placement by
+//! name with an optional occurrence) resolve against the
+//! explicit grid, and `repeat(auto-fill/auto-fit, …)` expands
+//! to the largest repetition count that fits the container
+//! along that axis (tracks before the repetition count toward
+//! the space; an indefinite axis or a content-sized pattern
+//! expands once). `auto-fit` shares the expansion: empty
+//! auto-fit tracks are not yet collapsed (recorded subset).
 
 use crate::block::{
     apply_relative_shift, border_box_size, containing_block_for, layout_box, layout_text_box, Hint,
@@ -62,12 +71,50 @@ enum TrackSize {
     MinMax(Box<TrackSize>, Box<TrackSize>),
 }
 
-fn parse_track_value(val: &Value, out: &mut Vec<TrackSize>) {
+/// Context for `repeat(auto-fill/auto-fit, …)` expansion:
+/// the definite container size along the axis (when
+/// known) and the axis gap, from which the repetition
+/// count is computed at parse time.
+#[derive(Debug, Clone, Copy)]
+struct RepeatContext {
+    container_size: Option<f32>,
+    gap: f32,
+}
+
+/// Record `names` against line `line_idx` (0-based),
+/// growing the line-name table so it always holds one
+/// entry per line up to the current track count.
+fn record_line_names(line_names: &mut Vec<Vec<String>>, line_idx: usize, names: Vec<String>) {
+    if line_names.len() <= line_idx {
+        line_names.resize(line_idx + 1, Vec::new());
+    }
+    line_names[line_idx].extend(names);
+}
+
+fn parse_track_value(
+    val: &Value,
+    out: &mut Vec<TrackSize>,
+    line_names: &mut Vec<Vec<String>>,
+    repeat_ctx: RepeatContext,
+) {
     match val {
         Value::Length(px) => out.push(TrackSize::Fixed(*px)),
         Value::Number(n) => out.push(TrackSize::Fixed(*n)),
         Value::Percentage(pct) => out.push(TrackSize::Percentage(*pct)),
         Value::Keyword(kw) => {
+            // A bracketed keyword part is a grid line
+            // name list (`[main-start other]`, recorded
+            // by the fmt value parser): it names the
+            // line at the current track count and adds
+            // no track.
+            if let Some(inner) = kw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let names: Vec<String> = inner
+                    .split_whitespace()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                record_line_names(line_names, out.len(), names);
+                return;
+            }
             let lower = kw.to_lowercase();
             if let Some(fr) = lower.strip_suffix("fr") {
                 if let Ok(factor) = fr.parse::<f32>() {
@@ -79,15 +126,16 @@ fn parse_track_value(val: &Value, out: &mut Vec<TrackSize>) {
         }
         Value::List(parts) => {
             for part in parts {
-                parse_track_value(part, out);
+                parse_track_value(part, out, line_names, repeat_ctx);
             }
         }
         Value::Function(name, args) => match name.as_str() {
             "minmax" if args.len() >= 2 => {
                 let mut min_out = Vec::new();
                 let mut max_out = Vec::new();
-                parse_track_value(&args[0], &mut min_out);
-                parse_track_value(&args[1], &mut max_out);
+                let mut discard: Vec<Vec<String>> = Vec::new();
+                parse_track_value(&args[0], &mut min_out, &mut discard, repeat_ctx);
+                parse_track_value(&args[1], &mut max_out, &mut discard, repeat_ctx);
                 let min = min_out.into_iter().next().unwrap_or(TrackSize::Auto);
                 let max = max_out.into_iter().next().unwrap_or(TrackSize::Auto);
                 out.push(TrackSize::MinMax(Box::new(min), Box::new(max)));
@@ -95,14 +143,18 @@ fn parse_track_value(val: &Value, out: &mut Vec<TrackSize>) {
             "repeat" if args.len() >= 2 => {
                 let count = match &args[0] {
                     Value::Number(n) => (*n as usize).min(1024),
+                    Value::Keyword(kw)
+                        if kw.eq_ignore_ascii_case("auto-fill")
+                            || kw.eq_ignore_ascii_case("auto-fit") =>
+                    {
+                        auto_repeat_count(args, out, repeat_ctx)
+                    }
                     _ => 1,
                 };
-                let mut inner: Vec<TrackSize> = Vec::new();
-                for arg in &args[1..] {
-                    parse_track_value(arg, &mut inner);
-                }
                 for _ in 0..count.max(1) {
-                    out.extend(inner.iter().cloned());
+                    for arg in &args[1..] {
+                        parse_track_value(arg, out, line_names, repeat_ctx);
+                    }
                     if out.len() > 1024 {
                         break;
                     }
@@ -115,14 +167,88 @@ fn parse_track_value(val: &Value, out: &mut Vec<TrackSize>) {
     }
 }
 
-fn parse_track_list(template: &Option<Value>) -> Vec<TrackSize> {
+/// Resolved size of one fixed-size track for auto-repeat
+/// counting: `None` for content-sized or flexible tracks.
+fn fixed_track_size(track: &TrackSize, container_size: f32) -> Option<f32> {
+    match track {
+        TrackSize::Fixed(px) => Some(*px),
+        TrackSize::Percentage(pct) => Some(pct / 100.0 * container_size),
+        TrackSize::MinMax(_, max) => fixed_track_size(max, container_size),
+        TrackSize::Fr(_) | TrackSize::Auto => None,
+    }
+}
+
+/// Repetition count for `repeat(auto-fill/auto-fit, …)`:
+/// the largest count whose tracks (plus the tracks
+/// already parsed before the repetition, and the gaps
+/// between every track) fit the definite container
+/// size. An indefinite container, or a pattern with
+/// any non-fixed track, expands once.
+fn auto_repeat_count(args: &[Value], before: &[TrackSize], ctx: RepeatContext) -> usize {
+    let Some(container) = ctx.container_size else {
+        return 1;
+    };
+    let mut pattern: Vec<TrackSize> = Vec::new();
+    let mut discard: Vec<Vec<String>> = Vec::new();
+    for arg in &args[1..] {
+        parse_track_value(arg, &mut pattern, &mut discard, ctx);
+    }
+    if pattern.is_empty() {
+        return 1;
+    }
+    let mut pattern_sum = 0.0_f32;
+    for track in &pattern {
+        match fixed_track_size(track, container) {
+            Some(size) => pattern_sum += size,
+            None => return 1,
+        }
+    }
+    let mut before_sum = 0.0_f32;
+    for track in before {
+        match fixed_track_size(track, container) {
+            Some(size) => before_sum += size,
+            None => return 1,
+        }
+    }
+    let plen = pattern.len() as f32;
+    let before_count = before.len() as f32;
+    let fits = |count: usize| -> bool {
+        let tracks = before_count + count as f32 * plen;
+        let total = before_sum + count as f32 * pattern_sum + ctx.gap * (tracks - 1.0).max(0.0);
+        total <= container
+    };
+    let mut count = 1_usize;
+    while count < 1024 && fits(count + 1) {
+        count += 1;
+    }
+    count
+}
+
+fn parse_track_list(
+    template: &Option<Value>,
+    container_size: Option<f32>,
+    gap: f32,
+) -> (Vec<TrackSize>, Vec<Vec<String>>) {
     match template {
-        None => Vec::new(),
-        Some(Value::Keyword(kw)) if kw == "none" || kw == "subgrid" => Vec::new(),
+        None => (Vec::new(), Vec::new()),
+        Some(Value::Keyword(kw)) if kw == "none" || kw == "subgrid" => (Vec::new(), Vec::new()),
         Some(value) => {
             let mut out = Vec::new();
-            parse_track_value(value, &mut out);
-            out
+            let mut line_names: Vec<Vec<String>> = Vec::new();
+            parse_track_value(
+                value,
+                &mut out,
+                &mut line_names,
+                RepeatContext {
+                    container_size,
+                    gap,
+                },
+            );
+            // One (possibly empty) entry per grid line.
+            if line_names.len() < out.len() + 1 {
+                line_names.resize(out.len() + 1, Vec::new());
+            }
+            (out, line_names)
         }
     }
 }
@@ -347,11 +473,16 @@ fn size_axis_tracks(
 // Placement
 // ---------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum LineValue {
     Auto,
     Line(i32),
     Span(u32),
+    /// A named line with an occurrence index (1-based;
+    /// negative counts from the last line of that name).
+    Named(String, i32),
+    /// `span <name>`: the next line of that name.
+    SpanNamed(String),
 }
 
 fn value_parts(val: &Value) -> Vec<Value> {
@@ -377,8 +508,24 @@ fn parse_line_value(val: &Option<Value>) -> LineValue {
         }
         Some(Value::Keyword(kw)) if kw == "span" => match parts.get(1) {
             Some(Value::Number(n)) => LineValue::Span((*n as i32).max(1) as u32),
+            Some(Value::Keyword(name)) => LineValue::SpanNamed(name.clone()),
             _ => LineValue::Span(1),
         },
+        Some(Value::Keyword(kw)) if kw == "auto" => LineValue::Auto,
+        Some(Value::Keyword(name)) => {
+            // `<custom-ident> <integer>?` — a named line
+            // with an optional occurrence. A zero
+            // occurrence is invalid and behaves as auto.
+            let occurrence = match parts.get(1) {
+                Some(Value::Number(n)) => *n as i32,
+                _ => 1,
+            };
+            if occurrence == 0 {
+                LineValue::Auto
+            } else {
+                LineValue::Named(name.clone(), occurrence)
+            }
+        }
         _ => LineValue::Auto,
     }
 }
@@ -391,8 +538,59 @@ fn resolve_line(line: i32, explicit_count: usize) -> usize {
     (resolved.max(1) as usize).saturating_sub(1)
 }
 
+/// 0-based indices of lines carrying `name` (compared
+/// lower-cased, matching how the fmt parser normalises
+/// keyword values).
+fn named_line_indices(line_names: &[Vec<String>], name: &str) -> Vec<usize> {
+    let wanted = name.to_ascii_lowercase();
+    line_names
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, names)| {
+            names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&wanted))
+                .then_some(idx)
+        })
+        .collect()
+}
+
 /// `(definite start index, span)` for one axis.
-fn resolve_axis(start: LineValue, end: LineValue, explicit_count: usize) -> (Option<usize>, usize) {
+fn resolve_axis(
+    start: LineValue,
+    end: LineValue,
+    explicit_count: usize,
+    line_names: &[Vec<String>],
+) -> (Option<usize>, usize) {
+    // Named lines resolve to definite lines first; a
+    // name with no occurrence in the explicit grid
+    // behaves as `auto` here (the auto-placement search
+    // then decides), a recorded subset of the spec's
+    // fallback.
+    let resolve_named = |value: LineValue| -> LineValue {
+        match value {
+            LineValue::Named(name, occurrence) => {
+                let indices = named_line_indices(line_names, &name);
+                let picked = if occurrence > 0 {
+                    indices.get((occurrence - 1) as usize).copied()
+                } else {
+                    let back = (-occurrence) as usize;
+                    if back <= indices.len() {
+                        indices.get(indices.len() - back).copied()
+                    } else {
+                        None
+                    }
+                };
+                match picked {
+                    Some(idx) => LineValue::Line(idx as i32 + 1),
+                    None => LineValue::Auto,
+                }
+            }
+            other => other,
+        }
+    };
+    let start = resolve_named(start);
+    let end = resolve_named(end);
     match (start, end) {
         (LineValue::Line(s), LineValue::Line(e)) => {
             let s_idx = resolve_line(s, explicit_count);
@@ -407,6 +605,18 @@ fn resolve_axis(start: LineValue, end: LineValue, explicit_count: usize) -> (Opt
             (Some(resolve_line(s, explicit_count)), n as usize)
         }
         (LineValue::Line(s), LineValue::Auto) => (Some(resolve_line(s, explicit_count)), 1),
+        (LineValue::Line(s), LineValue::SpanNamed(name)) => {
+            // The end is the next line of that name
+            // after the start line.
+            let s_idx = resolve_line(s, explicit_count);
+            let next = named_line_indices(line_names, &name)
+                .into_iter()
+                .find(|&idx| idx > s_idx);
+            match next {
+                Some(e_idx) => (Some(s_idx), e_idx - s_idx),
+                None => (Some(s_idx), 1),
+            }
+        }
         (LineValue::Span(n), LineValue::Line(e)) => {
             let e_idx = resolve_line(e, explicit_count);
             let span = n as usize;
@@ -417,6 +627,20 @@ fn resolve_axis(start: LineValue, end: LineValue, explicit_count: usize) -> (Opt
             }
         }
         (LineValue::Span(n), _) => (None, n as usize),
+        (LineValue::SpanNamed(name), LineValue::Line(e)) => {
+            // The start is the nearest line of that
+            // name before the definite end line.
+            let e_idx = resolve_line(e, explicit_count);
+            let prev = named_line_indices(line_names, &name)
+                .into_iter()
+                .rev()
+                .find(|&idx| idx < e_idx);
+            match prev {
+                Some(s_idx) => (Some(s_idx), e_idx - s_idx),
+                None => (None, 1),
+            }
+        }
+        (LineValue::SpanNamed(_), _) => (None, 1),
         (LineValue::Auto, LineValue::Line(e)) => {
             let e_idx = resolve_line(e, explicit_count);
             if e_idx >= 1 {
@@ -426,6 +650,11 @@ fn resolve_axis(start: LineValue, end: LineValue, explicit_count: usize) -> (Opt
             }
         }
         (LineValue::Auto, LineValue::Span(n)) => (None, n as usize),
+        (LineValue::Auto, LineValue::SpanNamed(_)) => (None, 1),
+        // A `Named` arm is unreachable after resolution
+        // above; keep the match exhaustive without a
+        // wildcard that would hide a missed arm.
+        (LineValue::Named(_, _), _) | (_, LineValue::Named(_, _)) => (None, 1),
         (LineValue::Auto, LineValue::Auto) => (None, 1),
     }
 }
@@ -629,34 +858,48 @@ pub(crate) fn layout_grid(input: GridInput) -> Result<GridResult> {
     let column_flow = container_style.grid_auto_flow.starts_with("column");
 
     // Explicit tracks (subgrid inherits its parent's sizes).
-    let subgrid_cols: Vec<TrackSize> = match (&container_style.grid_template_columns, &subgrid) {
-        _ if is_subgrid_template(&container_style.grid_template_columns) => subgrid
-            .as_ref()
-            .map(|info| {
-                info.column_sizes
-                    .iter()
-                    .map(|size| TrackSize::Fixed(*size))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => parse_track_list(&container_style.grid_template_columns),
-    };
-    let subgrid_rows: Vec<TrackSize> = match (&container_style.grid_template_rows, &subgrid) {
-        _ if is_subgrid_template(&container_style.grid_template_rows) => subgrid
-            .as_ref()
-            .map(|info| {
-                info.row_sizes
-                    .iter()
-                    .map(|size| TrackSize::Fixed(*size))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => parse_track_list(&container_style.grid_template_rows),
-    };
+    // Template parsing also yields the named lines and
+    // expands auto-repeats against the definite axis size.
+    let (subgrid_cols, col_line_names): (Vec<TrackSize>, Vec<Vec<String>>) =
+        match (&container_style.grid_template_columns, &subgrid) {
+            _ if is_subgrid_template(&container_style.grid_template_columns) => (
+                subgrid
+                    .as_ref()
+                    .map(|info| {
+                        info.column_sizes
+                            .iter()
+                            .map(|size| TrackSize::Fixed(*size))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Vec::new(),
+            ),
+            _ => parse_track_list(
+                &container_style.grid_template_columns,
+                Some(content_width),
+                column_gap,
+            ),
+        };
+    let (subgrid_rows, row_line_names): (Vec<TrackSize>, Vec<Vec<String>>) =
+        match (&container_style.grid_template_rows, &subgrid) {
+            _ if is_subgrid_template(&container_style.grid_template_rows) => (
+                subgrid
+                    .as_ref()
+                    .map(|info| {
+                        info.row_sizes
+                            .iter()
+                            .map(|size| TrackSize::Fixed(*size))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Vec::new(),
+            ),
+            _ => parse_track_list(&container_style.grid_template_rows, content_height, row_gap),
+        };
     let explicit_cols = subgrid_cols.len();
     let explicit_rows = subgrid_rows.len();
-    let auto_cols = parse_track_list(&container_style.grid_auto_columns);
-    let auto_rows = parse_track_list(&container_style.grid_auto_rows);
+    let (auto_cols, _) = parse_track_list(&container_style.grid_auto_columns, None, column_gap);
+    let (auto_rows, _) = parse_track_list(&container_style.grid_auto_rows, None, row_gap);
 
     // Collect items.
     let children = dom.get_children(container_id).unwrap_or_default();
@@ -697,11 +940,13 @@ pub(crate) fn layout_grid(input: GridInput) -> Result<GridResult> {
             parse_line_value(&style.grid_column_start),
             parse_line_value(&style.grid_column_end),
             explicit_cols,
+            &col_line_names,
         );
         let (row_start, row_span) = resolve_axis(
             parse_line_value(&style.grid_row_start),
             parse_line_value(&style.grid_row_end),
             explicit_rows,
+            &row_line_names,
         );
         let (bp_w, _) = crate::measure::horizontal_extras(&style, content_width);
         let (bp_h, _) = crate::measure::vertical_extras(&style, content_width);
@@ -1309,7 +1554,7 @@ mod tests {
             Value::Keyword("auto".to_string()),
             Value::Keyword("2.5fr".to_string()),
         ]);
-        let tracks = parse_track_list(&Some(value));
+        let (tracks, _) = parse_track_list(&Some(value), None, 0.0);
         assert_eq!(tracks.len(), 5);
         assert_eq!(tracks[0], TrackSize::Fixed(100.0));
         assert_eq!(tracks[1], TrackSize::Fr(1.0));
@@ -1328,14 +1573,14 @@ mod tests {
                 Value::Keyword("1fr".to_string()),
             ],
         );
-        let tracks = parse_track_list(&Some(value));
+        let (tracks, _) = parse_track_list(&Some(value), None, 0.0);
         assert_eq!(tracks.len(), 6);
 
         let value = Value::Function(
             "minmax".to_string(),
             vec![Value::Length(50.0), Value::Keyword("1fr".to_string())],
         );
-        let tracks = parse_track_list(&Some(value));
+        let (tracks, _) = parse_track_list(&Some(value), None, 0.0);
         assert_eq!(
             tracks,
             vec![TrackSize::MinMax(
@@ -1375,24 +1620,141 @@ mod tests {
     #[test]
     fn axis_resolution_covers_lines_and_spans() {
         assert_eq!(
-            resolve_axis(LineValue::Line(2), LineValue::Line(4), 3),
+            resolve_axis(LineValue::Line(2), LineValue::Line(4), 3, &[]),
             (Some(1), 2)
         );
         assert_eq!(
-            resolve_axis(LineValue::Line(-1), LineValue::Auto, 3),
+            resolve_axis(LineValue::Line(-1), LineValue::Auto, 3, &[]),
             (Some(3), 1)
         );
         assert_eq!(
-            resolve_axis(LineValue::Span(2), LineValue::Line(4), 3),
+            resolve_axis(LineValue::Span(2), LineValue::Line(4), 3, &[]),
             (Some(1), 2)
         );
         assert_eq!(
-            resolve_axis(LineValue::Auto, LineValue::Span(3), 3),
+            resolve_axis(LineValue::Auto, LineValue::Span(3), 3, &[]),
             (None, 3)
         );
         assert_eq!(
-            resolve_axis(LineValue::Line(1), LineValue::Span(2), 3),
+            resolve_axis(LineValue::Line(1), LineValue::Span(2), 3, &[]),
             (Some(0), 2)
         );
+    }
+
+    #[test]
+    fn named_lines_resolve_by_name_and_occurrence() {
+        // [main-start] 100px [mid] 50px [main-end] 25px [last]
+        let value = Value::List(vec![
+            Value::Keyword("[main-start]".to_string()),
+            Value::Length(100.0),
+            Value::Keyword("[mid]".to_string()),
+            Value::Length(50.0),
+            Value::Keyword("[main-end mid]".to_string()),
+            Value::Length(25.0),
+            Value::Keyword("[last]".to_string()),
+        ]);
+        let (tracks, names) = parse_track_list(&Some(value), None, 0.0);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(names.len(), 4);
+        assert_eq!(names[0], vec!["main-start".to_string()]);
+        assert_eq!(names[2], vec!["main-end".to_string(), "mid".to_string()]);
+        let named = |text: &str| match text.split_once(' ') {
+            Some((name, occurrence)) => parse_line_value(&Some(Value::List(vec![
+                Value::Keyword(name.to_string()),
+                Value::Number(occurrence.parse::<f32>().expect("occurrence")),
+            ]))),
+            None => parse_line_value(&Some(Value::Keyword(text.to_string()))),
+        };
+        // Start/end by name span the middle track.
+        assert_eq!(
+            resolve_axis(named("main-start"), named("main-end"), 3, &names),
+            (Some(0), 2)
+        );
+        // Occurrence 2 of `mid` is line index 2.
+        assert_eq!(
+            resolve_axis(named("mid 2"), LineValue::Auto, 3, &names),
+            (Some(2), 1)
+        );
+        // Negative occurrence counts from the last.
+        assert_eq!(
+            resolve_axis(named("mid -1"), LineValue::Auto, 3, &names),
+            (Some(2), 1)
+        );
+        // `span <name>` finds the next line of that name.
+        assert_eq!(
+            resolve_axis(
+                LineValue::Line(1),
+                LineValue::SpanNamed("mid".to_string()),
+                3,
+                &names
+            ),
+            (Some(0), 1)
+        );
+        // Unknown names and zero occurrences fall back
+        // to auto placement.
+        assert_eq!(
+            resolve_axis(named("nope"), LineValue::Auto, 3, &names),
+            (None, 1)
+        );
+        assert_eq!(named("mid 0"), LineValue::Auto);
+    }
+
+    #[test]
+    fn auto_repeat_expands_to_fill_container() {
+        let repeat = |kind: &str, track: Value| {
+            Value::Function(
+                "repeat".to_string(),
+                vec![Value::Keyword(kind.to_string()), track],
+            )
+        };
+        // 100px tracks in a 350px container, gap 0: three
+        // fit (a fourth would reach 400px).
+        let (tracks, _) = parse_track_list(
+            &Some(repeat("auto-fill", Value::Length(100.0))),
+            Some(350.0),
+            0.0,
+        );
+        assert_eq!(tracks.len(), 3);
+        // With a 10px gap: 3*100 + 2*10 = 320 fits, a
+        // fourth track makes 430.
+        let (tracks, _) = parse_track_list(
+            &Some(repeat("auto-fit", Value::Length(100.0))),
+            Some(350.0),
+            10.0,
+        );
+        assert_eq!(tracks.len(), 3);
+        // Exact fit counts, and a pattern wider than the
+        // container still expands once.
+        let (tracks, _) = parse_track_list(
+            &Some(repeat("auto-fill", Value::Length(100.0))),
+            Some(300.0),
+            0.0,
+        );
+        assert_eq!(tracks.len(), 3);
+        let (tracks, _) = parse_track_list(
+            &Some(repeat("auto-fill", Value::Length(400.0))),
+            Some(300.0),
+            0.0,
+        );
+        assert_eq!(tracks.len(), 1);
+        // Indefinite container and flexible patterns
+        // expand once.
+        let (tracks, _) =
+            parse_track_list(&Some(repeat("auto-fill", Value::Length(100.0))), None, 0.0);
+        assert_eq!(tracks.len(), 1);
+        let (tracks, _) = parse_track_list(
+            &Some(repeat("auto-fill", Value::Keyword("1fr".to_string()))),
+            Some(350.0),
+            0.0,
+        );
+        assert_eq!(tracks.len(), 1);
+        // A fixed track ahead of the repeat consumes
+        // its share of the container.
+        let value = Value::List(vec![
+            Value::Length(50.0),
+            repeat("auto-fill", Value::Length(100.0)),
+        ]);
+        let (tracks, _) = parse_track_list(&Some(value), Some(350.0), 0.0);
+        assert_eq!(tracks.len(), 4);
     }
 }

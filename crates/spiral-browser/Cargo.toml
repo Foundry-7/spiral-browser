@@ -47,6 +47,15 @@ spiral-sandbox.workspace = true
 # (policy gate, approvals, egress ledger, BYOM provider client).
 spiral-agent.workspace = true
 serde_json.workspace = true
+# M3-31 (ADR 0051): signed update manifests. Ed25519 verification
+# over the canonical manifest body (vetted RustCrypto crate; the
+# browser never holds a signing key), serde for the manifest and
+# state files, tar + flate2 for verifying and extracting the
+# staged bundle archive.
+serde.workspace = true
+ed25519-dalek = "3"
+tar = "0.4"
+flate2.workspace = true
 rmcp.workspace = true
 axum.workspace = true
 spiral-dom.workspace = true

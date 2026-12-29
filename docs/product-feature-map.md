@@ -59,9 +59,9 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
 | WebDriver BiDi subset | M3-05 | M3-88, M3-89 |
 | Measurement closure (corpus, layout WPT, Speedometer) | M3-06, M3-46 | M3-101, M3-100, M3-94, M3-95, M3-98 |
-| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62 | M3-10, M3-78, M3-79, M3-12 |
+| Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78 | M3-10, M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-113, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
-| Auto-update | — | M3-31 |
+| Auto-update | M3-31 | M3-120, M3-121 |
 
 Everything in §3–§7 is **not** in that table. That absence — not
 engine depth — is the gap this map exists to close.

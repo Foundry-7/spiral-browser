@@ -55,6 +55,13 @@ pub enum Token {
     /// tokeniser is permissive about units it doesn't
     /// understand).
     Dimension(f32, String),
+    /// `url(…)` with an unquoted body — the CSS Syntax
+    /// url token. The body is the raw reference with
+    /// escapes resolved and surrounding whitespace
+    /// stripped. Quoted `url("…")` stays an ident, a
+    /// left paren and a string, as the spec tokenises
+    /// it.
+    Url(String),
     /// `"…"` or `'…'` — a string literal. The body is
     /// the raw string (escape sequences already resolved).
     String(String),
@@ -120,6 +127,7 @@ impl std::fmt::Display for Token {
             Token::Number(n) => write!(f, "{}", n),
             Token::Percentage(n) => write!(f, "{}%", n),
             Token::Dimension(n, u) => write!(f, "{}{}", n, u),
+            Token::Url(s) => write!(f, "url({})", s),
             Token::String(s) => write!(f, "\"{}\"", s),
             Token::Hash(s) => write!(f, "#{}", s),
             Token::AtKeyword(s) => write!(f, "@{}", s),
@@ -386,6 +394,23 @@ fn next_token(cursor: &mut Cursor<'_>) -> Result<Token, String> {
         b'0'..=b'9' => read_number_or_dimension(cursor, '0', false),
         _ if is_ident_start(b) => {
             let name = read_ident(cursor);
+            // `url(` immediately after the ident starts
+            // a url token when the body is unquoted
+            // (CSS Syntax consume-a-url-token). A quoted
+            // body keeps the function-token shape the
+            // value parser already understands.
+            if name.eq_ignore_ascii_case("url") && cursor.peek_byte() == Some(b'(') {
+                let mut lookahead = 1;
+                while matches!(
+                    cursor.peek_byte_at(lookahead),
+                    Some(b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+                ) {
+                    lookahead += 1;
+                }
+                if !matches!(cursor.peek_byte_at(lookahead), Some(b'"' | b'\'')) {
+                    return read_url(cursor);
+                }
+            }
             // `<ident>(` is a function token — but the
             // parser just wants the ident + a LParen, so we
             // emit the ident and let the next call produce
@@ -565,6 +590,72 @@ fn read_string(cursor: &mut Cursor<'_>, quote: u8) -> Result<Token, String> {
                 // `advance` is UTF-8 aware — it consumes
                 // the whole scalar value, not just one
                 // byte.
+                cursor.advance();
+            }
+        }
+    }
+}
+
+/// Consume an unquoted url token body. The cursor is on
+/// the `(` after `url`; the caller has already established
+/// the next non-whitespace byte is not a quote. Whitespace
+/// around the body is eaten; a quote, a left paren or a
+/// control character inside the body is a bad url (the
+/// spec's bad-url token), reported as an error here rather
+/// than silently accepted. End of input ends the token.
+fn read_url(cursor: &mut Cursor<'_>) -> Result<Token, String> {
+    cursor.advance(); // consume '('
+    let skip_ws = |cursor: &mut Cursor<'_>| {
+        while matches!(
+            cursor.peek_byte(),
+            Some(b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+        ) {
+            cursor.advance();
+        }
+    };
+    skip_ws(cursor);
+    let mut body = String::new();
+    loop {
+        match cursor.peek_byte() {
+            None => return Ok(Token::Url(body)),
+            Some(b')') => {
+                cursor.advance();
+                return Ok(Token::Url(body));
+            }
+            Some(b' ' | b'\t' | b'\n' | b'\x0c' | b'\r') => {
+                skip_ws(cursor);
+                match cursor.peek_byte() {
+                    // Trailing whitespace before the
+                    // closing paren (or end of input)
+                    // ends the token; anything else is
+                    // malformed.
+                    Some(b')') => {
+                        cursor.advance();
+                        return Ok(Token::Url(body));
+                    }
+                    None => return Ok(Token::Url(body)),
+                    Some(_) => {
+                        return Err("unexpected character in unquoted CSS url".to_string());
+                    }
+                }
+            }
+            Some(b'"' | b'\'' | b'(') => {
+                return Err("quote or '(' in unquoted CSS url".to_string());
+            }
+            Some(b'\\') => {
+                cursor.advance();
+                let c = read_escape(cursor)?;
+                if c == '\n' || c == '\r' || c == '\x0c' {
+                    return Err("escaped newline in unquoted CSS url".to_string());
+                }
+                body.push(c);
+            }
+            Some(b) if b < 0x20 => {
+                return Err("control character in unquoted CSS url".to_string());
+            }
+            Some(_) => {
+                let ch = cursor.current_char().expect("peek_byte returned Some");
+                body.push(ch);
                 cursor.advance();
             }
         }
@@ -767,6 +858,32 @@ mod tests {
         assert!(matches!(ts[2], Token::Number(n) if (n + 0.5).abs() < 1e-6));
         assert!(matches!(ts[4], Token::Number(n) if (n - 0.25).abs() < 1e-6));
         assert!(matches!(ts[6], Token::Dimension(n, ref u) if (n + 3.0).abs() < 1e-6 && u == "px"));
+    }
+
+    #[test]
+    fn unquoted_url_is_one_token() {
+        let ts = t("url(images/bg-1.png) URL( x.css )");
+        assert!(matches!(ts[0], Token::Url(ref s) if s == "images/bg-1.png"));
+        assert!(matches!(ts[2], Token::Url(ref s) if s == "x.css"));
+        assert!(matches!(ts[3], Token::Eof));
+        // Quoted bodies keep the function shape.
+        let ts = t("url(\"x.css\")");
+        assert!(matches!(ts[0], Token::Ident(ref s) if s == "url"));
+        assert!(matches!(ts[1], Token::LParen));
+        assert!(matches!(ts[2], Token::String(ref s) if s == "x.css"));
+        // A space before the paren is not a url token.
+        let ts = t("url (x.css)");
+        assert!(matches!(ts[0], Token::Ident(ref s) if s == "url"));
+        // Escapes resolve inside the body.
+        let ts = t(r"url(a\)b.png)");
+        assert!(matches!(ts[0], Token::Url(ref s) if s == "a)b.png"));
+    }
+
+    #[test]
+    fn bad_unquoted_url_is_error() {
+        assert!(tokenize("url(a\"b)").is_err());
+        assert!(tokenize("url(a(b)").is_err());
+        assert!(tokenize("url(a b)").is_err());
     }
 
     #[test]
