@@ -1,9 +1,9 @@
 ---
 id: M3-92
 title: Plain-text pages use white-space instead of padding for indentation
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-92
+agent: opencode/openrouter/mistralai/mistral-5-flash
 depends_on:
   - M3-41
 owns:
