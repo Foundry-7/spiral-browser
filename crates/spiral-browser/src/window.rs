@@ -38,6 +38,7 @@
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use spiral_core::{validate_frame_rgba, BrowserToRenderer, IPCMessage, RendererToBrowser, TabId};
@@ -57,7 +58,10 @@ use crate::downloads::{
 };
 use crate::error_page::{failure_page, DownloadOffer};
 use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer};
-use crate::mcp::{last_navigation_error, McpSessionError, PageSession};
+use crate::mcp::{
+    last_navigation_error, McpBridge, McpServerConfig, McpSessionError, McpTransport, PageSession,
+    PendingApproval, RunningMcpServer,
+};
 use crate::renderer_host::{
     classify_url, EnsureOutcome, IsolationClass, RendererFailureKind, RendererHost,
 };
@@ -82,6 +86,8 @@ pub enum WindowError {
     Navigate(String),
     #[error("download: {0}")]
     Download(String),
+    #[error("mcp: {0}")]
+    Mcp(#[from] McpSessionError),
 }
 
 pub type WindowResult<T> = std::result::Result<T, WindowError>;
@@ -150,6 +156,9 @@ pub struct WindowConfig {
     /// tests shorten the phases to drive the real worker
     /// through its timeout paths without real-time waits.
     pub navigation_timeouts: NavigationTimeouts,
+    /// Start the browser's agent (MCP) server alongside the
+    /// window (M3-61). `None` (the default) keeps it off.
+    pub mcp: Option<McpServerConfig>,
 }
 
 /// Per-phase timeouts for the window host worker's
@@ -191,6 +200,7 @@ impl Default for WindowConfig {
             ephemeral: false,
             downloads_dir: None,
             navigation_timeouts: NavigationTimeouts::default(),
+            mcp: None,
         }
     }
 }
@@ -361,11 +371,132 @@ const PROMPT_ARM_DELAY: Duration = Duration::from_millis(750);
 /// is the part that identifies the site.
 const PROMPT_ORIGIN_CHARS: usize = 64;
 
+/// The approval prompt frame wraps parameters at this many
+/// printable characters, so the frame fits the default window.
+const APPROVAL_LINE_CHARS: usize = 72;
+
+/// Most lines an approval prompt may draw before it refuses to
+/// present the request: an operator must not be shown a
+/// truncated action, and rendering an unbounded payload would
+/// turn a long parameter string into a memory spike.
+const MAX_APPROVAL_LINES: usize = 22;
+
 /// A permission prompt as the user sees it.
 struct ShownPrompt {
     prompt: PermissionPrompt,
     since: Instant,
     frame: SoftwareRenderer,
+}
+
+/// An agent approval request as the user sees it (M3-61).
+struct ShownApproval {
+    approval: PendingApproval,
+    since: Instant,
+    frame: SoftwareRenderer,
+}
+
+/// Escape text for the bitmap prompt font: printable ASCII as
+/// is, everything else as a visible `\uXXXX` escape so the exact
+/// parameter value is still readable and nothing is silently
+/// dropped or misdrawn.
+fn prompt_escape(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if (' '..='~').contains(&ch) {
+            out.push(ch);
+        } else {
+            let code = ch as u32;
+            if code <= 0xFFFF {
+                let _ = write!(out, "\\u{code:04x}");
+            } else {
+                let _ = write!(out, "\\U{code:08x}");
+            }
+        }
+    }
+    out
+}
+
+fn wrap_prompt_line(text: &str, width: usize, out: &mut Vec<String>) {
+    if text.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut chars = text.chars();
+    loop {
+        let chunk: String = chars.by_ref().take(width).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        out.push(chunk);
+        if chars.clone().next().is_none() {
+            break;
+        }
+    }
+}
+
+/// The lines an approval prompt shows (M3-61): the exact action
+/// and the exact parameters, wrapped so they fit, plus the key
+/// legend. Over-long parameters refuse the prompt rather than
+/// showing a shortened action.
+fn approval_prompt_lines(approval: &PendingApproval) -> Result<Vec<String>, String> {
+    let tool = prompt_escape(&approval.tool);
+    let params = prompt_escape(
+        &serde_json::to_string(&approval.parameters)
+            .unwrap_or_else(|_| approval.parameters.to_string()),
+    );
+    let mut lines = Vec::new();
+    wrap_prompt_line(
+        &format!("Agent asks to run: {tool}"),
+        APPROVAL_LINE_CHARS,
+        &mut lines,
+    );
+    lines.push("parameters:".to_string());
+    wrap_prompt_line(&params, APPROVAL_LINE_CHARS, &mut lines);
+    if lines.len() + 1 > MAX_APPROVAL_LINES {
+        return Err(format!(
+            "parameters need {} lines, over the {} line prompt limit",
+            lines.len(),
+            MAX_APPROVAL_LINES - 1
+        ));
+    }
+    lines.push("Y: allow    N: block    Esc: refuse".to_string());
+    Ok(lines)
+}
+
+/// Draw the agent approval prompt with the same chrome bitmap
+/// font as the Local Network Access prompt (M3-61): exact action
+/// and parameters, then the allow/block/refuse legend.
+fn render_approval_prompt(approval: &PendingApproval) -> Result<SoftwareRenderer, String> {
+    use spiral_render::font::{glyph_for_char, GLYPH_ADVANCE, GLYPH_HEIGHT};
+    const INK: Rgba = [0, 0, 0, 255];
+    let lines = approval_prompt_lines(approval)?;
+    let line_step = (GLYPH_HEIGHT + 5) * PROMPT_SCALE;
+    let height = PROMPT_MARGIN * 2 + lines.len() as u32 * line_step;
+    let columns = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = PROMPT_MARGIN * 2 + columns as u32 * GLYPH_ADVANCE * PROMPT_SCALE;
+    let mut pixels = vec![[255, 255, 255, 255]; (width * height) as usize];
+    pixels[(width * (height - 2)) as usize..].fill(INK);
+    for (row, line) in lines.iter().enumerate() {
+        let top = PROMPT_MARGIN + row as u32 * line_step;
+        for (column, ch) in line.chars().enumerate() {
+            let left = PROMPT_MARGIN + column as u32 * GLYPH_ADVANCE * PROMPT_SCALE;
+            for (x, bits) in glyph_for_char(ch).into_iter().enumerate() {
+                for y in (0..GLYPH_HEIGHT).filter(|y| bits >> y & 1 == 1) {
+                    for dy in 0..PROMPT_SCALE {
+                        let start =
+                            (top + y * PROMPT_SCALE + dy) * width + left + x as u32 * PROMPT_SCALE;
+                        pixels[start as usize..(start + PROMPT_SCALE) as usize].fill(INK);
+                    }
+                }
+            }
+        }
+    }
+    SoftwareRenderer::from_pixels(width, height, pixels).map_err(|err| err.to_string())
 }
 
 /// Draw `prompt` as browser chrome: three lines of the bitmap font
@@ -410,7 +541,7 @@ fn render_prompt(prompt: &PermissionPrompt) -> WindowResult<SoftwareRenderer> {
 
 /// Cache key for the rendered status strip (M3-54, M3-60):
 /// status text, back/forward availability, loading state, viewport triple.
-type StatusCacheKey = (String, bool, bool, bool, (f32, f32, f32));
+type StatusCacheKey = (String, bool, bool, bool, Option<String>, (f32, f32, f32));
 
 /// One back/forward stack entry (M3-54): where the entry
 /// landed, who started it, and the scroll offset to
@@ -2655,6 +2786,10 @@ pub struct ShellApp {
     permissions: LocalNetworkAccess,
     /// The permission prompt on screen, if any.
     shown_prompt: Option<ShownPrompt>,
+    /// The agent approval prompt on screen, if any (M3-61).
+    shown_approval: Option<ShownApproval>,
+    /// The browser-owned MCP server, while running (M3-61).
+    mcp_server: Option<RunningMcpServer>,
     /// Text being edited in UrlBar/Find mode.
     chrome_text: String,
     modifiers: ModifiersState,
@@ -2878,10 +3013,17 @@ impl ShellApp {
             mode: ChromeMode::Normal,
             permissions,
             shown_prompt: None,
+            shown_approval: None,
+            mcp_server: None,
             chrome_text: String::new(),
             modifiers: ModifiersState::empty(),
         };
         app.open_fixture(fixture)?;
+        if let Some(mcp) = app.config.mcp.clone() {
+            if let Err(err) = app.start_mcp_server(mcp) {
+                return Err(WindowError::Mcp(err));
+            }
+        }
         Ok(app)
     }
 
@@ -2942,6 +3084,103 @@ impl ShellApp {
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_default()
+    }
+
+    /// The bridge of the running MCP server, if any (M3-61).
+    #[must_use]
+    pub fn mcp_bridge(&self) -> Option<Arc<McpBridge>> {
+        self.mcp_server.as_ref().and_then(RunningMcpServer::bridge)
+    }
+
+    /// Whether the browser-owned MCP server is running.
+    #[must_use]
+    pub fn mcp_server_running(&self) -> bool {
+        self.mcp_server
+            .as_ref()
+            .is_some_and(RunningMcpServer::is_running)
+    }
+
+    /// What the window status strip says while the MCP server
+    /// runs (M3-61): transport and, for HTTP, the bound address.
+    #[must_use]
+    pub fn mcp_server_status(&self) -> Option<String> {
+        let server = self.mcp_server.as_ref()?;
+        if !server.is_running() {
+            return None;
+        }
+        let detail = match server.transport() {
+            McpTransport::Stdio => "stdio".to_string(),
+            McpTransport::LoopbackHttp { .. } => server.bound_addr().map_or_else(
+                || "loopback HTTP".to_string(),
+                |addr| format!("http://{addr}"),
+            ),
+        };
+        Some(format!("MCP server running ({detail})"))
+    }
+
+    /// Start the browser-owned MCP server (M3-61).
+    pub fn start_mcp_server(&mut self, config: McpServerConfig) -> Result<(), McpSessionError> {
+        if self.mcp_server.is_some() {
+            return Err(McpSessionError::InvalidConfig(
+                "an MCP server is already running".to_string(),
+            ));
+        }
+        let server = RunningMcpServer::start(config)?;
+        self.mcp_server = Some(server);
+        log::info!("MCP server started");
+        self.request_redraw();
+        Ok(())
+    }
+
+    /// Stop the running MCP server (M3-61). One action: clears
+    /// the status indicator and any approval prompt, then stops
+    /// the transport and joins its thread.
+    pub fn stop_mcp_server(&mut self) -> bool {
+        let Some(mut server) = self.mcp_server.take() else {
+            return false;
+        };
+        server.stop();
+        self.shown_approval = None;
+        log::info!("MCP server stopped");
+        self.request_redraw();
+        true
+    }
+
+    /// Poll the MCP server: forget a server whose transport ended
+    /// on its own, and bring the approval prompt in line with the
+    /// oldest pending Ask. Returns whether anything visible
+    /// changed.
+    pub fn service_mcp(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if self
+            .mcp_server
+            .as_ref()
+            .is_some_and(|server| !server.is_running())
+        {
+            if let Some(mut server) = self.mcp_server.take() {
+                server.stop();
+            }
+            self.shown_approval = None;
+            changed = true;
+        }
+        if self.sync_approval_prompt(now) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// The approval prompt on screen, if any (M3-61).
+    #[must_use]
+    pub fn approval_prompt(&self) -> Option<&PendingApproval> {
+        self.shown_approval.as_ref().map(|shown| &shown.approval)
+    }
+
+    /// Answer the shown approval prompt as the window key handler
+    /// does: `allow` grants, `false` refuses. Obeys the same
+    /// arming delay; returns whether a prompt key was consumed.
+    pub fn answer_approval(&mut self, allow: bool, now: Instant) -> bool {
+        let code = if allow { KeyCode::KeyY } else { KeyCode::KeyN };
+        self.approval_key(code, false, now)
     }
 
     /// Handle `KeyCode::Escape` in the current shell mode; returns
@@ -3316,11 +3555,18 @@ impl ShellApp {
     /// pages (M3-54 round 2), so the strip never hides
     /// the last rows of content.
     fn effective_height(&self) -> f32 {
-        if self.kind == PageKind::Remote {
+        if self.shows_status_strip() {
             (self.viewport.1 - STATUS_HEIGHT).max(1.0)
         } else {
             self.viewport.1
         }
+    }
+
+    /// Whether the bottom status strip is shown: on remote pages,
+    /// and while the MCP server runs so the window can say so and
+    /// offer one stop action (M3-61).
+    fn shows_status_strip(&self) -> bool {
+        self.kind == PageKind::Remote || self.mcp_server_running()
     }
 
     /// The viewport triple sent to a renderer (logical
@@ -3455,6 +3701,7 @@ impl ShellApp {
             } else {
                 "Reload"
             }),
+            248.0..312.0 if self.mcp_server_running() => Some("Stop MCP"),
             _ => None,
         }
     }
@@ -3522,7 +3769,7 @@ impl ShellApp {
     /// to one outstanding exchange).
     pub fn hover_at(&mut self, x: f32, y: f32) {
         self.cursor_pos = (x, y);
-        if self.shown_prompt.is_some() {
+        if self.shown_prompt.is_some() || self.shown_approval.is_some() {
             return;
         }
         if let Some(label) = self.status_action_at(x, y) {
@@ -3644,12 +3891,16 @@ impl ShellApp {
     /// with this page recorded as initiator) or misses.
     pub fn click_at(&mut self, x: f32, y: f32) {
         self.cursor_pos = (x, y);
-        if self.shown_prompt.is_some() {
-            // The permission prompt owns the pointer while
-            // shown: clicks must not hit the page beneath it.
+        if self.in_status_strip(x, y) && self.status_action_at(x, y) == Some("Stop MCP") {
+            self.stop_mcp_server();
             return;
         }
-        if self.in_status_strip(x, y) && self.kind == PageKind::Remote {
+        if self.shown_prompt.is_some() || self.shown_approval.is_some() {
+            // A prompt owns the pointer while shown: clicks
+            // must not hit the page beneath it.
+            return;
+        }
+        if self.in_status_strip(x, y) && self.shows_status_strip() {
             match self.status_action_at(x, y) {
                 Some("Back") => {
                     self.go_back();
@@ -3715,15 +3966,20 @@ impl ShellApp {
     /// The rendered status-strip pixels (cached by its
     /// inputs): buttons plus the status text.
     pub fn status_strip_pixels(&mut self) -> Option<(Vec<Rgba>, u32, u32)> {
+        if !self.shows_status_strip() {
+            return None;
+        }
         let can_back = self.can_go_back();
         let can_forward = self.can_go_forward();
         let loading = self.navigation_in_flight;
         let text = self.status_line().to_string();
+        let mcp = self.mcp_server_status();
         let key = (
             text.clone(),
             can_back,
             can_forward,
             loading,
+            mcp.clone(),
             (self.viewport.0, self.viewport.1, self.scale_factor),
         );
         if let Some((cached_key, frame)) = &self.status_cache {
@@ -3737,12 +3993,26 @@ impl ShellApp {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        let mcp_controls = mcp
+            .as_ref()
+            .map(|label| {
+                format!(
+                    "<span style=\"color:#111111;padding-left:12px\">Stop MCP</span>\
+                     <span style=\"padding-left:12px\">{}</span>",
+                    label
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                )
+            })
+            .unwrap_or_default();
         let html = format!(
             "<div style=\"height:{STATUS_HEIGHT}px;background-color:#eeeeee;color:#111111;\
              font-size:13px;padding:6px\">\
              <span style=\"color:{}\">&lt; Back</span>\
              <span style=\"color:{};padding-left:12px\">Forward &gt;</span>\
              <span style=\"color:#111111;padding-left:12px\">{action_label}</span>\
+             {mcp_controls}\
              <span style=\"padding-left:12px\">{escaped}</span></div>",
             dim(can_back),
             dim(can_forward),
@@ -4783,6 +5053,79 @@ impl ShellApp {
         true
     }
 
+    /// Bring the agent approval prompt on screen in line with the
+    /// oldest pending Ask (M3-61). A request whose exact
+    /// parameters cannot be shown in full is refused fail-closed
+    /// instead of presented shortened.
+    fn sync_approval_prompt(&mut self, now: Instant) -> bool {
+        let bridge = self.mcp_bridge();
+        let pending = bridge.as_ref().and_then(|bridge| bridge.pending_approval());
+        let same = pending.as_ref().map(|approval| &approval.reference)
+            == self
+                .shown_approval
+                .as_ref()
+                .map(|shown| &shown.approval.reference);
+        if same {
+            return false;
+        }
+        let mut changed = self.shown_approval.take().is_some();
+        if let Some(approval) = pending {
+            match render_approval_prompt(&approval) {
+                Ok(frame) => {
+                    self.shown_approval = Some(ShownApproval {
+                        approval,
+                        since: now,
+                        frame,
+                    });
+                    changed = true;
+                }
+                Err(reason) => {
+                    log::error!("agent approval request refused: {reason}");
+                    if let Some(bridge) = bridge {
+                        bridge.operator_refuse(&approval.reference);
+                    }
+                    self.status_line = "Agent action refused: too large to show".to_string();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Answer the approval prompt on screen if `code` is one of
+    /// its keys (M3-61). Same rules as the permission prompt: an
+    /// early key is swallowed, a held key never answers, and a
+    /// held key that began on the prompt never leaks on to close
+    /// the window. Only the browser process calls this; the agent
+    /// client has no path to it.
+    fn approval_key(&mut self, code: KeyCode, repeat: bool, now: Instant) -> bool {
+        let allow = match code {
+            KeyCode::KeyY => true,
+            KeyCode::KeyN | KeyCode::Escape => false,
+            _ => return false,
+        };
+        if repeat {
+            return true;
+        }
+        let Some(shown) = &self.shown_approval else {
+            return false;
+        };
+        if now.duration_since(shown.since) < PROMPT_ARM_DELAY {
+            return true;
+        }
+        let reference = shown.approval.reference.clone();
+        if let Some(bridge) = self.mcp_bridge() {
+            if allow {
+                bridge.operator_grant(&reference);
+            } else {
+                bridge.operator_refuse(&reference);
+            }
+        }
+        self.shown_approval = None;
+        self.request_redraw();
+        true
+    }
+
     fn request_redraw(&self) {
         if let Some(state) = &self.surface_state {
             state.window.request_redraw();
@@ -4800,11 +5143,11 @@ impl ShellApp {
         let repeat = key_event.repeat;
         let command = self.modifiers.super_key() || self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
-        if self.mode == ChromeMode::Normal
-            && !command
-            && self.prompt_key(*code, repeat, Instant::now())
-        {
-            return;
+        if self.mode == ChromeMode::Normal && !command {
+            let now = Instant::now();
+            if self.approval_key(*code, repeat, now) || self.prompt_key(*code, repeat, now) {
+                return;
+            }
         }
         match code {
             KeyCode::KeyL if command => self.begin_url_bar(),
@@ -5022,8 +5365,10 @@ impl ShellApp {
     }
 
     fn draw(&mut self) {
-        self.sync_prompt(Instant::now());
-        let strip_pixels = if self.kind == PageKind::Remote {
+        let now = Instant::now();
+        self.sync_prompt(now);
+        let _ = self.sync_approval_prompt(now);
+        let strip_pixels = if self.shows_status_strip() {
             self.status_strip_pixels()
         } else {
             None
@@ -5058,7 +5403,19 @@ impl ShellApp {
                 // anchoring native-size (round 2 note).
                 blit_frame(&pixels, frame_w, frame_h, &mut buffer, w, h, background);
             }
-            if let Some(shown) = &self.shown_prompt {
+            if let Some(shown) = &self.shown_approval {
+                let strip = h.min(shown.frame.height());
+                let frame = &shown.frame;
+                blit_frame(
+                    frame.pixels(),
+                    frame.width(),
+                    frame.height(),
+                    &mut buffer[..(w * strip) as usize],
+                    w,
+                    strip,
+                    pack_pixel([255, 255, 255, 255]),
+                );
+            } else if let Some(shown) = &self.shown_prompt {
                 // Over the page, full width, so no page content can
                 // sit beside it and pass for part of it.
                 let strip = h.min(PROMPT_HEIGHT);
@@ -5154,6 +5511,9 @@ impl ApplicationHandler for ShellApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.service_mcp(Instant::now()) {
+            self.request_redraw();
+        }
         if self.poll_frames() {
             self.request_redraw();
         }
@@ -5175,6 +5535,7 @@ impl ApplicationHandler for ShellApp {
             || self.view_outstanding > 0
             || self.hover_outstanding
             || pumping
+            || self.mcp_server.is_some()
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
@@ -5783,5 +6144,68 @@ mod tests {
             }
             other => panic!("expected fixture download refusal, got {other:?}"),
         }
+    }
+
+    fn sample_approval(parameters: serde_json::Value) -> PendingApproval {
+        PendingApproval {
+            reference: "ref-1".to_string(),
+            tool: "click".to_string(),
+            parameters,
+            summary: "Click".to_string(),
+            reason: "needs approval".to_string(),
+        }
+    }
+
+    #[test]
+    fn approval_prompt_shows_exact_action_and_parameters() {
+        let approval = sample_approval(serde_json::json!({"selector": "#go"}));
+        let lines = approval_prompt_lines(&approval).expect("lines");
+        assert_eq!(lines[0], "Agent asks to run: click");
+        assert!(lines.contains(&"parameters:".to_string()));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("{\"selector\":\"#go\"}")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("Y: allow    N: block    Esc: refuse")
+        );
+        let frame = render_approval_prompt(&approval).expect("renders");
+        assert!(frame.width() <= WindowConfig::default().width);
+        assert!(frame.height() > PROMPT_HEIGHT);
+
+        // Non-ASCII values stay exact as visible escapes; over-long
+        // parameters refuse the prompt rather than shortening it.
+        let escaped = prompt_escape("caf\u{e9}");
+        assert_eq!(escaped, "caf\\u00e9");
+        let huge = sample_approval(serde_json::json!({"text": "a".repeat(2_000)}));
+        assert!(approval_prompt_lines(&huge).is_err());
+    }
+
+    #[test]
+    fn approval_prompt_takes_deliberate_answers_only() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("open");
+        let start = Instant::now();
+        let approval = sample_approval(serde_json::json!({"selector": "#go"}));
+        let frame = render_approval_prompt(&approval).expect("renders");
+        app.shown_approval = Some(ShownApproval {
+            approval,
+            since: start,
+            frame,
+        });
+        assert!(!app.approval_key(KeyCode::KeyA, false, start));
+        assert!(app.approval_key(KeyCode::KeyY, false, start + PROMPT_ARM_DELAY / 2));
+        assert!(app.shown_approval.is_some(), "too early is swallowed");
+        let armed = start + PROMPT_ARM_DELAY;
+        assert!(app.approval_key(KeyCode::KeyY, true, armed), "held key");
+        assert!(app.shown_approval.is_some(), "held key never answers");
+        assert!(app.approval_key(KeyCode::KeyN, false, armed));
+        assert!(app.shown_approval.is_none());
+        // Still held once the prompt has gone: consumed, not leaked.
+        assert!(app.approval_key(KeyCode::Escape, true, armed));
+        assert!(!app.approval_key(KeyCode::Escape, false, armed));
     }
 }

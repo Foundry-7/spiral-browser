@@ -148,7 +148,12 @@ empty pinned set refuses all checks; M3-31);
 0052 compressed responses and the HTTP cache (Accept-Encoding
 negotiation with fail-closed decode under a size limit on
 buffered and streaming paths, a private partitioned RFC 9111
-memory cache with revalidation, and no disk tier yet; M3-62).
+memory cache with revalidation, and no disk tier yet; M3-62),
+0053 starting the MCP server from the browser (explicit
+off-by-default stdio/loopback HTTP options, in-window approval
+prompt showing exact action and parameters with LNA key rules,
+headless asks refused, status strip Stop MCP, profile settings
+and temporary ledgers; M3-61).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

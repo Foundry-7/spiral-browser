@@ -15,7 +15,133 @@
 
 use std::path::{Path, PathBuf};
 
-use spiral_agent::{bonsai_candidate, BonsaiCandidate, CatalogueSource, RefreshOutcome};
+use serde::Deserialize;
+use spiral_agent::{bonsai_candidate, AgentMode, BonsaiCandidate, CatalogueSource, RefreshOutcome};
+use thiserror::Error;
+
+/// Agent server settings could not be read or validated.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AgentServerSettingsError {
+    #[error("agent server settings {path}: {reason}")]
+    Invalid {
+        /// File that failed.
+        path: PathBuf,
+        /// Why it was refused.
+        reason: String,
+    },
+}
+
+/// Shell-profile agent server configuration (M3-61): the agent
+/// mode and operator-enrolled origins the MCP server judges calls
+/// at. The defaults enrol nothing and run in `Act` mode, so
+/// effectful actions on unenrolled origins stay denied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentServerSettings {
+    /// Gate operating mode.
+    pub mode: AgentMode,
+    /// Operator-enrolled origins (normalised serialised origins).
+    pub trusted_origins: Vec<String>,
+}
+
+impl Default for AgentServerSettings {
+    fn default() -> Self {
+        Self {
+            mode: AgentMode::Act,
+            trusted_origins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAgentServerSettings {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    trusted_origins: Vec<String>,
+}
+
+impl AgentServerSettings {
+    const FILE_NAME: &'static str = "agent-server.json";
+
+    /// Load `<profile>/agent-server.json`, or the defaults when no
+    /// profile is configured or the file is absent. A malformed
+    /// file is an error, never silently replaced by defaults.
+    pub fn load(profile_dir: Option<&Path>) -> Result<Self, AgentServerSettingsError> {
+        let Some(dir) = profile_dir else {
+            return Ok(Self::default());
+        };
+        let path = dir.join(Self::FILE_NAME);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(err) => {
+                return Err(AgentServerSettingsError::Invalid {
+                    path,
+                    reason: err.to_string(),
+                });
+            }
+        };
+        let raw: RawAgentServerSettings =
+            serde_json::from_str(&text).map_err(|err| AgentServerSettingsError::Invalid {
+                path: path.clone(),
+                reason: err.to_string(),
+            })?;
+        let mode = match raw.mode.as_deref() {
+            None | Some("act") => AgentMode::Act,
+            Some("suggest") => AgentMode::Suggest,
+            Some("observe") => AgentMode::Observe,
+            Some(other) => {
+                return Err(AgentServerSettingsError::Invalid {
+                    path,
+                    reason: format!("unknown mode {other:?}"),
+                });
+            }
+        };
+        let mut trusted_origins = Vec::with_capacity(raw.trusted_origins.len());
+        for entry in raw.trusted_origins {
+            let parsed = spiral_core::Url::parse(&entry).map_err(|err| {
+                AgentServerSettingsError::Invalid {
+                    path: path.clone(),
+                    reason: format!("bad trusted origin {entry:?}: {err}"),
+                }
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(AgentServerSettingsError::Invalid {
+                    path,
+                    reason: format!("trusted origin {entry:?} is not an http(s) origin"),
+                });
+            }
+            trusted_origins.push(parsed.serialised_origin());
+        }
+        Ok(Self {
+            mode,
+            trusted_origins,
+        })
+    }
+}
+
+/// Where the agent server's egress ledger lives (M3-61): inside a
+/// persistent profile, or a per-launch temporary file otherwise.
+/// Returns `(path, temporary)`; a temporary ledger is removed when
+/// the server stops.
+#[must_use]
+pub fn agent_ledger_location(profile_dir: Option<&Path>, ephemeral: bool) -> (PathBuf, bool) {
+    if let Some(dir) = profile_dir.filter(|_| !ephemeral) {
+        return (dir.join("agent-ledger.jsonl"), false);
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (
+        std::env::temp_dir().join(format!(
+            "spiral-agent-ledger-{}-{seq}.jsonl",
+            std::process::id()
+        )),
+        true,
+    )
+}
 
 /// One selectable provider/model row for the settings picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +299,67 @@ mod tests {
         let view = provider_picker(&outcome);
         let shown = view.refresh_error.expect("failure stays visible");
         assert!(shown.contains("dns blew up"), "{shown}");
+    }
+
+    #[test]
+    fn agent_server_settings_default_and_validate() {
+        let dir = std::env::temp_dir().join(format!("spiral-m361-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(
+            AgentServerSettings::load(Some(&dir)).expect("missing file defaults"),
+            AgentServerSettings::default()
+        );
+        assert_eq!(
+            AgentServerSettings::load(None).expect("no profile defaults"),
+            AgentServerSettings::default()
+        );
+        std::fs::write(
+            dir.join("agent-server.json"),
+            r#"{"mode": "suggest", "trusted_origins": ["https://Shop.Example:443/path"]}"#,
+        )
+        .expect("write settings");
+        let loaded = AgentServerSettings::load(Some(&dir)).expect("valid settings");
+        assert_eq!(loaded.mode, AgentMode::Suggest);
+        assert_eq!(
+            loaded.trusted_origins,
+            vec!["https://shop.example".to_string()]
+        );
+        std::fs::write(dir.join("agent-server.json"), r#"{"mode": "typo"}"#).expect("write bad");
+        assert!(AgentServerSettings::load(Some(&dir)).is_err());
+        std::fs::write(
+            dir.join("agent-server.json"),
+            r#"{"trusted_origins": ["not a url"]}"#,
+        )
+        .expect("write bad origin");
+        assert!(AgentServerSettings::load(Some(&dir)).is_err());
+        std::fs::write(
+            dir.join("agent-server.json"),
+            r#"{"trusted_origins": ["ftp://example.test"]}"#,
+        )
+        .expect("write non-http origin");
+        assert!(AgentServerSettings::load(Some(&dir)).is_err());
+        std::fs::write(dir.join("agent-server.json"), r#"{"extra": 1}"#).expect("write extra");
+        assert!(AgentServerSettings::load(Some(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_ledger_location_is_profile_or_temporary() {
+        let dir = std::env::temp_dir().join(format!("spiral-m361-ledger-{}", std::process::id()));
+        let (path, temporary) = agent_ledger_location(Some(&dir), false);
+        assert_eq!(path, dir.join("agent-ledger.jsonl"));
+        assert!(!temporary);
+        let (ephemeral_path, ephemeral_temporary) = agent_ledger_location(Some(&dir), true);
+        assert!(
+            ephemeral_temporary,
+            "ephemeral profiles never keep a ledger file"
+        );
+        assert!(ephemeral_path.starts_with(std::env::temp_dir()));
+        let (temp_path, temp_temporary) = agent_ledger_location(None, false);
+        assert!(temp_temporary);
+        assert!(temp_path.starts_with(std::env::temp_dir()));
+        assert_ne!(ephemeral_path, temp_path);
     }
 
     #[test]
