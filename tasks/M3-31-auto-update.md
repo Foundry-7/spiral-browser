@@ -276,3 +276,16 @@ Commands run in this fix round, with outcomes:
 - `just check` — ALL GREEN.
 - `just deny` — advisories, bans, licences, sources all ok
   (pre-existing config warnings only).
+
+Fix round 2 (orchestrator-made, PR #214 re-review): the
+preflight's staged apply now refuses any authorised version
+not newer than the installed build (`NotNewer`), closing
+the forged-state replay of an older still-unexpired signed
+release. Regression:
+`preflight_refuses_a_staged_version_not_newer_than_installed`
+(equal and newer installed versions both refuse, bundle
+untouched, entry cleared). The runner's fix path refused
+this round because round 1 widened `accept:` relative to
+main; the change was made directly in the task worktree
+and verified the same way (lib + integration suites,
+`just check`).

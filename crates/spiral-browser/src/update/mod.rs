@@ -991,6 +991,21 @@ pub fn startup_update_preflight(
             ),
         );
     }
+    // Anti-replay: the authorised version must be newer
+    // than the running build. A forged state entry naming
+    // an older (or equal) still-valid signed release
+    // verifies above — the check path refuses those by
+    // version, and so must the preflight.
+    if authorised_version <= *installed {
+        return refuse_staged(
+            state_dir,
+            &mut state,
+            UpdateError::NotNewer {
+                found: authorised_version.to_string(),
+                installed: installed.to_string(),
+            },
+        );
+    }
     let artefact = match std::fs::read(&artefact_path) {
         Ok(bytes) => bytes,
         Err(err) => return refuse_staged(state_dir, &mut state, UpdateError::Io(err)),
@@ -1478,6 +1493,27 @@ mod tests {
         }
         assert_eq!(marker_at(&current), b"old", "running bundle untouched");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_refuses_a_staged_version_not_newer_than_installed() {
+        // Anti-replay: a forged state entry can replay an
+        // older (or equal) still-unexpired signed release —
+        // valid signature, valid digest — but the preflight
+        // must refuse anything not newer than the running
+        // build and leave it untouched.
+        for installed_version in ["0.2.0", "0.3.0"] {
+            let root = temp_dir(installed_version);
+            let (current, exe) = seeded_staged(&root);
+            match preflight(&root, &exe, &version(installed_version)) {
+                Err(UpdateError::NotNewer { .. }) => {}
+                other => panic!("installed {installed_version}: expected NotNewer, got {other:?}"),
+            }
+            assert_eq!(marker_at(&current), b"old", "running bundle untouched");
+            let view = update_settings_view(&root, &version(installed_version));
+            assert_eq!(view.staged_version, None, "refused entry cleared");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
