@@ -161,8 +161,9 @@ discipline starts at M1.
 ## Model routing (live)
 
 Dispatcher-driven (`opencode run --model <provider/model>` in detached
-worktrees; every run logged to `spiral-wt/_logs/spend.jsonl`): implement/
-orchestrate Ember 1.1; reviews by risk tier and maker (`reviewers_for` in
+worktrees; every run logged to `spiral-wt/_logs/spend.jsonl`): implementation
+by tier (standard DeepSeek-first trial since 2026-12-29, heavy Ember;
+orchestration Ember 1.1); reviews by risk tier and maker (`reviewers_for` in
 `scripts/wave.sh`); model tiers in `agents/toolchain.toml`.
 Dormant bot-workflow model pins are not live routing.
 

@@ -37,7 +37,7 @@ frontmatter field.
 | Tier | Claude | Antigravity (`agy`, effort in the slug) | OpenCode (OpenRouter) |
 |---|---|---|---|
 | light (docs, small tests, constants) | Haiku 5.5 | gemini-4-hydrogen-low | DeepSeek V4.1 Flash (OpenRouter) |
-| standard (most tasks) | Sonnet 5.6 | gemini-4-hydrogen-medium | Ember 1.1 (OpenRouter) |
+| standard (most tasks) | Sonnet 5.6 | gemini-4-hydrogen-medium | DeepSeek V4.1 Flash (OpenRouter; trial since 2026-12-29) |
 | heavy (contracts, hard bugs) | Opus 5.6 | gemini-4-neon-high | Ember 1.1 (named heavy only; auto excludes heavy) |
 | review | Sonnet 5.6 | gemini-4-hydrogen-high (docs: -low; critical: -xhigh) | Ember 1.1 (OpenRouter) |
 
@@ -45,7 +45,10 @@ Codex is retired (ChatGPT lapsed, December 2026); its entry stays in
 the toml as `available = false`.
 
 Escalate one tier only after a real failure at the lower tier, and
-say so in Result.
+say so in Result. Escalation across makers is close-and-redispatch
+(close the PR, reset the task to `todo`, redispatch at the higher
+tier): a fix round cannot switch maker, because it enforces the PR's
+`vendor:` label.
 
 **Which subscription:** spread work so no subscription runs dry.
 `bash scripts/agent.sh usage` shows each one's 5-hour/weekly(/monthly)
