@@ -18,7 +18,7 @@ use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 
-use spiral_sandbox::confinement::spawn::spawn_confined;
+use spiral_sandbox::confinement::spawn::{spawn_confined, spawn_confined_child};
 use spiral_sandbox::confinement::ConfinementProfile;
 
 static INIT: Once = Once::new();
@@ -508,6 +508,57 @@ fn live_files_for(helper_pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Handle to the confined child kept so the test can wait on its
+/// exit as an observable condition (M3-106): killing the
+/// supervisor closes its Job (kill-on-close), which terminates the
+/// confined child, but that termination is independent of the
+/// supervisor's own exit becoming visible. Opening the handle while
+/// the child is alive pins the process object, so the wait cannot
+/// be confused with a reused pid.
+struct ProbeWait(Option<windows::Win32::Foundation::HANDLE>);
+
+impl ProbeWait {
+    fn open(pid: u32) -> Self {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        match unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        } {
+            Ok(handle) => Self(Some(handle)),
+            Err(e) => panic!("OpenProcess({pid}) for the sleeping probe: {e}"),
+        }
+    }
+
+    fn wait_for_exit(&self) {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let Some(handle) = self.0 else {
+            return;
+        };
+        let wait = unsafe { WaitForSingleObject(handle, 10_000) };
+        assert!(
+            wait.0 == WAIT_OBJECT_0.0,
+            "confined child did not exit within 10s of its supervisor being killed (wait {})",
+            wait.0
+        );
+    }
+}
+
+impl Drop for ProbeWait {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
 /// A helper killed mid-launch cannot revoke its grants or retire
 /// its profile; the next launch touching the same objects must
 /// sweep both (M3-48). The sleeping probe keeps the confined
@@ -525,16 +576,22 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
     let profile = layout.profile();
     let probe = probe_str();
 
-    let mut child = spawn_confined(&profile, &probe, &["sleep", "60000"])
+    let mut confined = spawn_confined_child(&profile, &probe, &["sleep", "60000"])
         .unwrap_or_else(|e| panic!("sleeping confined spawn failed: {e:?}"));
-    let helper_pid = child.id();
+    let helper_pid = confined.child.id();
+    let probe_wait = ProbeWait::open(confined.pid);
     // Grants are in place while the child runs (the ready signal
     // that released `spawn_confined` comes after granting).
     let tree_during = sddl(&layout.tree, &layout.scratch);
     let program_during = sddl(&program, &layout.scratch);
     let registered = live_files_for(helper_pid);
-    child.kill().expect("killing the supervisor");
-    let _ = child.wait();
+    confined.child.kill().expect("killing the supervisor");
+    let _ = confined.child.wait();
+    // Wait for the confined child itself to be gone before the
+    // next launch sweeps (M3-106): never proceed on the assumption
+    // that its job-close termination completed with the
+    // supervisor's exit.
+    probe_wait.wait_for_exit();
 
     assert!(
         !registered.is_empty(),
@@ -575,9 +632,10 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
         entry_set_sddl(&writable_before),
         "sweep did not remove the killed helper's writable-root grant"
     );
+    let leftover = live_files_for(helper_pid);
     assert!(
-        live_files_for(helper_pid).is_empty(),
-        "sweep left the dead helper's registry entry"
+        leftover.is_empty(),
+        "sweep left the dead helper's registry files: {leftover:?}"
     );
 }
 

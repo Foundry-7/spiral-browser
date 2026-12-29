@@ -313,6 +313,32 @@ mod grant_logic {
         helper_pid == sweeping_pid || !helper_alive
     }
 
+    /// Reverse of the temporary sibling name [`write_live_entry_at`]
+    /// writes: `<entry-name>.tmp-<writer-pid>`. Returns the entry
+    /// file name the temporary is meant to replace and the pid of
+    /// the helper writing it. `None` for anything else (foreign
+    /// files, and temporaries whose base is not one of our
+    /// registry entries), so the sweep leaves those alone.
+    pub(crate) fn parse_registry_temp_file_name(file_name: &str) -> Option<(String, u32)> {
+        let (base, pid) = file_name.rsplit_once(".tmp-")?;
+        let writer_pid: u32 = pid.parse().ok()?;
+        parse_live_entry_file_name(base)?;
+        Some((base.to_string(), writer_pid))
+    }
+
+    /// Whether a registry temporary found by the sweeping launch
+    /// is stale. The writer still owning a live, unrenamed
+    /// temporary may be mid-write, so only a dead writer's
+    /// temporary — or one naming the sweeping process's own reused
+    /// pid — is residue to sweep.
+    pub(crate) fn registry_temp_is_stale(
+        writer_pid: u32,
+        sweeping_pid: u32,
+        writer_alive: bool,
+    ) -> bool {
+        writer_pid == sweeping_pid || !writer_alive
+    }
+
     /// One object a recorded launch granted, as stored in its
     /// registry entry (M3-48 fix round): the path plus the write
     /// kind used for it. Rights are not recorded: revocation
@@ -457,6 +483,45 @@ mod grant_logic {
         (revoke, fully_covered, retained)
     }
 
+    /// Attempts for a registry-file operation that can lose a
+    /// transient sharing race with another process (an indexer or
+    /// scanner opening a freshly written file, or a concurrent
+    /// sweep), and the backoff between them.
+    pub(crate) const REGISTRY_RETRY_ATTEMPTS: u32 = 5;
+
+    /// Retry `op` up to [`REGISTRY_RETRY_ATTEMPTS`] times with
+    /// `backoff(attempt)` between failed attempts (M3-106). A
+    /// `NotFound` is never a transient race — the caller decides
+    /// what absence means — so it is returned at once; every other
+    /// error is retried, and the last error is returned rather
+    /// than swallowed when attempts run out.
+    pub(crate) fn registry_retry<T>(
+        mut op: impl FnMut() -> std::io::Result<T>,
+        mut backoff: impl FnMut(u32),
+    ) -> std::io::Result<T> {
+        let mut attempt = 0u32;
+        loop {
+            match op() {
+                Ok(value) => return Ok(value),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+                Err(e) if attempt + 1 >= REGISTRY_RETRY_ATTEMPTS => return Err(e),
+                Err(_) => {
+                    backoff(attempt);
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// Registry-file retry backoff: 10 ms doubling to 160 ms, plus
+    /// a small per-process jitter so two helpers retrying the same
+    /// file do not collide in lockstep.
+    pub(crate) fn registry_backoff(attempt: u32) {
+        let base = 10u64 << attempt.min(4);
+        let jitter = u64::from(std::process::id() % 13);
+        std::thread::sleep(std::time::Duration::from_millis(base + jitter));
+    }
+
     /// Write one registry entry file at `path`: the exact profile
     /// name plus one line per recorded object. The caller picks
     /// the path — a launch writes its own entry under its own pid,
@@ -466,38 +531,39 @@ mod grant_logic {
     /// record under the sweeper's pid left the dead entry's full
     /// record untouched and leaked a stray entry per sweep, so
     /// the backlog never drained).
+    ///
+    /// The write goes to a sibling temporary first and is renamed
+    /// over the entry, so a crash or a concurrent sweep mid-write
+    /// cannot leave a truncated entry behind: readers see either
+    /// the old record in full or the new one. The temporary name
+    /// does not end in `.txt`, so the sweep never mistakes it for
+    /// a registry entry. `rename` replaces the destination
+    /// atomically on Windows (and Unix); there is deliberately no
+    /// remove-then-rename fallback (M3-106): deleting the entry
+    /// first would leave a window with no record at all if the
+    /// helper died between the two calls. Transient file-sharing
+    /// failures are retried; the temporary is removed on a final
+    /// failure.
     pub(crate) fn write_live_entry_at(
         path: &Path,
         profile_name: &str,
         targets: &[LiveEntryTarget],
     ) -> std::io::Result<()> {
         let contents = format_live_entry(profile_name, targets);
-        // Write a sibling temporary first and rename it over the
-        // entry, so a crash or a concurrent sweep mid-write cannot
-        // leave a truncated entry behind: readers see either the
-        // old record in full or the new one. The temporary name
-        // does not end in `.txt`, so the sweep never mistakes it
-        // for a registry entry. `rename` replaces the destination
-        // where the platform allows it; where it refuses because
-        // the destination exists, remove the destination and
-        // rename again rather than truncating it in place.
         let mut tmp_name = path.as_os_str().to_owned();
         tmp_name.push(format!(".tmp-{}", std::process::id()));
         let tmp = PathBuf::from(tmp_name);
-        std::fs::write(&tmp, contents)?;
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::remove_file(path)?;
-                std::fs::rename(&tmp, path).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp);
-                })
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
+        let result = registry_retry(
+            || {
+                std::fs::write(&tmp, &contents)?;
+                std::fs::rename(&tmp, path)
+            },
+            registry_backoff,
+        );
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
+        result
     }
 
     /// The retained record after a sweep that revoked some or all
@@ -762,6 +828,81 @@ mod grant_logic_tests {
         assert!(live_entry_is_stale(20, 20, false));
     }
 
+    #[test]
+    fn registry_temp_names_round_trip_and_reject_foreign_files() {
+        let entry = live_entry_file_name(4242, "spiral-browser-renderer-7-3");
+        let temp = format!("{entry}.tmp-99");
+        assert_eq!(
+            parse_registry_temp_file_name(&temp),
+            Some((entry.clone(), 99))
+        );
+        // Foreign files and non-numeric writer pids are left alone,
+        // as are temporaries whose base is not one of our entries.
+        assert_eq!(parse_registry_temp_file_name("notes.txt.tmp-99"), None);
+        assert_eq!(parse_registry_temp_file_name("12-.txt.tmp-99"), None);
+        assert_eq!(
+            parse_registry_temp_file_name(&format!("{entry}.tmp-x")),
+            None
+        );
+        assert_eq!(parse_registry_temp_file_name(&temp[..temp.len() - 2]), None);
+
+        // Only a dead writer's temporary (or one naming this
+        // sweeping process's own reused pid) is stale; a live
+        // writer may be mid-write.
+        assert!(registry_temp_is_stale(99, 5, false));
+        assert!(registry_temp_is_stale(5, 5, true));
+        assert!(registry_temp_is_stale(5, 5, false));
+        assert!(!registry_temp_is_stale(99, 5, true));
+    }
+
+    #[test]
+    fn registry_retry_retries_transient_failures_but_not_not_found() {
+        use std::io::{Error, ErrorKind};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // Two transient sharing failures, then success: three calls.
+        let calls = AtomicU32::new(0);
+        let result = registry_retry(
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    Err(Error::new(ErrorKind::PermissionDenied, "busy"))
+                } else {
+                    Ok("done")
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(result.unwrap(), "done");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // NotFound is the caller's signal (absence), so it is
+        // returned after one call without retrying.
+        let calls = AtomicU32::new(0);
+        let result: std::io::Result<()> = registry_retry(
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::new(ErrorKind::NotFound, "gone"))
+            },
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Persistent transient failure stops at the attempt cap
+        // and returns the last error rather than hiding it.
+        let calls = AtomicU32::new(0);
+        let result: std::io::Result<()> = registry_retry(
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::new(ErrorKind::PermissionDenied, "busy"))
+            },
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), REGISTRY_RETRY_ATTEMPTS);
+    }
+
     fn live_target(path: &str, kind: GrantKind) -> LiveEntryTarget {
         LiveEntryTarget {
             path: PathBuf::from(path),
@@ -1021,9 +1162,10 @@ mod win {
 
     use crate::grant_logic::{
         ace_is_allow_for_sid, grant_targets, live_entry_file_name, live_entry_is_stale,
-        parse_live_entry, parse_live_entry_file_name, recorded_path_is_missing, sweep_plan,
-        sweep_retained_after, write_live_entry_at, DiagnosticBuffer, GrantKind, GrantRights,
-        GrantTarget, LiveEntryTarget,
+        parse_live_entry, parse_live_entry_file_name, parse_registry_temp_file_name,
+        recorded_path_is_missing, registry_backoff, registry_retry, registry_temp_is_stale,
+        sweep_plan, sweep_retained_after, write_live_entry_at, DiagnosticBuffer, GrantKind,
+        GrantRights, GrantTarget, LiveEntryTarget,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LUID};
     use windows::Win32::Security::Authorization::{
@@ -2560,10 +2702,12 @@ mod win {
     }
 
     /// Drop this launch's registry entry after its grants were
-    /// revoked and its profile deleted.
+    /// revoked and its profile deleted. Transient sharing failures
+    /// (another process briefly holding the file) are retried
+    /// before giving up (M3-106).
     fn remove_live_entry(profile_name: &str) {
         let path = live_registry_dir().join(live_entry_file_name(std::process::id(), profile_name));
-        match std::fs::remove_file(&path) {
+        match registry_retry(|| std::fs::remove_file(&path), registry_backoff) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => trace(&format!("live registry remove skipped: {e}")),
@@ -2657,7 +2801,16 @@ mod win {
     /// retained backlog cannot fill the unread pipe and stall
     /// the helper inside a stderr write (measured on
     /// `test-windows`: every helper's last trace was mid-sweep
-    /// at +32 ms).
+    /// at +32 ms). M3-106 hardening: a registry entry that cannot
+    /// be read is retried, then reported and left untouched for a
+    /// later launch — never mistaken for an empty legacy record
+    /// (which revoked this launch's targets against a record that
+    /// was not read, then retained the entry forever); transient
+    /// file-sharing failures on entry read, rewrite, removal and
+    /// the scanning of stale `.tmp-<writer>` siblings a killed
+    /// helper left mid-write are retried with backoff; and the
+    /// write path never removes an entry before renaming its
+    /// replacement over it.
     unsafe fn sweep_stale_grants(targets: &[GrantTarget]) {
         let dir = live_registry_dir();
         let Ok(read) = std::fs::read_dir(&dir) else {
@@ -2672,8 +2825,19 @@ mod win {
         let mut swept = 0u32;
         let mut retired = 0u32;
         let mut retained_count = 0u32;
+        let mut temps_swept = 0u32;
         for name in names {
             let Some((helper_pid, profile)) = parse_live_entry_file_name(&name) else {
+                if let Some((base, writer_pid)) = parse_registry_temp_file_name(&name) {
+                    sweep_stale_temp(
+                        &dir,
+                        &name,
+                        &base,
+                        writer_pid,
+                        sweeping_pid,
+                        &mut temps_swept,
+                    );
+                }
                 continue; // Not one of ours; leave it alone.
             };
             if !live_entry_is_stale(helper_pid, sweeping_pid, pid_alive(helper_pid)) {
@@ -2681,8 +2845,28 @@ mod win {
             }
             // The exact profile name lives in the file (the name
             // on disk is sanitised); fall back to the file name
-            // for an unreadable or legacy entry.
-            let contents = std::fs::read_to_string(dir.join(&name)).unwrap_or_default();
+            // for an unreadable or legacy entry. A read failure is
+            // retried and, if it persists, reported and leaves the
+            // entry untouched for a later launch — never treated
+            // as an empty (legacy) record, which would revoke
+            // against a record that was not actually read and
+            // then retain the entry forever (M3-106).
+            let contents = match registry_retry(
+                || std::fs::read_to_string(dir.join(&name)),
+                registry_backoff,
+            ) {
+                Ok(contents) => contents,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Another sweeper retired it first.
+                    continue;
+                }
+                Err(e) => {
+                    report_line(format!(
+                        "spiral-sandbox-winlaunch: sweeping registry entry {name} could not be read: {e}"
+                    ));
+                    continue;
+                }
+            };
             let (file_profile, recorded) = parse_live_entry(&contents);
             let profile = if file_profile.is_empty() {
                 profile.clone()
@@ -2708,7 +2892,16 @@ mod win {
                     // name goes with it (best-effort).
                     trace(&format!("sweep derive for {profile} skipped: {e}"));
                     delete_appcontainer_profile(&profile);
-                    let _ = std::fs::remove_file(dir.join(&name));
+                    match registry_retry(
+                        || std::fs::remove_file(dir.join(&name)),
+                        registry_backoff,
+                    ) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => report_line(format!(
+                            "spiral-sandbox-winlaunch: sweeping registry entry {name} could not be removed: {e}"
+                        )),
+                    }
                     continue;
                 }
             };
@@ -2746,13 +2939,23 @@ mod win {
             }
             let all = revoke_ok.iter().all(|ok| *ok);
             local_free(sid.0);
-            if all && fully_covered {
+            let kept = if recorded.is_empty() {
+                Vec::new()
+            } else {
+                sweep_retained_after(&recorded, &uncovered, &revoke_list, &revoke_ok)
+            };
+            if (all && fully_covered) || (kept.is_empty() && !recorded.is_empty()) {
                 retired += 1;
                 delete_appcontainer_profile(&profile);
-                match std::fs::remove_file(dir.join(&name)) {
+                match registry_retry(
+                    || std::fs::remove_file(dir.join(&name)),
+                    registry_backoff,
+                ) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => trace(&format!("swept registry remove skipped: {e}")),
+                    Err(e) => report_line(format!(
+                        "spiral-sandbox-winlaunch: swept registry entry {name} could not be removed: {e}"
+                    )),
                 }
             } else {
                 retained_count += 1;
@@ -2766,21 +2969,57 @@ mod win {
                 // and leaked a new stray entry per sweep, so the
                 // backlog grew instead of draining. A legacy
                 // entry keeps its (empty) record untouched.
-                if !recorded.is_empty() {
-                    let kept =
-                        sweep_retained_after(&recorded, &uncovered, &revoke_list, &revoke_ok);
-                    if kept != recorded {
-                        if let Err(e) = write_live_entry_at(&dir.join(&name), &profile, &kept) {
-                            trace(&format!("swept registry rewrite skipped: {e}"));
-                        }
+                if !recorded.is_empty() && kept != recorded {
+                    if let Err(e) = write_live_entry_at(&dir.join(&name), &profile, &kept) {
+                        report_line(format!(
+                            "spiral-sandbox-winlaunch: swept registry entry {name} rewrite failed: {e}"
+                        ));
                     }
                 }
             }
         }
-        if swept > 0 {
+        if swept > 0 || temps_swept > 0 {
             trace(&format!(
-                "sweep: {swept} stale entries scanned, {retired} retired, {retained_count} retained"
+                "sweep: {swept} stale entries scanned, {retired} retired, {retained_count} retained, {temps_swept} stale temps swept"
             ));
+        }
+    }
+
+    /// Sweep one stale registry temporary (M3-106): a helper killed
+    /// while writing a registry entry leaves the sibling
+    /// `<entry>.tmp-<writer-pid>` behind, and the entry-name parser
+    /// never matches it, so without this pass it survives every
+    /// later sweep. Only a dead writer's temporary (or one naming
+    /// this sweeping process's own reused pid) is touched. When
+    /// the entry it was replacing still exists the temporary is
+    /// redundant and removed; when the entry is gone (a writer
+    /// killed between removing the old entry and publishing this
+    /// one) the temporary is the only record, so it is renamed
+    /// into place for a later launch to sweep.
+    unsafe fn sweep_stale_temp(
+        dir: &Path,
+        name: &str,
+        base: &str,
+        writer_pid: u32,
+        sweeping_pid: u32,
+        temps_swept: &mut u32,
+    ) {
+        if !registry_temp_is_stale(writer_pid, sweeping_pid, pid_alive(writer_pid)) {
+            return;
+        }
+        let tmp_path = dir.join(name);
+        let entry_path = dir.join(base);
+        let outcome = if entry_path.exists() {
+            registry_retry(|| std::fs::remove_file(&tmp_path), registry_backoff)
+        } else {
+            registry_retry(|| std::fs::rename(&tmp_path, &entry_path), registry_backoff)
+        };
+        match outcome {
+            Ok(()) => *temps_swept += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => report_line(format!(
+                "spiral-sandbox-winlaunch: stale registry temporary {name} could not be swept: {e}"
+            )),
         }
     }
 
