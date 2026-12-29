@@ -1,9 +1,9 @@
 ---
 id: M3-69
 title: Download web fonts, and fall back beyond the bundle
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-69
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-57
 owns:
