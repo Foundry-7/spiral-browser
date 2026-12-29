@@ -45,10 +45,13 @@ Codex is retired (ChatGPT lapsed, December 2026); its entry stays in
 the toml as `available = false`.
 
 Escalate one tier only after a real failure at the lower tier, and
-say so in Result. Escalation across makers is close-and-redispatch
-(close the PR, reset the task to `todo`, redispatch at the higher
-tier): a fix round cannot switch maker, because it enforces the PR's
-`vendor:` label.
+say so in Result. Escalation across makers is close-and-redispatch:
+close the PR (main still reads `todo`), remove the leftover worktree
+(`git worktree remove --force ../spiral-wt/<id>`), delete the task
+branch (local and remote), then redispatch by name at the higher
+tier (`bash scripts/agent.sh run <id> --agent opencode --effort
+heavy`; `--agent auto` excludes heavy by design). A fix round cannot
+switch maker, because it enforces the PR's `vendor:` label.
 
 **Which subscription:** spread work so no subscription runs dry.
 `bash scripts/agent.sh usage` shows each one's 5-hour/weekly(/monthly)
