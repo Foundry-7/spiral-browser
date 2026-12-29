@@ -721,8 +721,14 @@ export function resolveFixTask(mainText, prText) {
   };
 }
 
-/** PRs that still hold a task claim: open or merged. A closed (abandoned) PR doesn't, so the task can be re-run. */
-export const claimingPrs = (prs) => prs.filter((p) => p.state !== 'CLOSED').map((p) => p.number);
+/**
+ * PRs that still hold a task claim: open ones only. A merged PR on the
+ * task branch whose task file is still `todo` did not claim the task
+ * proper (the planning-slice pattern, e.g. PR #125 created the M3-31
+ * ticket) — `todo` is the SSOT for "not done", so the task stays
+ * claimable. A closed (abandoned) PR likewise never holds a claim.
+ */
+export const claimingPrs = (prs) => prs.filter((p) => p.state === 'OPEN').map((p) => p.number);
 
 /** Review verdict file: first line APPROVE or REQUEST CHANGES, then the comment body. */
 export function parseVerdict(text) {
@@ -1415,7 +1421,7 @@ async function run(
     sh('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state']) || '[]',
   );
   const live = claimingPrs(prs);
-  if (live.length) problems.push(`PR #${live.join(', #')} for ${branch} is open or merged`);
+  if (live.length) problems.push(`PR #${live.join(', #')} for ${branch} is open`);
   if (problems.length) fail(`cannot claim ${id}:\n  ${problems.join('\n  ')}`);
   // Cheapest model that fits: the task's `effort:` picks the tier (default standard); --effort/--model override.
   const h = await pickHarness(agent, model, effort ?? (fm.effort || 'standard'), {
