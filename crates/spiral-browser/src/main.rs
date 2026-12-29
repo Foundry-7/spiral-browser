@@ -7,6 +7,9 @@
 //! spiral-browser [--out <path>] [--url <url> | <url>]
 //!                [--window [--fixture <alpha|beta>]]
 //!                [--agent-settings]
+//!                [--update-status | --update-configure <url> |
+//!                 --update-check | --update-preflight]
+//!                [--update-dir <path>]
 //! ```
 //!
 //! With a fixture URL (default `http://127.0.0.1:8123/`), the binary
@@ -30,12 +33,28 @@
 //! `--agent-settings` prints the agent settings surface data
 //! (models.dev provider picker over the bundled snapshot) and
 //! exits — the same view the windowed settings surface renders.
+//!
+//! The update modes (M3-31, ADR 0051) are the settings surface
+//! for auto-update: `--update-status` prints the persisted
+//! source/outcome state, `--update-configure <url>` records the
+//! user-chosen manifest source (updates are off until then),
+//! and `--update-check` runs one confined, signature-verifying
+//! check and stages any verified update. `--update-preflight`
+//! runs the same startup preflight `--window` runs first —
+//! apply a staged bundle, or keep / roll back the build applied
+//! on the previous launch — without opening a window. The
+//! update directory is `--update-dir`, else
+//! `<history-dir>/updates` when a profile directory is given;
+//! with neither, updates stay inert rather than falling back
+//! to the working directory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use spiral_browser::{
-    fetch_render_and_write, fixture_by_name, provider_picker, run_window, BrowserShell, SliceError,
-    WindowConfig, DEFAULT_RENDER_PATH, DEFAULT_SLICE_RENDER_PATH, FIXTURE_CORPUS, HELLO_HEADLINE,
+    configure_update_source, fetch_render_and_write, fixture_by_name, production_pinned_keys,
+    provider_picker, run_window, startup_update_preflight, update_settings_view, BrowserShell,
+    CheckOutcome, SliceError, StartupOutcome, UpdateChecker, UpdateVersion, WindowConfig,
+    DEFAULT_RENDER_PATH, DEFAULT_SLICE_RENDER_PATH, FIXTURE_CORPUS, HELLO_HEADLINE,
 };
 use spiral_core::BrowserConfig;
 
@@ -57,6 +76,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_dir: Option<PathBuf> = None;
     let mut downloads_dir: Option<PathBuf> = None;
     let mut ephemeral = false;
+    let mut update_dir: Option<PathBuf> = None;
+    let mut update_status = false;
+    let mut update_configure: Option<String> = None;
+    let mut update_check = false;
+    let mut update_preflight = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -86,6 +110,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 downloads_dir = Some(PathBuf::from(&args[i]));
             }
             "--ephemeral" => ephemeral = true,
+            "--update-status" => update_status = true,
+            "--update-check" => update_check = true,
+            "--update-preflight" => update_preflight = true,
+            "--update-configure" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--update-configure requires a URL".into());
+                }
+                update_configure = Some(args[i].clone());
+            }
+            "--update-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--update-dir requires a path".into());
+                }
+                update_dir = Some(PathBuf::from(&args[i]));
+            }
             "--out" => {
                 i += 1;
                 if i >= args.len() {
@@ -131,6 +172,113 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Update modes (M3-31): the settings surface and the
+    // explicit check. Window mode below runs the same state
+    // through the startup preflight before opening.
+    let resolved_update_dir = resolve_update_dir(update_dir.clone(), history_dir.as_deref());
+    if update_status {
+        let installed = installed_version()?;
+        match &resolved_update_dir {
+            None => {
+                println!("updates: off (no update directory; pass --update-dir or --history-dir)")
+            }
+            Some(dir) => {
+                let view = update_settings_view(dir, &installed);
+                println!("installed: {}", view.installed_version);
+                match &view.source_url {
+                    Some(source) => println!("update source: {source}"),
+                    None => println!("update source: not configured (updates off)"),
+                }
+                if let Some(staged) = &view.staged_version {
+                    println!("staged: {staged} (applies on next launch)");
+                }
+                if let Some(pending) = &view.pending_version {
+                    println!("pending first-launch check: {pending}");
+                }
+                if let Some(outcome) = &view.last_outcome {
+                    println!("last outcome: {outcome}");
+                }
+                if let Some(state_error) = &view.state_error {
+                    println!("update state error: {state_error}");
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Some(source) = &update_configure {
+        let dir = resolved_update_dir
+            .as_deref()
+            .ok_or("--update-configure needs --update-dir or --history-dir")?;
+        let canonical = configure_update_source(dir, source)
+            .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+        println!("update source configured: {canonical}");
+        return Ok(());
+    }
+    if update_check {
+        let dir =
+            resolved_update_dir.ok_or("--update-check needs --update-dir or --history-dir")?;
+        let installed = installed_version()?;
+        let now_unix = now_unix()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcome = runtime.block_on(async move {
+            let mut checker = UpdateChecker::new(&dir, installed)?;
+            checker.check_and_stage(now_unix).await
+        });
+        let outcome = outcome.map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+        match &outcome {
+            CheckOutcome::Staged {
+                version,
+                bundle_path,
+            } => println!(
+                "update {version} staged at {} (applies on next launch)",
+                bundle_path.display()
+            ),
+            CheckOutcome::AlreadyStaged {
+                version,
+                bundle_path,
+            } => println!(
+                "update {version} already staged at {}",
+                bundle_path.display()
+            ),
+            CheckOutcome::UpToDate { version } => println!("up to date ({version})"),
+        }
+        return Ok(());
+    }
+    if update_preflight {
+        let dir =
+            resolved_update_dir.ok_or("--update-preflight needs --update-dir or --history-dir")?;
+        let installed = installed_version()?;
+        let exe = std::env::current_exe()?;
+        let keys = production_pinned_keys()
+            .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+        match startup_update_preflight(&dir, &exe, &installed, &keys, now_unix()?) {
+            Ok(StartupOutcome::Applied { version }) => {
+                println!("update {version} applied; it will be checked on the next launch")
+            }
+            Ok(StartupOutcome::Committed { version }) => {
+                println!("update {version} passed its first-launch self-check")
+            }
+            Ok(StartupOutcome::RolledBack { version, reason }) => {
+                return Err(format!(
+                    "update {version} failed its first-launch self-check \
+                     ({reason}); the previous build has been restored — \
+                     relaunch Spiral"
+                )
+                .into());
+            }
+            Ok(StartupOutcome::NoPending) => println!("updates: nothing staged or pending"),
+            Ok(StartupOutcome::SkippedNotABundle) => {
+                println!("updates: staged build stays staged (not running from a bundle)")
+            }
+            Err(err) => {
+                return Err(Box::new(err));
+            }
+        }
+        return Ok(());
+    }
+
     if window {
         // winit owns the main thread and blocks; no async work
         // happens before this point in window mode.
@@ -139,6 +287,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let known: Vec<&str> = FIXTURE_CORPUS.iter().map(|page| page.name).collect();
             format!("unknown fixture {name:?} (corpus: {})", known.join(", "))
         })?;
+        // M3-31 startup preflight (ADR 0051): apply a staged
+        // bundle, or settle the previous launch's first-launch
+        // check, before the window opens. A rollback aborts the
+        // launch (the running binary is the build that failed);
+        // any other preflight failure is logged loudly and the
+        // launch continues on the installed build.
+        if let Some(dir) = resolve_update_dir(update_dir.clone(), history_dir.as_deref()) {
+            let preflight = (|| -> Result<StartupOutcome, Box<dyn std::error::Error>> {
+                let exe = std::env::current_exe()?;
+                let installed = installed_version()?;
+                let keys = production_pinned_keys()
+                    .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+                Ok(startup_update_preflight(
+                    &dir,
+                    &exe,
+                    &installed,
+                    &keys,
+                    now_unix()?,
+                )?)
+            })();
+            match preflight {
+                Ok(StartupOutcome::RolledBack { version, reason }) => {
+                    return Err(format!(
+                        "update {version} failed its first-launch self-check \
+                         ({reason}); the previous build has been restored — \
+                         relaunch Spiral"
+                    )
+                    .into());
+                }
+                Ok(StartupOutcome::Applied { version }) => {
+                    println!("update {version} applied; it will be checked on the next launch")
+                }
+                Ok(StartupOutcome::Committed { version }) => {
+                    println!("update {version} passed its first-launch self-check")
+                }
+                Ok(StartupOutcome::NoPending | StartupOutcome::SkippedNotABundle) => {}
+                Err(err) => {
+                    log::warn!("update startup preflight failed (launch continuing): {err}")
+                }
+            }
+        }
         let config = WindowConfig {
             url: url.clone(),
             history_dir,
@@ -155,6 +344,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(run_headless(hello, url, out))
+}
+
+/// The installed build's version, from the package version
+/// (the workspace version all Spiral crates share).
+fn installed_version() -> Result<UpdateVersion, Box<dyn std::error::Error>> {
+    UpdateVersion::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })
+}
+
+/// Seconds since the Unix epoch, for manifest expiry checks.
+fn now_unix() -> Result<u64, Box<dyn std::error::Error>> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|err| -> Box<dyn std::error::Error> {
+            format!("system clock is before the epoch: {err}").into()
+        })
+}
+
+/// The update directory: `--update-dir` when given, else
+/// `<history-dir>/updates` inside the profile. `None` keeps
+/// updates inert — never the working directory.
+fn resolve_update_dir(flag: Option<PathBuf>, history_dir: Option<&Path>) -> Option<PathBuf> {
+    flag.or_else(|| history_dir.map(|dir| dir.join("updates")))
 }
 
 async fn run_headless(

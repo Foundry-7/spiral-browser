@@ -138,7 +138,13 @@ preflight planning; M3-90);
 0050 first frame before subresource settle (a navigation
 may send an early Frame after first paint and a settled
 Frame before NavigateComplete; agent waits and broker
-grants still complete only at settle; protocol v14; M3-87).
+grants still complete only at settle; protocol v14; M3-87);
+0051 auto-update (Ed25519-signed manifests verified before
+staging, confined fetch for manifest and artefact, macOS
+bundle swap on restart with first-launch self-check and
+local-only rollback; release keys CI-held per the
+2026-12-28 owner decision and baked in at build time,
+empty pinned set refuses all checks; M3-31).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
