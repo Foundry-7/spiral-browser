@@ -51,7 +51,11 @@ close the PR (main still reads `todo`), remove the leftover worktree
 branch (local and remote), then redispatch by name at the higher
 tier (`bash scripts/agent.sh run <id> --agent opencode --effort
 heavy`; `--agent auto` excludes heavy by design). A fix round cannot
-switch maker, because it enforces the PR's `vendor:` label.
+switch maker, because it enforces the PR's `vendor:` label. The
+worktree removal and branch deletion happen only as part of the
+owner-approved escalation decision (AGENTS.md §6 ask-first covers
+branch deletion); stash or push anything uncommitted worth keeping
+first.
 
 **Which subscription:** spread work so no subscription runs dry.
 `bash scripts/agent.sh usage` shows each one's 5-hour/weekly(/monthly)

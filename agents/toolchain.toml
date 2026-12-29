@@ -116,7 +116,8 @@ model_light = "openrouter/~deepseek/deepseek-flash-latest"
 # implementation runs DeepSeek Flash first attempt (cheapest on both token legs; the
 # orchestrator escalates a task to Ember after repeated review failure by
 # closing its PR (main still reads `todo`), removing the leftover worktree,
-# deleting the task branch, and re-dispatching --agent opencode --effort heavy
+# deleting the task branch (owner-approved as part of that decision), and
+# re-dispatching --agent opencode --effort heavy
 # — fix rounds cannot switch maker) while review runs Ember 1.1 and heavy falls
 # back to `model` = Ember (no heavy
 # alias, so heavyReviewRefusal never trips on normal reviews); light/docs run DeepSeek
