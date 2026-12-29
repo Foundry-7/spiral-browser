@@ -214,6 +214,77 @@ Fix-round verification (exact commands):
 - `just check` — **ALL GREEN** (fmt, clippy `-D warnings`,
   full test suite, build, both audits; accept command 2).
 
+Fix round 2 (PR #211 cross-vendor review, REQUEST CHANGES;
+all four blocking items plus the four cheap suggestions):
+
+- **Standalone 304 never stored** (`http_cache.rs`):
+  `response_storable` refuses status 304 outright (like
+  206), so a 304 received with no stale entry to fold into
+  cannot be stored on either path — the buffered
+  `cache.store` and the streaming `PendingStore` gate both
+  consult it. A conditional GET against an empty cache now
+  leaves the following plain GET to reach the server.
+- **Invalid `Expires` is already expired**
+  (`http_cache.rs`): `freshness` distinguishes a missing
+  `Expires` from a present-but-unparseable one; the latter
+  yields lifetime 0 with no Last-Modified heuristic
+  fall-through (RFC 9111 §5.3), and `has_explicit_freshness`
+  counts only a parseable date. Every lifetime is now
+  clamped to `MAX_FRESHNESS`, `Expires` included.
+- **Streaming chain trailing garbage** (`compression.rs`):
+  every Brotli/deflate stage's input — not only the stage
+  adjacent to the feed — is capped at one byte per read
+  through a shared handle, and the returned decoder is a
+  `VerifyingReader` that, once the feed is complete,
+  probes each such stage's input for leftover bytes and
+  errors with `trailing bytes after compressed stream
+  end` (an early end-of-stream before feed EOF reads as
+  `WouldBlock` so the caller feeds more wire first). The
+  reviewer shape `gzip(brotli(plaintext) || garbage)` now
+  fails streaming exactly as buffered; every
+  Brotli/deflate streaming stage pays the one-byte read
+  cost the buffered Brotli path already paid.
+- **Manual-mode redirects fetched live** (`http_cache.rs`):
+  `response_storable` refuses redirect statuses carrying
+  a `Location` (301/302/303/307/308), covering both the
+  buffered store and the streaming tee, so redirect hops
+  are fetched live in manual mode too — ADR 0052 decision
+  5 and M3-124 now match the code again, with no record
+  edits needed; caching redirect hops stays M3-124's work.
+  A redirect status without a `Location` still stores.
+- **Suggestions taken** (`http_cache.rs`, `lib.rs`):
+  `max-stale=<unparseable>` is ignored instead of reading
+  as unbounded; a 304 omitting `Date`/`Age` drops the
+  stale copies in the merge so freshness renews from
+  receipt time instead of the old apparent age; cache
+  serves strip `Set-Cookie` from the caller-visible
+  headers (it was applied at store time; the 304's own
+  live `Set-Cookie` still reaches the jar).
+- **Tests**: +1 colocated cache (304 merge without a
+  `Date` renews from receipt), storable/invalid-Expires/
+  clamp/max-stale cases folded into the existing colocated
+  tests, +2 colocated compression (buffered and streaming
+  chain trailing garbage, inner Brotli and inner deflate),
+  +7 integration (`standalone_304_..._buffered`,
+  `standalone_304_..._streaming`,
+  `invalid_expires_is_already_expired_despite_last_modified`,
+  `chains_reject_garbage_inside_the_outer_encoding_on_both_paths`,
+  `manual_mode_redirects_are_fetched_live_buffered`,
+  `manual_mode_redirects_are_fetched_live_streaming`,
+  `cache_serves_strip_set_cookie`).
+
+Fix-round-2 verification (exact commands):
+
+- `cargo test -p spiral-network --lib` — **155 passed,
+  0 failed** (152 pre-existing + 3 new colocated).
+- `cargo test -p spiral-network --test compression_and_cache`
+  — **34 passed, 0 failed** (27 pre-existing + 7 new;
+  accept command 1; re-run after formatting, same result).
+- `cargo fmt --all` then `just check` — **ALL GREEN**
+  (fmt, clippy `-D warnings`, full test suite, build,
+  orphan-exports 117 symbols wired, doc-drift 0 findings;
+  accept command 2).
+
 Leftovers, each with its own task (ADR 0052 decision 5):
 
 - `tasks/M3-123-persistent-http-cache.md` — the disk tier

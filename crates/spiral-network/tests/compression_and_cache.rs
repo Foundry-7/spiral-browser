@@ -9,7 +9,7 @@
 mod common;
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::{loopback_client, start, start_bytes, TestServer};
@@ -918,4 +918,250 @@ async fn fresh_cache_hit_serves_after_a_granted_preflight() {
         1,
         "the serve itself came from cache: {recorded:?}"
     );
+}
+
+// --- Review round 2 on PR #211: standalone 304 storage,
+// invalid `Expires`, streaming chain trailing garbage, and
+// manual-mode redirect storage. ---
+
+#[tokio::test]
+async fn standalone_304_is_never_served_from_cache_buffered() {
+    let server = start_bytes(|request| {
+        if request.header("if-none-match") == Some("\"v1\"") {
+            raw(
+                "304 Not Modified",
+                &[("Cache-Control", "max-age=60"), ("ETag", "\"v1\"")],
+                &[],
+            )
+        } else {
+            raw("200 OK", &[("Cache-Control", "max-age=60")], b"real-body")
+        }
+    });
+    let url = format!("{}/page", server.base());
+    let client = loopback_client();
+    // A conditional GET against an empty cache draws a bare
+    // 304; it must not become a cache entry.
+    let first = client
+        .request_with_headers(
+            "GET",
+            &url,
+            &[("if-none-match".to_string(), "\"v1\"".to_string())],
+            &[],
+        )
+        .await
+        .expect("conditional fetch answers 304");
+    assert_eq!(first.status, 304);
+    // The next plain GET reaches the server and returns the
+    // real representation, not the cached 304.
+    let second = client.get(&url).await.expect("plain fetch");
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body, b"real-body");
+    assert_eq!(path_count(&server, "/page"), 2);
+    let third = client.get(&url).await.expect("cached real body");
+    assert_eq!(third.body, b"real-body");
+    assert_eq!(path_count(&server, "/page"), 2);
+}
+
+#[tokio::test]
+async fn standalone_304_is_never_served_from_cache_streaming() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let handler_hits = Arc::clone(&hits);
+    let server = start_bytes(move |_| {
+        if handler_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+            raw(
+                "304 Not Modified",
+                &[("Cache-Control", "max-age=60"), ("ETag", "\"v1\"")],
+                &[],
+            )
+        } else {
+            raw("200 OK", &[("Cache-Control", "max-age=60")], b"real-body")
+        }
+    });
+    let url = format!("{}/page", server.base());
+    let client = loopback_client();
+    let first = client
+        .get_streaming(&url)
+        .await
+        .expect("first stream opens")
+        .collect()
+        .await
+        .expect("first collect");
+    assert_eq!(first.status, 304);
+    let second = client
+        .get_streaming(&url)
+        .await
+        .expect("second stream opens")
+        .collect()
+        .await
+        .expect("second collect");
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body, b"real-body");
+    assert_eq!(path_count(&server, "/page"), 2);
+}
+
+#[tokio::test]
+async fn invalid_expires_is_already_expired_despite_last_modified() {
+    let server = start_bytes(|request| {
+        let (expires, body) = match request.path.as_str() {
+            "/zero" => ("0", b"zero-body".as_slice()),
+            _ => ("not a date", b"garbage-body".as_slice()),
+        };
+        raw(
+            "200 OK",
+            &[
+                ("Expires", expires),
+                ("Last-Modified", "Tue, 14 Nov 2023 22:13:20 GMT"),
+            ],
+            body,
+        )
+    });
+    let client = loopback_client();
+    for (path, body) in [
+        ("/zero", b"zero-body".as_slice()),
+        ("/garbage", b"garbage-body".as_slice()),
+    ] {
+        let url = format!("{}{path}", server.base());
+        assert_eq!(client.get(&url).await.expect("first fetch").body, body);
+        assert_eq!(
+            client.get(&url).await.expect("second fetch").body,
+            body,
+            "{path} must not serve fresh from the heuristic"
+        );
+        assert_eq!(
+            path_count(&server, path),
+            2,
+            "the {path} second fetch reached the server (stale, revalidated)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chains_reject_garbage_inside_the_outer_encoding_on_both_paths() {
+    // `Content-Encoding: br, gzip` with wire
+    // `gzip(brotli(plaintext) || garbage)`: the buffered
+    // path rejects at the inner Brotli stage; the streaming
+    // path must reject too, even though the outer gzip
+    // stage consumed the whole wire body.
+    let mut inner = br(PLAIN);
+    inner.extend_from_slice(b"GARBAGE");
+    let wire = gz(&inner);
+    let server =
+        start_bytes(move |_| raw("200 OK", &[("Content-Encoding", "br, gzip")], &wire.clone()));
+    let url = format!("{}/page", server.base());
+    let client = loopback_client();
+    let err = client
+        .get(&url)
+        .await
+        .map(|_| ())
+        .expect_err("buffered chain garbage must fail");
+    assert!(err.to_string().contains("trailing"), "got: {err}");
+    let err = client
+        .get_streaming(&url)
+        .await
+        .expect("stream opens")
+        .collect()
+        .await
+        .map(|_| ())
+        .expect_err("streaming chain garbage must fail");
+    assert!(err.to_string().contains("trailing"), "got: {err}");
+}
+
+fn manual_redirect_server() -> TestServer {
+    start_bytes(|request| match request.path.as_str() {
+        "/old301" => raw(
+            "301 Moved Permanently",
+            &[("Location", "/new"), ("Cache-Control", "max-age=60")],
+            &[],
+        ),
+        "/old302" => raw(
+            "302 Found",
+            &[("Location", "/new"), ("Cache-Control", "max-age=60")],
+            &[],
+        ),
+        _ => raw("200 OK", &[("Cache-Control", "max-age=60")], b"landed"),
+    })
+}
+
+#[tokio::test]
+async fn manual_mode_redirects_are_fetched_live_buffered() {
+    let server = manual_redirect_server();
+    let mut client = loopback_client();
+    // The renderer's navigation shape: no redirect budget.
+    client.set_max_redirects(0);
+    for (path, status) in [("/old301", 301u16), ("/old302", 302u16)] {
+        let url = format!("{}{path}", server.base());
+        let first = client.get(&url).await.expect("first manual redirect");
+        assert_eq!(first.status, status);
+        assert_eq!(
+            first.headers.get("location").map(String::as_str),
+            Some("/new")
+        );
+        let second = client.get(&url).await.expect("second manual redirect");
+        assert_eq!(second.status, status);
+        assert_eq!(
+            path_count(&server, path),
+            2,
+            "the {path} hop is fetched live each time"
+        );
+    }
+    assert_eq!(path_count(&server, "/new"), 0, "manual mode never follows");
+}
+
+#[tokio::test]
+async fn manual_mode_redirects_are_fetched_live_streaming() {
+    let server = manual_redirect_server();
+    let mut client = loopback_client();
+    client.set_max_redirects(0);
+    let url = format!("{}/old301", server.base());
+    let first = client
+        .get_streaming(&url)
+        .await
+        .expect("first stream opens")
+        .collect()
+        .await
+        .expect("first collect");
+    assert_eq!(first.status, 301);
+    let second = client
+        .get_streaming(&url)
+        .await
+        .expect("second stream opens")
+        .collect()
+        .await
+        .expect("second collect");
+    assert_eq!(second.status, 301);
+    assert_eq!(
+        path_count(&server, "/old301"),
+        2,
+        "the streaming manual-mode hop is fetched live each time"
+    );
+}
+
+#[tokio::test]
+async fn cache_serves_strip_set_cookie() {
+    let server = start_bytes(|_| {
+        raw(
+            "200 OK",
+            &[
+                ("Cache-Control", "max-age=60"),
+                ("Set-Cookie", "session=abc; Path=/"),
+            ],
+            b"cookie-body",
+        )
+    });
+    let url = format!("{}/page", server.base());
+    let client = loopback_client();
+    let first = client.get(&url).await.expect("live fetch");
+    assert_eq!(
+        first.headers.get("set-cookie").map(String::as_str),
+        Some("session=abc; Path=/"),
+        "the live answer carries its Set-Cookie"
+    );
+    let second = client.get(&url).await.expect("cache serve");
+    assert_eq!(second.body, b"cookie-body");
+    assert!(
+        !second.headers.contains_key("set-cookie"),
+        "the cache serve must not replay Set-Cookie: {:?}",
+        second.headers
+    );
+    assert_eq!(path_count(&server, "/page"), 1);
 }

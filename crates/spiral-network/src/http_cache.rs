@@ -19,7 +19,9 @@
 //! directives `no-store`, `no-cache`, `must-revalidate`,
 //! `public`; storable statuses are the RFC 9111 §3 default set
 //! plus any status with explicit freshness (206 partial
-//! content is never stored); conditional revalidation with
+//! content and standalone 304 responses are never stored, and
+//! neither are redirect responses carrying a `Location`);
+//! conditional revalidation with
 //! `ETag`/`Last-Modified` and §4.3.4 header merging on 304.
 //! `s-maxage` is honoured only as an explicit-freshness signal
 //! for the Authorization rule: this is a private cache, where
@@ -123,9 +125,14 @@ pub(crate) fn parse_request_cache_control(headers: &[(String, String)]) -> Reque
         only_if_cached: directives.has("only-if-cached"),
         max_age: directives.delta("max-age"),
         min_fresh: directives.delta("min-fresh"),
-        max_stale: directives
-            .present("max-stale")
-            .then(|| directives.delta("max-stale")),
+        // Bare `max-stale` allows any staleness; a value that
+        // does not parse as a delta is ignored entirely
+        // rather than read as unbounded.
+        max_stale: match directives.value("max-stale") {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(_)) => directives.delta("max-stale").map(Some),
+        },
     }
 }
 
@@ -154,7 +161,14 @@ impl ResponseCacheControl {
     }
 
     fn has_explicit_freshness(&self, headers: &[(String, String)]) -> bool {
-        self.max_age.is_some() || self.has_s_maxage || header_last(headers, "expires").is_some()
+        // Only a parseable `Expires` counts: an invalid value
+        // is an explicit already-expired signal (see
+        // `freshness`), not a freshness lifetime.
+        self.max_age.is_some()
+            || self.has_s_maxage
+            || header_last(headers, "expires")
+                .and_then(|v| parse_http_date(&v))
+                .is_some()
     }
 }
 
@@ -193,6 +207,17 @@ impl Directives {
 
     fn present(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n == name)
+    }
+
+    /// The winning raw value for `name`: outer `None` when
+    /// the directive is absent, inner `None` when it carries
+    /// no `=value`.
+    fn value(&self, name: &str) -> Option<Option<String>> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
     }
 
     fn has(&self, name: &str) -> bool {
@@ -294,6 +319,13 @@ fn default_cacheable_status(status: u16) -> bool {
 /// accounting: cacheable status or explicit freshness, no
 /// `no-store` on either side, the Authorization rule
 /// (RFC 9111 §3.5), and no `Vary: *` or `Vary: Cookie`.
+/// A standalone 304 is never a representation (it is only
+/// meaningful folded into a stale entry), 206 partial
+/// content is never stored whole-response, and a redirect
+/// carrying a `Location` is never stored: redirect hops
+/// are fetched live (ADR 0052 decision 5), including the
+/// manual-mode final redirect the renderer navigation
+/// path receives — caching those hops is M3-124.
 #[must_use]
 pub fn response_storable(
     status: u16,
@@ -301,7 +333,10 @@ pub fn response_storable(
     request_authorization: bool,
     request_no_store: bool,
 ) -> bool {
-    if status == 206 || request_no_store {
+    if status == 206 || status == 304 || request_no_store {
+        return false;
+    }
+    if matches!(status, 301 | 302 | 303 | 307 | 308) && header_last(headers, "location").is_some() {
         return false;
     }
     let cc = ResponseCacheControl::parse(headers);
@@ -331,7 +366,11 @@ pub fn response_storable(
 /// Freshness lifetime and initial age for a response received
 /// at `now`: `max-age` wins, then `Expires`-`Date`, then the
 /// RFC 9111 heuristic (10% of the `Last-Modified` age) for
-/// default-cacheable statuses.
+/// default-cacheable statuses. A present but unparseable
+/// `Expires` (the `Expires: 0` idiom included) means already
+/// expired (RFC 9111 §5.3): lifetime zero, with no heuristic
+/// fall-through. Every lifetime is clamped to
+/// `MAX_FRESHNESS`.
 fn freshness(status: u16, headers: &[(String, String)], now: SystemTime) -> (Duration, SystemTime) {
     let date_value = header_last(headers, "date").and_then(|v| parse_http_date(&v));
     let apparent_age = match date_value {
@@ -347,10 +386,17 @@ fn freshness(status: u16, headers: &[(String, String)], now: SystemTime) -> (Dur
     let cc = ResponseCacheControl::parse(headers);
     let lifetime = if let Some(max_age) = cc.max_age {
         max_age
-    } else if let Some(expires) = header_last(headers, "expires").and_then(|v| parse_http_date(&v))
-    {
-        let base = date_value.unwrap_or(now);
-        expires.duration_since(base).unwrap_or_default()
+    } else if let Some(expires_raw) = header_last(headers, "expires") {
+        // Present-but-invalid reads as already expired; the
+        // heuristic below applies only with no `Expires`
+        // field at all.
+        match parse_http_date(&expires_raw) {
+            Some(expires) => {
+                let base = date_value.unwrap_or(now);
+                expires.duration_since(base).unwrap_or_default()
+            }
+            None => Duration::ZERO,
+        }
     } else if default_cacheable_status(status) {
         match header_last(headers, "last-modified").and_then(|v| parse_http_date(&v)) {
             Some(last_modified) => {
@@ -362,7 +408,7 @@ fn freshness(status: u16, headers: &[(String, String)], now: SystemTime) -> (Dur
     } else {
         Duration::ZERO
     };
-    let remaining = lifetime.saturating_sub(initial_age);
+    let remaining = lifetime.min(MAX_FRESHNESS).saturating_sub(initial_age);
     let expires_at = now.checked_add(remaining).unwrap_or(now);
     (initial_age, expires_at)
 }
@@ -627,10 +673,22 @@ impl HttpCache {
             .iter()
             .map(|(n, _)| n.to_ascii_lowercase())
             .collect();
+        // A 304 that omits `Date`/`Age` renews freshness from
+        // its receipt time: keeping the stale entry's old
+        // `Date` would recompute a large apparent age in
+        // `freshness` and leave the renewed entry immediately
+        // stale, so those two fields drop with the stale
+        // copy when the 304 does not replace them.
+        let carries = |name: &str| replaced_names.iter().any(|r| r == name);
         let mut merged: Vec<(String, String)> = stale
             .headers
             .iter()
-            .filter(|(name, _)| excluded(name) || !replaced_names.iter().any(|r| r == name))
+            .filter(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                (excluded(&lower) || !replaced_names.iter().any(|r| r == &lower))
+                    && !(lower == "date" && !carries("date"))
+                    && !(lower == "age" && !carries("age"))
+            })
             .cloned()
             .collect();
         merged.extend(
@@ -1048,6 +1106,10 @@ mod tests {
         assert_eq!(req.max_stale, Some(Some(Duration::from_secs(30))));
         let req = parse_request_cache_control(&headers(&[("cache-control", "max-stale")]));
         assert_eq!(req.max_stale, Some(None));
+        // An unparseable bounded value is ignored, never
+        // read as unbounded `max-stale`.
+        let req = parse_request_cache_control(&headers(&[("cache-control", "max-stale=abc")]));
+        assert_eq!(req.max_stale, None);
         let req = parse_request_cache_control(&headers(&[(
             "cache-control",
             "only-if-cached, quoted=\"a,b\"",
@@ -1186,7 +1248,59 @@ mod tests {
             false,
             now
         ));
-        for path in ["1", "2", "3", "5", "6", "7"] {
+        // A standalone 304 is never a representation, even
+        // with explicit freshness: it may only fold into a
+        // stale entry, never serve an ordinary GET later.
+        assert!(!cache.store(
+            &sk,
+            "http://a.test/8",
+            &[],
+            304,
+            &headers(&[("cache-control", "max-age=60"), ("etag", "\"v1\"")]),
+            b"",
+            false,
+            false,
+            now
+        ));
+        // Redirects carrying a Location are fetched live,
+        // never stored — default-cacheable 301 included,
+        // and explicitly fresh 302 likewise.
+        assert!(!cache.store(
+            &sk,
+            "http://a.test/9",
+            &[],
+            301,
+            &headers(&[("location", "/new"), ("cache-control", "max-age=60")]),
+            b"",
+            false,
+            false,
+            now
+        ));
+        assert!(!cache.store(
+            &sk,
+            "http://a.test/10",
+            &[],
+            302,
+            &headers(&[("location", "/new"), ("cache-control", "max-age=60")]),
+            b"",
+            false,
+            false,
+            now
+        ));
+        // A redirect status without a Location is a final
+        // response and stores normally.
+        assert!(cache.store(
+            &sk,
+            "http://a.test/11",
+            &[],
+            301,
+            &headers(&[("cache-control", "max-age=60")]),
+            b"x",
+            false,
+            false,
+            now
+        ));
+        for path in ["1", "2", "3", "5", "6", "7", "8", "9", "10"] {
             let url = format!("http://a.test/{path}");
             assert!(
                 matches!(cache.lookup(&sk, &url, &[], &cc, now), CacheLookup::Miss),
@@ -1195,6 +1309,10 @@ mod tests {
         }
         assert!(matches!(
             cache.lookup(&sk, "http://a.test/4", &[], &cc, now),
+            CacheLookup::Fresh(..)
+        ));
+        assert!(matches!(
+            cache.lookup(&sk, "http://a.test/11", &[], &cc, now),
             CacheLookup::Fresh(..)
         ));
     }
@@ -1275,6 +1393,88 @@ mod tests {
                 &[],
                 &cc,
                 base + Duration::from_secs(101)
+            ),
+            CacheLookup::Stale(..)
+        ));
+
+        // Present-but-invalid `Expires` is already expired
+        // (RFC 9111 §5.3): no heuristic fall-through from
+        // the Last-Modified below, for either the `0` idiom
+        // or garbage.
+        for (path, expires) in [("z", "0"), ("g", "not a date")] {
+            let url = format!("http://a.test/{path}");
+            assert!(cache.store(
+                &sk,
+                &url,
+                &[],
+                200,
+                &headers(&[
+                    ("date", "Tue, 14 Nov 2023 22:30:00 GMT"),
+                    ("last-modified", "Tue, 14 Nov 2023 22:13:20 GMT"),
+                    ("expires", expires),
+                ]),
+                b"z",
+                false,
+                false,
+                base,
+            ));
+            assert!(
+                matches!(
+                    cache.lookup(&sk, &url, &[], &cc, base),
+                    CacheLookup::Stale(..)
+                ),
+                "Expires: {expires:?} must already be expired"
+            );
+        }
+        // An invalid `Expires` is not explicit freshness
+        // for a non-default-cacheable status; a valid one
+        // is.
+        assert!(!cache.store(
+            &sk,
+            "http://a.test/z5",
+            &[],
+            500,
+            &headers(&[("expires", "0")]),
+            b"z",
+            false,
+            false,
+            base,
+        ));
+        assert!(cache.store(
+            &sk,
+            "http://a.test/v5",
+            &[],
+            500,
+            &headers(&[("expires", "Tue, 14 Nov 2023 22:31:00 GMT")]),
+            b"v",
+            false,
+            false,
+            base,
+        ));
+
+        // A far-future `Expires` is clamped to
+        // `MAX_FRESHNESS`, like directive deltas.
+        assert!(cache.store(
+            &sk,
+            "http://a.test/far",
+            &[],
+            200,
+            &headers(&[
+                ("date", "Tue, 14 Nov 2023 22:13:20 GMT"),
+                ("expires", "Fri, 01 Jan 9999 00:00:00 GMT"),
+            ]),
+            b"f",
+            false,
+            false,
+            base,
+        ));
+        assert!(matches!(
+            cache.lookup(
+                &sk,
+                "http://a.test/far",
+                &[],
+                &cc,
+                base + MAX_FRESHNESS + Duration::from_secs(86_400)
             ),
             CacheLookup::Stale(..)
         ));
@@ -1624,6 +1824,71 @@ mod tests {
             cache.lookup(
                 &sk,
                 "http://a.test/m",
+                &[],
+                &cc,
+                later + Duration::from_secs(61)
+            ),
+            CacheLookup::Stale(..)
+        ));
+    }
+
+    #[test]
+    fn merge_304_without_a_date_renews_from_receipt_time() {
+        let cache = HttpCache::new();
+        let sk = fp("http://a.test/");
+        let now = at(1_700_000_000);
+        assert!(cache.store(
+            &sk,
+            "http://a.test/d",
+            &[],
+            200,
+            &headers(&[
+                ("date", "Tue, 14 Nov 2023 22:13:20 GMT"),
+                ("cache-control", "max-age=0"),
+                ("etag", "\"d1\""),
+            ]),
+            b"d-body",
+            false,
+            false,
+            now,
+        ));
+        let cc = RequestCacheControl::default();
+        let (entry_key, stale) = match cache.lookup(
+            &sk,
+            "http://a.test/d",
+            &[],
+            &cc,
+            now + Duration::from_secs(3600),
+        ) {
+            CacheLookup::Stale(k, e) => (k, e),
+            other => panic!("expected stale, got {other:?}"),
+        };
+        // The 304 omits Date: the stale entry's hour-old
+        // Date must not leave the renewed entry immediately
+        // stale under its new 60s lifetime.
+        let later = now + Duration::from_secs(3600);
+        let (new_key, refreshed) = HttpCache::merge_after_304(
+            &entry_key,
+            &stale,
+            &headers(&[("cache-control", "max-age=60"), ("etag", "\"d1\"")]),
+            &[],
+            later,
+        );
+        cache.commit_after_304(&entry_key, &new_key, &refreshed);
+        assert!(matches!(
+            cache.lookup(
+                &sk,
+                "http://a.test/d",
+                &[],
+                &cc,
+                later + Duration::from_secs(30)
+            ),
+            CacheLookup::Fresh(..)
+        ));
+        assert!(matches!(
+            cache.lookup(
+                &sk,
+                "http://a.test/d",
                 &[],
                 &cc,
                 later + Duration::from_secs(61)

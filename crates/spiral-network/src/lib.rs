@@ -318,7 +318,9 @@ fn response_headers_map(headers: &[(String, String)], decoded: bool) -> HashMap<
 
 /// Headers for a response served from the cache: the stored
 /// headers with `Age` refreshed to the entry's current age
-/// (RFC 9111 §5.1).
+/// (RFC 9111 §5.1) and `Set-Cookie` removed — the cookie was
+/// applied when the entry was stored, and replaying it in
+/// the served headers would let a consumer apply it twice.
 fn cached_response_headers(
     entry: &http_cache::CacheEntry,
     now: SystemTime,
@@ -326,7 +328,9 @@ fn cached_response_headers(
     let mut headers: Vec<(String, String)> = entry
         .headers
         .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("age"))
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("age") && !name.eq_ignore_ascii_case("set-cookie")
+        })
         .cloned()
         .collect();
     headers.push(("age".to_string(), entry.age_at(now).as_secs().to_string()));
@@ -2582,8 +2586,9 @@ impl<R: Resolver> Client<R> {
                 // Drain the redirect body so the connection can
                 // be pooled honestly, then rewrite and continue.
                 // (Redirect hops are not cached: ADR 0052 owns
-                // the leftover. A cache-served redirect from a
-                // manual-mode store simply rewrites.)
+                // the leftover, and `response_storable` refuses
+                // `Location` redirects outright, so a
+                // manual-mode redirect is fetched live too.)
                 let status = match outcome_live.take() {
                     Some(raw) => {
                         let RawHop {
