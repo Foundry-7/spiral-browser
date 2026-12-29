@@ -160,7 +160,8 @@ describe('agent runner helpers', () => {
   it('takes a multi-model harness vendor from the model maker, so opencode can review Claude or GPT work', () => {
     const toml = parseToml(readFileSync(join(ROOT, 'agents', 'toolchain.toml'), 'utf8'));
     const makers = toml.model_makers;
-    assert.equal(makerOf(toml.harnesses.opencode.model_standard, makers), 'meta'); // Ember 1.1 via OpenRouter
+    assert.equal(makerOf(toml.harnesses.opencode.model_standard, makers), 'deepseek'); // standard impl: DeepSeek Flash (2026-12-29 trial)
+    assert.equal(makerOf(toml.harnesses.opencode.model, makers), 'meta'); // heavy fallback: Ember 1.1 via OpenRouter
     assert.equal(makerOf('opencode-go/kimi-k3.1-pro', makers), 'moonshot');
     assert.equal(makerOf('opencode-go/glm-5.4', makers), 'zhipu');
     assert.equal(makerOf('openrouter/z-ai/glm-5.3-flash', makers), 'zhipu');
