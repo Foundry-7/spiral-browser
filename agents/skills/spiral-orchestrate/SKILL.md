@@ -37,7 +37,7 @@ table. Don't open logs unless the table says to.
 |---|---|
 | `MERGED` | Next task in the wave; `git pull`. |
 | `BLOCKED` | Read the task's Result. Carry owner actions to the owner as yes/no questions. |
-| `CAPPED` | Two fix rounds are used up. Ask the owner: one more pass (`wave.sh pass <pr> <brief>`, a brief made from the last review's blocking items only) or accept as is and move the rest to a follow-up task. |
+| `CAPPED` | Two fix rounds are used up. Ask the owner: one more pass (`wave.sh pass <pr> <brief>`, a brief made from the last review's blocking items only) or accept as is and move the rest to a follow-up task. When the failures are maker-capability, not scope, escalate the maker instead: close-and-redispatch at the higher tier (procedure in the spiral-task-loop skill). |
 | `OWNER` | Review passed. If the line says only a fallback model reviewed a critical PR, tell the owner that when you ask for the label. Either it is waiting for the owner's `owner:approved` label (report the PR to the owner and stop; never apply the label yourself), or ship stopped (conflict, red CI): read the newest ship log's last `[agent]` line. |
 | `REFUSED` | Budget/limit stopped the run before any PR; queued in `$LOGD/retry.txt`; retry when quota moves. |
 | `ERROR` | Read the named log's last `[agent]` lines. A usage or budget limit means rerun after the reset time it prints. A leftover worktree means `git -C ../spiral-wt/<id> stash push -u`, then rerun. Anything else goes to the owner. |
