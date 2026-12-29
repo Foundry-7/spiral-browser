@@ -480,6 +480,39 @@ pub(crate) fn parse_value(tokens: &[Token]) -> Result<Value, String> {
                 continue;
             }
         }
+        if matches!(tokens[i], Token::LBracket) {
+            // A bracketed group in a value is a grid
+            // line-name list (`[main-start other]` in
+            // `grid-template-columns`). Record it as one
+            // keyword part spelling the bracketed names,
+            // the same way math operators and the grid
+            // slash separator are recorded as keyword
+            // parts; the grid track parser in
+            // `spiral-gyre` is the consumer. Names are
+            // lower-cased, matching how plain keyword
+            // values are normalised by
+            // `parse_single_value`.
+            let mut depth = 1;
+            let mut j = i + 1;
+            let mut names: Vec<String> = Vec::new();
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    Token::LBracket => depth += 1,
+                    Token::RBracket => depth -= 1,
+                    Token::Ident(name) if depth == 1 => names.push(name.to_ascii_lowercase()),
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                values.push(Value::Keyword(format!("[{}]", names.join(" "))));
+                i = j + 1;
+                continue;
+            }
+        }
         if matches!(tokens[i], Token::LParen) {
             // A bare parenthesised group, as in
             // `calc((10px + 5px) * 2)`: parse the inside
@@ -575,6 +608,10 @@ fn parse_single_value(tok: &Token) -> Result<Value, String> {
             }
         }
         Token::String(s) => Ok(Value::String(s.clone())),
+        Token::Url(s) => Ok(Value::Function(
+            "url".to_string(),
+            vec![Value::String(s.clone())],
+        )),
         Token::Ident(s) => {
             // Custom property names are case-sensitive
             // (they reach here as `var()` arguments);
@@ -671,6 +708,34 @@ mod tests {
         let d = parse_one("red !important");
         assert!(d.important);
         assert!(matches!(d.value, Value::Color(_)));
+    }
+
+    #[test]
+    fn declaration_with_unquoted_url() {
+        let d = parse_one("url(images/bg-1.png)");
+        match &d.value {
+            Value::Function(name, args) => {
+                assert_eq!(name, "url");
+                assert!(matches!(&args[0], Value::String(s) if s == "images/bg-1.png"));
+            }
+            other => panic!("expected url function, got {:?}", other),
+        }
+        // Quoted and unquoted forms agree.
+        let quoted = parse_one("url(\"images/bg-1.png\")");
+        assert_eq!(d.value, quoted.value);
+    }
+
+    #[test]
+    fn declaration_with_named_grid_line() {
+        let d = parse_one("[main-start] 100px [main-end other]");
+        match &d.value {
+            Value::List(parts) => {
+                assert!(matches!(&parts[0], Value::Keyword(k) if k == "[main-start]"));
+                assert!(matches!(&parts[1], Value::Length(n) if (*n - 100.0).abs() < 1e-6));
+                assert!(matches!(&parts[2], Value::Keyword(k) if k == "[main-end other]"));
+            }
+            other => panic!("expected value list, got {:?}", other),
+        }
     }
 
     #[test]
