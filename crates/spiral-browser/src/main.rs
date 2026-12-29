@@ -29,7 +29,10 @@
 //! M3-02 adds browsing plumbing inside the shell: Cmd/Ctrl+L
 //! URL bar, Cmd/Ctrl+F find-in-page, Cmd/Ctrl+D download of the
 //! current page, and profile history under `--history-dir`
-//! (`--ephemeral` keeps it in memory only).
+//! (`--ephemeral` keeps it in memory only). Cmd/Ctrl+P opens the
+//! saved site-permissions view (M3-36): every saved Local Network
+//! Access answer listed, Space flips the selected one, Delete
+//! resets it so the next connect asks again.
 //!
 //! `--agent-settings` prints the agent settings surface data
 //! (models.dev provider picker over the bundled snapshot) and

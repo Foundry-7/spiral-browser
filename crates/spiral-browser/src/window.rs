@@ -57,7 +57,7 @@ use crate::downloads::{
     default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
 };
 use crate::error_page::{failure_page, DownloadOffer};
-use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer};
+use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer, SavedPermission};
 use crate::mcp::{
     last_navigation_error, McpBridge, McpServerConfig, McpSessionError, McpTransport, PageSession,
     PendingApproval, RunningMcpServer,
@@ -388,6 +388,16 @@ struct ShownPrompt {
     frame: SoftwareRenderer,
 }
 
+/// The saved-permissions view as the user sees it (M3-36).
+struct ShownPermissions {
+    /// The selected row in `rows`.
+    selected: usize,
+    /// The rows shown, in [`LocalNetworkAccess::saved_permissions`]
+    /// order.
+    rows: Vec<SavedPermission>,
+    frame: SoftwareRenderer,
+}
+
 /// An agent approval request as the user sees it (M3-61).
 struct ShownApproval {
     approval: PendingApproval,
@@ -536,6 +546,73 @@ fn render_prompt(prompt: &PermissionPrompt) -> WindowResult<SoftwareRenderer> {
         }
     }
     SoftwareRenderer::from_pixels(width, PROMPT_HEIGHT, pixels)
+        .map_err(|err| WindowError::Session(err.to_string()))
+}
+
+/// Characters of an origin shown in the permissions view; the end
+/// is kept, because that is the part that identifies the site.
+const PERMISSIONS_ORIGIN_CHARS: usize = 48;
+
+/// Draw the saved-permissions view with the same chrome bitmap
+/// font as the permission prompt (M3-36): one row per saved
+/// answer with the selected row marked, then the key legend.
+/// Drawn directly, not through the page pipeline, so markup in
+/// an origin means nothing here.
+fn render_permissions_view(
+    rows: &[SavedPermission],
+    selected: usize,
+) -> WindowResult<SoftwareRenderer> {
+    use spiral_render::font::{glyph_for_char, GLYPH_ADVANCE, GLYPH_HEIGHT};
+    const INK: Rgba = [0, 0, 0, 255];
+    let mut lines: Vec<String> = vec!["Site permissions".to_string()];
+    if rows.is_empty() {
+        lines.push("No saved permissions.".to_string());
+    } else {
+        for (index, row) in rows.iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            let verdict = if row.allowed { "allow" } else { "block" };
+            let excess = row.origin.len().saturating_sub(PERMISSIONS_ORIGIN_CHARS);
+            // Saved origins are https URLs, normally ASCII; a
+            // hand-edited file that is not still cannot panic
+            // the slice (`get` returns None on a non-boundary).
+            let origin = row.origin.get(excess..).unwrap_or_default();
+            lines.push(format!(
+                "{marker} {verdict} {} {}{origin}",
+                row.permission,
+                if excess > 0 { "..." } else { "" }
+            ));
+        }
+    }
+    lines.push("Up/Dn: select  Space: flip  Del: reset  Esc: close".to_string());
+    let line_step = (GLYPH_HEIGHT + 5) * PROMPT_SCALE;
+    let height = PROMPT_MARGIN * 2 + lines.len() as u32 * line_step;
+    let columns = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = PROMPT_MARGIN * 2 + columns as u32 * GLYPH_ADVANCE * PROMPT_SCALE;
+    let mut pixels = vec![[255, 255, 255, 255]; (width * height) as usize];
+    // A rule along the bottom separates the view from the page.
+    pixels[(width * (height - 2)) as usize..].fill(INK);
+    for (row, line) in lines.iter().enumerate() {
+        let top = PROMPT_MARGIN + row as u32 * line_step;
+        for (column, ch) in line.chars().enumerate() {
+            let left = PROMPT_MARGIN + column as u32 * GLYPH_ADVANCE * PROMPT_SCALE;
+            // The font table holds columns, least significant bit
+            // at the top.
+            for (x, bits) in glyph_for_char(ch).into_iter().enumerate() {
+                for y in (0..GLYPH_HEIGHT).filter(|y| bits >> y & 1 == 1) {
+                    for dy in 0..PROMPT_SCALE {
+                        let start =
+                            (top + y * PROMPT_SCALE + dy) * width + left + x as u32 * PROMPT_SCALE;
+                        pixels[start as usize..(start + PROMPT_SCALE) as usize].fill(INK);
+                    }
+                }
+            }
+        }
+    }
+    SoftwareRenderer::from_pixels(width, height, pixels)
         .map_err(|err| WindowError::Session(err.to_string()))
 }
 
@@ -2786,6 +2863,8 @@ pub struct ShellApp {
     permissions: LocalNetworkAccess,
     /// The permission prompt on screen, if any.
     shown_prompt: Option<ShownPrompt>,
+    /// The saved-permissions view on screen, if any (M3-36).
+    shown_permissions: Option<ShownPermissions>,
     /// The agent approval prompt on screen, if any (M3-61).
     shown_approval: Option<ShownApproval>,
     /// The browser-owned MCP server, while running (M3-61).
@@ -3013,6 +3092,7 @@ impl ShellApp {
             mode: ChromeMode::Normal,
             permissions,
             shown_prompt: None,
+            shown_permissions: None,
             shown_approval: None,
             mcp_server: None,
             chrome_text: String::new(),
@@ -3186,7 +3266,12 @@ impl ShellApp {
     /// Handle `KeyCode::Escape` in the current shell mode; returns
     /// `true` when the caller should exit the event loop.
     pub fn handle_escape_key(&mut self) -> bool {
-        if self.mode == ChromeMode::Normal && self.navigation_in_flight {
+        if self.shown_permissions.is_some() {
+            // The permissions view closes before the window (M3-36).
+            self.shown_permissions = None;
+            self.request_redraw();
+            false
+        } else if self.mode == ChromeMode::Normal && self.navigation_in_flight {
             self.stop_loading();
             false
         } else if self.mode == ChromeMode::Normal && self.field_focused {
@@ -3769,7 +3854,10 @@ impl ShellApp {
     /// to one outstanding exchange).
     pub fn hover_at(&mut self, x: f32, y: f32) {
         self.cursor_pos = (x, y);
-        if self.shown_prompt.is_some() || self.shown_approval.is_some() {
+        if self.shown_prompt.is_some()
+            || self.shown_approval.is_some()
+            || self.shown_permissions.is_some()
+        {
             return;
         }
         if let Some(label) = self.status_action_at(x, y) {
@@ -3895,7 +3983,10 @@ impl ShellApp {
             self.stop_mcp_server();
             return;
         }
-        if self.shown_prompt.is_some() || self.shown_approval.is_some() {
+        if self.shown_prompt.is_some()
+            || self.shown_approval.is_some()
+            || self.shown_permissions.is_some()
+        {
             // A prompt owns the pointer while shown: clicks
             // must not hit the page beneath it.
             return;
@@ -5053,6 +5144,94 @@ impl ShellApp {
         true
     }
 
+    /// Present the open permissions view for `rows` at `selected`
+    /// (M3-36); a render failure closes the view rather than
+    /// showing a broken one.
+    fn show_permissions_rows(&mut self, rows: Vec<SavedPermission>, selected: usize) {
+        match render_permissions_view(&rows, selected) {
+            Ok(frame) => {
+                self.shown_permissions = Some(ShownPermissions {
+                    selected,
+                    rows,
+                    frame,
+                });
+            }
+            Err(err) => {
+                log::error!("permissions view failed to render: {err}");
+                self.shown_permissions = None;
+            }
+        }
+    }
+
+    /// Open the saved-permissions view (Cmd/Ctrl+P, M3-36): the
+    /// shell lists every saved answer and can flip or reset each.
+    fn begin_permissions_view(&mut self) {
+        let rows = self.permissions.saved_permissions();
+        self.show_permissions_rows(rows, 0);
+        self.request_redraw();
+    }
+
+    /// Re-read the saved answers while the view is open (M3-36):
+    /// a flip, reset or outside change re-renders the list,
+    /// keeping the selection on the same row where it still exists.
+    fn sync_permissions_view(&mut self) {
+        let Some(shown) = self.shown_permissions.as_ref() else {
+            return;
+        };
+        let rows = self.permissions.saved_permissions();
+        if rows == shown.rows {
+            return;
+        }
+        let selected = shown.selected.min(rows.len().saturating_sub(1));
+        self.show_permissions_rows(rows, selected);
+    }
+
+    /// The saved-permissions view owns the keyboard while it is
+    /// open (M3-36): arrows move the selection, Space/Enter flips
+    /// the selected answer, Backspace/Delete resets it (the next
+    /// connect asks again), Escape closes the view. A held key
+    /// never acts. Returns whether the view is open and so
+    /// consumed the key.
+    fn permissions_view_key(&mut self, code: KeyCode, repeat: bool) -> bool {
+        let Some(shown) = self.shown_permissions.as_ref() else {
+            return false;
+        };
+        let (selected, rows) = (shown.selected, shown.rows.clone());
+        if repeat {
+            return true;
+        }
+        match code {
+            KeyCode::Escape => self.shown_permissions = None,
+            KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                let selected = if code == KeyCode::ArrowUp {
+                    selected.saturating_sub(1)
+                } else {
+                    (selected + 1).min(rows.len().saturating_sub(1))
+                };
+                self.show_permissions_rows(rows, selected);
+            }
+            KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter => {
+                if let Some(row) = rows.get(selected) {
+                    self.permissions.set_saved_permission(
+                        &row.origin,
+                        row.permission,
+                        Some(!row.allowed),
+                    );
+                }
+                self.sync_permissions_view();
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                if let Some(row) = rows.get(selected) {
+                    self.permissions
+                        .set_saved_permission(&row.origin, row.permission, None);
+                }
+                self.sync_permissions_view();
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Bring the agent approval prompt on screen in line with the
     /// oldest pending Ask (M3-61). A request whose exact
     /// parameters cannot be shown in full is refused fail-closed
@@ -5143,6 +5322,10 @@ impl ShellApp {
         let repeat = key_event.repeat;
         let command = self.modifiers.super_key() || self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
+        // The saved-permissions view is modal while open (M3-36).
+        if self.permissions_view_key(*code, repeat) {
+            return;
+        }
         if self.mode == ChromeMode::Normal && !command {
             let now = Instant::now();
             if self.approval_key(*code, repeat, now) || self.prompt_key(*code, repeat, now) {
@@ -5173,6 +5356,7 @@ impl ShellApp {
                 ),
                 Err(err) => log::error!("download failed: {err}"),
             },
+            KeyCode::KeyP if command => self.begin_permissions_view(),
             KeyCode::Escape => {
                 if self.handle_escape_key() {
                     event_loop.exit();
@@ -5368,6 +5552,7 @@ impl ShellApp {
         let now = Instant::now();
         self.sync_prompt(now);
         let _ = self.sync_approval_prompt(now);
+        self.sync_permissions_view();
         let strip_pixels = if self.shows_status_strip() {
             self.status_strip_pixels()
         } else {
@@ -5419,6 +5604,21 @@ impl ShellApp {
                 // Over the page, full width, so no page content can
                 // sit beside it and pass for part of it.
                 let strip = h.min(PROMPT_HEIGHT);
+                let frame = &shown.frame;
+                blit_frame(
+                    frame.pixels(),
+                    frame.width(),
+                    frame.height(),
+                    &mut buffer[..(w * strip) as usize],
+                    w,
+                    strip,
+                    pack_pixel([255, 255, 255, 255]),
+                );
+            }
+            if let Some(shown) = &self.shown_permissions {
+                // Modal over the page, full width, drawn last so it
+                // covers any prompt beneath it (M3-36).
+                let strip = h.min(shown.frame.height());
                 let frame = &shown.frame;
                 blit_frame(
                     frame.pixels(),
@@ -5989,6 +6189,146 @@ mod tests {
             .join("local-network.txt")
             .exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn permissions_view_lists_flips_and_resets() {
+        use crate::local_network::{Access, Initiator, NetworkPermission};
+        let dir = std::env::temp_dir().join(format!("spiral-m336-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = WindowConfig {
+            history_dir: Some(dir.clone()),
+            ..WindowConfig::default()
+        };
+        let mut app =
+            ShellApp::new(config, fixture_by_name("alpha").expect("alpha")).expect("open");
+        let page = Initiator::new("https://app.example:443");
+        page.record_navigation("app.example", 443, "8.8.8.8".parse().unwrap());
+        let router = ["192.168.1.1".parse().unwrap()];
+        let loopback = ["127.0.0.1".parse().unwrap()];
+
+        // Save one allow and one block through the prompt path.
+        assert_eq!(
+            app.permissions.check(&page, SHELL_TAB_ID, &router),
+            Access::Pending
+        );
+        let prompt = app.permissions.current_prompt().unwrap();
+        app.permissions.answer(&prompt, PromptAnswer::Allow);
+        assert_eq!(
+            app.permissions.check(&page, SHELL_TAB_ID, &loopback),
+            Access::Pending
+        );
+        let prompt = app.permissions.current_prompt().unwrap();
+        app.permissions.answer(&prompt, PromptAnswer::Block);
+
+        // Open the view: both answers listed, the first selected.
+        app.begin_permissions_view();
+        let shown = app.shown_permissions.as_ref().expect("view open");
+        assert_eq!(shown.rows.len(), 2);
+        assert_eq!(shown.selected, 0);
+        assert_eq!(shown.rows[0].permission, NetworkPermission::LocalNetwork);
+        assert!(shown.rows[0].allowed);
+        assert_eq!(shown.rows[1].permission, NetworkPermission::LoopbackNetwork);
+        assert!(!shown.rows[1].allowed);
+
+        // The view is modal: keys it does not own are still
+        // consumed, a held key never acts, Escape closes it.
+        assert!(app.permissions_view_key(KeyCode::KeyA, false));
+        assert!(app.shown_permissions.is_some());
+        assert!(app.permissions_view_key(KeyCode::Space, true));
+        assert!(app.shown_permissions.as_ref().unwrap().rows[0].allowed);
+        assert!(app.permissions_view_key(KeyCode::Escape, false));
+        assert!(app.shown_permissions.is_none());
+        assert!(!app.permissions_view_key(KeyCode::Escape, false));
+
+        // Reopen and flip the selected (local-network) row to block.
+        app.begin_permissions_view();
+        assert!(app.permissions_view_key(KeyCode::Space, false));
+        let shown = app.shown_permissions.as_ref().unwrap();
+        assert_eq!(shown.rows.len(), 2);
+        assert!(!shown.rows[0].allowed);
+        // A revoked permission applies to the next connect.
+        match app.permissions.check(&page, SHELL_TAB_ID, &router) {
+            Access::Denied(why) => assert!(why.contains("blocked"), "{why}"),
+            other => panic!("flipped to block, got {other:?}"),
+        }
+
+        // Move to the second row and reset it: the list shrinks and
+        // the next connect asks again.
+        assert!(app.permissions_view_key(KeyCode::ArrowDown, false));
+        assert_eq!(app.shown_permissions.as_ref().unwrap().selected, 1);
+        assert!(app.permissions_view_key(KeyCode::Delete, false));
+        let shown = app.shown_permissions.as_ref().unwrap();
+        assert_eq!(shown.rows.len(), 1);
+        assert_eq!(shown.selected, 0);
+        assert_eq!(
+            app.permissions.check(&page, SHELL_TAB_ID, &loopback),
+            Access::Pending
+        );
+        // Selection cannot run past either end.
+        assert!(app.permissions_view_key(KeyCode::ArrowDown, false));
+        assert_eq!(app.shown_permissions.as_ref().unwrap().selected, 0);
+        assert!(app.permissions_view_key(KeyCode::ArrowUp, false));
+        assert_eq!(app.shown_permissions.as_ref().unwrap().selected, 0);
+        app.shown_permissions = None;
+
+        // Flip and reset both persisted outside the renderer directory.
+        let reloaded = LocalNetworkAccess::interactive(Some(dir.join("local-network.txt")));
+        let saved = reloaded.saved_permissions();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].permission, NetworkPermission::LocalNetwork);
+        assert!(!saved[0].allowed);
+        assert!(!dir
+            .join(RENDERER_PROFILE_SUBDIR)
+            .join("local-network.txt")
+            .exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn permissions_view_renders_rows_and_keeps_the_end_of_a_long_origin() {
+        use crate::local_network::NetworkPermission;
+        let row = |origin: &str, allowed: bool| SavedPermission {
+            origin: origin.to_string(),
+            permission: NetworkPermission::LoopbackNetwork,
+            allowed,
+        };
+        let empty = render_permissions_view(&[], 0).expect("renders");
+        let one =
+            render_permissions_view(&[row("https://app.example:443", true)], 0).expect("renders");
+        let two = render_permissions_view(
+            &[
+                row("https://app.example:443", true),
+                row("https://b.example:443", false),
+            ],
+            1,
+        )
+        .expect("renders");
+        // One line per row plus header and legend (the empty view
+        // and the one-row view both carry three lines).
+        assert_eq!(one.height(), empty.height());
+        assert!(two.height() > one.height());
+        // Both fit the shell's default window.
+        assert!(two.width() <= WindowConfig::default().width);
+        // The selection marker changes the pixels.
+        let other = render_permissions_view(
+            &[
+                row("https://app.example:443", true),
+                row("https://b.example:443", false),
+            ],
+            0,
+        )
+        .expect("renders");
+        assert_ne!(two.pixels(), other.pixels());
+        // A long origin keeps its identifying end, like the prompt:
+        // two origins sharing their last characters render alike.
+        let long = |pad: &str| format!("https://{}.evil.example:443", pad.repeat(18));
+        let bank =
+            render_permissions_view(&[row(&long("bank.example."), true)], 0).expect("renders");
+        assert!(bank.width() <= WindowConfig::default().width);
+        let same_end = format!("https://x.{}", &long("bank.example.")[8..]);
+        let other = render_permissions_view(&[row(&same_end, true)], 0).expect("renders");
+        assert_eq!(bank.pixels(), other.pixels());
     }
 
     #[test]

@@ -137,6 +137,17 @@ pub enum Access {
     Pending,
 }
 
+/// One saved permission answer, as the shell lists it (M3-36).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPermission {
+    /// The origin the answer applies to (`https://host:port`).
+    pub origin: String,
+    /// What the answer covers.
+    pub permission: NetworkPermission,
+    /// `true` allows, `false` blocks.
+    pub allowed: bool,
+}
+
 /// What the browser knows about the documents in one renderer.
 #[derive(Debug, Clone)]
 pub struct Initiator {
@@ -362,6 +373,58 @@ impl LocalNetworkAccess {
             inner.changed();
         }
     }
+
+    /// The saved answers, ordered by origin then permission (M3-36).
+    #[must_use]
+    pub fn saved_permissions(&self) -> Vec<SavedPermission> {
+        lock(&self.0)
+            .saved
+            .iter()
+            .map(|((origin, permission), allowed)| SavedPermission {
+                origin: origin.clone(),
+                permission: *permission,
+                allowed: *allowed,
+            })
+            .collect()
+    }
+
+    /// Change one saved answer from the shell (M3-36): `Some(allowed)`
+    /// saves it, `None` resets the pair to unanswered so the next
+    /// connect asks again (a this-run dismissal of the same pair is
+    /// cleared too). The change persists like a prompt answer and
+    /// applies to the next connect. Returns whether anything changed;
+    /// an origin the saved file could not hold is refused.
+    pub fn set_saved_permission(
+        &self,
+        origin: &str,
+        permission: NetworkPermission,
+        answer: Option<bool>,
+    ) -> bool {
+        // The saved file holds only well-formed https origins (see
+        // `decode`), so refuse one it could not round-trip.
+        if !origin.starts_with("https://") || origin.contains(' ') {
+            return false;
+        }
+        let mut inner = lock(&self.0);
+        let key = (origin.to_string(), permission);
+        let changed = match answer {
+            Some(allowed) => inner.saved.insert(key.clone(), allowed) != Some(allowed),
+            None => {
+                let removed = inner.saved.remove(&key).is_some();
+                let undismissed = inner.dismissed.remove(&key);
+                removed || undismissed
+            }
+        };
+        if !changed {
+            return false;
+        }
+        info!("saved permission {permission} for {origin} set to {answer:?}");
+        if let Err(err) = inner.persist() {
+            warn!("permission kept for this run only; saving failed: {err}");
+        }
+        inner.changed();
+        true
+    }
 }
 
 impl Inner {
@@ -578,5 +641,70 @@ mod tests {
             Access::Pending
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_permissions_list_flip_and_reset() {
+        let dir = std::env::temp_dir().join(format!("spiral-lna-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("local-network.txt");
+        let lna = LocalNetworkAccess::interactive(Some(path.clone()));
+        let page = public_page();
+        assert_eq!(lna.check(&page, TAB, &[ip("10.0.0.1")]), Access::Pending);
+        lna.answer(&lna.current_prompt().unwrap(), PromptAnswer::Allow);
+        assert_eq!(lna.check(&page, TAB, &[ip("::1")]), Access::Pending);
+        lna.answer(&lna.current_prompt().unwrap(), PromptAnswer::Block);
+
+        let listed = lna.saved_permissions();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|p| {
+            p.origin == SITE && p.permission == NetworkPermission::LocalNetwork && p.allowed
+        }));
+        assert!(listed.iter().any(|p| {
+            p.origin == SITE && p.permission == NetworkPermission::LoopbackNetwork && !p.allowed
+        }));
+
+        // Flip the block to an allow: the next connect dials.
+        assert!(lna.set_saved_permission(SITE, NetworkPermission::LoopbackNetwork, Some(true)));
+        assert_eq!(lna.check(&page, TAB, &[ip("::1")]), Access::Allowed);
+        // Reset the allow: the next connect asks again.
+        assert!(lna.set_saved_permission(SITE, NetworkPermission::LocalNetwork, None));
+        assert_eq!(lna.check(&page, TAB, &[ip("10.0.0.1")]), Access::Pending);
+        // Resetting an untouched pair changes nothing, and an origin
+        // the file could not hold is refused.
+        assert!(!lna.set_saved_permission(SITE, NetworkPermission::LocalNetwork, None));
+        assert!(!lna.set_saved_permission(
+            "http://app.example:80",
+            NetworkPermission::LocalNetwork,
+            Some(true)
+        ));
+
+        // Flip and reset both persisted.
+        let reloaded = LocalNetworkAccess::interactive(Some(path));
+        let listed = reloaded.saved_permissions();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].allowed);
+        assert_eq!(listed[0].permission, NetworkPermission::LoopbackNetwork);
+        assert_eq!(reloaded.check(&page, TAB, &[ip("::1")]), Access::Allowed);
+        assert_eq!(
+            reloaded.check(&page, TAB, &[ip("10.0.0.1")]),
+            Access::Pending
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reset_clears_a_this_run_dismissal() {
+        let lna = LocalNetworkAccess::interactive(None);
+        let page = public_page();
+        let target = [ip("127.0.0.1")];
+        assert_eq!(lna.check(&page, TAB, &target), Access::Pending);
+        lna.answer(&lna.current_prompt().unwrap(), PromptAnswer::Dismiss);
+        denied(&lna.check(&page, TAB, &target), "not granted");
+        // Nothing was saved, but the reset still clears the
+        // dismissal, so the next connect asks again.
+        assert!(lna.set_saved_permission(SITE, NetworkPermission::LoopbackNetwork, None));
+        assert_eq!(lna.check(&page, TAB, &target), Access::Pending);
+        assert!(!lna.set_saved_permission(SITE, NetworkPermission::LocalNetwork, None));
     }
 }
