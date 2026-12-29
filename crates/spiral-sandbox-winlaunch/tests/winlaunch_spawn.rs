@@ -519,16 +519,8 @@ struct ProbeWait(Option<windows::Win32::Foundation::HANDLE>);
 
 impl ProbeWait {
     fn open(pid: u32) -> Self {
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        };
-        match unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                false,
-                pid,
-            )
-        } {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
             Ok(handle) => Self(Some(handle)),
             Err(e) => panic!("OpenProcess({pid}) for the sleeping probe: {e}"),
         }

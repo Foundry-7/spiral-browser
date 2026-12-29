@@ -491,10 +491,10 @@ mod grant_logic {
 
     /// Retry `op` up to [`REGISTRY_RETRY_ATTEMPTS`] times with
     /// `backoff(attempt)` between failed attempts (M3-106). A
-    /// `NotFound` is never a transient race — the caller decides
-    /// what absence means — so it is returned at once; every other
-    /// error is retried, and the last error is returned rather
-    /// than swallowed when attempts run out.
+    /// `NotFound` is a definite absence rather than a sharing race,
+    /// so it is returned at once and the caller decides what absence
+    /// means; every other error is retried, and the last error is
+    /// returned rather than swallowed when attempts run out.
     pub(crate) fn registry_retry<T>(
         mut op: impl FnMut() -> std::io::Result<T>,
         mut backoff: impl FnMut(u32),
@@ -537,8 +537,9 @@ mod grant_logic {
     /// cannot leave a truncated entry behind: readers see either
     /// the old record in full or the new one. The temporary name
     /// does not end in `.txt`, so the sweep never mistakes it for
-    /// a registry entry. `rename` replaces the destination
-    /// atomically on Windows (and Unix); there is deliberately no
+    /// a registry entry (it is handled only by the temporary
+    /// sweep). `rename` replaces the destination atomically on
+    /// Windows (and Unix); there is deliberately no
     /// remove-then-rename fallback (M3-106): deleting the entry
     /// first would leave a window with no record at all if the
     /// helper died between the two calls. Transient file-sharing
@@ -2939,12 +2940,7 @@ mod win {
             }
             let all = revoke_ok.iter().all(|ok| *ok);
             local_free(sid.0);
-            let kept = if recorded.is_empty() {
-                Vec::new()
-            } else {
-                sweep_retained_after(&recorded, &uncovered, &revoke_list, &revoke_ok)
-            };
-            if (all && fully_covered) || (kept.is_empty() && !recorded.is_empty()) {
+            if all && fully_covered {
                 retired += 1;
                 delete_appcontainer_profile(&profile);
                 match registry_retry(
@@ -2969,11 +2965,15 @@ mod win {
                 // and leaked a new stray entry per sweep, so the
                 // backlog grew instead of draining. A legacy
                 // entry keeps its (empty) record untouched.
-                if !recorded.is_empty() && kept != recorded {
-                    if let Err(e) = write_live_entry_at(&dir.join(&name), &profile, &kept) {
-                        report_line(format!(
-                            "spiral-sandbox-winlaunch: swept registry entry {name} rewrite failed: {e}"
-                        ));
+                if !recorded.is_empty() {
+                    let kept =
+                        sweep_retained_after(&recorded, &uncovered, &revoke_list, &revoke_ok);
+                    if kept != recorded {
+                        if let Err(e) = write_live_entry_at(&dir.join(&name), &profile, &kept) {
+                            report_line(format!(
+                                "spiral-sandbox-winlaunch: swept registry entry {name} rewrite failed: {e}"
+                            ));
+                        }
                     }
                 }
             }
@@ -2993,9 +2993,9 @@ mod win {
     /// this sweeping process's own reused pid) is touched. When
     /// the entry it was replacing still exists the temporary is
     /// redundant and removed; when the entry is gone (a writer
-    /// killed between removing the old entry and publishing this
-    /// one) the temporary is the only record, so it is renamed
-    /// into place for a later launch to sweep.
+    /// killed while creating its entry, before the rename that
+    /// publishes it) the temporary is the only record, so it is
+    /// renamed into place for a later launch to sweep.
     unsafe fn sweep_stale_temp(
         dir: &Path,
         name: &str,
