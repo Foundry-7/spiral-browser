@@ -1,9 +1,9 @@
 ---
 id: M3-31
 title: Auto-update — signed manifests, staged install, rollback
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-31
+agent: opencode/openrouter/meta/muse-ember-1.1
 depends_on:
   - M3-19
   - M3-21
