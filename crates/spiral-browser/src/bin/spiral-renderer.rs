@@ -829,6 +829,7 @@ async fn drain_sheet_frames<R: spiral_core::Resolver>(
     loader: &mut spiral_browser::subresource::SubresourceLoader,
     client: &Client<R>,
     sheet: &mut spiral_fmt::Stylesheet,
+    font_faces: &mut Vec<(spiral_gyre::fonts::FontFaceSource, Url)>,
 ) {
     while !stack.is_empty() {
         let (chunk, depth, base, seen_non_import) = {
@@ -891,6 +892,32 @@ async fn drain_sheet_frames<R: spiral_core::Resolver>(
             }
             continue;
         }
+        // `@font-face` blocks are descriptor blocks, not
+        // rules the stylesheet parser can represent
+        // (M3-69): intercept the chunk here, parse its
+        // descriptors in Gyre, and hand the face (with the
+        // owning sheet's base for relative `src` URLs) to
+        // the font loader. Like any non-`@import` rule, a
+        // font face ends the run of valid `@import`s.
+        let stripped = strip_leading_css_comments(trimmed);
+        let is_font_face = stripped
+            .get(..10)
+            .is_some_and(|head| head.eq_ignore_ascii_case("@font-face"))
+            && stripped
+                .get(10..)
+                .is_some_and(|after| after.starts_with(|c: char| c.is_whitespace() || c == '{'));
+        if is_font_face {
+            match spiral_gyre::fonts::parse_font_face_block(trimmed) {
+                Some(source) => font_faces.push((source, base.clone())),
+                None => {
+                    eprintln!("spiral-renderer: @font-face rule skipped, not parseable");
+                }
+            }
+            if let Some(frame) = stack.last_mut() {
+                frame.seen_non_import = true;
+            }
+            continue;
+        }
         if !strip_leading_css_comments(trimmed)
             .to_ascii_lowercase()
             .starts_with("@charset")
@@ -924,17 +951,24 @@ async fn drain_sheet_frames<R: spiral_core::Resolver>(
 /// parser cannot handle is skipped alone rather than
 /// discarding the block's supported rules; `@media`
 /// contents never apply because Gyre has no media context
-/// (its documented subset, M3-13).
+/// (its documented subset, M3-13). `@font-face` blocks
+/// cannot ride the parsed sheet (M3-69), so they return
+/// alongside it — parsed descriptor sources with the
+/// owning sheet's base URL — for [`load_page_fonts`].
 #[cfg(any(unix, windows))]
 async fn page_stylesheet(
     session: &RendererSession,
     dom: &spiral_dom::Dom,
     document: &Url,
     loader: &mut spiral_browser::subresource::SubresourceLoader,
-) -> spiral_fmt::Stylesheet {
+) -> (
+    spiral_fmt::Stylesheet,
+    Vec<(spiral_gyre::fonts::FontFaceSource, Url)>,
+) {
     let context = session.client.security_context();
     let headers = context.as_ref().map(|context| &context.document_headers);
     let mut sheet = spiral_fmt::Stylesheet::default();
+    let mut font_faces: Vec<(spiral_gyre::fonts::FontFaceSource, Url)> = Vec::new();
     for item in collect_stylesheet_items(dom, document) {
         let mut stack: Vec<SheetFrame> = Vec::new();
         match item {
@@ -970,9 +1004,16 @@ async fn page_stylesheet(
                 }
             }
         }
-        drain_sheet_frames(&mut stack, loader, &session.client, &mut sheet).await;
+        drain_sheet_frames(
+            &mut stack,
+            loader,
+            &session.client,
+            &mut sheet,
+            &mut font_faces,
+        )
+        .await;
     }
-    sheet
+    (sheet, font_faces)
 }
 
 /// One image reference collected for loading (M3-52):
@@ -1136,6 +1177,92 @@ async fn load_page_images(
         }
     }
     images
+}
+
+/// Download one page's `@font-face` faces (M3-69,
+/// ADR 0054) and return them ready to register in Gyre's
+/// page registry. Candidates are tried in `src` order:
+/// `local(...)` is never honoured (a page supplies font
+/// bytes only through this fetch path, never by naming a
+/// local file), `format()` hints this engine cannot read
+/// (WOFF/WOFF2/EOT/SVG until M3-128) skip to the next
+/// candidate, and a refused fetch (CSP `font-src`, mixed
+/// content, limits, integrity, unparseable bytes — each
+/// named in the log) likewise falls through. Relative
+/// URLs resolve against the owning sheet's base, as CSS
+/// requires. The budget mirrors the subresource loader's
+/// limits (M3-131 moves font fetches into the loader).
+#[cfg(any(unix, windows))]
+async fn load_page_fonts(
+    session: &RendererSession,
+    requests: &[(spiral_gyre::fonts::FontFaceSource, Url)],
+    loader: &spiral_browser::subresource::SubresourceLoader,
+) -> Vec<spiral_gyre::fonts::WebFontFace> {
+    let mut budget =
+        spiral_browser::slice::WebFontFetchBudget::from_limits(loader.limits());
+    let mut faces = Vec::new();
+    for (source, base) in requests {
+        let mut downloaded: Option<Vec<u8>> = None;
+        for candidate in &source.srcs {
+            let Some(reference) = candidate.url.as_deref() else {
+                continue;
+            };
+            if let Some(format) = candidate.format.as_deref() {
+                if !matches!(format, "truetype" | "opentype" | "ttf" | "otf") {
+                    continue;
+                }
+            }
+            if reference
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("data:")
+            {
+                eprintln!(
+                    "spiral-renderer: @font-face src data: URL for {:?} skipped (M3-131)",
+                    source.family
+                );
+                continue;
+            }
+            let resolved = match Url::parse_with_base(reference.trim(), base) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    eprintln!(
+                        "spiral-renderer: unresolvable @font-face src {reference:?}: {err}"
+                    );
+                    continue;
+                }
+            };
+            match spiral_browser::slice::fetch_web_font(
+                &session.client,
+                &mut budget,
+                resolved.as_str(),
+                None,
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    downloaded = Some(bytes);
+                    break;
+                }
+                Err(refusal) => {
+                    eprintln!(
+                        "spiral-renderer: @font-face {resolved} for {:?} skipped: {refusal}",
+                        source.family
+                    );
+                }
+            }
+        }
+        if let Some(bytes) = downloaded {
+            faces.push(spiral_gyre::fonts::WebFontFace {
+                family: source.family.clone(),
+                weight: source.weight,
+                italic: source.italic,
+                bytes: std::sync::Arc::from(bytes.into_boxed_slice()),
+                unicode_ranges: source.unicode_ranges.clone(),
+            });
+        }
+    }
+    faces
 }
 
 /// Whether a MIME essence is a JavaScript MIME type
@@ -4172,15 +4299,21 @@ async fn serve_navigation(
     // 4), and each block is judged by the document CSP
     // installed for this navigation.
     let mut loader = spiral_browser::subresource::SubresourceLoader::default();
-    let stylesheet = match &document_url {
+    let (stylesheet, font_requests) = match &document_url {
         Some(document_url) => {
             let Some(dom) = session.dom.as_ref() else {
                 return send_bare_complete(transport, tab_id, url.to_string()).await;
             };
             page_stylesheet(session, dom, document_url, &mut loader).await
         }
-        None => spiral_fmt::Stylesheet::default(),
+        None => (spiral_fmt::Stylesheet::default(), Vec::new()),
     };
+    // Web fonts join the layout/paint face set before
+    // the first paint (M3-69): the registry replaces the
+    // previous page's wholesale, and the displaced faces
+    // are kept so a rollback below can restore them.
+    let web_fonts = load_page_fonts(session, &font_requests, &loader).await;
+    let previous_web_fonts = spiral_gyre::fonts::set_page_web_fonts(web_fonts);
     let fragment = Url::parse(&final_url)
         .ok()
         .and_then(|parsed| parsed.fragment().map(str::to_string));
@@ -4221,6 +4354,10 @@ async fn serve_navigation(
             session.final_url = previous_final;
             session.initiator = previous_initiator;
             session.retained = previous_retained.clone();
+            // The new page's web fonts replaced the
+            // registry; the rolled-back page gets its
+            // own faces back (M3-69).
+            spiral_gyre::fonts::set_page_web_fonts(previous_web_fonts.clone());
             // The new document's retained runtime was
             // installed while its scripts ran (the previous
             // page's was dropped then and cannot be
@@ -4255,6 +4392,7 @@ async fn serve_navigation(
         session.final_url = previous_final;
         session.initiator = previous_initiator;
         session.retained = previous_retained.clone();
+        spiral_gyre::fonts::set_page_web_fonts(previous_web_fonts);
         // As on the render-failure rollback above: no
         // retained runtime survives into the rolled-back page.
         session.page_runtime = None;
@@ -4373,15 +4511,20 @@ async fn present_adopted_page(
     let title = session.document_title();
     let document_url = Url::parse(&final_url).ok();
     let mut loader = spiral_browser::subresource::SubresourceLoader::default();
-    let stylesheet = match &document_url {
+    let (stylesheet, font_requests) = match &document_url {
         Some(document_url) => {
             let Some(dom) = session.dom.as_ref() else {
                 return Err("no adopted page to present".to_string());
             };
             page_stylesheet(session, dom, document_url, &mut loader).await
         }
-        None => spiral_fmt::Stylesheet::default(),
+        None => (spiral_fmt::Stylesheet::default(), Vec::new()),
     };
+    // Web fonts for the adopted page, as in
+    // serve_navigation (M3-69); the displaced registry is
+    // restored if presenting fails before the first frame.
+    let web_fonts = load_page_fonts(session, &font_requests, &loader).await;
+    let previous_web_fonts = spiral_gyre::fonts::set_page_web_fonts(web_fonts);
     let fragment = Url::parse(&final_url)
         .ok()
         .and_then(|parsed| parsed.fragment().map(str::to_string));
@@ -4400,6 +4543,7 @@ async fn present_adopted_page(
     first_images.forms = session.forms.clone();
     let first_rendered = {
         let Some(dom) = session.dom.as_ref() else {
+            spiral_gyre::fonts::set_page_web_fonts(previous_web_fonts.clone());
             return Err("no adopted page to present".to_string());
         };
         spiral_browser::slice::render_dom_frame_view(
@@ -4413,6 +4557,7 @@ async fn present_adopted_page(
         Ok(frame) => frame,
         Err(err) => {
             eprintln!("spiral-renderer: render adopted POST page {url} failed: {err}");
+            spiral_gyre::fonts::set_page_web_fonts(previous_web_fonts.clone());
             return Err(format!("render adopted POST page {url} failed: {err}"));
         }
     };
@@ -4428,6 +4573,7 @@ async fn present_adopted_page(
         rgba.extend_from_slice(pixel);
     }
     if let Err(err) = validate_frame_rgba(width, height, &rgba) {
+        spiral_gyre::fonts::set_page_web_fonts(previous_web_fonts);
         return Err(format!("invalid adopted POST frame for {url}: {err}"));
     }
     transport

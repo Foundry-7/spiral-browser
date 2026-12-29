@@ -447,7 +447,10 @@ impl SoftwareRenderer {
             return;
         }
         let faces = text_font.fallback_faces();
-        let glyphs = spiral_gyre::text::shape(text, &faces, 0);
+        let upems: Vec<f32> = faces.iter().map(|face| face.units_per_em()).collect();
+        let shape_faces: Vec<spiral_gyre::text::ShapeFace<'_>> =
+            faces.iter().map(|face| face.shape_face()).collect();
+        let glyphs = spiral_gyre::text::shape_with_faces(text, &shape_faces, 0);
         if glyphs.is_empty() {
             return;
         }
@@ -458,12 +461,25 @@ impl SoftwareRenderer {
         // descender ink out of the line box when the
         // baseline is placed a full ascender below the
         // band top (M3-57 round 2, text_layout gate).
-        let (ascent_px, descent_px) = face_extents_px(faces[0], px_size);
+        let (ascent_px, descent_px) = face_extents_px(faces[0].as_slice(), px_size);
         let baseline_y = ty + (px_size - (ascent_px + descent_px)) / 2.0 + ascent_px;
-        let advance_scale = font_size * sx / spiral_gyre::fonts::UNITS_PER_EM;
+        // Per-glyph advance scale (M3-69): each glyph's
+        // advance is in its shaping face's font units, so
+        // web faces with a non-bundle units-per-em advance
+        // correctly; bundled faces all share
+        // [`spiral_gyre::fonts::UNITS_PER_EM`], keeping the
+        // pre-webfont arithmetic identical.
+        let advance_px = |glyph: &spiral_gyre::text::ShapedGlyph| {
+            let upem = upems
+                .get(glyph.font_index)
+                .copied()
+                .unwrap_or(spiral_gyre::fonts::UNITS_PER_EM);
+            glyph.advance_x as f32 * font_size * sx / upem
+        };
         let mut pen_x = tx;
         for glyph in &glyphs {
-            let face = faces[glyph.font_index.min(faces.len() - 1)];
+            let face_ref = &faces[glyph.font_index.min(faces.len() - 1)];
+            let face = face_ref.as_slice();
             let key = (
                 face.as_ptr() as usize,
                 face.len(),
@@ -487,7 +503,7 @@ impl SoftwareRenderer {
                         bitmap
                     }
                     None => {
-                        pen_x += glyph.advance_x as f32 * advance_scale;
+                        pen_x += advance_px(glyph);
                         continue;
                     }
                 },
@@ -499,7 +515,7 @@ impl SoftwareRenderer {
             let dest_left = pen_x.floor() as i32 + bitmap.left;
             let dest_top = baseline_y.floor() as i32 - bitmap.top;
             self.blit_outline(&bitmap, dest_left, dest_top, rgba, clip);
-            pen_x += glyph.advance_x as f32 * advance_scale;
+            pen_x += advance_px(glyph);
         }
     }
 

@@ -25,18 +25,21 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use log::info;
 use thiserror::Error;
 
-use spiral_core::BrowserConfig;
+use spiral_core::{BrowserConfig, Resolver};
 use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
+use spiral_network::policy::{sri_matches, CspFetchKind};
 use spiral_network::{Client, StreamingResponse};
 use spiral_paint::{DirtyRegion, DisplayList, ImageStore, PaintEngine, PaintRect, RenderOp};
 use spiral_render::{encode_png, TileCache};
 
+use crate::subresource::SubresourceLimits;
 use crate::tab::TabState;
 
 /// Default output path for the slice render.
@@ -353,6 +356,201 @@ impl RenderImages {
     pub fn decoded_bytes(&self) -> usize {
         self.decoded_bytes
     }
+}
+
+/// Per-page budget for web-font fetches (M3-69, ADR 0054):
+/// initialised from the shared subresource loader's limits
+/// ([`SubresourceLimits`]) so a font face is bounded by
+/// the same count, byte and time numbers as a stylesheet
+/// or image, but accounted separately until the loader
+/// grows a font kind (M3-131). Bytes are charged as they
+/// arrive, including bodies a later judgement refuses.
+#[derive(Debug, Clone)]
+pub struct WebFontFetchBudget {
+    limits: SubresourceLimits,
+    fetches_used: usize,
+    bytes_used: usize,
+    started: Option<Instant>,
+}
+
+impl WebFontFetchBudget {
+    /// A budget enforcing `limits` (the renderer passes
+    /// its loader's limits).
+    #[must_use]
+    pub fn from_limits(limits: SubresourceLimits) -> Self {
+        Self {
+            limits,
+            fetches_used: 0,
+            bytes_used: 0,
+            started: None,
+        }
+    }
+
+    /// The limits this budget enforces.
+    #[must_use]
+    pub fn limits(&self) -> SubresourceLimits {
+        self.limits
+    }
+}
+
+/// Why a web-font fetch was refused. Every variant is a
+/// skip-this-candidate outcome: the renderer tries the
+/// next `src` candidate, then the bundled faces.
+#[derive(Debug, Error)]
+pub enum WebFontFetchRefusal {
+    /// The per-page fetch count is exhausted.
+    #[error("web font fetch limit ({0} per page) reached")]
+    FetchCountLimit(usize),
+    /// The per-page total byte budget is exhausted.
+    #[error("web font byte limit ({0} bytes per page) reached")]
+    TotalByteLimit(usize),
+    /// One response body exceeded the per-fetch cap.
+    #[error("web font body exceeds the {0}-byte per-fetch cap")]
+    PerFetchByteLimit(usize),
+    /// The page's time budget ran out before this fetch.
+    #[error("web font time budget exhausted")]
+    TimeLimit,
+    /// The fetch itself failed (dial, TLS, or a policy
+    /// refusal inside the client: CSP `font-src` per hop,
+    /// mixed content, filter, broker egress), or a
+    /// mid-body error.
+    #[error("web font fetch failed: {0}")]
+    FetchFailed(String),
+    /// The response status was not 2xx.
+    #[error("web font answered status {0}")]
+    HttpStatus(u16),
+    /// `nosniff` was set but no font content type was
+    /// declared.
+    #[error("web font refused: nosniff without a font content type")]
+    Nosniff,
+    /// The body's hash does not match the declared
+    /// integrity.
+    #[error("web font failed its integrity check")]
+    IntegrityFailed,
+    /// The bytes do not parse as an sfnt font (WOFF and
+    /// WOFF2 payloads land here until M3-128).
+    #[error("web font bytes do not parse as a font")]
+    InvalidFont,
+}
+
+/// Fetch one web font through `client` (with the document
+/// `SecurityContext` installed, as the renderer installs
+/// per navigation), judging it as a font: CSP fetch kind
+/// `Font` (`font-src` chain) per hop, mixed content and
+/// the rest of the document policy inside the client,
+/// then status, `nosniff` font-type enforcement, the
+/// budget's size/time/count accounting and SRI here, and
+/// finally an sfnt parse check. `integrity` is the
+/// referring declaration's integrity value, if any
+/// (`@font-face` declares none today; the parameter keeps
+/// the judgement where a future descriptor needs it).
+pub async fn fetch_web_font<R: Resolver>(
+    client: &Client<R>,
+    budget: &mut WebFontFetchBudget,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, WebFontFetchRefusal> {
+    if budget.fetches_used >= budget.limits.max_fetches {
+        return Err(WebFontFetchRefusal::FetchCountLimit(
+            budget.limits.max_fetches,
+        ));
+    }
+    if budget.bytes_used >= budget.limits.max_total_bytes {
+        return Err(WebFontFetchRefusal::TotalByteLimit(
+            budget.limits.max_total_bytes,
+        ));
+    }
+    let total_remaining = budget.limits.max_total_bytes - budget.bytes_used;
+    let started = *budget.started.get_or_insert_with(Instant::now);
+    let remaining = budget
+        .limits
+        .time_budget
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+        .ok_or(WebFontFetchRefusal::TimeLimit)?;
+    budget.fetches_used += 1;
+    let body = tokio::time::timeout(
+        remaining,
+        fetch_web_font_within(
+            client,
+            url,
+            budget.limits.max_bytes_per_fetch,
+            budget.limits.max_total_bytes,
+            total_remaining,
+            &mut budget.bytes_used,
+        ),
+    )
+    .await
+    .map_err(|_| WebFontFetchRefusal::TimeLimit)??;
+    if let Some(integrity) = integrity.filter(|value| !value.trim().is_empty()) {
+        if !sri_matches(integrity, &body) {
+            return Err(WebFontFetchRefusal::IntegrityFailed);
+        }
+    }
+    if !spiral_gyre::fonts::is_valid_font_bytes(&body) {
+        return Err(WebFontFetchRefusal::InvalidFont);
+    }
+    Ok(body)
+}
+
+async fn fetch_web_font_within<R: Resolver>(
+    client: &Client<R>,
+    url: &str,
+    max_bytes_per_fetch: usize,
+    max_total_bytes: usize,
+    total_remaining: usize,
+    charged: &mut usize,
+) -> Result<Vec<u8>, WebFontFetchRefusal> {
+    let mut response: StreamingResponse = client
+        .get_streaming_for_kind(url, CspFetchKind::Font)
+        .await
+        .map_err(|err| WebFontFetchRefusal::FetchFailed(err.to_string()))?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(WebFontFetchRefusal::HttpStatus(status));
+    }
+    let headers = response.headers().clone();
+    let essence = headers.get("content-type").map(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    });
+    let nosniff = headers
+        .get("x-content-type-options")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("nosniff"));
+    if nosniff {
+        let declared_font = essence.as_deref().is_some_and(is_font_mime);
+        if !declared_font {
+            return Err(WebFontFetchRefusal::Nosniff);
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .next_chunk()
+            .await
+            .map_err(|err| WebFontFetchRefusal::FetchFailed(err.to_string()))?;
+        let Some(chunk) = chunk else { break };
+        *charged += chunk.len();
+        if body.len() + chunk.len() > max_bytes_per_fetch.min(total_remaining) {
+            return Err(if total_remaining <= max_bytes_per_fetch {
+                WebFontFetchRefusal::TotalByteLimit(max_total_bytes)
+            } else {
+                WebFontFetchRefusal::PerFetchByteLimit(max_bytes_per_fetch)
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn is_font_mime(essence: &str) -> bool {
+    essence.starts_with("font/")
+        || essence.starts_with("application/font-")
+        || essence.starts_with("application/x-font-")
 }
 
 /// Render an already-parsed DOM with a caller-supplied
@@ -719,5 +917,142 @@ mod tests {
         // Replacing a stored key charges only the growth.
         assert!(images.insert_image("http://x/a.png".to_string(), String::new(), image(10)));
         assert_eq!(images.decoded_bytes(), 10);
+    }
+
+    /// One-shot loopback server for the web-font fetch
+    /// tests (M3-69): answers every connection with the
+    /// same status/headers/body. Returns its port.
+    fn serve_font_once(status: &str, headers: &str, body: &[u8]) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let body = body.to_vec();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    fn font_client() -> Client<DnsResolver> {
+        let mut resolver = DnsResolver::new();
+        resolver.init().expect("resolver");
+        Client::new(resolver)
+    }
+
+    #[tokio::test]
+    async fn a_web_font_loads_through_the_budget() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let port = serve_font_once("200 OK", "content-type: font/ttf\r\n", bytes);
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits::default());
+        let loaded = fetch_web_font(
+            &font_client(),
+            &mut budget,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await
+        .expect("font loads");
+        assert_eq!(loaded.as_slice(), bytes);
+    }
+
+    #[tokio::test]
+    async fn font_fetch_refusals_name_their_budget() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        // Per-fetch byte cap.
+        let port = serve_font_once("200 OK", "content-type: font/ttf\r\n", bytes);
+        let limits = SubresourceLimits {
+            max_bytes_per_fetch: 16,
+            ..SubresourceLimits::default()
+        };
+        let mut budget = WebFontFetchBudget::from_limits(limits);
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut budget,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(WebFontFetchRefusal::PerFetchByteLimit(16))),
+            "got {refused:?}"
+        );
+        // Fetch-count cap.
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits {
+            max_fetches: 0,
+            ..SubresourceLimits::default()
+        });
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut budget,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(WebFontFetchRefusal::FetchCountLimit(0))),
+            "got {refused:?}"
+        );
+        // Zero time budget refuses before any fetch.
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits {
+            time_budget: Duration::ZERO,
+            ..SubresourceLimits::default()
+        });
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut budget,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(WebFontFetchRefusal::TimeLimit)),
+            "got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nosniff_and_invalid_bytes_refuse_fonts() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let port = serve_font_once(
+            "200 OK",
+            "content-type: text/html\r\nx-content-type-options: nosniff\r\n",
+            bytes,
+        );
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits::default());
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut budget,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(WebFontFetchRefusal::Nosniff)),
+            "got {refused:?}"
+        );
+        let port = serve_font_once("200 OK", "content-type: font/ttf\r\n", b"not a font");
+        let mut budget = WebFontFetchBudget::from_limits(SubresourceLimits::default());
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut budget,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(WebFontFetchRefusal::InvalidFont)),
+            "got {refused:?}: non-sfnt payloads refuse by name"
+        );
     }
 }

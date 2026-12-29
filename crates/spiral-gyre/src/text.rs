@@ -137,6 +137,38 @@ pub struct ShapedGlyph {
 /// Converting a shaped advance to pixels is the caller's job:
 /// `advance_px = advance_x * pixel_size / scale_font_units`.
 pub fn shape(text: &str, fonts: &[&[u8]], scale_font_units: i32) -> Vec<ShapedGlyph> {
+    let faces: Vec<ShapeFace<'_>> = fonts
+        .iter()
+        .map(|bytes| ShapeFace {
+            bytes,
+            unicode_ranges: &[],
+        })
+        .collect();
+    shape_with_faces(text, &faces, scale_font_units)
+}
+
+/// One font handed to [`shape_with_faces`]: its bytes plus
+/// the `unicode-range` restriction from its `@font-face`
+/// rule (M3-69; empty means every codepoint, as for the
+/// bundled faces). A face covers a character only when its
+/// charmap maps it *and* the character lies in its ranges,
+/// matching CSS Fonts §4.5 face usability.
+#[derive(Debug, Clone, Copy)]
+pub struct ShapeFace<'a> {
+    /// Font bytes (sfnt; unparseable bytes cover nothing).
+    pub bytes: &'a [u8],
+    /// Inclusive `(first, last)` codepoint ranges.
+    pub unicode_ranges: &'a [(u32, u32)],
+}
+
+/// [`shape`] over faces carrying `unicode-range`
+/// restrictions (M3-69): run picking honours each face's
+/// ranges on top of charmap coverage.
+pub fn shape_with_faces(
+    text: &str,
+    fonts: &[ShapeFace<'_>],
+    scale_font_units: i32,
+) -> Vec<ShapedGlyph> {
     if text.is_empty() || fonts.is_empty() {
         return Vec::new();
     }
@@ -154,13 +186,21 @@ struct CoverageRun<'a> {
 
 /// Split `text` into maximal runs covered by one font each:
 /// the first font (in order) whose charmap maps the run's next
-/// character. Characters no font covers join the first font's
+/// character and whose `unicode-range` admits it.
+/// Characters no font covers join the first font's
 /// run (`.notdef` shaping).
-fn coverage_runs<'a>(text: &'a str, fonts: &[&[u8]]) -> Vec<CoverageRun<'a>> {
+fn coverage_runs<'a>(text: &'a str, fonts: &[ShapeFace<'_>]) -> Vec<CoverageRun<'a>> {
     let first_covering = |ch: char| -> usize {
         fonts
             .iter()
-            .position(|bytes| font_covers(bytes, ch))
+            .position(|face| {
+                (face.unicode_ranges.is_empty()
+                    || face
+                        .unicode_ranges
+                        .iter()
+                        .any(|&(lo, hi)| (ch as u32) >= lo && (ch as u32) <= hi))
+                    && font_covers(face.bytes, ch)
+            })
             .unwrap_or(0)
     };
     let mut runs: Vec<CoverageRun<'a>> = Vec::new();
@@ -206,14 +246,14 @@ fn font_covers(bytes: &[u8], ch: char) -> bool {
 fn shape_run(
     text: &str,
     font_index: usize,
-    fonts: &[&[u8]],
+    fonts: &[ShapeFace<'_>],
     scale_font_units: i32,
     out: &mut Vec<ShapedGlyph>,
 ) {
     // harfrust's `Font` owns its source (`Blob`); the borrowed
     // font slice is copied per run. Callers shaping many runs
     // should hoist font loading above this helper.
-    let Some(font) = harfrust::Font::new(fonts[font_index].to_vec(), 0) else {
+    let Some(font) = harfrust::Font::new(fonts[font_index].bytes.to_vec(), 0) else {
         return;
     };
     let mut shaper_font = harfrust::ShaperFont::new(&font);
@@ -448,5 +488,34 @@ mod tests {
         // mixed text produces glyphs from both fonts without error.
         let glyphs = shape("AB", &[&font_a[..], &tiny_font()], 1000);
         assert_eq!(glyphs.len(), 2);
+    }
+
+    #[test]
+    fn unicode_range_gates_face_coverage() {
+        // M3-69: a face whose ranges exclude 'A' does not
+        // shape it even though its charmap covers it — the
+        // run falls to the next face (here, none covers, so
+        // the first font shapes `.notdef`... instead assert
+        // the gate by ordering: the gated face first must
+        // not win the run).
+        let gated = tiny_font();
+        let plain = tiny_font();
+        let faces = [
+            ShapeFace {
+                bytes: &gated[..],
+                unicode_ranges: &[(0x42, 0x42)], // 'B' only
+            },
+            ShapeFace {
+                bytes: &plain[..],
+                unicode_ranges: &[],
+            },
+        ];
+        let glyphs = shape_with_faces("A", &faces, 1000);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].font_index, 1, "'A' must skip the range-gated face");
+        assert_eq!(glyphs[0].glyph_id, 1);
+        // Inside the range, the gated face wins.
+        let glyphs = shape_with_faces("A", &faces[..1], 1000);
+        assert_eq!(glyphs[0].glyph_id, 0, "'A' outside the only face's range is .notdef");
     }
 }
