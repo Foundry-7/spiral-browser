@@ -1,9 +1,9 @@
 ---
 id: M3-36
 title: View and change saved site permissions
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-36
+agent: opencode/openrouter/mistralai/mistral-5-flash
 depends_on:
   - M3-34
   - M3-51
