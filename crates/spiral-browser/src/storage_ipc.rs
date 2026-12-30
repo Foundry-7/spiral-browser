@@ -836,15 +836,15 @@ fn execute_op(
             .map(StorageReply::Cursor)
             .map_err(fail),
         StorageOp::IdbCursorContinue { cursor_id, count } => engine
-            .idb_cursor_continue(cursor_id, count)
+            .idb_cursor_continue(pool_session, &storage_key, cursor_id, count)
             .map(StorageReply::Cursor)
             .map_err(fail),
         StorageOp::IdbCursorDelete { cursor_id } => engine
-            .idb_cursor_delete(cursor_id)
+            .idb_cursor_delete(pool_session, &storage_key, cursor_id)
             .map(|()| StorageReply::Empty)
             .map_err(fail),
         StorageOp::IdbCursorClose { cursor_id } => engine
-            .idb_cursor_close(cursor_id)
+            .idb_cursor_close(pool_session, &storage_key, cursor_id)
             .map(StorageReply::Bool)
             .map_err(fail),
         StorageOp::OpfsCreateDir { path } => engine
@@ -1530,5 +1530,116 @@ mod tests {
         assert!(token_matches("abcd", "abcd"));
         assert!(!token_matches("abcd", "abce"));
         assert!(!token_matches("abcd", "abc"));
+    }
+
+    #[test]
+    fn cursor_handles_are_bound_to_the_callers_partition() {
+        let grants = NavigationGrants::default();
+        let victim = spiral_core::Url::parse("https://victim.example/").unwrap();
+        let attacker = spiral_core::Url::parse("https://attacker.example/").unwrap();
+        grants.note_document(TabId(1), &victim);
+        grants.note_document(TabId(2), &attacker);
+        let engine = Arc::new(Mutex::new(StorageEngine::new(ProfileMode::Persistent)));
+        let call = |tab_id: u64, op: StorageOp| execute_op(&engine, &grants, tab_id, op);
+
+        assert!(call(
+            1,
+            StorageOp::IdbOpen {
+                name: "db".to_string(),
+                version: Some(1),
+            }
+        )
+        .is_ok());
+        assert!(call(
+            1,
+            StorageOp::IdbCreateStore {
+                database: "db".to_string(),
+                store: "s".to_string(),
+                options: IdbStoreOptions::default(),
+            }
+        )
+        .is_ok());
+        assert!(call(
+            1,
+            StorageOp::IdbTransaction {
+                database: "db".to_string(),
+                ops: vec![
+                    IdbTxOp::Put {
+                        store: "s".to_string(),
+                        key: Some(IdbKey::Text("a".into())),
+                        value: b"one".to_vec(),
+                    },
+                    IdbTxOp::Put {
+                        store: "s".to_string(),
+                        key: Some(IdbKey::Text("b".into())),
+                        value: b"two".to_vec(),
+                    },
+                ],
+            }
+        )
+        .is_ok());
+        let cursor_id = match call(
+            1,
+            StorageOp::IdbOpenCursor {
+                database: "db".to_string(),
+                store: "s".to_string(),
+                index: None,
+                range: None,
+                direction: IdbCursorDirection::Next,
+                key_only: false,
+            },
+        )
+        .unwrap()
+        {
+            StorageReply::Cursor(cursor) => {
+                assert_ne!(cursor.id, 0);
+                assert_eq!(cursor.key, Some(IdbKey::Text("a".into())));
+                cursor.id
+            }
+            other => panic!("expected cursor, got {other:?}"),
+        };
+
+        assert!(call(
+            2,
+            StorageOp::IdbCursorContinue {
+                cursor_id,
+                count: 1,
+            }
+        )
+        .is_err());
+        assert!(call(2, StorageOp::IdbCursorDelete { cursor_id }).is_err());
+        assert!(call(2, StorageOp::IdbCursorClose { cursor_id }).is_err());
+
+        match call(
+            1,
+            StorageOp::IdbTransaction {
+                database: "db".to_string(),
+                ops: vec![IdbTxOp::Get {
+                    store: "s".to_string(),
+                    key: IdbKey::Text("a".into()),
+                }],
+            },
+        )
+        .unwrap()
+        {
+            StorageReply::TxResults(results) => {
+                assert_eq!(results, vec![IdbTxResult::Value(Some(b"one".to_vec()))]);
+            }
+            other => panic!("expected transaction results, got {other:?}"),
+        }
+        match call(
+            1,
+            StorageOp::IdbCursorContinue {
+                cursor_id,
+                count: 1,
+            },
+        )
+        .unwrap()
+        {
+            StorageReply::Cursor(cursor) => {
+                assert_eq!(cursor.key, Some(IdbKey::Text("b".into())));
+            }
+            other => panic!("expected cursor, got {other:?}"),
+        }
     }
 }

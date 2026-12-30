@@ -2738,6 +2738,10 @@ pub struct ShellApp {
     /// a per-navigation runtime would invalidate them on
     /// reuse). Dropped with the shell to end the worker.
     host_cmd: Option<tokio::sync::mpsc::UnboundedSender<HostCommand>>,
+    /// Handle to the renderer-host worker thread. Joined on drop
+    /// after `host_cmd` closes, so shutdown work such as storage
+    /// snapshot persistence completes before the shell returns.
+    host_worker: Option<std::thread::JoinHandle<()>>,
     /// Navigation results posted by the host worker, tagged
     /// with the generation that requested them.
     frame_rx: std::sync::mpsc::Receiver<(u64, FrameResult)>,
@@ -2878,6 +2882,18 @@ pub struct ShellApp {
     modifiers: ModifiersState,
 }
 
+impl Drop for ShellApp {
+    fn drop(&mut self) {
+        // Closing the channel ends the host worker loop; waiting
+        // for the thread keeps its shutdown persistence from
+        // racing whatever the caller does with the profile next.
+        drop(self.host_cmd.take());
+        if let Some(worker) = self.host_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2995,7 +3011,7 @@ impl ShellApp {
         } else {
             ProfileMode::Persistent
         };
-        std::thread::spawn(move || {
+        let host_worker = std::thread::spawn(move || {
             host_worker(
                 host_cmd_rx,
                 frame_tx,
@@ -3049,6 +3065,7 @@ impl ShellApp {
             surface_state: None,
             session,
             host_cmd: Some(host_cmd),
+            host_worker: Some(host_worker),
             frame_rx,
             hover_rx,
             navigation_in_flight: false,

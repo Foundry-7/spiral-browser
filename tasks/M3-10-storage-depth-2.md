@@ -117,3 +117,46 @@ and use the engine's byte-array/string convention instead of
 Left over → `tasks/M3-95-remaining-wpt-harnesses.md`: WPT storage
 harness subsets (M3-06 deferral) are not landed here; no storage
 compliance percentage is claimed. No other leftovers.
+
+Fix round 2026-12-31 (PR #232 review + CI):
+
+- **Cursor handle partition binding (review blocking issue 1):**
+  `StorageEngine::idb_cursor_continue`,
+  `idb_cursor_delete` and `idb_cursor_close` now take the caller's
+  `session` and `StorageKey`, resolve the caller's pool key first,
+  and refuse a handle owned by another partition (as `NotFound`,
+  non-enumerating; no position advance, record deletion or handle
+  close). `storage_ipc.rs` passes the resolved `pool_session` and
+  `storage_key`. Regression tests:
+  `idb::tests::cursors_iterate_directions_and_delete_current` opens
+  as one origin and proves another origin cannot
+  continue/delete/close it; new
+  `storage_ipc::tests::cursor_handles_are_bound_to_the_callers_partition`
+  drives `execute_op` with two `NavigationGrants` documents (victim
+  tab 1, attacker tab 2) and proves attach-by-handle fails and the
+  victim's cursor and record remain intact.
+- **CI `test-linux` failure (`permission_prompt_takes_deliberate_answers_only`,
+  `DirectoryNotEmpty`):** `ShellApp` now stores the renderer-host
+  worker `JoinHandle` and its `Drop` closes `host_cmd` before
+  joining the thread, so shutdown work such as `persist_storage()`
+  finishes before the caller touches the profile directory (the
+  temporary `open()` in that test was racing its worker's
+  `storage.postcard` write against `remove_dir_all`). This also
+  makes worker shutdown deterministic for every shell user.
+
+Fix-round commands run (each as its own call):
+
+- `cargo test -p spiral-storage` — 60 unit + 2 integration passed,
+  0 failed.
+- `cargo test -p spiral-vortex --lib storage` — 4 passed, 0 failed.
+- `cargo test -p spiral-browser --lib storage_ipc` — 3 passed,
+  0 failed.
+- `cargo test -p spiral-browser --lib window::tests::permission_prompt_takes_deliberate_answers_only`
+  — 1 passed, 0 failed.
+- `cargo test -p spiral-browser --test page_storage` — 1 passed,
+  0 failed.
+- `cargo fmt --all` — applied (the first `just check` stopped at
+  `cargo fmt --check` on the new test formatting; re-run below).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, full
+  workspace tests, build, orphan-exports, tool-coverage,
+  doc-drift).

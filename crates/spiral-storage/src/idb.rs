@@ -1555,16 +1555,30 @@ impl StorageEngine {
 
     /// Advance a cursor by `count` positions and return the new
     /// position. An exhausted cursor removes its handle and has
-    /// `id == 0`, `key == None`.
-    pub fn idb_cursor_continue(&mut self, cursor_id: u64, count: u32) -> Result<IdbCursor> {
-        let (cursor, pool_key, exhausted) = {
-            let state = self.cursor_states.get_mut(&cursor_id).ok_or_else(|| {
-                StorageError::NotFound("cursor handle does not exist".to_string())
-            })?;
+    /// `id == 0`, `key == None`. The handle is bound to the
+    /// caller's partition: a handle opened under another storage
+    /// key is refused as if it did not exist.
+    pub fn idb_cursor_continue(
+        &mut self,
+        session: Option<SessionId>,
+        key: &StorageKey,
+        cursor_id: u64,
+        count: u32,
+    ) -> Result<IdbCursor> {
+        let pool_key = self.pool_key(session, key)?;
+        let (cursor, exhausted) = {
+            let state = match self.cursor_states.get_mut(&cursor_id) {
+                Some(state) if state.pool_key == pool_key => state,
+                _ => {
+                    return Err(StorageError::NotFound(
+                        "cursor handle does not exist".to_string(),
+                    ))
+                }
+            };
             let step = count.max(1) as usize;
             let next = state.position.saturating_add(step);
             if next >= state.entries.len() {
-                (None, state.pool_key.clone(), true)
+                (None, true)
             } else {
                 state.position = next;
                 let entry = state.entries[next].clone();
@@ -1575,7 +1589,6 @@ impl StorageEngine {
                         primary_key: Some(entry.primary_key),
                         value: entry.value,
                     }),
-                    state.pool_key.clone(),
                     false,
                 )
             }
@@ -1594,18 +1607,30 @@ impl StorageEngine {
         Ok(cursor.expect("non-exhausted cursor has an entry"))
     }
 
-    /// Delete the record at the cursor's current primary key.
-    pub fn idb_cursor_delete(&mut self, cursor_id: u64) -> Result<()> {
-        let (pool_key, database, store, primary_key) = {
-            let state = self.cursor_states.get(&cursor_id).ok_or_else(|| {
-                StorageError::NotFound("cursor handle does not exist".to_string())
-            })?;
+    /// Delete the record at the cursor's current primary key. A
+    /// handle owned by another partition is refused as if it did
+    /// not exist, deleting nothing.
+    pub fn idb_cursor_delete(
+        &mut self,
+        session: Option<SessionId>,
+        key: &StorageKey,
+        cursor_id: u64,
+    ) -> Result<()> {
+        let pool_key = self.pool_key(session, key)?;
+        let (database, store, primary_key) = {
+            let state = match self.cursor_states.get(&cursor_id) {
+                Some(state) if state.pool_key == pool_key => state,
+                _ => {
+                    return Err(StorageError::NotFound(
+                        "cursor handle does not exist".to_string(),
+                    ))
+                }
+            };
             let entry = state
                 .entries
                 .get(state.position)
                 .ok_or_else(|| StorageError::InvalidState("cursor is exhausted".to_string()))?;
             (
-                state.pool_key.clone(),
                 state.database.clone(),
                 state.store.clone(),
                 entry.primary_key.clone(),
@@ -1625,9 +1650,23 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Close a cursor handle, returning whether it was open.
-    pub fn idb_cursor_close(&mut self, cursor_id: u64) -> Result<bool> {
-        Ok(self.cursor_states.remove(&cursor_id).is_some())
+    /// Close a cursor handle, returning whether it was open. A
+    /// live handle owned by another partition is refused and
+    /// left open.
+    pub fn idb_cursor_close(
+        &mut self,
+        session: Option<SessionId>,
+        key: &StorageKey,
+        cursor_id: u64,
+    ) -> Result<bool> {
+        let pool_key = self.pool_key(session, key)?;
+        match self.cursor_states.get(&cursor_id) {
+            Some(state) if state.pool_key != pool_key => Err(StorageError::NotFound(
+                "cursor handle does not exist".to_string(),
+            )),
+            Some(_) => Ok(self.cursor_states.remove(&cursor_id).is_some()),
+            None => Ok(false),
+        }
     }
 
     fn idb_store(
@@ -2791,9 +2830,28 @@ mod tests {
             .unwrap();
         assert_eq!(cursor.key, Some(IdbKey::Text("a".into())));
         assert_eq!(cursor.value, Some(b"1".to_vec()));
-        cursor = engine.idb_cursor_continue(cursor.id, 1).unwrap();
+        cursor = engine
+            .idb_cursor_continue(None, &key, cursor.id, 1)
+            .unwrap();
         assert_eq!(cursor.key, Some(IdbKey::Text("b".into())));
-        engine.idb_cursor_delete(cursor.id).unwrap();
+        let other = origin_key("https://other.example");
+        assert!(matches!(
+            engine.idb_cursor_continue(None, &other, cursor.id, 1),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            engine.idb_cursor_delete(None, &other, cursor.id),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            engine.idb_cursor_close(None, &other, cursor.id),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(engine
+            .idb_get(None, &key, "db", "s", &IdbKey::Text("b".into()))
+            .unwrap()
+            .is_some());
+        engine.idb_cursor_delete(None, &key, cursor.id).unwrap();
         assert!(engine
             .idb_get(None, &key, "db", "s", &IdbKey::Text("b".into()))
             .unwrap()
@@ -2812,11 +2870,13 @@ mod tests {
             .unwrap();
         assert_eq!(reverse.key, Some(IdbKey::Text("c".into())));
         assert_eq!(reverse.value, None);
-        let done = engine.idb_cursor_continue(reverse.id, 10).unwrap();
+        let done = engine
+            .idb_cursor_continue(None, &key, reverse.id, 10)
+            .unwrap();
         assert_eq!(done.id, 0);
         assert_eq!(done.key, None);
         assert!(
-            !engine.idb_cursor_close(reverse.id).unwrap(),
+            !engine.idb_cursor_close(None, &key, reverse.id).unwrap(),
             "exhausted cursor handle is already gone"
         );
     }
