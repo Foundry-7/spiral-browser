@@ -157,7 +157,11 @@ and temporary ledgers; M3-61);
 0054 web fonts and fallback (@font-face downloads through the
 document policy path under the loader's numbers, registered
 faces joining selection/measurement/drawing, system fonts
-rejected for now, colour emoji the recorded gap; M3-69).
+rejected for now, colour emoji the recorded gap; M3-69);
+0055 page storage channel and bindings (separate per-renderer
+storage socket with per-spawn token, browser-decided partition
+from broker records, Vortex bindings over a StorageBackend trait,
+IndexedDB indexes/cursors/inline keys/transactions; M3-10).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

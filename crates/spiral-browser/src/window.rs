@@ -888,6 +888,7 @@ fn renderer_runtime_dir() -> PathBuf {
 /// Sequential serving is deliberate: transports are
 /// runtime-bound, so the host must never migrate between
 /// runtimes, and the renderer only speaks when spoken to.
+#[allow(clippy::too_many_arguments)]
 fn host_worker(
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
@@ -896,6 +897,7 @@ fn host_worker(
     permissions: LocalNetworkAccess,
     cookie_store: std::sync::Arc<dyn spiral_network::CookieStore>,
     navigation_timeouts: NavigationTimeouts,
+    profile: ProfileMode,
 ) {
     let mut host = match RendererHost::new(
         renderer_program_path(),
@@ -917,6 +919,7 @@ fn host_worker(
     };
     host.set_local_network_access(permissions);
     host.set_cookie_store(cookie_store);
+    host.set_storage_profile(profile);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1508,6 +1511,7 @@ async fn host_command_loop(
             }
         }
     }
+    host.persist_storage();
     host.shutdown().await;
 }
 
@@ -2986,6 +2990,11 @@ impl ShellApp {
             std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None));
         let host_cookies = std::sync::Arc::clone(&user_cookies);
         let navigation_timeouts = config.navigation_timeouts;
+        let profile = if config.ephemeral {
+            ProfileMode::Ephemeral
+        } else {
+            ProfileMode::Persistent
+        };
         std::thread::spawn(move || {
             host_worker(
                 host_cmd_rx,
@@ -2995,15 +3004,11 @@ impl ShellApp {
                 host_permissions,
                 host_cookies,
                 navigation_timeouts,
+                profile,
             );
         });
         let downloads = DownloadManager::new(user_cookies, agent_cookies)
             .map_err(|err| WindowError::Session(err.to_string()))?;
-        let profile = if config.ephemeral {
-            ProfileMode::Ephemeral
-        } else {
-            ProfileMode::Persistent
-        };
         let mut history = HistoryStore::new(profile);
         let history_path = config
             .history_dir

@@ -53,7 +53,7 @@ without executing scripts.
 | `spiral-sandbox-winlaunch` | **Works.** The Windows helper that starts a confined program. One of two crates allowed `unsafe` (ADR 0028). |
 | `spiral-socket-handoff` | **Works.** Passes a connected TCP socket to another process: `SCM_RIGHTS` on Unix, `WSADuplicateSocketW` on Windows. The other crate allowed `unsafe`, in its Windows file only (ADR 0039). |
 | `spiral-ipc` | **Works.** Checksummed, length-capped messages over Unix sockets and named pipes. |
-| `spiral-storage` | **Works, partly wired.** Partitioned Local/Session Storage, IndexedDB and OPFS subsets with quotas, plus history. Only history is used by the browser today; pages can't reach the rest until M3-10. |
+| `spiral-storage` | **Works.** Partitioned Local/Session Storage, IndexedDB (indexes, cursors, inline key paths, transactions) and OPFS subsets with quotas, plus history. Page scripts reach storage through the browser-mediated page storage channel (M3-10, ADR 0055); WPT storage harnesses are M3-95. |
 | `spiral-context` | **Types only.** Origins, storage keys and capability tokens. Nothing enforces the capabilities at runtime, and `run_script` is a placeholder. |
 | `spiral-core` | **Works, small.** Shared types, the single URL parser, IPC messages and the network traits. |
 | `spiral-ui` | **Works, small.** Tab list and URL bar state for the window (ADR 0030). |

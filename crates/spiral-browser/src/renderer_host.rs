@@ -61,7 +61,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 #[cfg(any(unix, windows))]
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(any(unix, windows))]
@@ -82,8 +82,10 @@ use spiral_socket_handoff::HandoffChannel;
 #[cfg(any(unix, windows))]
 use crate::broker::{new_token, serve_broker, BrokerPolicy, NavigationGrants};
 use crate::local_network::{Initiator, LocalNetworkAccess};
+use crate::storage_ipc::serve_storage_connection;
 #[cfg(any(unix, windows))]
 use spiral_sandbox::{ConfinementProfile, NetworkAccess};
+use spiral_storage::{ProfileMode, StorageEngine};
 
 #[cfg(windows)]
 use spiral_ipc::pipe::PipeListener;
@@ -342,12 +344,72 @@ struct RendererHandle {
     /// The task serving this renderer's socket broker channel;
     /// aborted on teardown.
     broker: tokio::task::JoinHandle<()>,
+    /// The task serving this renderer's page-storage channel
+    /// (M3-10); aborted on teardown.
+    storage: tokio::task::JoinHandle<()>,
     /// The broker socket path (Unix; removed on teardown).
     #[cfg(unix)]
     broker_path: PathBuf,
+    /// The storage socket path (Unix; removed on teardown).
+    #[cfg(unix)]
+    storage_path: PathBuf,
     /// When the last attached tab left this renderer (for idle
     /// grace-period reaping); `None` while at least one tab uses it.
     idle_since: Option<std::time::Instant>,
+}
+
+/// The page-storage endpoint a spawned renderer connects to,
+/// before it has connected (M3-10).
+#[cfg(any(unix, windows))]
+enum StorageListener {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+    #[cfg(windows)]
+    Pipe(tokio::net::windows::named_pipe::NamedPipeServer),
+}
+
+#[cfg(any(unix, windows))]
+async fn serve_storage_listener(
+    listener: StorageListener,
+    token: String,
+    grants: NavigationGrants,
+    engine: Arc<Mutex<StorageEngine>>,
+) {
+    match listener {
+        #[cfg(unix)]
+        StorageListener::Unix(listener) => {
+            match tokio::time::timeout(BROKER_ACCEPT_TIMEOUT, listener.accept()).await {
+                Ok(Ok((mut stream, _))) => {
+                    if let Err(err) =
+                        serve_storage_connection(&mut stream, &token, grants, engine).await
+                    {
+                        warn!("renderer storage channel closed: {err}");
+                    }
+                }
+                Ok(Err(err)) => warn!("renderer storage accept failed: {err}"),
+                Err(_) => warn!(
+                    "renderer did not connect its storage channel within {BROKER_ACCEPT_TIMEOUT:?}"
+                ),
+            }
+        }
+        #[cfg(windows)]
+        StorageListener::Pipe(server) => {
+            match tokio::time::timeout(BROKER_ACCEPT_TIMEOUT, server.connect()).await {
+                Ok(Ok(())) => {
+                    let mut stream = server;
+                    if let Err(err) =
+                        serve_storage_connection(&mut stream, &token, grants, engine).await
+                    {
+                        warn!("renderer storage channel closed: {err}");
+                    }
+                }
+                Ok(Err(err)) => warn!("renderer storage connect failed: {err}"),
+                Err(_) => warn!(
+                    "renderer did not connect its storage channel within {BROKER_ACCEPT_TIMEOUT:?}"
+                ),
+            }
+        }
+    }
 }
 
 /// The broker endpoint a spawned renderer connects to, before it
@@ -462,6 +524,12 @@ pub struct RendererHost {
     crash_limit: usize,
     /// Sliding window for crash-loop detection.
     crash_window: Duration,
+    /// Browser-owned origin-partitioned storage engine shared by
+    /// every renderer's page-storage channel (M3-10).
+    storage: Arc<Mutex<StorageEngine>>,
+    /// Durable storage snapshot path under the profile directory,
+    /// when configured.
+    storage_snapshot_path: Option<PathBuf>,
     #[cfg(any(unix, windows))]
     state: HostState,
 }
@@ -481,8 +549,22 @@ impl RendererHost {
         profile_dir: Option<PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(runtime_dir.as_ref())?;
+        let storage_snapshot_path = profile_dir.as_ref().map(|dir| dir.join("storage.postcard"));
+        let mut storage = StorageEngine::new(ProfileMode::Persistent);
+        if let Some(path) = &storage_snapshot_path {
+            if path.is_file() {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        if let Err(err) = storage.restore_snapshot(&bytes) {
+                            log::warn!("discarding unreadable storage snapshot {path:?}: {err}");
+                        }
+                    }
+                    Err(err) => log::warn!("storage snapshot read failed {path:?}: {err}"),
+                }
+            }
+        }
         #[cfg(not(any(unix, windows)))]
-        let _ = (program.as_ref(), &profile_dir);
+        let _ = (program.as_ref(), &storage_snapshot_path);
         #[cfg(any(unix, windows))]
         let state = HostState {
             renderers: HashMap::new(),
@@ -508,9 +590,85 @@ impl RendererHost {
             max_renderers: DEFAULT_MAX_RENDERERS,
             crash_limit: CRASH_LOOP_LIMIT,
             crash_window: CRASH_LOOP_WINDOW,
+            storage: Arc::new(Mutex::new(storage)),
+            storage_snapshot_path,
             #[cfg(any(unix, windows))]
             state,
         })
+    }
+
+    /// Set the storage engine's profile mode (M3-10): the shell
+    /// installs the ephemeral mode for disposable windows so every
+    /// area is scoped to the tab session and never snapshotted.
+    /// The default is the persistent profile; the persistent-mode
+    /// snapshot in the profile directory is loaded at construction.
+    pub fn set_storage_profile(&mut self, profile: ProfileMode) {
+        let config = *self
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config();
+        let mut engine = StorageEngine::with_config(profile, config)
+            .expect("existing quota configuration stays valid");
+        if profile == ProfileMode::Persistent {
+            if let Some(path) = &self.storage_snapshot_path {
+                if path.is_file() {
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            if let Err(err) = engine.restore_snapshot(&bytes) {
+                                log::warn!(
+                                    "discarding unreadable storage snapshot {path:?}: {err}"
+                                );
+                            }
+                        }
+                        Err(err) => log::warn!("storage snapshot read failed {path:?}: {err}"),
+                    }
+                }
+            }
+        }
+        *self
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = engine;
+    }
+
+    /// Persist the durable storage pool to the profile snapshot
+    /// path when one is configured. Ephemeral profiles refuse
+    /// snapshots, so this is a no-op for them.
+    pub fn persist_storage(&self) {
+        let Some(path) = &self.storage_snapshot_path else {
+            return;
+        };
+        let engine = self
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = match engine.snapshot() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                log::debug!("storage snapshot skipped: {err}");
+                return;
+            }
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                log::warn!("storage snapshot directory {}: {err}", parent.display());
+                return;
+            }
+        }
+        let tmp = path.with_extension("postcard.tmp");
+        if let Err(err) = std::fs::write(&tmp, &bytes) {
+            log::warn!("storage snapshot write {}: {err}", tmp.display());
+            return;
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            log::warn!(
+                "storage snapshot rename {} -> {}: {err}",
+                tmp.display(),
+                path.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     /// Set the egress policy the socket broker enforces for
@@ -1111,6 +1269,37 @@ impl RendererHost {
             let handle = server.as_raw_handle() as usize as u64;
             (name, BrokerListener::Pipe(server), handle)
         };
+        // The page storage channel (M3-10): one listener per
+        // renderer, mirroring the broker shape.
+        #[cfg(unix)]
+        let (storage_arg, storage_listener, storage_path) = {
+            let storage_path = self
+                .runtime_dir
+                .join(format!("ss-{}-{counter}.sock", std::process::id()));
+            let storage_arg = storage_path.to_string_lossy().into_owned();
+            if storage_arg.len() >= 104 {
+                return Err(Error::Ipc(format!(
+                    "renderer storage socket path {storage_arg:?} is too long for a Unix socket (104-byte limit); use a shorter runtime directory"
+                )));
+            }
+            let _ = std::fs::remove_file(&storage_path);
+            let listener = tokio::net::UnixListener::bind(&storage_path)
+                .map_err(|e| Error::Ipc(format!("storage socket bind {storage_arg:?}: {e}")))?;
+            (storage_arg, StorageListener::Unix(listener), storage_path)
+        };
+        #[cfg(windows)]
+        let (storage_arg, storage_listener, storage_pipe_handle) = {
+            use std::os::windows::io::AsRawHandle;
+            let pipe_seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!(r"\\.\pipe\spiral-storage-{}-{pipe_seq}", std::process::id());
+            let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .write_dac(true)
+                .create(&name)
+                .map_err(|e| Error::Ipc(format!("storage pipe {name:?}: {e}")))?;
+            let handle = server.as_raw_handle() as usize as u64;
+            (name, StorageListener::Pipe(server), handle)
+        };
         // Confined spawn (M3-08, ADR 0037): the renderer runs
         // under the platform applicator's profile with a
         // per-renderer scratch root. `spawn_confined` is
@@ -1136,23 +1325,35 @@ impl RendererHost {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child: None,
             broker: None,
+            storage: None,
             scratch_dir: scratch_dir.clone(),
             #[cfg(unix)]
             socket_path: socket_path.clone(),
             #[cfg(unix)]
             broker_path: broker_path.clone(),
+            #[cfg(unix)]
+            storage_path: storage_path.clone(),
             armed: true,
         };
         #[cfg(unix)]
-        let ipc_sockets = vec![socket_path.clone(), broker_path.clone()];
+        let ipc_sockets = vec![
+            socket_path.clone(),
+            broker_path.clone(),
+            storage_path.clone(),
+        ];
         #[cfg(windows)]
-        let ipc_sockets = vec![PathBuf::from(&endpoint), PathBuf::from(&broker_arg)];
+        let ipc_sockets = vec![
+            PathBuf::from(&endpoint),
+            PathBuf::from(&broker_arg),
+            PathBuf::from(&storage_arg),
+        ];
         #[cfg(windows)]
         let ipc_pipe_handles: Vec<u64> = listener
             .instance_handle()
             .await
             .into_iter()
             .chain(std::iter::once(broker_pipe_handle))
+            .chain(std::iter::once(storage_pipe_handle))
             .collect();
         #[cfg(not(windows))]
         let ipc_pipe_handles: Vec<u64> = Vec::new();
@@ -1164,6 +1365,7 @@ impl RendererHost {
             self.profile_dir.as_deref(),
         )?;
         let token = new_token()?;
+        let storage_token = new_token()?;
         let direct = {
             let mut resolver = spiral_net::DnsResolver::new();
             resolver
@@ -1193,6 +1395,10 @@ impl RendererHost {
             broker_arg.clone(),
             "--broker-token".to_string(),
             token.clone(),
+            "--storage".to_string(),
+            storage_arg.clone(),
+            "--storage-token".to_string(),
+            storage_token.clone(),
         ];
         if let Some(dir) = &self.profile_dir {
             args.push("--profile-dir".to_string());
@@ -1204,6 +1410,8 @@ impl RendererHost {
         let socket_clone = socket_path.clone();
         #[cfg(unix)]
         let broker_clone = broker_path.clone();
+        #[cfg(unix)]
+        let storage_clone = storage_path.clone();
         let confined = tokio::task::spawn_blocking(move || {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let res = spawn_confined_child(&profile, &program_string, &arg_refs);
@@ -1217,6 +1425,7 @@ impl RendererHost {
                 {
                     let _ = std::fs::remove_file(&socket_clone);
                     let _ = std::fs::remove_file(&broker_clone);
+                    let _ = std::fs::remove_file(&storage_clone);
                 }
                 return Err(Error::Ipc("renderer spawn cancelled".to_string()));
             }
@@ -1265,6 +1474,21 @@ impl RendererHost {
             })
         };
         cleanup.broker = Some(broker);
+        let storage = {
+            let storage_grants = grants.clone();
+            let storage_engine = Arc::clone(&self.storage);
+            let storage_token_clone = storage_token.clone();
+            tokio::spawn(async move {
+                serve_storage_listener(
+                    storage_listener,
+                    storage_token_clone,
+                    storage_grants,
+                    storage_engine,
+                )
+                .await;
+            })
+        };
+        cleanup.storage = Some(storage);
         // The initial navigation is in flight from here.
         let initiator_url = initiator.and_then(|value| Url::parse(value).ok());
         let target_url = Url::parse(url).ok();
@@ -1288,7 +1512,7 @@ impl RendererHost {
                 return Err(err);
             }
         };
-        let (child, broker) = cleanup.disarm();
+        let (child, broker, storage) = cleanup.disarm();
         self.state.recently_died.retain(|s| s != &site);
         self.attach_tab(tab_id, &site);
         self.state.renderers.insert(
@@ -1303,8 +1527,11 @@ impl RendererHost {
                 queued: VecDeque::new(),
                 grants,
                 broker,
+                storage,
                 #[cfg(unix)]
                 broker_path,
+                #[cfg(unix)]
+                storage_path,
                 idle_since: None,
             },
         );
@@ -1640,30 +1867,43 @@ struct SpawnCleanup {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     child: Option<std::process::Child>,
     broker: Option<tokio::task::JoinHandle<()>>,
+    storage: Option<tokio::task::JoinHandle<()>>,
     scratch_dir: PathBuf,
     #[cfg(unix)]
     socket_path: PathBuf,
     #[cfg(unix)]
     broker_path: PathBuf,
+    #[cfg(unix)]
+    storage_path: PathBuf,
     armed: bool,
 }
 
 #[cfg(any(unix, windows))]
 impl SpawnCleanup {
-    fn disarm(mut self) -> (std::process::Child, tokio::task::JoinHandle<()>) {
+    fn disarm(
+        mut self,
+    ) -> (
+        std::process::Child,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         self.armed = false;
         let child = self.child.take().expect("child set before disarm");
         let broker = self.broker.take().expect("broker set before disarm");
-        (child, broker)
+        let storage = self.storage.take().expect("storage set before disarm");
+        (child, broker, storage)
     }
 
-    /// Clean up child, broker, and sockets on a normal handshake
-    /// error while preserving `scratch_dir` for diagnostic/test
-    /// inspection (e.g. `renderer_host_confined`).
+    /// Clean up child, broker, storage, and sockets on a normal
+    /// handshake error while preserving `scratch_dir` for
+    /// diagnostic/test inspection (e.g. `renderer_host_confined`).
     fn finish_with_error(mut self) {
         self.armed = false;
         if let Some(broker) = self.broker.take() {
             broker.abort();
+        }
+        if let Some(storage) = self.storage.take() {
+            storage.abort();
         }
         if let Some(mut child) = self.child.take() {
             kill_child(&mut child);
@@ -1673,6 +1913,7 @@ impl SpawnCleanup {
         {
             let _ = std::fs::remove_file(&self.socket_path);
             let _ = std::fs::remove_file(&self.broker_path);
+            let _ = std::fs::remove_file(&self.storage_path);
         }
     }
 }
@@ -1688,6 +1929,9 @@ impl Drop for SpawnCleanup {
         if let Some(broker) = self.broker.take() {
             broker.abort();
         }
+        if let Some(storage) = self.storage.take() {
+            storage.abort();
+        }
         if let Some(mut child) = self.child.take() {
             kill_child(&mut child);
             let _ = child.wait();
@@ -1697,6 +1941,7 @@ impl Drop for SpawnCleanup {
         {
             let _ = std::fs::remove_file(&self.socket_path);
             let _ = std::fs::remove_file(&self.broker_path);
+            let _ = std::fs::remove_file(&self.storage_path);
         }
     }
 }
@@ -1774,6 +2019,7 @@ fn renderer_confinement_profile(
 #[cfg(any(unix, windows))]
 async fn shutdown_handle(handle: &mut RendererHandle) {
     handle.broker.abort();
+    handle.storage.abort();
     if let Err(err) = handle.transport.close().await {
         warn!("renderer transport close failed: {err}");
     }
@@ -1799,6 +2045,13 @@ async fn shutdown_handle(handle: &mut RendererHandle) {
         warn!(
             "renderer broker socket cleanup failed for {}: {err}",
             handle.broker_path.display()
+        );
+    }
+    #[cfg(unix)]
+    if let Err(err) = std::fs::remove_file(&handle.storage_path) {
+        warn!(
+            "renderer storage socket cleanup failed for {}: {err}",
+            handle.storage_path.display()
         );
     }
     #[cfg(windows)]

@@ -31,7 +31,7 @@ use crate::engine::StorageEngine;
 use crate::error::{Result, StorageError};
 
 /// Whether an OPFS entry is a directory or a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpfsNodeKind {
     /// A directory (the root is always a directory).
     Directory,
@@ -42,7 +42,7 @@ pub enum OpfsNodeKind {
 /// One OPFS entry as reported by listing or stat: its base name
 /// (empty for the root), kind, and size in bytes (file contents;
 /// directories report 0).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpfsEntry {
     /// Base name within its parent directory; empty for the root.
     pub name: String,

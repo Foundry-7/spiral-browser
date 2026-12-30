@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Script-driven storage in the windowed shell (M3-10).** Vortex now exposes `localStorage`/`sessionStorage`, `indexedDB`, and OPFS/`navigator.storage` over a per-renderer page storage channel whose partition is decided by the browser process from its own navigation records (ADR 0055). `spiral-storage` grew inline `keyPath` stores, unique/`multiEntry` indexes, directional cursors, and atomic multi-request transactions (snapshot format v2). IndexedDB record values are JSON-representable and transactions auto-commit at the microtask boundary; WPT storage harness subsets remain M3-95.
+
 ### Changed
 - **The owner works from the GitHub app.** `scripts/wave.sh sweep` reviews open PRs that have no verdict and merges those labelled `owner:approved`, and `scripts/sweep-timer.sh` runs it hourly with no agent involved, so the owner needs no terminal. A missing `vendor:` label is read from the commits' model credit, for any known maker. It keeps the usage caps, never fixes code and skips drafts and forks.
 - **Reviews follow risk (ADR 0029 amendment).** `scripts/wave.sh` sends critical PRs to Gemini or Claude first and says so when only a cheap model reviewed one. The review bot can block a critical PR but no longer pass it, and passes nothing without a `vendor:` label. Claude Code now finds the repository's skills through `.claude/skills`.

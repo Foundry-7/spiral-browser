@@ -12,11 +12,14 @@
 //! `TextDecoder` (M2-12, registered by M3-09), and the
 //! `navigator` snapshot global (M2-12, registered by M3-09).
 //! The page-network surface (`fetch`, `WebSocket`,
-//! `Response`, `Headers`, M3-90) is installed per page realm
-//! by [`fetch::install`] through
-//! `Vortex::attach_page_network`, because its natives need
-//! the host queue — the same reason `document`/`window`
-//! arrive through the DOM attach, not `install_globals`.
+//! `Response`, `Headers`, M3-90) and the page-storage surface
+//! (`localStorage`, `sessionStorage`, `indexedDB`,
+//! `navigator.storage`/OPFS, M3-10) are installed per page
+//! realm by [`fetch::install`] and [`storage::install`] through
+//! `Vortex::attach_page_network` and
+//! `Vortex::attach_page_storage`, because their natives need
+//! host state — the same reason `document`/`window` arrive
+//! through the DOM attach, not `install_globals`.
 
 pub mod array;
 pub mod console;
@@ -36,6 +39,8 @@ pub mod object;
 pub(crate) mod promise;
 pub(crate) mod proxy;
 pub(crate) mod reflect;
+/// Page storage bindings: Web Storage, IndexedDB, OPFS (M3-10).
+pub mod storage;
 pub(crate) mod structured_clone;
 /// `Symbol` constructor, prototype, well-known symbols and
 /// the global symbol registry.

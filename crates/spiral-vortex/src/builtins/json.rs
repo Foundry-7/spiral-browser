@@ -136,6 +136,26 @@ fn stringify_value(
     }
 }
 
+/// Crate-internal JSON stringify used by the storage bindings to
+/// encode IndexedDB record values as JSON object text.
+pub(crate) fn stringify_to_text(
+    interp: &mut Interpreter,
+    value: &JsValue,
+) -> Result<Option<String>, FlowError> {
+    let result = stringify_value(interp, value, &JsValue::Undefined, &JsValue::Undefined, "")?;
+    match result {
+        JsValue::String(text) => Ok(Some(text)),
+        JsValue::Undefined => Ok(None),
+        other => interp.to_js_string(&other).map(Some),
+    }
+}
+
+/// Crate-internal JSON parse used by the storage bindings to
+/// decode IndexedDB record values.
+pub(crate) fn parse_json_text(text: &str) -> Result<JsValue, FlowError> {
+    JsonParser::parse(text)
+}
+
 fn space_string(interp: &mut Interpreter, space: &JsValue) -> Result<String, FlowError> {
     match space {
         JsValue::Number(n) => {
