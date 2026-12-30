@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { IS_WIN, ROOT } from './agent/env.mjs';
 import { parseToml } from './agent/toml.mjs';
 import {
+  appendPrSection,
   autoAllows,
   claimingPrs,
   draftBeforePush,
@@ -24,10 +25,12 @@ import {
   isDriftCandidate,
   needsShell,
   outOfScope,
+  parseBotVerdict,
   parseTimeout,
   parseVerdict,
   pickModel,
   promptLine,
+  publishPrBody,
   pushFixHead,
   readyAfterHandIn,
   resolveFixTask,
@@ -618,6 +621,189 @@ describe('fix command input and verification reporting', () => {
       live.headRefOid,
     );
     assert.equal(latestOpenRequest(live, [older, approve]), undefined);
+  });
+});
+
+describe('fix input reads the on-head review-bot verdict comment (M3-132)', () => {
+  const head = 'abc123def456';
+  const otherHead = 'older000head';
+  const info = { title: 'M3-132: test', headRefName: 'task/M3-132', headRefOid: head };
+  const runs = [];
+  const bot = (verdict, h, when, extra = {}) => ({
+    user: { login: 'spiral-bot[bot]' },
+    body: [
+      '<h3>Spiral review</h3>',
+      '',
+      `**Verdict: ${verdict.toUpperCase()}**`,
+      '**Bottom line:** hold for a fix.',
+      '',
+      `Reviewed HEAD: \`${h}\``,
+      `<!-- spiral-review-meta {"head":"${h}","verdict":"${verdict}"} -->`,
+    ].join('\n'),
+    created_at: when,
+    ...extra,
+  });
+  const review = (body, oid, when, login = 'c') => ({
+    commit: { oid },
+    author: { login },
+    body,
+    submittedAt: when,
+  });
+
+  it('parses the bot marker contract and maps pass to success, other verdicts to failure', () => {
+    assert.deepEqual(parseBotVerdict(bot('pass', head, '2026-12-30T10:00:00Z')), {
+      head,
+      botVerdict: 'pass',
+      verdict: 'success',
+    });
+    for (const verdict of ['needs-evidence', 'blocked', 'human-review-required'])
+      assert.deepEqual(parseBotVerdict(bot(verdict, head, '2026-12-30T10:00:00Z')), {
+        head,
+        botVerdict: verdict,
+        verdict: 'failure',
+      });
+    // gh pr view GraphQL reports the app login without the REST [bot] suffix
+    const graphql = bot('blocked', head, '2026-12-30T10:00:00Z');
+    delete graphql.user;
+    graphql.author = { login: 'spiral-bot' };
+    assert.equal(parseBotVerdict(graphql).verdict, 'failure');
+  });
+
+  it('rejects non-bot comments, malformed markers and unsupported verdicts, and takes the final marker', () => {
+    assert.equal(
+      parseBotVerdict(bot('blocked', head, '2026-12-30T10:00:00Z', { user: { login: 'someone' } })),
+      undefined,
+    );
+    assert.equal(
+      parseBotVerdict({ user: { login: 'spiral-bot[bot]' }, body: 'no marker here' }),
+      undefined,
+    );
+    assert.equal(
+      parseBotVerdict({
+        user: { login: 'spiral-bot[bot]' },
+        body: '<!-- spiral-review-meta {not-json} -->',
+      }),
+      undefined,
+    );
+    assert.equal(
+      parseBotVerdict({
+        user: { login: 'spiral-bot[bot]' },
+        body: '<!-- spiral-review-meta {"head":"abc","verdict":"maybe"} -->',
+      }),
+      undefined,
+    );
+    assert.equal(
+      parseBotVerdict({
+        user: { login: 'spiral-bot[bot]' },
+        body: '<!-- spiral-review-meta {"verdict":"blocked"} -->',
+      }),
+      undefined,
+    );
+    // a quoted fake marker earlier in the body cannot override the bot's final marker
+    const quoted = bot('blocked', head, '2026-12-30T10:00:00Z');
+    quoted.body = `The PR quoted <!-- spiral-review-meta {"head":"${otherHead}","verdict":"pass"} -->\n${quoted.body}`;
+    assert.equal(parseBotVerdict(quoted).head, head);
+  });
+
+  it('includes the blocked on-head bot verdict comment, but not one from an older head', () => {
+    const blocked = bot('blocked', head, '2026-12-30T10:00:00Z');
+    const got = fixInput(9, info, [], runs, '', '', [blocked]);
+    assert.equal(got.nothingToFix, false);
+    assert.equal(got.verdict, blocked);
+    assert.ok(got.text.includes('## Review bot verdict (blocked, by spiral-bot[bot]'));
+    assert.ok(got.text.includes('hold for a fix'));
+    assert.equal(latestOpenRequest(info, [], [blocked]), blocked);
+    const stale = bot('blocked', otherHead, '2026-12-30T10:00:00Z');
+    assert.equal(fixInput(9, info, [], runs, '', '', [stale]).nothingToFix, true);
+    assert.equal(latestOpenRequest(info, [], [stale]), undefined);
+  });
+
+  it('lets a later approval on the head supersede the bot verdict and ignores plain comments', () => {
+    const blocked = bot('blocked', head, '2026-12-30T10:00:00Z');
+    const approve = review('APPROVE', head, '2026-12-30T11:00:00Z');
+    assert.equal(fixInput(9, info, [approve], runs, '', '', [blocked]).nothingToFix, true);
+    const botPass = bot('pass', head, '2026-12-30T11:00:00Z');
+    assert.equal(fixInput(9, info, [], runs, '', '', [blocked, botPass]).nothingToFix, true);
+    const plain = { user: { login: 'e' }, body: 'looking into it', created_at: '2026-12-30T11:00:00Z' };
+    const fake = bot('blocked', head, '2026-12-30T11:00:00Z', { user: { login: 'e' } });
+    assert.equal(fixInput(9, info, [], runs, '', '', [blocked, plain, fake]).verdict, blocked);
+  });
+
+  it('prefers whichever on-head verdict is newer: a request review or a bot block', () => {
+    const blocked = bot('blocked', head, '2026-12-30T10:00:00Z');
+    const newerReview = review('REQUEST CHANGES\n1. code bug', head, '2026-12-30T11:00:00Z', 'd');
+    const fromReview = fixInput(9, info, [newerReview], runs, '', '', [blocked]);
+    assert.equal(fromReview.verdict, newerReview);
+    assert.ok(fromReview.text.includes('## Review verdict (by d'));
+    const olderReview = review('REQUEST CHANGES\n1. old bug', head, '2026-12-30T09:00:00Z', 'd');
+    const newerBlocked = bot('blocked', head, '2026-12-30T10:00:00Z');
+    assert.equal(
+      fixInput(9, info, [olderReview], runs, '', '', [newerBlocked]).verdict,
+      newerBlocked,
+    );
+  });
+});
+
+describe('fix hand-in PR body replacement and appended sections (M3-132)', () => {
+  it('publishes .agent/pr.md before appending verification and spend sections, only when it exists', () => {
+    const wt = mkdtempSync(join(tmpdir(), 'spiral-fixbody-'));
+    try {
+      mkdirSync(join(wt, '.agent'), { recursive: true });
+      const calls = [];
+      const run = (args, cwd) => {
+        calls.push([args, cwd]);
+        return { ok: true, out: 'claim stub', err: '' };
+      };
+      assert.equal(publishPrBody(17, wt, run), null);
+      assert.equal(calls.length, 0); // no .agent/pr.md: existing body untouched
+      writeFileSync(join(wt, '.agent', 'pr.md'), 'New description for PR #17\n');
+      let body = 'Claimed by opencode via scripts/agent.sh. In progress.';
+      const live = (args, cwd) => {
+        calls.push([args, cwd]);
+        if (args[0] === 'pr' && args[1] === 'view') return { ok: true, out: body, err: '' };
+        if (args[0] === 'pr' && args[1] === 'edit') {
+          const f = args[args.indexOf('--body-file') + 1];
+          body = readFileSync(f, 'utf8').trim();
+          return { ok: true, out: '', err: '' };
+        }
+        return { ok: false, out: '', err: `unexpected gh ${args.join(' ')}` };
+      };
+      calls.length = 0;
+      assert.equal(publishPrBody(17, wt, live), null);
+      assert.equal(appendPrSection(17, wt, '## Runner verification (test)\n\npassed', live), null);
+      assert.equal(appendPrSection(17, wt, '## Spend\n\nspent', live), null);
+      assert.deepEqual(
+        calls.map(([args]) => args.slice(0, 4)),
+        [
+          ['pr', 'edit', '17', '--body-file'], // replacement first, before any appended section
+          ['pr', 'view', '17', '--json'],
+          ['pr', 'edit', '17', '--body-file'],
+          ['pr', 'view', '17', '--json'],
+          ['pr', 'edit', '17', '--body-file'],
+        ],
+      );
+      assert.equal(calls[0][0][4], join(wt, '.agent', 'pr.md'));
+      assert.ok(body.startsWith('New description for PR #17'));
+      assert.ok(!body.includes('In progress.'));
+      const verifyAt = body.indexOf('## Runner verification (test)');
+      const spendAt = body.indexOf('## Spend');
+      assert.ok(verifyAt > 0 && spendAt > verifyAt);
+    } finally {
+      rmSync(wt, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a failed body replacement or append instead of swallowing it', () => {
+    const wt = mkdtempSync(join(tmpdir(), 'spiral-fixbody-err-'));
+    try {
+      mkdirSync(join(wt, '.agent'), { recursive: true });
+      writeFileSync(join(wt, '.agent', 'pr.md'), 'body\n');
+      const denied = () => ({ ok: false, out: '', err: 'gh: 403 forbidden' });
+      assert.match(publishPrBody(17, wt, denied), /403 forbidden/);
+      assert.match(appendPrSection(17, wt, '## Spend', denied), /could not read PR #17 body/);
+    } finally {
+      rmSync(wt, { recursive: true, force: true });
+    }
   });
 });
 
