@@ -1,9 +1,9 @@
 ---
 id: M3-132
 title: Fix rounds publish the PR body and read the on-head bot verdict
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-132
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on: []
 owns:
   - scripts/agent/agent.mjs
