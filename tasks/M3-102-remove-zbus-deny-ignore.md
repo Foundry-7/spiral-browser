@@ -1,9 +1,9 @@
 ---
 id: M3-102
 title: Remove the RUSTSEC-2026-0724 zbus deny ignore when the keyring chain allows zbus 6
-status: todo
-branch:
-agent:
+status: done
+branch: orchestrator/deny-advisories-1231
+agent: deepseek/deepseek-flash
 depends_on: []
 owns:
   - deny.toml
@@ -49,4 +49,14 @@ tests stay green on the upgraded chain.
 
 ## Result
 
-_Not started._
+Done 2026-12-31 by the advisory-cleanup glue PR (earlier than the zbus 6
+trigger): the keyring chain's patched 5.x releases fix the advisory without
+needing zbus 6. `cargo update -p zbus -p zvariant` moved zbus/zbus_macros
+5.19.1 → 5.19.2 and zvariant/zvariant_utils to 5.15.2/4.2.1 (clearing
+RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741); the stale
+RUSTSEC-2026-0724 ignore entry and its comment were deleted from `deny.toml`.
+
+Commands: `cargo deny check advisories` (with the separate M3-133
+eventsource-stream ignore in place) — passes, no advisories detected;
+`! grep -q RUSTSEC-2026-0724 deny.toml` — passes; `cargo test -p spiral-agent`
+and `just check` — green (recorded in the glue PR).

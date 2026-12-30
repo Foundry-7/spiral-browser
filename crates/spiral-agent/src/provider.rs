@@ -19,11 +19,13 @@
 //! are not followed by reqwest here: a provider redirect would
 //! move egress off the checked host.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
 use spiral_net::EgressPolicy;
 use thiserror::Error;
@@ -38,6 +40,70 @@ use crate::prompt_cache::{
 };
 use crate::spend_window::{price_usage, project_request_microusd, SpendError, SpendTracker};
 use crate::token_estimates::estimate_request_tokens;
+
+/// Remove a leading UTF-8 BOM (EF BB BF) from a byte stream before handing it to
+/// `eventsource-stream` 0.2.3, which panics when the first chunk starts with
+/// U+FEFF (RUSTSEC-2026-0733). The prefix is buffered across chunk boundaries
+/// until it is decided, then every subsequent chunk passes through unchanged.
+fn strip_leading_utf8_bom<S, E>(stream: S) -> impl Stream<Item = Result<Bytes, E>>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+{
+    enum State<S> {
+        Buffering { stream: Pin<Box<S>>, buf: Vec<u8> },
+        Passing { stream: Pin<Box<S>> },
+        Done,
+    }
+    futures_util::stream::unfold(
+        State::Buffering {
+            stream: Box::pin(stream),
+            buf: Vec::new(),
+        },
+        |state| async move {
+            match state {
+                State::Buffering {
+                    mut stream,
+                    mut buf,
+                } => loop {
+                    if buf.len() >= 3 {
+                        let start = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                            3
+                        } else {
+                            0
+                        };
+                        let out = Bytes::from(buf.split_off(start));
+                        if out.is_empty() {
+                            return stream
+                                .next()
+                                .await
+                                .map(|item| (item, State::Passing { stream }));
+                        }
+                        return Some((Ok(out), State::Passing { stream }));
+                    }
+                    if !buf.is_empty() && ![0xEF, 0xBB, 0xBF].starts_with(&buf) {
+                        let out = Bytes::from(buf);
+                        return Some((Ok(out), State::Passing { stream }));
+                    }
+                    match stream.next().await {
+                        Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                        Some(Err(error)) => return Some((Err(error), State::Passing { stream })),
+                        None => {
+                            if buf.is_empty() {
+                                return None;
+                            }
+                            return Some((Ok(Bytes::from(buf)), State::Done));
+                        }
+                    }
+                },
+                State::Passing { mut stream } => stream
+                    .next()
+                    .await
+                    .map(|item| (item, State::Passing { stream })),
+                State::Done => None,
+            }
+        },
+    )
+}
 
 /// Provider failures. Messages never contain API keys or full
 /// request bodies; HTTP error snippets are truncated.
@@ -1311,8 +1377,7 @@ impl ProviderClient {
         }
         self.record("provider_stream", &subject, b"", "complete")?;
         let provider = self.provider.clone();
-        let events = response
-            .bytes_stream()
+        let events = strip_leading_utf8_bom(response.bytes_stream())
             .eventsource()
             .map(move |item| match item {
                 Ok(event) => provider.parse_stream_event(&event.event, &event.data),
@@ -1963,5 +2028,31 @@ mod tests {
             wire.contains("\"system\":\"xxxx"),
             "system prefix intact: {wire}"
         );
+    }
+
+    #[tokio::test]
+    async fn strip_leading_utf8_bom_handles_split_chunks_and_plain_streams() {
+        let split: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(&[0xEF, 0xBB])),
+            Ok(Bytes::from_static(&[
+                0xBF, b'd', b'a', b't', b'a', b':', b' ', b'x',
+            ])),
+            Ok(Bytes::from_static(b"\n\n")),
+        ];
+        let out: Vec<Bytes> = strip_leading_utf8_bom(futures_util::stream::iter(split))
+            .map(|item| item.expect("chunk"))
+            .collect()
+            .await;
+        assert_eq!(out.concat(), b"data: x\n\n");
+
+        let plain: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"data")),
+            Ok(Bytes::from_static(b": y\n\n")),
+        ];
+        let out: Vec<Bytes> = strip_leading_utf8_bom(futures_util::stream::iter(plain))
+            .map(|item| item.expect("chunk"))
+            .collect()
+            .await;
+        assert_eq!(out.concat(), b"data: y\n\n");
     }
 }
