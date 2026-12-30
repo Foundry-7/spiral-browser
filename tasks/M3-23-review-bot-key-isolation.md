@@ -14,8 +14,10 @@ owns:
   - CHANGELOG.md
 accept:
   - "python3 -c \"import yaml; yaml.safe_load(open('.github/workflows/pr-review.yml'))\""
-  - "grep -q 'review-key-proxy' .github/workflows/pr-review.yml"
+  - "python3 .opencode/check-review-workflow.py"
+  - "node --test .opencode/review-key-proxy.test.mjs"
   - "bash scripts/audit-doc-drift.sh"
+  - "just check"
 ---
 
 # M3-23 — Review bot runs without the model key in its environment
