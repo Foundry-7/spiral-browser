@@ -80,11 +80,14 @@ says `status: done` **and** they all pass — and only while the live
 head is still the verified one. `--no-verify-run` skips that. Never
 claim a check you did not run anyway: the runner re-runs them.
 
-**Fix round:** a REQUEST CHANGES review, red CI or failed runner
-verification on your PR comes back as
+**Fix round:** a REQUEST CHANGES review, a blocking review-bot
+verdict comment, red CI or failed runner verification on your PR
+comes back as
 `bash scripts/agent.sh fix <pr> --agent auto`: the runner collects
-the open review comment (the latest REQUEST CHANGES on the PR's
-current head; an approval or a newer head supersedes it), the failed
+the open review comment (the latest REQUEST CHANGES or bot verdict
+issue comment on the PR's current head, using the review workflow's
+`spiral-review-meta` contract; a later approval on that head or a
+newer head supersedes it), the failed
 CI log and any runner verification failure recorded for that head
 (`../spiral-wt/_verify/`) into `.agent/fix.md` in a worktree on the
 PR branch (`../spiral-wt/<task-id>`, reused only when clean —
@@ -97,13 +100,16 @@ the owner-approved update, so a PR cannot widen its own permissions.
 The harness's model maker matches the PR's `vendor:` label, so the
 later review stays cross-vendor. Same rules for the fixing agent:
 read `.agent/fix.md`, fix every blocking item, stay in `owns:`,
-update Result (not STATE.md), write `.agent/commit.md`, no git or
+update Result (not STATE.md), write `.agent/commit.md` and, when the
+PR description should change, `.agent/pr.md`, no git or
 gh. The runner then commits, confirms a ready PR back to draft
 before publishing anything (nothing is pushed unless the PR says
 draft), pushes to the branch ref (only if the remote is still at the
-snapshot head) and re-verifies; readiness returns only for a
-`status: done` hand-in whose verification passes **on that exact
-head**. The new head needs a fresh `review <pr> --agent auto`.
+snapshot head), publishes `.agent/pr.md` over the PR body when it
+exists (before its own appended sections) and re-verifies; readiness
+returns only for a `status: done` hand-in whose verification passes
+**on that exact head**. The new head needs a fresh
+`review <pr> --agent auto`.
 
 ## 2. Claim
 Set `status: claimed`, `agent: <harness>/<model>`, `branch: task/<id>`.
