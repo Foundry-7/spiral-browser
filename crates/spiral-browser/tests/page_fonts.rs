@@ -333,6 +333,39 @@ fn font_respond(
     let html = "content-type: text/html\r\n";
     let text = "Hamburgefonstiv";
     let probe = "font-family: 'Probe Face', sans-serif; font-size: 40px";
+    // The shared-budget page (M3-69 review fix): 33 linked
+    // sheets (the loader allows 32 fetches per page), then
+    // an inline `@font-face`. With one whole-page budget
+    // the font fetch refuses and the page draws sans; with
+    // a second font budget it would draw serif.
+    if let Some(stripped) = path.strip_prefix("/many-sheets-") {
+        let n: u32 = stripped.parse().unwrap_or(0);
+        return if n == 0 {
+            let links: String = (1..=33)
+                .map(|i| format!("<link rel=\"stylesheet\" href=\"/sheet-{i}.css\">"))
+                .collect();
+            (
+                ok,
+                html.to_string(),
+                font_page(
+                    &format!(
+                        "{links}<style>{}</style>",
+                        font_face_rule("url(/serif.ttf) format('truetype')", "")
+                    ),
+                    probe,
+                    text,
+                ),
+            )
+        } else {
+            // Each sheet is inert (a harmless comment rule);
+            // only the fetch counts matter.
+            (
+                ok,
+                "content-type: text/css\r\n".to_string(),
+                format!("/* sheet {n} */\np {{ }}").into_bytes(),
+            )
+        };
+    }
     match path {
         "/serif.ttf" | "/css/serif.ttf" => {
             (ok, "content-type: font/ttf\r\n".to_string(), serif.to_vec())
@@ -587,5 +620,15 @@ fn downloaded_web_fonts_join_selection_and_refusals_fall_back() {
         open_font_page(&mut app, port, "/webfont-ranged"),
         sans,
         "unicode-range excludes gated-out Latin text"
+    );
+    // One whole-page budget (M3-69 review fix): 33 linked
+    // sheets spend the loader's 32 fetches before the
+    // inline `@font-face` is tried, so the font fetch
+    // refuses and the page draws sans — never a second
+    // font budget on top of the loader's.
+    assert_eq!(
+        open_font_page(&mut app, port, "/many-sheets-0"),
+        sans,
+        "fonts spend the loader's one page budget, not a second one"
     );
 }

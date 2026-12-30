@@ -1,4 +1,4 @@
-# ADR 0054 — Web fonts download through the loader path; no system fonts
+# ADR 0054 — Web fonts download through the shared loader; no system fonts
 
 - **Date:** 2026-12-29
 - **Status:** Accepted (implemented on branch `task/M3-69` for owner review; not yet merged)
@@ -63,36 +63,46 @@ emoji, or an explicit recorded gap.
    through to the next candidate, then to the bundle;
    rendering never waits past the budget.
 
-2. **Budget: the loader's numbers, accounted for fonts
-   separately for now.** Font candidates are bounded by
-   the shared loader's per-page limits (32 fetches,
-   2 MiB per fetch, 8 MiB total, 3-second time budget),
-   charged as bytes arrive including refused bodies, but
-   in a font-specific account (`WebFontFetchBudget`)
-   rather than the loader's counters, because
-   `SubresourceLoader` has no font kind yet and this task
-   does not own that file. Folding font fetches into the
-   loader's shared accounting is follow-up M3-131. The
-   browser-process PNG slice loads no subresources at all
-   (ADR 0044's recorded subset), so `@font-face` does not
-   apply there either.
+2. **Budget: one whole-page budget through the shared
+   loader.** Font candidates fetch through
+   `SubresourceLoader`'s font kind (`fetch_font`, CSP
+   fetch kind `Font` inside the client's fetch), charged
+   to the same per-page limits as stylesheets and images
+   (32 fetches, 2 MiB per fetch, 8 MiB total, 3-second
+   time budget), charged as bytes arrive including
+   refused bodies. There is no second, font-only budget:
+   a page cannot spend 32 + 32 fetches or 8 MiB + 8 MiB
+   before its first paint (ADR 0044: one whole-page
+   resource budget). Inline `data:` fonts charge the same
+   counters through `charge_data_font` after decoding.
+   The browser-process PNG slice loads no subresources at
+   all (ADR 0044's recorded subset), so `@font-face` does
+   not apply there either.
 
 3. **Registered faces join selection, measurement and
-   drawing.** Downloaded faces register per page in Gyre
-   (`set_page_web_fonts`, replaced wholesale per
-   navigation; the displaced faces are returned and
+   drawing.** Downloaded faces register per tab session
+   in Gyre (`WebFontRegistryHandle::set_page_web_fonts`,
+   one handle per renderer tab session, replaced wholesale
+   per navigation; the displaced faces are returned and
    snapshotted so a rolled-back navigation — including
    the adopted-POST path — restores the previous page's
-   registry). A `font-family` list resolves to the first
-   registered family it names, keeping the first known
-   generic in the list as fallback; within a family the
-   best weight/style match shapes first. `unicode-range`
+   registry). A renderer process serves several same-site
+   tabs, so the registry is per session, never
+   process-global: navigating one tab cannot replace
+   another tab's faces, and the session is activated
+   around the tab being served for layout, paint and
+   caret measurement. A `font-family` list resolves to the
+   first registered family it names, keeping the first
+   known generic in the list as fallback; within a family
+   the best weight/style match shapes first. `unicode-range`
    gates coverage during shaping, unparseable bytes are
    refused at the registry gate, and each face's own
    units-per-em scales its advances in both shaped
    measurement and outline drawing, so web faces need not
-   share the bundle's 1000. A face the page did not
-   download can never be registered.
+   share the bundle's 1000. Baseline and paint bounds use
+   the extents of the faces that actually shaped the run,
+   never the first registered face unconditionally. A face
+   the page did not download can never be registered.
 
 4. **No system fonts; no wider bundle yet.** Scripts the
    bundle does not cover draw real glyphs when the page
@@ -137,18 +147,18 @@ emoji, or an explicit recorded gap.
   is refused by name until M3-128 adds decoding; a
   `src` list with an sfnt fallback candidate still lands.
   (`format(woff2)`-only lists draw the bundle fallback.)
-- The font budget is accounted separately from the
-  loader's, so a page's stylesheet/image bytes plus font
-  bytes can reach twice the loader's total cap (M3-131
-  folds them into one account).
+- Font bytes share the loader's one page budget with
+  stylesheet and image bytes, so a page's total
+  subresource spend is bounded once, not twice.
 - Emoji and bare uncovered scripts still show `.notdef`
   boxes until M3-129/M3-130.
 
 ## Wiring
 
 M3-69 (`spiral_gyre::fonts` parsing/registry/selection,
-`spiral_browser::slice::fetch_web_font` /
-`decode_data_font`, the renderer's `load_page_fonts` and
-the registry restores on its navigation rollback paths,
-per-face advance scaling in `spiral-gyre::fonts`
+`spiral_browser::subresource::SubresourceLoader::fetch_font`
+and `charge_data_font`, `spiral_browser::slice::fetch_web_font`
+/ `decode_data_font`, the renderer's `load_page_fonts` and
+the per-session registry restores on its navigation rollback
+paths, per-face advance scaling in `spiral-gyre::fonts`
 measurement and `spiral-render` drawing).

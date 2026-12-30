@@ -188,7 +188,12 @@ impl RenderOp {
                 ..
             } => {
                 let size = font_size.max(0.0);
-                let (ascent, descent) = spiral_gyre::fonts::ascent_descent_em(*font);
+                // Extents of the faces that shape this run
+                // (M3-69 review fix): a `unicode-range`-gated
+                // web face that shaped nothing contributes
+                // nothing, so bounds never shrink to a face
+                // the run does not use.
+                let (ascent, descent) = spiral_gyre::fonts::ascent_descent_for_run_em(text, *font);
                 // Width: a full em per byte (an
                 // overestimate for narrow glyphs and
                 // multi-byte chars), plus 1.25em of left

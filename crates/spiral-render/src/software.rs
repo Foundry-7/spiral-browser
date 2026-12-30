@@ -112,19 +112,42 @@ fn compose(outer: Transform, inner: Transform) -> Transform {
     }
 }
 
-/// (ascent, descent) of a bundled face in pixels at
-/// `px_size` (0.8em/0.2em when the face will not parse —
-/// the bundled faces always parse, so this is only a
-/// guard).
-fn face_extents_px(face: &[u8], px_size: f32) -> (f32, f32) {
+/// (ascent, descent) in pixels of the faces that shape a
+/// run: the maximum extents over the faces the run's
+/// glyphs actually shaped with (M3-69 review fix), so a
+/// `unicode-range`-gated web face that shaped nothing
+/// never sets the baseline. `0.8em/0.2em` when the run
+/// shapes no glyphs or a face will not parse (dead guard —
+/// bundled and registered faces always parse).
+fn run_extents_px(
+    faces: &[spiral_gyre::fonts::FaceRef],
+    glyphs: &[spiral_gyre::text::ShapedGlyph],
+    text_font: TextFont,
+    px_size: f32,
+) -> (f32, f32) {
     use skrifa::{instance::LocationRef, MetadataProvider};
-    skrifa::FontRef::new(face)
-        .map(|font| {
+    let mut used: Vec<usize> = Vec::new();
+    for glyph in glyphs {
+        if !used.contains(&glyph.font_index) {
+            used.push(glyph.font_index);
+        }
+    }
+    let (mut ascent, mut descent) = (0.0f32, 0.0f32);
+    for index in used {
+        let face = faces[index.min(faces.len().saturating_sub(1))].as_slice();
+        if let Ok(font) = skrifa::FontRef::new(face) {
             let metrics =
                 font.metrics(skrifa::instance::Size::new(px_size), LocationRef::default());
-            (metrics.ascent, metrics.descent.abs())
-        })
-        .unwrap_or((px_size * 0.8, px_size * 0.2))
+            ascent = ascent.max(metrics.ascent);
+            descent = descent.max(metrics.descent.abs());
+        }
+    }
+    if ascent > 0.0 || descent > 0.0 {
+        (ascent, descent)
+    } else {
+        let (a, d) = spiral_gyre::fonts::ascent_descent_em(text_font);
+        (a * px_size, d * px_size)
+    }
 }
 
 fn color_to_rgba(c: Color) -> Rgba {
@@ -461,7 +484,11 @@ impl SoftwareRenderer {
         // descender ink out of the line box when the
         // baseline is placed a full ascender below the
         // band top (M3-57 round 2, text_layout gate).
-        let (ascent_px, descent_px) = face_extents_px(faces[0].as_slice(), px_size);
+        // Extents come from the faces that shaped this run
+        // (M3-69 review fix), never unconditionally faces[0]:
+        // a `unicode-range`-gated web face can head the list
+        // while shaping nothing.
+        let (ascent_px, descent_px) = run_extents_px(&faces, &glyphs, text_font, px_size);
         let baseline_y = ty + (px_size - (ascent_px + descent_px)) / 2.0 + ascent_px;
         // Per-glyph advance scale (M3-69): each glyph's
         // advance is in its shaping face's font units, so

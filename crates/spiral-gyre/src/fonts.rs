@@ -14,16 +14,17 @@
 //! subsetting command.
 //!
 //! Web fonts (M3-69, ADR 0054): `@font-face` faces the
-//! renderer downloaded for the current page register in
-//! [`set_page_web_fonts`]'s per-page registry;
+//! renderer downloaded for one page register in a
+//! per-session [`WebFontRegistry`] the renderer holds;
 //! [`TextFont::from_values`] resolves a `font-family` list
 //! naming a registered family to that face (the generic
 //! family remains the fallback when the web face lacks a
 //! character), and measurement and drawing shape over the
-//! web faces before the bundle. The registry is replaced
-//! wholesale per navigation — a renderer serves one site
-//! at a time — and the previous registry is returned so a
-//! rolled-back navigation can restore it.
+//! web faces before the bundle. A renderer process serves
+//! several tabs of one site, so the registry is per tab
+//! session — never process-global: one tab's navigation
+//! cannot replace another tab's faces (the same-site
+//! isolation the multi-tab `run` loop needs).
 
 use spiral_fmt::Value;
 use std::collections::HashMap;
@@ -56,12 +57,20 @@ pub struct TextFont {
     /// Oblique/italic face.
     pub italic: bool,
     /// Registered web-font family id (M3-69): `0` when no
-    /// `@font-face` family from the current page registry
-    /// was named first in the `font-family` list. Ids are
-    /// assigned by [`set_page_web_fonts`] in registration
+    /// `@font-face` family from the page's registry was
+    /// named first in the `font-family` list. Ids are
+    /// assigned by the session registry in registration
     /// order and are meaningless across registries; a stale
     /// id simply misses and the generic family applies.
     pub webfont_id: u32,
+    /// The session registry this descriptor resolved
+    /// against (M3-69 review fix): a renderer process serves
+    /// several same-site tabs, each with its own registry,
+    /// so a descriptor carries its session key and face
+    /// lookups go to that session's registry — never a
+    /// process-wide one another tab's navigation replaced.
+    /// `0` means no session (the bundled faces only).
+    pub webfont_session: u64,
 }
 
 /// Units per em of every bundled face (asserted in tests
@@ -133,8 +142,13 @@ impl TextFont {
     #[must_use]
     pub fn fallback_faces(self) -> Vec<FaceRef> {
         let mut out: Vec<FaceRef> = Vec::new();
-        if self.webfont_id != 0 {
-            for face in registered_faces_for(self.webfont_id, self.bold, self.italic) {
+        if self.webfont_id != 0 && self.webfont_session != 0 {
+            for face in registered_faces_for(
+                self.webfont_session,
+                self.webfont_id,
+                self.bold,
+                self.italic,
+            ) {
                 push_unique(&mut out, face);
             }
         }
@@ -164,30 +178,52 @@ impl TextFont {
     /// in order: the first name that is either a registered
     /// web-font family (M3-69) or a known generic/named
     /// family wins; a web-font winner keeps the first known
-    /// generic in the list as its fallback family.
+    /// generic in the list as its fallback family. Web
+    /// families resolve only against the ambient session
+    /// (see [`begin_web_font_session`] /
+    /// [`end_web_font_session`]): the renderer activates
+    /// one tab's registry around layout and paint, and
+    /// resolves the others against an empty one.
     #[must_use]
     pub fn from_values(
         family: Option<&Value>,
         weight: Option<&Value>,
         style: Option<&Value>,
     ) -> Self {
+        Self::from_values_in_session(family, weight, style, current_web_font_session())
+    }
+
+    /// [`TextFont::from_values`] against one session's
+    /// registry: the winning web family carries that
+    /// session's key, so the descriptor keeps naming its
+    /// own page's faces after another tab activates its
+    /// registry (M3-69 review fix).
+    #[must_use]
+    pub fn from_values_in_session(
+        family: Option<&Value>,
+        weight: Option<&Value>,
+        style: Option<&Value>,
+        session: u64,
+    ) -> Self {
         let bold = weight.is_some_and(is_bold_weight);
         let italic = style.is_some_and(is_italic_style);
         let (generic, webfont_id) = family
-            .map(resolve_family)
+            .map(|value| resolve_family(value, session))
             .unwrap_or((GenericFamily::Sans, 0));
         Self {
             family: generic,
             bold,
             italic,
             webfont_id,
+            webfont_session: if webfont_id != 0 { session } else { 0 },
         }
     }
 }
 
 /// Resolve a `font-family` value to `(generic, webfont_id)`
-/// (see [`TextFont::from_values`]).
-fn resolve_family(value: &Value) -> (GenericFamily, u32) {
+/// against `session`'s registry (see
+/// [`TextFont::from_values_in_session`]).
+fn resolve_family(value: &Value, session: u64) -> (GenericFamily, u32) {
     let names: Vec<String> = match value {
         Value::List(parts) => parts
             .iter()
@@ -216,7 +252,7 @@ fn resolve_family(value: &Value) -> (GenericFamily, u32) {
     for start in 0..names.len() {
         for end in (start + 1..=names.len()).rev() {
             let joined = names[start..end].join(" ");
-            if let Some(id) = registry_family_id(&joined) {
+            if let Some(id) = registry_family_id(session, &joined) {
                 return (generic_fallback, id);
             }
             if let Some(found) = known_family(&joined) {
@@ -335,16 +371,47 @@ impl FaceRef {
             unicode_ranges: self.unicode_ranges(),
         }
     }
+
+    /// (ascent, descent) in ems of this face from its scaled
+    /// metrics (review fix): paint bounds and the rasteriser
+    /// baseline use the extents of the face that actually
+    /// shaped the run, not `faces[0]` — a `unicode-range`
+    /// gate can skip the first registered face entirely.
+    /// Web faces go through the extent cache (cleared on
+    /// every registration/removal); bundled faces read the
+    /// static table.
+    #[must_use]
+    pub fn extents_em(&self) -> (f32, f32) {
+        match self {
+            FaceRef::Bundled(bytes) => bundled_extents_em(bytes),
+            FaceRef::Web(bytes, _) => web_face_extents_em(bytes),
+        }
+    }
+
+    /// Stable identity of this face for caches keyed by face
+    /// (review fix): bundled faces by table index, web
+    /// faces by their shared allocation + length. A freed
+    /// allocation's address can be reused by a different
+    /// font of the same length, so raw pointers alone never
+    /// key a cache across navigations.
+    #[must_use]
+    pub fn cache_key(&self) -> (usize, usize) {
+        match self {
+            FaceRef::Bundled(bytes) => {
+                let index = FACES
+                    .iter()
+                    .position(|face| std::ptr::eq(*face, *bytes))
+                    .unwrap_or(usize::MAX);
+                (index, bytes.len())
+            }
+            FaceRef::Web(bytes, _) => (Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()),
+        }
+    }
 }
 
 fn push_unique(out: &mut Vec<FaceRef>, face: FaceRef) {
-    let slice = face.as_slice();
-    let key = (slice.as_ptr() as usize, slice.len());
-    let present = out.iter().any(|existing| {
-        let other = existing.as_slice();
-        (other.as_ptr() as usize, other.len()) == key
-    });
-    if !present {
+    let key = face.cache_key();
+    if !out.iter().any(|existing| existing.cache_key() == key) {
         out.push(face);
     }
 }
@@ -409,110 +476,256 @@ struct WebFontRegistry {
     source: Vec<WebFontFace>,
 }
 
-fn web_font_registry() -> &'static Mutex<WebFontRegistry> {
-    static REGISTRY: OnceLock<Mutex<WebFontRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(WebFontRegistry::default()))
+impl WebFontRegistry {
+    /// Build a registry from `faces`: faces whose bytes do
+    /// not parse as a font with a charmap are refused
+    /// (logged) — a page can register only faces it
+    /// actually downloaded. Family ids are interned from 1
+    /// in first-appearance order.
+    fn from_faces(faces: Vec<WebFontFace>) -> Self {
+        let mut registry = WebFontRegistry::default();
+        let mut accepted: Vec<WebFontFace> = Vec::new();
+        for face in faces {
+            if !is_valid_font_bytes(&face.bytes) {
+                log::warn!(
+                    "web font family {:?} refused: bytes do not parse as a font",
+                    face.family
+                );
+                continue;
+            }
+            let name = normalise_family_name(&face.family);
+            if name.is_empty() {
+                log::warn!("web font with an empty family name refused");
+                continue;
+            }
+            let next_id = (registry.by_name.len() + 1) as u32;
+            let family_id = *registry.by_name.entry(name).or_insert(next_id);
+            registry.faces.push(RegisteredFace {
+                family_id,
+                weight: face.weight,
+                italic: face.italic,
+                bytes: Arc::clone(&face.bytes),
+                unicode_ranges: Arc::from(face.unicode_ranges.as_slice()),
+            });
+            accepted.push(face);
+        }
+        registry.source = accepted;
+        registry
+    }
+
+    /// Registered faces for `family_id`, best weight/style
+    /// match first (exact bold+italic, then bold, then
+    /// italic, then registration order).
+    fn faces_for_family(&self, family_id: u32, bold: bool, italic: bool) -> Vec<FaceRef> {
+        let mut mine: Vec<&RegisteredFace> = self
+            .faces
+            .iter()
+            .filter(|face| face.family_id == family_id)
+            .collect();
+        let score = |face: &&RegisteredFace| {
+            let face_bold = face.weight >= 600;
+            (usize::from(face_bold != bold) + usize::from(face.italic != italic),)
+        };
+        mine.sort_by_key(score);
+        mine.iter()
+            .map(|face| FaceRef::Web(Arc::clone(&face.bytes), Arc::clone(&face.unicode_ranges)))
+            .collect()
+    }
 }
 
-/// Replace the page web-font registry with `faces`
-/// (M3-69), returning the previous registry's faces so a
-/// caller rolling back a navigation can restore them.
-/// Faces whose bytes do not parse as a font with a
-/// charmap are refused (logged) — a page can register
-/// only faces it actually downloaded. Family ids are
-/// interned from 1 in first-appearance order; registering
-/// clears the shaped-width cache, whose entries were
-/// measured under the previous registry.
-pub fn set_page_web_fonts(faces: Vec<WebFontFace>) -> Vec<WebFontFace> {
-    let mut registry = WebFontRegistry::default();
-    let mut accepted: Vec<WebFontFace> = Vec::new();
-    for face in faces {
-        if !is_valid_font_bytes(&face.bytes) {
-            log::warn!(
-                "web font family {:?} refused: bytes do not parse as a font",
-                face.family
-            );
-            continue;
-        }
-        let name = normalise_family_name(&face.family);
-        if name.is_empty() {
-            log::warn!("web font with an empty family name refused");
-            continue;
-        }
-        let next_id = (registry.by_name.len() + 1) as u32;
-        let family_id = *registry.by_name.entry(name).or_insert(next_id);
-        registry.faces.push(RegisteredFace {
-            family_id,
-            weight: face.weight,
-            italic: face.italic,
-            bytes: Arc::clone(&face.bytes),
-            unicode_ranges: Arc::from(face.unicode_ranges.as_slice()),
-        });
-        accepted.push(face);
+/// Per-session web-font registries: a renderer process
+/// holds one registry per tab session, keyed by a fresh
+/// session id, so navigating one same-site tab cannot
+/// replace another tab's faces. The renderer's `run` loop
+/// drives one session at a time per message; activation
+/// (`begin_web_font_session` / `end_web_font_session`)
+/// points this thread's style resolution at that tab's
+/// registry around its layout, paint and rasterisation,
+/// while descriptors resolved under a session keep naming
+/// it after another tab activates. The map lives for the
+/// process; keys are never reused.
+fn web_font_registries() -> &'static Mutex<HashMap<u64, WebFontRegistry>> {
+    static REGISTRIES: OnceLock<Mutex<HashMap<u64, WebFontRegistry>>> = OnceLock::new();
+    REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Next fresh session key (never 0, never reused).
+fn next_web_font_session_key() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// The session whose registry `TextFont::from_values`
+    /// resolves against on this thread.
+    static AMBIENT_WEB_FONT_SESSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The session currently active on this thread (`0` when
+/// none — the bundled faces only).
+#[must_use]
+pub fn current_web_font_session() -> u64 {
+    AMBIENT_WEB_FONT_SESSION.with(|cell| cell.get())
+}
+
+/// Activate `session`'s registry on this thread for
+/// layout/paint/style resolution. Returns the previously
+/// active session; hand it to `end_web_font_session` to
+/// restore. The renderer activates the tab being served
+/// around each navigation, repaint and caret computation,
+/// and restores the previous activation afterwards.
+pub fn begin_web_font_session(session: u64) -> u64 {
+    AMBIENT_WEB_FONT_SESSION.with(|cell| cell.replace(session))
+}
+
+/// Restore the activation `begin_web_font_session`
+/// displaced.
+pub fn end_web_font_session(previous: u64) {
+    AMBIENT_WEB_FONT_SESSION.with(|cell| cell.set(previous));
+}
+
+/// A fresh per-session web-font registry handle: the
+/// renderer creates one per tab session (in
+/// `make_session`) and stores it there, so each tab's
+/// faces live with the tab. Registering into a session
+/// replaces only that session's faces and clears the
+/// shared measurement/extents caches (whose entries were
+/// measured under other registries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WebFontRegistryHandle(pub u64);
+
+impl WebFontRegistryHandle {
+    /// A fresh handle no registry backs yet: resolves
+    /// nothing until `set_page_web_fonts` runs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(next_web_font_session_key())
     }
-    registry.source = accepted;
-    let previous = match web_font_registry().lock() {
-        Ok(mut guard) => std::mem::replace(&mut *guard, registry).source,
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            std::mem::replace(&mut *guard, registry).source
+
+    /// This handle's session key.
+    #[must_use]
+    pub fn session(self) -> u64 {
+        self.0
+    }
+
+    /// Replace this session's registry with `faces`,
+    /// returning the previous registry's faces so a caller
+    /// rolling back a navigation can restore them. Faces
+    /// whose bytes do not parse as a font with a charmap
+    /// are refused (logged) — a page can register only
+    /// faces it actually downloaded. Registration clears
+    /// the shaped-width and web-face extents caches, whose
+    /// entries were measured under the previous registries.
+    pub fn set_page_web_fonts(self, faces: Vec<WebFontFace>) -> Vec<WebFontFace> {
+        let registry = WebFontRegistry::from_faces(faces);
+        let previous = match web_font_registries().lock() {
+            Ok(mut guard) => guard
+                .insert(self.0, registry)
+                .map(|old| old.source)
+                .unwrap_or_default(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .insert(self.0, registry)
+                .map(|old| old.source)
+                .unwrap_or_default(),
+        };
+        clear_font_caches();
+        previous
+    }
+
+    /// Empty this session's registry: every family
+    /// resolves through the bundle again for this tab.
+    pub fn clear_page_web_fonts(self) {
+        let _ = self.set_page_web_fonts(Vec::new());
+    }
+
+    /// Snapshot of this session's faces, for a caller that
+    /// must restore them after rolling back a failed
+    /// navigation: `set_page_web_fonts(page_web_fonts())`
+    /// re-installs exactly this registry.
+    #[must_use]
+    pub fn page_web_fonts(self) -> Vec<WebFontFace> {
+        let snapshot = |guard: &HashMap<u64, WebFontRegistry>| {
+            guard
+                .get(&self.0)
+                .map(|registry| registry.source.clone())
+                .unwrap_or_default()
+        };
+        match web_font_registries().lock() {
+            Ok(guard) => snapshot(&guard),
+            Err(poisoned) => snapshot(&poisoned.into_inner()),
         }
-    };
+    }
+
+    /// Registered faces for `family_id` in this session,
+    /// best weight/style match first. A face is returned
+    /// even when its `unicode-range` excludes a run's
+    /// characters — gating happens during shaping; callers
+    /// needing extents for a specific run shape first (see
+    /// `FaceRef::extents_em`).
+    fn faces_for(self, family_id: u32, bold: bool, italic: bool) -> Vec<FaceRef> {
+        let collect = |guard: &HashMap<u64, WebFontRegistry>| {
+            guard
+                .get(&self.0)
+                .map(|registry| registry.faces_for_family(family_id, bold, italic))
+                .unwrap_or_default()
+        };
+        match web_font_registries().lock() {
+            Ok(guard) => collect(&guard),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl Default for WebFontRegistryHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Drop this session's registry from the shared map: the
+/// renderer removes a tab's entry when its session ends,
+/// so the map does not grow for the life of the process.
+/// Descriptors still naming the session then miss and
+/// fall back to the bundle.
+pub fn remove_web_font_session(session: u64) {
+    if session != 0 {
+        if let Ok(mut guard) = web_font_registries().lock() {
+            guard.remove(&session);
+        }
+    }
+    clear_font_caches();
+}
+
+/// Clear the shaped-width and web-face extents caches: both
+/// were measured under some registry, and a registration
+/// or removal must make every earlier measurement miss.
+fn clear_font_caches() {
     if let Ok(mut cache) = width_cache().lock() {
         cache.clear();
     }
-    previous
-}
-
-/// Empty the page web-font registry (M3-69): every family
-/// resolves through the bundle again. [`set_page_web_fonts`]
-/// with an empty list does the same and returns the
-/// displaced faces.
-pub fn clear_page_web_fonts() {
-    let _ = set_page_web_fonts(Vec::new());
-}
-
-/// Snapshot of the current page registry's faces (M3-69),
-/// for a caller that must restore them after a failed
-/// navigation it rolls back itself (the renderer's
-/// adopted-POST path): `set_page_web_fonts(page_web_fonts())`
-/// re-installs exactly this registry.
-#[must_use]
-pub fn page_web_fonts() -> Vec<WebFontFace> {
-    match web_font_registry().lock() {
-        Ok(guard) => guard.source.clone(),
-        Err(poisoned) => poisoned.into_inner().source.clone(),
+    if let Ok(mut cache) = web_face_extents_cache().lock() {
+        cache.clear();
     }
 }
 
-fn registry_family_id(normalised_name: &str) -> Option<u32> {
-    web_font_registry()
+fn registry_family_id(session: u64, normalised_name: &str) -> Option<u32> {
+    if session == 0 {
+        return None;
+    }
+    web_font_registries()
         .lock()
         .ok()
-        .and_then(|registry| registry.by_name.get(normalised_name).copied())
+        .and_then(|registries| {
+            registries
+                .get(&session)
+                .and_then(|registry| registry.by_name.get(normalised_name).copied())
+        })
         .filter(|id| *id != 0)
 }
 
-/// Registered faces for `family_id`, best weight/style
-/// match first (exact bold+italic, then bold, then
-/// italic, then registration order).
-fn registered_faces_for(family_id: u32, bold: bool, italic: bool) -> Vec<FaceRef> {
-    let Ok(registry) = web_font_registry().lock() else {
-        return Vec::new();
-    };
-    let mut mine: Vec<&RegisteredFace> = registry
-        .faces
-        .iter()
-        .filter(|face| face.family_id == family_id)
-        .collect();
-    let score = |face: &&RegisteredFace| {
-        let face_bold = face.weight >= 600;
-        (usize::from(face_bold != bold) + usize::from(face.italic != italic),)
-    };
-    mine.sort_by_key(score);
-    mine.iter()
-        .map(|face| FaceRef::Web(Arc::clone(&face.bytes), Arc::clone(&face.unicode_ranges)))
-        .collect()
+fn registered_faces_for(session: u64, family_id: u32, bold: bool, italic: bool) -> Vec<FaceRef> {
+    WebFontRegistryHandle(session).faces_for(family_id, bold, italic)
 }
 
 /// One `src` candidate of an `@font-face` rule (M3-69):
@@ -835,19 +1048,87 @@ fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
 /// ink — ascenders above the band top origin's baseline
 /// and descenders below it — stays inside the bounds
 /// tile filtering uses. Cached per face index.
+///
+/// For a web-font descriptor this is the best-matching
+/// registered face's extents in the descriptor's own
+/// session (review fix): a run whose characters the
+/// `unicode-range` gate excludes never shapes with that
+/// face, so bounds/baseline callers with the run's text in
+/// hand must use [`ascent_descent_for_run_em`] instead.
 #[must_use]
 pub fn ascent_descent_em(font: TextFont) -> (f32, f32) {
-    use skrifa::MetadataProvider;
-    if font.webfont_id != 0 {
-        if let Some(face) = registered_faces_for(font.webfont_id, font.bold, font.italic)
-            .into_iter()
-            .next()
+    if font.webfont_id != 0 && font.webfont_session != 0 {
+        if let Some(face) = registered_faces_for(
+            font.webfont_session,
+            font.webfont_id,
+            font.bold,
+            font.italic,
+        )
+        .into_iter()
+        .next()
         {
-            return web_face_extents_em(face.as_slice());
+            return face.extents_em();
         }
     }
+    bundled_extents_for_index(font.face_index())
+}
+
+/// (ascent, descent) in ems for `text` shaped under `font`
+/// (review fix): the maximum extents over the faces that
+/// actually shaped the run's glyphs (`unicode-range`-gated
+/// faces that shaped nothing contribute nothing), falling
+/// back to [`ascent_descent_em`] for the descriptor when the
+/// run shapes no glyphs. Paint bounds and the rasteriser
+/// baseline go through here so a gated face's metrics can
+/// never misplace text its gate excluded.
+#[must_use]
+pub fn ascent_descent_for_run_em(text: &str, font: TextFont) -> (f32, f32) {
+    if text.is_empty() {
+        return ascent_descent_em(font);
+    }
+    let faces = font.fallback_faces();
+    let shape_faces: Vec<crate::text::ShapeFace<'_>> =
+        faces.iter().map(FaceRef::shape_face).collect();
+    let glyphs = crate::text::shape_with_faces(text, &shape_faces, 0);
+    let mut used: Vec<usize> = Vec::new();
+    for glyph in &glyphs {
+        if !used.contains(&glyph.font_index) {
+            used.push(glyph.font_index);
+        }
+    }
+    if used.is_empty() {
+        return ascent_descent_em(font);
+    }
+    let mut ascent = 0.0f32;
+    let mut descent = 0.0f32;
+    for index in used {
+        let face = &faces[index.min(faces.len().saturating_sub(1))];
+        let (a, d) = face.extents_em();
+        ascent = ascent.max(a);
+        descent = descent.max(d);
+    }
+    if ascent > 0.0 || descent > 0.0 {
+        (ascent, descent)
+    } else {
+        ascent_descent_em(font)
+    }
+}
+
+fn bundled_extents_for_index(face_index: usize) -> (f32, f32) {
+    bundled_extents_table()[face_index.min(FACES.len() - 1)]
+}
+
+fn bundled_extents_em(bytes: &[u8]) -> (f32, f32) {
+    match FACES.iter().position(|face| std::ptr::eq(*face, bytes)) {
+        Some(index) => bundled_extents_table()[index],
+        None => (0.8, 0.2),
+    }
+}
+
+fn bundled_extents_table() -> &'static [(f32, f32); 12] {
+    use skrifa::MetadataProvider;
     static EXTENTS: OnceLock<[(f32, f32); 12]> = OnceLock::new();
-    let extents = EXTENTS.get_or_init(|| {
+    EXTENTS.get_or_init(|| {
         let mut out = [(0.8f32, 0.2f32); 12];
         for (idx, bytes) in FACES.iter().enumerate() {
             if let Ok(face) = skrifa::FontRef::new(bytes) {
@@ -864,21 +1145,18 @@ pub fn ascent_descent_em(font: TextFont) -> (f32, f32) {
             }
         }
         out
-    });
-    extents[font.face_index()]
+    })
 }
 
 /// (ascent, descent) in ems of a web face, cached by the
-/// bytes' identity (bounded; cleared wholesale when full).
+/// face's identity (bounded; cleared wholesale when full,
+/// and on every registration/removal — a freed buffer's
+/// address reused by a different font of the same length
+/// must never inherit the old extents).
 fn web_face_extents_em(bytes: &[u8]) -> (f32, f32) {
     use skrifa::MetadataProvider;
-    type ExtentsCache = HashMap<(usize, usize), (f32, f32)>;
-    fn cache() -> &'static Mutex<ExtentsCache> {
-        static CACHE: OnceLock<Mutex<ExtentsCache>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-    }
     let key = (bytes.as_ptr() as usize, bytes.len());
-    if let Ok(guard) = cache().lock() {
+    if let Ok(guard) = web_face_extents_cache().lock() {
         if let Some(hit) = guard.get(&key) {
             return *hit;
         }
@@ -900,13 +1178,23 @@ fn web_face_extents_em(bytes: &[u8]) -> (f32, f32) {
         }
         Err(_) => (0.8, 0.2),
     };
-    if let Ok(mut guard) = cache().lock() {
+    if let Ok(mut guard) = web_face_extents_cache().lock() {
         if guard.len() >= 256 {
             guard.clear();
         }
         guard.insert(key, computed);
     }
     computed
+}
+
+/// Web-face extents cache, keyed by (buffer address,
+/// length). Cleared by `clear_font_caches` on every
+/// registry registration/removal.
+type WebFaceExtentsCache = HashMap<(usize, usize), (f32, f32)>;
+
+fn web_face_extents_cache() -> &'static Mutex<WebFaceExtentsCache> {
+    static CACHE: OnceLock<Mutex<WebFaceExtentsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Shaped width of `text` in ems under `font`, shaping
@@ -924,7 +1212,7 @@ pub fn shaped_width_em(text: &str, font: TextFont) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    let face_key = (font.face_index(), font.webfont_id);
+    let face_key = (font.face_index(), font.webfont_id, font.webfont_session);
     if let Some(width) = width_cache().lock().ok().and_then(|cache| {
         cache
             .get(&face_key)
@@ -956,8 +1244,8 @@ pub fn shaped_width_em(text: &str, font: TextFont) -> f32 {
 }
 
 /// Shaped-width cache, keyed by (bundled face index, web
-/// family id) then text.
-type ShapedWidthCache = HashMap<(usize, u32), HashMap<String, f32>>;
+/// family id, session) then text.
+type ShapedWidthCache = HashMap<(usize, u32, u64), HashMap<String, f32>>;
 
 fn width_cache() -> &'static Mutex<ShapedWidthCache> {
     static CACHE: OnceLock<Mutex<ShapedWidthCache>> = OnceLock::new();
@@ -1205,11 +1493,13 @@ mod tests {
 
     #[test]
     fn web_font_registry_resolves_measures_and_clears() {
-        // One sequential test owns the global registry:
-        // parallel registry tests would race each other.
-        clear_page_web_fonts();
+        // One handle owns this registry; activation is
+        // per-thread, so the test activates it for its
+        // resolutions and restores the previous activation.
+        let handle = WebFontRegistryHandle::new();
+        let previous_activation = begin_web_font_session(handle.session());
         let serif_bytes: Arc<[u8]> = Arc::from(SERIF);
-        let previous = set_page_web_fonts(vec![WebFontFace {
+        let previous = handle.set_page_web_fonts(vec![WebFontFace {
             family: "Registry Test Face".to_string(),
             weight: 400,
             italic: false,
@@ -1219,7 +1509,7 @@ mod tests {
         assert!(previous.is_empty(), "first registration displaces nothing");
         // Invalid bytes are refused at the registry gate.
         assert!(!is_valid_font_bytes(b"not a font"));
-        let displaced = set_page_web_fonts(vec![
+        let displaced = handle.set_page_web_fonts(vec![
             WebFontFace {
                 family: "registry test face".to_string(),
                 weight: 400,
@@ -1251,6 +1541,7 @@ mod tests {
             resolved.webfont_id, 0,
             "registered family resolves: {resolved:?}"
         );
+        assert_eq!(resolved.webfont_session, handle.session());
         assert_eq!(
             resolved.family,
             GenericFamily::Sans,
@@ -1283,7 +1574,7 @@ mod tests {
         assert_eq!(generic_first.webfont_id, 0);
         assert_eq!(generic_first.family, GenericFamily::Serif);
 
-        clear_page_web_fonts();
+        handle.clear_page_web_fonts();
         let after_clear = TextFont::from_values(
             Some(&Value::String("Registry Test Face".to_string())),
             None,
@@ -1294,14 +1585,141 @@ mod tests {
             "cleared registry resolves nothing"
         );
         // Restoring the snapshot re-registers (rollback path).
-        let _ = set_page_web_fonts(displaced);
+        let _ = handle.set_page_web_fonts(displaced);
         let restored = TextFont::from_values(
             Some(&Value::String("Registry Test Face".to_string())),
             None,
             None,
         );
         assert_ne!(restored.webfont_id, 0);
-        assert_eq!(page_web_fonts().len(), 1, "snapshot names the live faces");
-        clear_page_web_fonts();
+        assert_eq!(
+            handle.page_web_fonts().len(),
+            1,
+            "snapshot names the live faces"
+        );
+        handle.clear_page_web_fonts();
+        end_web_font_session(previous_activation);
+    }
+
+    #[test]
+    fn web_font_sessions_do_not_overwrite_each_other() {
+        // Two same-site tabs, one process (review fix): each
+        // session registers the same family name with
+        // different bytes. Navigating tab B must not change
+        // tab A's faces or measurements, and activation
+        // selects the tab being served.
+        let tab_a = WebFontRegistryHandle::new();
+        let tab_b = WebFontRegistryHandle::new();
+        let serif_bytes: Arc<[u8]> = Arc::from(SERIF);
+        let sans_bytes: Arc<[u8]> = Arc::from(SANS);
+        let face = |bytes: Arc<[u8]>| WebFontFace {
+            family: "Shared Name".to_string(),
+            weight: 400,
+            italic: false,
+            bytes,
+            unicode_ranges: Vec::new(),
+        };
+        let serif_face = face(Arc::clone(&serif_bytes));
+        let _ = tab_a.set_page_web_fonts(vec![serif_face]);
+        let _ = tab_b.set_page_web_fonts(vec![face(Arc::clone(&sans_bytes))]);
+
+        // Tab B's navigation registered its own faces;
+        // tab A's registry still holds the serif face.
+        let a_faces = tab_a.page_web_fonts();
+        assert_eq!(a_faces.len(), 1);
+        assert_eq!(a_faces[0].bytes.as_ref(), SERIF);
+        let b_faces = tab_b.page_web_fonts();
+        assert_eq!(b_faces.len(), 1);
+        assert_eq!(b_faces[0].bytes.as_ref(), SANS);
+
+        let family = Value::String("Shared Name".to_string());
+        let resolved_a =
+            TextFont::from_values_in_session(Some(&family), None, None, tab_a.session());
+        let resolved_b =
+            TextFont::from_values_in_session(Some(&family), None, None, tab_b.session());
+        assert_ne!(resolved_a.webfont_id, 0);
+        assert_ne!(resolved_b.webfont_id, 0);
+        assert_eq!(resolved_a.webfont_session, tab_a.session());
+        assert_eq!(resolved_b.webfont_session, tab_b.session());
+        let a_first = resolved_a.fallback_faces();
+        assert_eq!(a_first[0].as_slice(), SERIF, "tab A keeps its serif face");
+        let b_first = resolved_b.fallback_faces();
+        assert_eq!(b_first[0].as_slice(), SANS, "tab B keeps its sans face");
+        // Measurements stay apart: serif and sans advances differ.
+        assert_ne!(
+            shaped_width_em("Hamburgefonstiv", resolved_a),
+            shaped_width_em("Hamburgefonstiv", resolved_b),
+            "same family name, different bytes: widths must not mix"
+        );
+
+        // Activation selects the tab being served: resolving
+        // with no session, then with tab A active, then tab
+        // B active, follows the activation.
+        let inactive = TextFont::from_values(Some(&family), None, None);
+        assert_eq!(
+            inactive.webfont_id, 0,
+            "no ambient session resolves nothing"
+        );
+        let prev = begin_web_font_session(tab_a.session());
+        let active_a = TextFont::from_values(Some(&family), None, None);
+        assert_eq!(active_a.webfont_session, tab_a.session());
+        let prev_b = begin_web_font_session(tab_b.session());
+        let active_b = TextFont::from_values(Some(&family), None, None);
+        assert_eq!(active_b.webfont_session, tab_b.session());
+        end_web_font_session(prev_b);
+        end_web_font_session(prev);
+
+        tab_a.clear_page_web_fonts();
+        tab_b.clear_page_web_fonts();
+    }
+
+    #[test]
+    fn gated_web_face_extents_help_come_from_the_shaping_face() {
+        // A `unicode-range`-gated web face (Cyrillic only)
+        // must not supply extents for Latin text it never
+        // shapes (review fix): the run's extents come from
+        // the bundled face that shaped it.
+        let handle = WebFontRegistryHandle::new();
+        let serif_bytes: Arc<[u8]> = Arc::from(SERIF);
+        let _ = handle.set_page_web_fonts(vec![WebFontFace {
+            family: "Gated Extents Face".to_string(),
+            weight: 400,
+            italic: false,
+            bytes: serif_bytes,
+            unicode_ranges: vec![(0x0400, 0x04FF)],
+        }]);
+        let resolved = TextFont::from_values_in_session(
+            Some(&Value::String("Gated Extents Face".to_string())),
+            None,
+            None,
+            handle.session(),
+        );
+        assert_ne!(resolved.webfont_id, 0);
+        let sans_font = TextFont {
+            family: GenericFamily::Sans,
+            ..TextFont::default()
+        };
+        // Latin text is outside the gate: extents are the
+        // fallback (sans bundle) face's, not the gated
+        // serif's. `resolved` keeps sans as its generic
+        // fallback family, so the shaping face is bundled.
+        let latin = ascent_descent_for_run_em("Hello", resolved);
+        assert_eq!(
+            latin,
+            ascent_descent_em(sans_font),
+            "gated-out Latin run takes the shaping face's extents"
+        );
+        // Cyrillic text is inside the gate (and covered):
+        // extents are the web face's.
+        let cyrillic = ascent_descent_for_run_em("ж", resolved);
+        assert_eq!(
+            cyrillic,
+            ascent_descent_em(TextFont {
+                family: GenericFamily::Serif,
+                ..TextFont::default()
+            }),
+            "in-range run takes the web face's extents"
+        );
+        handle.clear_page_web_fonts();
     }
 }

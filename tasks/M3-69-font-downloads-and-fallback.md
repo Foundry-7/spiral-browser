@@ -79,17 +79,19 @@ Window and agent/MCP sessions: `main.rs` → renderer
 (`serve_navigation`, `present_adopted_page`) →
 `page_stylesheet` collects `@font-face` from inline,
 linked and `@import`ed sheets with the owning sheet's
-base → `load_page_fonts` fetches through the brokered
-client under the document `SecurityContext` (CSP
-`font-src` per hop, mixed content) with a budget
-mirroring `SubresourceLoader` limits, or decodes `data:`
-URLs under the same budget after the CSP verdict →
-Gyre `set_page_web_fonts` registry → `TextFont`
-resolution in layout measurement (`fonts::shaped_width_em`)
-and in paint/`DrawText` → `SoftwareRenderer` outline
-drawing. Not reachable from the browser-process PNG
-slice (`render_html_frame` loads no subresources, the
-existing ADR 0044 subset; parity is M3-64).
+base → `load_page_fonts` fetches through the shared
+`SubresourceLoader` (one whole-page budget, CSP
+`font-src` per hop, mixed content) over the brokered
+client under the document `SecurityContext`, or decodes
+`data:` URLs charged to the same loader after the CSP
+verdict → the tab session's `WebFontRegistryHandle`
+registry (per-tab, activated around the tab's layout,
+paint and caret measurement) → `TextFont` resolution in
+layout measurement (`fonts::shaped_width_em`) and in
+paint/`DrawText` → `SoftwareRenderer` outline drawing.
+Not reachable from the browser-process PNG slice
+(`render_html_frame` loads no subresources, the existing
+ADR 0044 subset; parity is M3-64).
 
 ## Result
 
@@ -191,3 +193,105 @@ this PR's `owns:` cannot add `tasks/*` files):
 - `tasks/M3-131-loader-font-kind.md` — fold font fetches
   into `SubresourceLoader`'s shared accounting (one
   page budget instead of the mirrored font budget).
+
+### Review fix round (2026-12-30, PR #223)
+
+The cross-vendor review blocked the previous head on
+three blockers and two non-blockers. The glue PR #224
+landed `tasks/M3-128…M3-130` on main and widened this
+task's `owns:` to include `subresource.rs`, absorbing
+M3-131 here. All five findings are fixed in code:
+
+- **Blocker 1 (shared budget).** `SubresourceLoader`
+  gained a `Font` resource kind (`fetch_font`, CSP kind
+  `Font`, `nosniff` font-type enforcement) and
+  `charge_data_font` for inline `data:` fonts, so font
+  fetches spend the loader's one whole-page
+  count/byte/time budget alongside stylesheets and
+  images. The parallel `WebFontFetchBudget` is deleted;
+  `slice::fetch_web_font` / `decode_data_font` now take
+  the loader and return `WebFontRefusal` (loader refusals
+  plus the sfnt and malformed-`data:` judgements).
+  ADR 0054 decision 2 and consequences, the CHANGELOG
+  entry and the README table all describe the one
+  budget. Proof: `fonts_share_the_one_page_budget`
+  (loader level) and the `page_fonts` many-sheets case
+  (33 linked sheets exhaust the 32 fetches, the font
+  refuses, the page draws sans).
+- **Blocker 2 (missing leftovers).** `tasks/M3-128`,
+  `M3-129` and `M3-130` exist on main (PR #224); M3-131
+  is absorbed by this task (see the Scope decisions
+  above) and its row is removed here and from
+  `docs/product-feature-map.md`. The task stays `done`
+  because every leftover now names an existing file and
+  goal 2's deferral is recorded in ADR 0054 decision 4
+  plus M3-129.
+- **Blocker 3 (process-global registry).** The global
+  `OnceLock<Mutex<...>>` registry is replaced by
+  per-session registries keyed by fresh session ids.
+  Each `RendererSession` owns a
+  `WebFontRegistryHandle`; `TextFont` carries its
+  session key (`webfont_session`) so descriptors keep
+  naming their own tab's faces, and the renderer
+  activates the tab being served around `serve_navigation`
+  / `present_adopted_page` renders, `rerender` (scroll,
+  resize, find, pump repaints) and `caret_at_x`.
+  Rollbacks restore only the rolled-back tab's entry.
+  Proof: `web_font_sessions_do_not_overwrite_each_other`
+  (same family name, different bytes per tab; widths
+  stay apart) plus the unchanged pixel-exact
+  `page_fonts` integration test.
+- **Non-blocker 5 (extents cache).** Registration and
+  removal now clear the web-face extents cache alongside
+  the shaped-width cache (`clear_font_caches`), and
+  `FaceRef::cache_key` keys bundled faces by table index
+  and web faces by their shared allocation, so a reused
+  address cannot inherit a freed font's extents.
+- **Non-blocker 6 (`faces[0]` extents).** Baseline and
+  paint bounds now use the extents of the faces that
+  actually shaped the run: `ascent_descent_for_run_em`
+  (maximum over shaping faces) for paint bounds and
+  `run_extents_px` in the software rasteriser, falling
+  back to the descriptor's face when nothing shapes.
+  Proof: `gated_web_face_extents_help_come_from_the_shaping_face`.
+- **Evidence gap (finding 4).** The PR body is
+  orchestrator-owned and was already updated; nothing to
+  fix in the worktree (no `gh` in a fix round).
+
+One process note, recorded honestly: two early edits in
+this round were applied through Node helper scripts
+under `.agent/` instead of the file tools. Both were
+deleted before hand-in and touched only `owns:` paths;
+no file operations went through them afterwards.
+
+Verification (exact commands, this round, final code):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-gyre --lib fonts::tests` —
+  10 passed, 0 failed (incl. the two new review tests).
+- `cargo test -p spiral-browser --lib slice::tests` —
+  7 passed, 0 failed.
+- `cargo test -p spiral-browser --lib subresource::tests`
+  — 13 passed, 0 failed.
+- `cargo test -p spiral-render -p spiral-paint` — all
+  passed.
+- `cargo test -p spiral-browser --test page_fonts` —
+  5 passed, 0 failed, 1 ignored (screenshot capture;
+  accept command 1). The renderer log shows the
+  many-sheets case refused at `subresource fetch limit
+  (32 per page) reached` for the font.
+- `cargo clippy -p spiral-gyre -p spiral-render
+  -p spiral-paint -p spiral-browser --all-targets
+  -- -D warnings` — clean (only the pre-existing
+  workspace manifest warnings).
+- `bash scripts/audit-orphan-exports.sh` — OK, 0 orphan
+  exports.
+- `bash scripts/audit-doc-drift.sh` — OK, 0 findings.
+- `just check` — **ALL GREEN** (fmt, clippy, full test
+  suite, build, both audits); accept command 2.
+
+Remaining leftovers are the three existing files:
+`tasks/M3-128-woff-woff2-web-fonts.md` (WOFF/WOFF2
+decoding), `tasks/M3-129-fallback-beyond-bundle.md`
+(bare uncovered scripts) and
+`tasks/M3-130-colour-emoji.md` (colour emoji).
