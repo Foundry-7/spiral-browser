@@ -18,7 +18,7 @@ use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 
-use spiral_sandbox::confinement::spawn::spawn_confined;
+use spiral_sandbox::confinement::spawn::{spawn_confined, spawn_confined_child};
 use spiral_sandbox::confinement::ConfinementProfile;
 
 static INIT: Once = Once::new();
@@ -491,33 +491,67 @@ fn repeated_launches_leave_access_lists_as_they_were() {
     );
 }
 
-/// Registry entries naming `helper_pid` in the live-launch
-/// registry the helper maintains under the temp directory.
-fn live_files_for(helper_pid: u32) -> Vec<PathBuf> {
+/// All files currently in the live-launch registry the helper
+/// maintains under the temp directory.
+fn live_registry_files() -> Vec<PathBuf> {
     let dir = std::env::temp_dir().join("spiral-winlaunch-live");
     let Ok(read) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let prefix = format!("{helper_pid}-");
-    read.flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
-        })
-        .collect()
+    read.flatten().map(|entry| entry.path()).collect()
 }
 
-/// A helper killed mid-launch cannot revoke its grants or retire
-/// its profile; the next launch touching the same objects must
-/// sweep both (M3-48). The sleeping probe keeps the confined
-/// child alive while the test kills the supervisor (whose job
-/// handle then terminates the child, kill-on-close).
-#[test]
-fn killed_helper_residue_is_swept_by_the_next_launch() {
-    let _guard = hold_spawn_lock();
-    init();
-    let layout = CleanupLayout::new("killed");
+/// Handle to the confined child kept so the test can wait on its
+/// exit as an observable condition (M3-106): killing the
+/// supervisor closes its Job (kill-on-close), which terminates the
+/// confined child, but that termination is independent of the
+/// supervisor's own exit becoming visible. Opening the handle while
+/// the child is alive pins the process object, so the wait cannot
+/// be confused with a reused pid.
+struct ProbeWait(Option<windows::Win32::Foundation::HANDLE>);
+
+impl ProbeWait {
+    fn open(pid: u32) -> Self {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(handle) => Self(Some(handle)),
+            Err(e) => panic!("OpenProcess({pid}) for the sleeping probe: {e}"),
+        }
+    }
+
+    fn wait_for_exit(&self) {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let Some(handle) = self.0 else {
+            return;
+        };
+        let wait = unsafe { WaitForSingleObject(handle, 10_000) };
+        assert!(
+            wait.0 == WAIT_OBJECT_0.0,
+            "confined child did not exit within 10s of its supervisor being killed (wait {})",
+            wait.0
+        );
+    }
+}
+
+impl Drop for ProbeWait {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// One killed-helper sweep scenario (M3-48, M3-106): a helper killed
+/// mid-launch cannot revoke its grants or retire its profile; the next
+/// launch touching the same objects must sweep both. The sleeping probe
+/// keeps the confined child alive while the test kills the supervisor
+/// (whose job handle then terminates the child, kill-on-close). Callers
+/// hold `SPAWN_LOCK` and have run `init`.
+fn killed_helper_residue_scenario(label: &str) {
+    let layout = CleanupLayout::new(label);
     let program = probe_path();
     let tree_before = sddl(&layout.tree, &layout.scratch);
     let writable_before = sddl(&layout.writable, &layout.scratch);
@@ -525,16 +559,30 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
     let profile = layout.profile();
     let probe = probe_str();
 
-    let mut child = spawn_confined(&profile, &probe, &["sleep", "60000"])
+    // Identify this launch's registry entry files by their
+    // appearance in the registry directory (M3-106): matching by
+    // helper pid prefix is ambiguous under repetition because
+    // Windows reuses pids and earlier tests' retained entries can
+    // carry the same prefix.
+    let before = live_registry_files();
+    let mut confined = spawn_confined_child(&profile, &probe, &["sleep", "60000"])
         .unwrap_or_else(|e| panic!("sleeping confined spawn failed: {e:?}"));
-    let helper_pid = child.id();
+    let probe_wait = ProbeWait::open(confined.pid);
     // Grants are in place while the child runs (the ready signal
     // that released `spawn_confined` comes after granting).
     let tree_during = sddl(&layout.tree, &layout.scratch);
     let program_during = sddl(&program, &layout.scratch);
-    let registered = live_files_for(helper_pid);
-    child.kill().expect("killing the supervisor");
-    let _ = child.wait();
+    let registered: Vec<PathBuf> = live_registry_files()
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    confined.child.kill().expect("killing the supervisor");
+    let _ = confined.child.wait();
+    // Wait for the confined child itself to be gone before the
+    // next launch sweeps (M3-106): never proceed on the assumption
+    // that its job-close termination completed with the
+    // supervisor's exit.
+    probe_wait.wait_for_exit();
 
     assert!(
         !registered.is_empty(),
@@ -551,7 +599,7 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
         "killed helper left no residue to sweep (test setup wrong)"
     );
     assert!(
-        !live_files_for(helper_pid).is_empty(),
+        registered.iter().any(|path| path.exists()),
         "killed helper's entry vanished before the sweep"
     );
 
@@ -575,9 +623,56 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
         entry_set_sddl(&writable_before),
         "sweep did not remove the killed helper's writable-root grant"
     );
+    let leftover: Vec<PathBuf> = registered
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
     assert!(
-        live_files_for(helper_pid).is_empty(),
-        "sweep left the dead helper's registry entry"
+        leftover.is_empty(),
+        "sweep left the dead helper's registry files: {leftover:?}"
+    );
+}
+
+/// A helper killed mid-launch cannot revoke its grants or retire its
+/// profile; the next launch touching the same objects must sweep both.
+/// This is the accept-named scenario, single-shot.
+#[test]
+fn killed_helper_residue_is_swept_by_the_next_launch() {
+    let _guard = hold_spawn_lock();
+    init();
+    killed_helper_residue_scenario("killed");
+}
+
+/// Repetition measurement for M3-106: the killed-helper sweep scenario
+/// repeated in one `test-windows` run, so the flake's failure rate is
+/// measured over iterations instead of asserted from a single launch.
+/// Each iteration uses fresh paths and a fresh helper pid; failures are
+/// counted and printed to the job log, then asserted at the end.
+#[test]
+fn killed_helper_residue_repeats_without_flake() {
+    use std::io::Write;
+    const REPETITIONS: u32 = 300;
+    let _guard = hold_spawn_lock();
+    init();
+    let mut failed: Vec<u32> = Vec::new();
+    for i in 0..REPETITIONS {
+        let label = format!("killed-rep-{i}");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            killed_helper_residue_scenario(&label);
+        }));
+        if outcome.is_err() {
+            failed.push(i);
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "M3-106 repetition: {} of {REPETITIONS} killed-helper iterations failed (failed iterations: {failed:?})",
+        failed.len()
+    );
+    assert!(
+        failed.is_empty(),
+        "M3-106 repetition: {} of {REPETITIONS} killed-helper iterations failed: {failed:?}",
+        failed.len()
     );
 }
 
