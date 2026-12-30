@@ -551,16 +551,14 @@ impl Drop for ProbeWait {
     }
 }
 
-/// A helper killed mid-launch cannot revoke its grants or retire
-/// its profile; the next launch touching the same objects must
-/// sweep both (M3-48). The sleeping probe keeps the confined
-/// child alive while the test kills the supervisor (whose job
-/// handle then terminates the child, kill-on-close).
-#[test]
-fn killed_helper_residue_is_swept_by_the_next_launch() {
-    let _guard = hold_spawn_lock();
-    init();
-    let layout = CleanupLayout::new("killed");
+/// One killed-helper sweep scenario (M3-48, M3-106): a helper killed
+/// mid-launch cannot revoke its grants or retire its profile; the next
+/// launch touching the same objects must sweep both. The sleeping probe
+/// keeps the confined child alive while the test kills the supervisor
+/// (whose job handle then terminates the child, kill-on-close). Callers
+/// hold `SPAWN_LOCK` and have run `init`.
+fn killed_helper_residue_scenario(label: &str) {
+    let layout = CleanupLayout::new(label);
     let program = probe_path();
     let tree_before = sddl(&layout.tree, &layout.scratch);
     let writable_before = sddl(&layout.writable, &layout.scratch);
@@ -628,6 +626,49 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
     assert!(
         leftover.is_empty(),
         "sweep left the dead helper's registry files: {leftover:?}"
+    );
+}
+
+/// A helper killed mid-launch cannot revoke its grants or retire its
+/// profile; the next launch touching the same objects must sweep both.
+/// This is the accept-named scenario, single-shot.
+#[test]
+fn killed_helper_residue_is_swept_by_the_next_launch() {
+    let _guard = hold_spawn_lock();
+    init();
+    killed_helper_residue_scenario("killed");
+}
+
+/// Repetition measurement for M3-106: the killed-helper sweep scenario
+/// repeated in one `test-windows` run, so the flake's failure rate is
+/// measured over iterations instead of asserted from a single launch.
+/// Each iteration uses fresh paths and a fresh helper pid; failures are
+/// counted and printed to the job log, then asserted at the end.
+#[test]
+fn killed_helper_residue_repeats_without_flake() {
+    use std::io::Write;
+    const REPETITIONS: u32 = 20;
+    let _guard = hold_spawn_lock();
+    init();
+    let mut failed: Vec<u32> = Vec::new();
+    for i in 0..REPETITIONS {
+        let label = format!("killed-rep-{i}");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            killed_helper_residue_scenario(&label);
+        }));
+        if outcome.is_err() {
+            failed.push(i);
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "M3-106 repetition: {} of {REPETITIONS} killed-helper iterations failed (failed iterations: {failed:?})",
+        failed.len()
+    );
+    assert!(
+        failed.is_empty(),
+        "M3-106 repetition: {} of {REPETITIONS} killed-helper iterations failed: {failed:?}",
+        failed.len()
     );
 }
 
