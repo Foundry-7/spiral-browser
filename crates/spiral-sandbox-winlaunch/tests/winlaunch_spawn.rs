@@ -491,21 +491,14 @@ fn repeated_launches_leave_access_lists_as_they_were() {
     );
 }
 
-/// Registry entries naming `helper_pid` in the live-launch
-/// registry the helper maintains under the temp directory.
-fn live_files_for(helper_pid: u32) -> Vec<PathBuf> {
+/// All files currently in the live-launch registry the helper
+/// maintains under the temp directory.
+fn live_registry_files() -> Vec<PathBuf> {
     let dir = std::env::temp_dir().join("spiral-winlaunch-live");
     let Ok(read) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let prefix = format!("{helper_pid}-");
-    read.flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
-        })
-        .collect()
+    read.flatten().map(|entry| entry.path()).collect()
 }
 
 /// Handle to the confined child kept so the test can wait on its
@@ -566,15 +559,23 @@ fn killed_helper_residue_scenario(label: &str) {
     let profile = layout.profile();
     let probe = probe_str();
 
+    // Identify this launch's registry entry files by their
+    // appearance in the registry directory (M3-106): matching by
+    // helper pid prefix is ambiguous under repetition because
+    // Windows reuses pids and earlier tests' retained entries can
+    // carry the same prefix.
+    let before = live_registry_files();
     let mut confined = spawn_confined_child(&profile, &probe, &["sleep", "60000"])
         .unwrap_or_else(|e| panic!("sleeping confined spawn failed: {e:?}"));
-    let helper_pid = confined.child.id();
     let probe_wait = ProbeWait::open(confined.pid);
     // Grants are in place while the child runs (the ready signal
     // that released `spawn_confined` comes after granting).
     let tree_during = sddl(&layout.tree, &layout.scratch);
     let program_during = sddl(&program, &layout.scratch);
-    let registered = live_files_for(helper_pid);
+    let registered: Vec<PathBuf> = live_registry_files()
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
     confined.child.kill().expect("killing the supervisor");
     let _ = confined.child.wait();
     // Wait for the confined child itself to be gone before the
@@ -598,7 +599,7 @@ fn killed_helper_residue_scenario(label: &str) {
         "killed helper left no residue to sweep (test setup wrong)"
     );
     assert!(
-        !live_files_for(helper_pid).is_empty(),
+        registered.iter().any(|path| path.exists()),
         "killed helper's entry vanished before the sweep"
     );
 
@@ -622,7 +623,10 @@ fn killed_helper_residue_scenario(label: &str) {
         entry_set_sddl(&writable_before),
         "sweep did not remove the killed helper's writable-root grant"
     );
-    let leftover = live_files_for(helper_pid);
+    let leftover: Vec<PathBuf> = registered
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
     assert!(
         leftover.is_empty(),
         "sweep left the dead helper's registry files: {leftover:?}"
