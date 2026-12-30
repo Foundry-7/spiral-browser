@@ -153,7 +153,11 @@ memory cache with revalidation, and no disk tier yet; M3-62),
 off-by-default stdio/loopback HTTP options, in-window approval
 prompt showing exact action and parameters with LNA key rules,
 headless asks refused, status strip Stop MCP, profile settings
-and temporary ledgers; M3-61).
+and temporary ledgers; M3-61);
+0054 web fonts and fallback (@font-face downloads through the
+document policy path under the loader's numbers, registered
+faces joining selection/measurement/drawing, system fonts
+rejected for now, colour emoji the recorded gap; M3-69).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

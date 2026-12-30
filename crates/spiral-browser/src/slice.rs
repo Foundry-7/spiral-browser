@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use log::info;
 use thiserror::Error;
 
-use spiral_core::BrowserConfig;
+use spiral_core::{BrowserConfig, Resolver};
 use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
@@ -37,6 +37,7 @@ use spiral_network::{Client, StreamingResponse};
 use spiral_paint::{DirtyRegion, DisplayList, ImageStore, PaintEngine, PaintRect, RenderOp};
 use spiral_render::{encode_png, TileCache};
 
+use crate::subresource::{SubresourceLoader, SubresourceRefusal};
 use crate::tab::TabState;
 
 /// Default output path for the slice render.
@@ -355,6 +356,179 @@ impl RenderImages {
     }
 }
 
+/// Why a web-font candidate was refused (M3-69, ADR 0054).
+/// Every variant is a skip-this-candidate outcome: the
+/// renderer tries the next `src` candidate, then the
+/// bundled faces. Fetch-side refusals are the shared
+/// subresource loader's (one whole-page budget for
+/// stylesheets, images and fonts alike); the two
+/// variants below name judgements only the font path
+/// makes.
+#[derive(Debug, Error)]
+pub enum WebFontRefusal {
+    /// The shared loader refused the fetch (count, byte
+    /// and time caps, status, `nosniff`, integrity, or a
+    /// policy refusal inside the client).
+    #[error(transparent)]
+    Loader(#[from] SubresourceRefusal),
+    /// The bytes do not parse as an sfnt font (WOFF and
+    /// WOFF2 payloads land here until M3-128).
+    #[error("web font bytes do not parse as a font")]
+    InvalidFont,
+    /// A `data:` URL whose header or payload is malformed
+    /// (not base64 where declared, bad percent escapes).
+    #[error("web font data URL is malformed")]
+    InvalidDataUrl,
+}
+
+/// Fetch one web font through the shared subresource
+/// `loader` (M3-69, ADR 0054): CSP fetch kind `Font`
+/// (`font-src` chain) per hop, mixed content and the rest
+/// of the document policy inside the client's fetch, then
+/// the loader's status/`nosniff`/SRI judgements and its
+/// count/byte/time accounting — the same whole-page budget
+/// stylesheets and images spend from — and finally an
+/// sfnt parse check here. `client` carries the document
+/// `SecurityContext` as the renderer installs per
+/// navigation. `integrity` is the referring declaration's
+/// integrity value, if any (`@font-face` declares none
+/// today; the parameter keeps the judgement where a
+/// future descriptor needs it).
+pub async fn fetch_web_font<R: Resolver>(
+    client: &Client<R>,
+    loader: &mut SubresourceLoader,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, WebFontRefusal> {
+    let loaded = loader.fetch_font(client, url, integrity).await?;
+    if !spiral_gyre::fonts::is_valid_font_bytes(&loaded.body) {
+        return Err(WebFontRefusal::InvalidFont);
+    }
+    Ok(loaded.body)
+}
+
+/// Decode one `data:` URL web font (M3-69, ADR 0054)
+/// under the shared loader's budget: after decoding, the
+/// byte length is charged through
+/// [`SubresourceLoader::charge_data_font`](crate::subresource::SubresourceLoader::charge_data_font),
+/// whose count, time and byte gates are the same ones a
+/// fetched font spends, so an inline font cannot spend
+/// more page resources than a fetched one. A malformed
+/// payload refuses before any charge. The caller judges
+/// the document CSP (`font-src` verdict for the `data:`
+/// URL) before calling, as the client's per-hop judgement
+/// does for network URLs. A `;base64` payload decodes
+/// forgivingly (whitespace removed, missing padding
+/// supplied); any other payload is percent-decoded.
+pub fn decode_data_font(
+    loader: &mut SubresourceLoader,
+    reference: &str,
+) -> Result<Vec<u8>, WebFontRefusal> {
+    let trimmed = reference.trim();
+    let Some(rest) = trimmed
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &trimmed[5..])
+    else {
+        return Err(WebFontRefusal::InvalidDataUrl);
+    };
+    let Some((header, payload)) = rest.split_once(',') else {
+        return Err(WebFontRefusal::InvalidDataUrl);
+    };
+    let is_base64 = header
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let decoded = if is_base64 {
+        base64_decode_forgiving(payload)
+    } else {
+        percent_decode(payload)
+    }
+    .ok_or(WebFontRefusal::InvalidDataUrl)?;
+    loader.charge_data_font(decoded.len())?;
+    if !spiral_gyre::fonts::is_valid_font_bytes(&decoded) {
+        return Err(WebFontRefusal::InvalidFont);
+    }
+    Ok(decoded)
+}
+
+/// Forgiving base64 decode (the WHATWG `atob` shape):
+/// ASCII whitespace is removed, trailing padding may be
+/// missing, and anything else malformed is `None`. A small
+/// decoder lives here because `spiral-browser` has no
+/// base64 dependency of its own; it is a codec, not a
+/// cryptographic primitive, and its tests pin the RFC 4648
+/// vectors and the rejection cases.
+fn base64_decode_forgiving(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut body: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    while body.last() == Some(&b'=') {
+        body.pop();
+    }
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(body.len());
+    for &byte in &body {
+        values.push(value(byte)?);
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4 + 3);
+    for chunk in values.chunks(4) {
+        match chunk {
+            [a, b, c, d] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+                out.push(((b << 4) | (c >> 2)) as u8);
+                out.push(((c << 6) | d) as u8);
+            }
+            [a, b, c] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+                out.push(((b << 4) | (c >> 2)) as u8);
+            }
+            [a, b] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Percent-decode a `data:` URL payload (`%XX` escapes;
+/// `+` is a literal plus here, as in data URLs).
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1)?;
+            let lo = *bytes.get(i + 2)?;
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            out.push((hex(hi)? << 4) | hex(lo)?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 /// Render an already-parsed DOM with a caller-supplied
 /// author stylesheet and decoded page images (M3-52): the
 /// renderer's path, where `<img>` elements size from their
@@ -666,7 +840,10 @@ pub fn slice_config() -> BrowserConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::subresource::SubresourceLimits;
 
     #[test]
     fn styled_background_reaches_the_pixels() {
@@ -719,5 +896,253 @@ mod tests {
         // Replacing a stored key charges only the growth.
         assert!(images.insert_image("http://x/a.png".to_string(), String::new(), image(10)));
         assert_eq!(images.decoded_bytes(), 10);
+    }
+
+    /// One-shot loopback server for the web-font fetch
+    /// tests (M3-69): answers every connection with the
+    /// same status/headers/body. Returns its port.
+    fn serve_font_once(status: &str, headers: &str, body: &[u8]) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let body = body.to_vec();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    fn font_client() -> Client<DnsResolver> {
+        let mut resolver = DnsResolver::new();
+        resolver.init().expect("resolver");
+        Client::new(resolver)
+    }
+
+    #[tokio::test]
+    async fn a_web_font_loads_through_the_loader() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let port = serve_font_once("200 OK", "content-type: font/ttf\r\n", bytes);
+        let mut loader = SubresourceLoader::default();
+        let loaded = fetch_web_font(
+            &font_client(),
+            &mut loader,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await
+        .expect("font loads");
+        assert_eq!(loaded.as_slice(), bytes);
+    }
+
+    #[tokio::test]
+    async fn font_fetch_refusals_name_their_budget() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        // Per-fetch byte cap (named by the shared loader).
+        let port = serve_font_once("200 OK", "content-type: font/ttf\r\n", bytes);
+        let limits = SubresourceLimits {
+            max_bytes_per_fetch: 16,
+            ..SubresourceLimits::default()
+        };
+        let mut loader = SubresourceLoader::new(limits);
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut loader,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(WebFontRefusal::Loader(
+                    SubresourceRefusal::PerFetchByteLimit(16)
+                ))
+            ),
+            "got {refused:?}"
+        );
+        // Fetch-count cap.
+        let mut loader = SubresourceLoader::new(SubresourceLimits {
+            max_fetches: 0,
+            ..SubresourceLimits::default()
+        });
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut loader,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(WebFontRefusal::Loader(SubresourceRefusal::FetchCountLimit(
+                    0
+                )))
+            ),
+            "got {refused:?}"
+        );
+        // Zero time budget refuses before any fetch.
+        let mut loader = SubresourceLoader::new(SubresourceLimits {
+            time_budget: Duration::ZERO,
+            ..SubresourceLimits::default()
+        });
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut loader,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(WebFontRefusal::Loader(SubresourceRefusal::TimeLimit))
+            ),
+            "got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nosniff_and_invalid_bytes_refuse_fonts() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let port = serve_font_once(
+            "200 OK",
+            "content-type: text/html\r\nx-content-type-options: nosniff\r\n",
+            bytes,
+        );
+        let mut loader = SubresourceLoader::default();
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut loader,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(WebFontRefusal::Loader(SubresourceRefusal::Nosniff))
+            ),
+            "got {refused:?}"
+        );
+        let port = serve_font_once("200 OK", "content-type: font/ttf\r\n", b"not a font");
+        let mut loader = SubresourceLoader::default();
+        let refused = fetch_web_font(
+            &font_client(),
+            &mut loader,
+            &format!("http://127.0.0.1:{port}/face.ttf"),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(WebFontRefusal::InvalidFont)),
+            "got {refused:?}: non-sfnt payloads refuse by name"
+        );
+    }
+
+    /// Test-only standard base64 encoder (the decoder's
+    /// mirror for fixtures; RFC 4648 alphabet with padding).
+    fn base64_encode_for_test(data: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+            out.push(ALPHABET[(((b[0] & 0x3) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(((b[1] & 0xF) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[(b[2] & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn data_url_fonts_decode_under_the_same_budget() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        // RFC 4648 vectors pin the decoder independently
+        // of the encoder used to build the fixture below.
+        assert_eq!(base64_decode_forgiving(""), Some(Vec::new()));
+        assert_eq!(base64_decode_forgiving("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(base64_decode_forgiving("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(base64_decode_forgiving("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(base64_decode_forgiving("Zm9vYg=="), Some(b"foob".to_vec()));
+        assert_eq!(
+            base64_decode_forgiving(" Zm9v\nYmFy "),
+            Some(b"foobar".to_vec()),
+            "whitespace is forgiven"
+        );
+        assert_eq!(base64_decode_forgiving("Z"), None, "length 1 mod 4 refuses");
+        assert_eq!(base64_decode_forgiving("Zm9v!"), None);
+        assert_eq!(
+            base64_decode_forgiving("Zg==Zg=="),
+            None,
+            "interior padding refuses"
+        );
+
+        let encoded = base64_encode_for_test(bytes);
+        let mut loader = SubresourceLoader::default();
+        let decoded = decode_data_font(&mut loader, &format!("data:font/ttf;base64,{encoded}"))
+            .expect("inline font decodes");
+        assert_eq!(decoded.as_slice(), bytes);
+
+        // The per-fetch cap refuses an oversized inline
+        // font by the same name as a fetched one.
+        let mut loader = SubresourceLoader::new(SubresourceLimits {
+            max_bytes_per_fetch: 16,
+            ..SubresourceLimits::default()
+        });
+        let refused = decode_data_font(&mut loader, &format!("data:font/ttf;base64,{encoded}"));
+        assert!(
+            matches!(
+                refused,
+                Err(WebFontRefusal::Loader(
+                    SubresourceRefusal::PerFetchByteLimit(16)
+                ))
+            ),
+            "got {refused:?}"
+        );
+        // Malformed payloads refuse by name, never decode
+        // to something the registry would then accept.
+        let mut loader = SubresourceLoader::default();
+        assert!(matches!(
+            decode_data_font(&mut loader, "data:font/ttf;base64,%%%"),
+            Err(WebFontRefusal::InvalidDataUrl)
+        ));
+        assert!(matches!(
+            decode_data_font(&mut loader, "data:font/ttf;base64"),
+            Err(WebFontRefusal::InvalidDataUrl)
+        ));
+        // Percent-encoded non-font bytes decode, then the
+        // sfnt check refuses them.
+        assert!(matches!(
+            decode_data_font(&mut loader, "data:font/ttf,not%20a%20font"),
+            Err(WebFontRefusal::InvalidFont)
+        ));
+        assert!(matches!(
+            decode_data_font(&mut loader, "data:font/ttf,bad%zz"),
+            Err(WebFontRefusal::InvalidDataUrl)
+        ));
     }
 }

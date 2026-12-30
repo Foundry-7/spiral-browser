@@ -2,9 +2,10 @@
 //! with per-page limits, for files a page refers to.
 //!
 //! The renderer collects a page's references (`<link
-//! rel="stylesheet">` today, images in M3-52) and each fetch
-//! goes through [`SubresourceLoader::fetch_stylesheet`]
-//! here, over the renderer's brokered
+//! rel="stylesheet">`, images in M3-52, `@font-face` fonts
+//! in M3-69) and each fetch goes through
+//! [`SubresourceLoader::fetch_stylesheet`] (or the image /
+//! font counterparts) here, over the renderer's brokered
 //! [`spiral_network::Client`] with the document
 //! `SecurityContext` installed. The client already judges
 //! every hop against that context — filter rules, mixed
@@ -191,9 +192,66 @@ impl SubresourceLoader {
             .await
     }
 
-    /// Shared accounting and fetch path for both resource
-    /// kinds; only the CSP fetch kind and the content-type
-    /// judgement differ.
+    /// Fetch one web font through `client`, judging it as
+    /// a font (M3-69, ADR 0054): CSP fetch kind `Font`
+    /// (`font-src` chain) per hop inside the client, then
+    /// status, `nosniff` font-type enforcement and the
+    /// shared size/time/count accounting, under the same
+    /// whole-page budget as stylesheets and images (one
+    /// loader instance per page; see [`charge_data_font`]
+    /// for the inline counterpart). The caller judges the
+    /// bytes themselves as a font (sfnt parse).
+    pub async fn fetch_font<R: Resolver>(
+        &mut self,
+        client: &Client<R>,
+        url: &str,
+        integrity: Option<&str>,
+    ) -> Result<LoadedSubresource, SubresourceRefusal> {
+        self.fetch_resource(client, url, ResourceKind::Font, integrity)
+            .await
+    }
+
+    /// Charge one inline (`data:` URL) font's decoded
+    /// bytes to this loader's shared accounting (M3-69):
+    /// the fetch count, the time budget and the byte caps
+    /// are charged exactly as for a fetched font, so an
+    /// inline font cannot spend more page resources than
+    /// a network one. Bytes are charged before the cap
+    /// verdict, including a body the verdict refuses: the
+    /// bytes were decoded either way. The caller decodes
+    /// first (a malformed payload refuses before any
+    /// charge) and judges the document CSP before calling.
+    pub fn charge_data_font(&mut self, byte_len: usize) -> Result<(), SubresourceRefusal> {
+        if self.fetches_used >= self.limits.max_fetches {
+            return Err(SubresourceRefusal::FetchCountLimit(self.limits.max_fetches));
+        }
+        if self.bytes_used >= self.limits.max_total_bytes {
+            return Err(SubresourceRefusal::TotalByteLimit(
+                self.limits.max_total_bytes,
+            ));
+        }
+        let total_remaining = self.limits.max_total_bytes - self.bytes_used;
+        let started = *self.started.get_or_insert_with(Instant::now);
+        self.limits
+            .time_budget
+            .checked_sub(started.elapsed())
+            .filter(|budget| !budget.is_zero())
+            .ok_or(SubresourceRefusal::TimeLimit)?;
+        self.fetches_used += 1;
+        self.bytes_used += byte_len;
+        if byte_len > self.limits.max_bytes_per_fetch.min(total_remaining) {
+            return Err(if total_remaining <= self.limits.max_bytes_per_fetch {
+                SubresourceRefusal::TotalByteLimit(self.limits.max_total_bytes)
+            } else {
+                SubresourceRefusal::PerFetchByteLimit(self.limits.max_bytes_per_fetch)
+            });
+        }
+        Ok(())
+    }
+
+    /// Shared accounting and fetch path for every
+    /// resource kind; only the CSP fetch kind and the
+    /// content-type judgement differ.
     async fn fetch_resource<R: Resolver>(
         &mut self,
         client: &Client<R>,
@@ -256,6 +314,7 @@ impl SubresourceLoader {
 enum ResourceKind {
     Stylesheet,
     Image,
+    Font,
 }
 
 /// The fetch-and-judge half of
@@ -273,6 +332,7 @@ async fn fetch_resource_within<R: Resolver>(
     let csp_kind = match kind {
         ResourceKind::Stylesheet => CspFetchKind::StyleElem,
         ResourceKind::Image => CspFetchKind::Img,
+        ResourceKind::Font => CspFetchKind::Font,
     };
     let mut response: StreamingResponse = client
         .get_streaming_for_kind(url, csp_kind)
@@ -319,6 +379,14 @@ async fn fetch_resource_within<R: Resolver>(
                 return Err(SubresourceRefusal::Nosniff);
             }
         }
+        ResourceKind::Font => {
+            // `nosniff` requires a declared font type;
+            // without it the sfnt check in the caller
+            // judges the bytes, as browsers do for fonts.
+            if nosniff && !essence.as_deref().is_some_and(is_font_mime) {
+                return Err(SubresourceRefusal::Nosniff);
+            }
+        }
     }
     let mut body: Vec<u8> = Vec::new();
     loop {
@@ -350,6 +418,12 @@ async fn fetch_resource_within<R: Resolver>(
         final_url: response.final_url().to_string(),
         content_type,
     })
+}
+
+fn is_font_mime(essence: &str) -> bool {
+    essence.starts_with("font/")
+        || essence.starts_with("application/font-")
+        || essence.starts_with("application/x-font-")
 }
 
 #[cfg(test)]
@@ -558,6 +632,135 @@ mod tests {
         assert!(
             matches!(refused, Err(SubresourceRefusal::Nosniff)),
             "expected Nosniff, got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_font_loads_through_the_loader() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let (port, _) = serve_once("200 OK", "content-type: font/ttf\r\n", bytes);
+        let mut loader = SubresourceLoader::default();
+        let loaded = loader
+            .fetch_font(
+                &client(),
+                &format!("http://127.0.0.1:{port}/face.ttf"),
+                None,
+            )
+            .await
+            .expect("font loads");
+        assert_eq!(loaded.body.as_slice(), bytes);
+    }
+
+    #[tokio::test]
+    async fn nosniff_refuses_a_non_font_type_for_fonts() {
+        let bytes = spiral_gyre::TextFont::default().face_bytes();
+        let (port, _) = serve_once(
+            "200 OK",
+            "content-type: text/html\r\nx-content-type-options: nosniff\r\n",
+            bytes,
+        );
+        let mut loader = SubresourceLoader::default();
+        let refused = loader
+            .fetch_font(
+                &client(),
+                &format!("http://127.0.0.1:{port}/face.ttf"),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SubresourceRefusal::Nosniff)),
+            "expected Nosniff, got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fonts_share_the_one_page_budget() {
+        // One fetch budget for the whole page (ADR 0044,
+        // M3-69): a font fetch spends the same count the
+        // stylesheet fetch would need, so the second fetch
+        // refuses before any transfer.
+        let font_port = serve_once(
+            "200 OK",
+            "content-type: font/ttf\r\n",
+            spiral_gyre::TextFont::default().face_bytes(),
+        )
+        .0;
+        let (sheet_port, sheets) = serve_once("200 OK", "content-type: text/css\r\n", CSS);
+        let limits = SubresourceLimits {
+            max_fetches: 1,
+            ..SubresourceLimits::default()
+        };
+        let mut loader = SubresourceLoader::new(limits);
+        let client = client();
+        loader
+            .fetch_font(
+                &client,
+                &format!("http://127.0.0.1:{font_port}/face.ttf"),
+                None,
+            )
+            .await
+            .expect("font loads first");
+        let refused = loader
+            .fetch_stylesheet(
+                &client,
+                &format!("http://127.0.0.1:{sheet_port}/s.css"),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SubresourceRefusal::FetchCountLimit(1))),
+            "expected FetchCountLimit, got {refused:?}"
+        );
+        assert_eq!(
+            *sheets.lock().expect("counter lock"),
+            0,
+            "no stylesheet transfer was issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn data_fonts_charge_the_shared_budget() {
+        // An inline (`data:`) font charges the same
+        // counts and caps a fetched one does (M3-69).
+        let font_len = spiral_gyre::TextFont::default().face_bytes().len();
+        let mut loader = SubresourceLoader::default();
+        loader
+            .charge_data_font(font_len)
+            .expect("inline font charges the budget");
+        // A zero fetch budget refuses before any charge.
+        let mut zero = SubresourceLoader::new(SubresourceLimits {
+            max_fetches: 0,
+            ..SubresourceLimits::default()
+        });
+        assert!(
+            matches!(
+                zero.charge_data_font(1),
+                Err(SubresourceRefusal::FetchCountLimit(0))
+            ),
+            "expected FetchCountLimit"
+        );
+        // The per-fetch cap names its refusal and still
+        // charges the bytes it refused: a loader whose
+        // total fits exactly one such body then refuses the
+        // next charge on the total before counting it.
+        let mut capped = SubresourceLoader::new(SubresourceLimits {
+            max_bytes_per_fetch: 16,
+            max_total_bytes: 16,
+            ..SubresourceLimits::default()
+        });
+        assert!(
+            matches!(
+                capped.charge_data_font(font_len),
+                Err(SubresourceRefusal::TotalByteLimit(16))
+            ),
+            "expected TotalByteLimit (the tighter budget wins)"
+        );
+        assert!(
+            matches!(
+                capped.charge_data_font(1),
+                Err(SubresourceRefusal::TotalByteLimit(16))
+            ),
+            "the refused body charged the total budget; no further charge"
         );
     }
 
