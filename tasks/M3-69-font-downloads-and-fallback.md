@@ -12,7 +12,9 @@ owns:
   - crates/spiral-paint/
   - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/src/slice.rs
+  - crates/spiral-browser/src/subresource.rs
   - crates/spiral-browser/tests/page_fonts.rs
+  - crates/spiral-browser/tests/page_subresources.rs
   - crates/spiral-sandbox/
   - docs/decisions/
   - tasks/M3-69-font-downloads-and-fallback.md
@@ -46,11 +48,27 @@ here.
 3. Colour emoji draws (or is explicitly recorded as the
    remaining gap with its own follow-up).
 
+## Scope decisions (owner, 2026-12-30)
+
+- **One page budget.** `@font-face` fetches go through the shared
+  `SubresourceLoader` accounting (a font resource kind in
+  `crates/spiral-browser/src/subresource.rs`, added to `owns:` above):
+  the loader's count, byte and time limits are one whole-page budget,
+  never a second parallel font budget (ADR 0044).
+- **Goal 2** is met by recording the fallback choice in ADR 0054
+  (no system-font reads and no wider bundle in this task, no new
+  sandbox read rule); rendering bare uncovered scripts through a wider
+  bundle or a measured system-font design is `tasks/M3-129-fallback-beyond-bundle.md`.
+- **Goal 3**'s colour emoji is recorded as the gap owned by
+  `tasks/M3-130-colour-emoji.md`.
+- WOFF/WOFF2 payloads are deferred to
+  `tasks/M3-128-woff-woff2-web-fonts.md`.
+
 ## Integration sketch
 
 Renderer → subresource loader (document `SecurityContext`,
-CSP font verdicts) → font bytes registered in Gyre's font
-set for the page → shaping/measurement/drawing pick the
+CSP font verdicts, shared count/byte/time accounting) → font bytes
+registered in Gyre's font set for the page → shaping/measurement/drawing pick the
 registered face before the bundled fallbacks. Boundary:
 the page may supply font *bytes* only through the loader's
 policy path; it cannot name a local file.
