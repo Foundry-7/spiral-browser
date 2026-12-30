@@ -1,9 +1,9 @@
 ---
 id: M3-23
 title: Review bot runs without the model key in its environment
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-23
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-17
 owns:
