@@ -56,30 +56,27 @@ recorded CSS (`@import`, CSS background images) are not
 recorded; they resolve against the loopback origin and
 404 quickly.
 
-Two sites' stylesheets are recorded but deliberately not
-served (`deferred-css.tsv`): with CSS applied, the
-renderer navigation exceeds the shell's 30-second budget
-on the measurement machine (python: about 514KB of linked
-sheets; wikipedia: about 60KB of inline sheet — bisected
-2026-12-27 by withholding CSS, after which both pages
-present cleanly). The drawn references for those entries
-therefore pin the pages with their recorded images drawn
-and their linked/inline styles withheld. Lift a deferral
-only after the CSS performance work lands and the entry
-measures a clean navigation; then regenerate
-`references.tsv`.
+Two sites' stylesheets were originally deferred (`deferred-css.tsv`,
+M3-46): with CSS applied, the renderer navigation exceeded the shell's
+30-second budget on the measurement machine (python: about 514KB of
+linked sheets; wikipedia: about 60KB of inline sheet — bisected
+2026-12-27 by withholding CSS, after which both pages presented
+cleanly). M3-96 fixed the CSS cascade cost in `spiral-gyre` and lifted
+both rows: python and wikipedia now render with their recorded
+stylesheets applied inside the budget, and `deferred-css.tsv` has no
+active rows. The file and format remain for any future site that needs
+the same hermetic deferral. Profiling and before/after numbers are in
+`docs/research/2026-12-css-cost-m3-96.md`.
 
-Recording-time misses (2026-12-27): `gnu.org` was
-unreachable from the measurement machine (connection
-timeouts; the same unreachable-family behaviour M3-06
-diagnosed), so gnu's stylesheets and images are recorded
-as missing and its drawn reference pins the unstyled
-page. `kernel.org`'s ancient-IE sheets (`ie.css`,
-`ie6.css`) return genuine upstream 404s. Re-recording is
-a hand operation with a browser user-agent (see the task
-Result for the helper history); snapshots themselves are
-never edited except the one documented sanitising edit
-below.
+Recording-time misses (2026-12-27, re-probed 2026-12-30 for M3-96):
+`gnu.org` was unreachable from the measurement machine (connection
+timeouts over IPv4 and default families, `curl` and fetch both timing
+out), so gnu's stylesheets and images are still recorded as missing and
+its drawn reference pins the unstyled page. `kernel.org`'s ancient-IE
+sheets (`ie.css`, `ie6.css`) return genuine upstream 404s.
+Re-recording gnu is a hand operation with a browser user-agent (see the
+task Result for the helper history); snapshots themselves are never
+edited except the one documented sanitising edit below.
 
 The neverssl title check now asserts the full
 `NeverSSL — Getting you online`: the multi-byte title
