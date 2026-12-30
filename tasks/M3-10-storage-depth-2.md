@@ -1,9 +1,9 @@
 ---
 id: M3-10
 title: Storage depth 2 — JS bindings and IndexedDB completeness
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-10
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M2-09
   - M3-24
