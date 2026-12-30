@@ -1,0 +1,32 @@
+# Vendored upstream Speedometer 3.x runner entry (task M3-101)
+#
+# Upstream: https://github.com/WebKit/Speedometer
+# Commit: a9ba16a2e6536c0d0aa44d3af271154d96ba12d0
+# Commit date: 2026-12-09 14:09:49 +0100
+# Commit subject: Pin CI to the Node version in .nvmrc (#609)
+# Licence: BSD 3-Clause (Apple Inc., Google Inc., Mozilla Corporation,
+# Microsoft Corporation) — full text in LICENSE beside this manifest.
+#
+# Vendored paths (verbatim from the commit above):
+#   index.html
+#   LICENSE
+#   resources/ (runner modules, config.json and runtime assets; the
+#     upstream Node build/test tooling and README diagrams are omitted)
+#   suites/default-suites.mjs
+#   suites/warmup/index.html
+#   suites-experimental/suites.mjs
+#
+# Subset rationale: M3-101's harness drives the upstream suite entry
+# point through Spiral's shell/renderer path and measures the surfaces
+# the runner needs. The upstream workload payloads under suites/* are
+# about 104 MiB of bundled JavaScript applications; they are not
+# vendored because the entry point cannot initialise while the
+# measured blockers in ../../blockers.tsv are missing (the harness
+# refuses to emit a score and fails closed naming each missing
+# surface). Vendoring the workload payloads is part of the follow-up
+# run once the prerequisite surfaces land and blockers.tsv is cleared.
+# suites/warmup/index.html and the suite list modules stay because they
+# are the smallest upstream files the runner imports or loads first.
+#
+# Regenerate this copy by checking out the commit above upstream and
+# copying the listed paths without editing them.

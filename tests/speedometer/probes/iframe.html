@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>speedometer iframe probe</title>
+</head>
+<body>
+<pre id="out">pending</pre>
+<script>
+(function () {
+  var names = [
+    "iframe-probe-ran",
+    "iframe-element",
+    "iframe-contentDocument",
+    "iframe-onload",
+    "iframe-contentWindow-body"
+  ];
+  var state = {};
+  function render() {
+    var lines = [];
+    for (var i = 0; i < names.length; i++) {
+      lines.push("SURF:" + names[i] + "=" + (state[names[i]] || "missing"));
+    }
+    document.getElementById("out").textContent = lines.join("\n");
+  }
+  function set(name, status) {
+    state[name] = status;
+    render();
+  }
+  for (var i = 0; i < names.length; i++) state[names[i]] = "missing";
+  state["iframe-probe-ran"] = "ok";
+  render();
+  var frame = null;
+  try {
+    frame = document.createElement("iframe");
+    if (frame) set("iframe-element", "ok");
+  } catch (e) {}
+  if (frame) {
+    try {
+      if ("contentDocument" in frame && "contentWindow" in frame) {
+        set("iframe-contentDocument", "ok");
+      }
+    } catch (e) {}
+    try {
+      frame.onload = function () {
+        set("iframe-onload", "ok");
+        try {
+          var doc = frame.contentDocument;
+          if (doc && doc.body) set("iframe-contentWindow-body", "ok");
+        } catch (e) {}
+      };
+    } catch (e) {}
+    try {
+      frame.src = "./iframe-child.html";
+      document.body.appendChild(frame);
+    } catch (e) {}
+    setTimeout(function () {
+      if (state["iframe-onload"] !== "ok") set("iframe-onload", "missing");
+    }, 400);
+  }
+})();
+</script>
+</body>
+</html>

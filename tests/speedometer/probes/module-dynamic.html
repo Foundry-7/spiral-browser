@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>speedometer module dynamic probe</title>
+</head>
+<body>
+<pre id="out">pending</pre>
+<script>
+document.getElementById("out").textContent = "SURF:module-dynamic-probe-ran=ok";
+</script>
+<script type="module">
+import("./module-dep.mjs").then(function (mod) {
+  var out = document.getElementById("out");
+  out.textContent = out.textContent + "\nSURF:es-module-dynamic-import=" + mod.marker;
+}).catch(function () {
+  var out = document.getElementById("out");
+  out.textContent = out.textContent + "\nSURF:es-module-dynamic-import=missing";
+});
+</script>
+</body>
+</html>
