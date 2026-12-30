@@ -226,6 +226,32 @@ policy to that head. OpenCode installation, context collection and the
 model call are skipped, so reuse spends no model tokens. Contributor,
 critical-tier and same-maker status restrictions are unchanged.
 
+## Amendment (2026-12-30, M3-23 model key isolation)
+
+The OpenRouter key no longer enters the review model's process environment.
+A `review-key-proxy` step starts `.opencode/review-key-proxy.mjs`, a loopback
+HTTP proxy holding `OPENROUTER_API_KEY`, with `REVIEW_MODEL` and
+`REVIEW_FALLBACK_MODEL` as its model allowlist. The proxy mints a throwaway
+256-bit per-run token and writes only that token (`REVIEW_PROXY_TOKEN`) and an
+opencode provider config (`OPENCODE_CONFIG_CONTENT`: the OpenRouter provider's
+`baseURL` at `http://127.0.0.1:<port>/api/v1` and `apiKey` from
+`{env:REVIEW_PROXY_TOKEN}`) to `$GITHUB_ENV`. It accepts only
+`POST /api/v1/chat/completions` with the run token and an allowlisted model,
+replaces the bearer token with the real key, and forwards to
+`https://openrouter.ai/api/v1/chat/completions`. Bad tokens, other paths,
+unlisted models and requests over the per-run budget (80 by default) are
+refused before any upstream call.
+
+The `Review pull request` step receives no `OPENROUTER_API_KEY`; it fails
+closed if the variable is present in its environment or the proxy variables
+are missing, and logs only environment variable names so a hosted run shows
+the key's absence. It passes `--title` to `opencode run` so opencode makes no
+auxiliary title-model request through the proxy. An always-run
+`Stop review key proxy` step tears the proxy down and prints its log. The
+pre-post secret scan remains in the post step. Static proof is
+`.opencode/check-review-workflow.py`, and proxy behaviour is tested in
+`.opencode/review-key-proxy.test.mjs`.
+
 ## Provenance
 
 Workflow structure, gate/safety/throttle patterns, and the
