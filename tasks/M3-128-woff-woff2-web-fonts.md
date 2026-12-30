@@ -1,9 +1,9 @@
 ---
 id: M3-128
 title: WOFF and WOFF2 web fonts
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-128
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-69
 owns:
