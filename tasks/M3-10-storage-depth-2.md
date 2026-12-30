@@ -1,7 +1,7 @@
 ---
 id: M3-10
 title: Storage depth 2 — JS bindings and IndexedDB completeness
-status: done
+status: blocked
 branch: task/M3-10
 agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
@@ -157,6 +157,42 @@ Fix-round commands run (each as its own call):
   0 failed.
 - `cargo fmt --all` — applied (the first `just check` stopped at
   `cargo fmt --check` on the new test formatting; re-run below).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, full
+  workspace tests, build, orphan-exports, tool-coverage,
+  doc-drift).
+
+Fix round 2 (CI deny, 2026-12-31):
+
+- **Blocked on CI `deny` (CI 52789721887):** the advisory database
+  refresh surfaced three root RustSec advisories and made the
+  `RUSTSEC-2026-0724` ignore stale:
+  `RUSTSEC-2026-0733` (`eventsource-stream` 0.2.3 via
+  `spiral-agent`; no safe upstream release), `RUSTSEC-2026-0740`
+  (`zbus` 5.19.1 via `keyring`; needs zbus 5.19.2) and
+  `RUSTSEC-2026-0741` (`zvariant` 5.15.1 via `zbus`; needs
+  zvariant 5.15.2). The fix needs `deny.toml`,
+  `crates/spiral-agent/Cargo.toml`, `crates/spiral-agent/src/provider.rs`
+  and root `Cargo.toml` — none in this task's `owns:` — so no
+  M3-10-owned code change can clear the failure. It is already
+  fixed on `origin/orchestrator/deny-advisories-1231` (commit
+  `e12105e`, `fix(deps): clear root RustSec advisories and widen
+  M3-128 owns`), which updates zbus/zvariant, adds the
+  BOM-stripping shim in `spiral-agent`, records the reasoned
+  `M3-133` ignore for `eventsource-stream`, and closes `M3-102`.
+- **Next action:** land the root `deny-advisories` fix on `main`
+  (or merge `main` into this branch after it lands), then re-run
+  CI `deny` and restore `status: done`; no storage code change is
+  needed. The M3-10 accept gates are still green on this head.
+
+Fix-round 2 commands run (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo deny check advisories` — FAILED: the three vulnerabilities
+  above plus the stale `RUSTSEC-2026-0724` ignore warning
+  (`advisories FAILED`); confirms the failure is the root advisory
+  database refresh, not M3-10 code.
+- `cargo test -p spiral-browser --test page_storage` — 1 passed,
+  0 failed.
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`, full
   workspace tests, build, orphan-exports, tool-coverage,
   doc-drift).
