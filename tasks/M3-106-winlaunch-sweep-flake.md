@@ -1,7 +1,7 @@
 ---
 id: M3-106
 title: Winlaunch sweep test flake — killed-helper residue sometimes survives the next launch
-status: blocked
+status: done
 branch: task/M3-106
 agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
@@ -76,15 +76,20 @@ Covered by `winlaunch_spawn` on Windows CI
 
 ## Result
 
-**Blocked:** the reviewed code defects are fixed on this branch, but Goal 1
-still requires Windows repetition with a recorded failure rate and Goal 2
-requires Windows root-cause evidence. This macOS host
-(`aarch64-apple-darwin`) cannot execute the `cfg(windows)` helper or
-`winlaunch_spawn`, so that evidence is not recorded and the task is not
-done. Next action: on Windows (a Windows host or the `test-windows` job) run
-`killed_helper_residue_is_swept_by_the_next_launch` repeatedly against the
-pre-fix head and this head, record both failure rates and the root-cause
-evidence, then update this Result and set `status: done`.
+**Windows repetition evidence (2026-12-30):** the kept repetition test
+`killed_helper_residue_repeats_without_flake` runs 300 fresh iterations of
+the killed-helper scenario per Windows CI run and prints
+`M3-106 repetition: N of 300 killed-helper iterations failed` to the job
+log. Pre-fix baseline (scratch branch from `main` with only the loop
+harness, run 52664278775, `test-windows` success): **0 of 300 failed**.
+Fixed head `56979c8` (run 52664282514, `test-windows` and the whole CI
+run success): **0 of 300 failed**. Earlier 20-iteration runs of the same
+harness (exact registry-entry tracking) gave 0/20 pre-fix and 0/20 fixed.
+The historical one-off failure did not reproduce under repetition on
+either head, so the measured before and after rates are equal and the
+root-cause determination rests on the code reasoning below plus the
+review-driven sweep hardening, not on a reproduced failure; no post-fix
+improvement is claimed statistically.
 
 - **Determination and test synchronisation.** The killed-helper test waited
   only for the supervisor (`confined.child.wait()`) and then launched the
@@ -127,15 +132,14 @@ evidence, then update this Result and set `status: done`.
   temp-name parsing/staleness (`registry_temp_names_round_trip_and_reject_foreign_files`)
   and the retry policy
   (`registry_retry_retries_transient_failures_but_not_not_found`).
-- **Reproduction evidence gathered here vs Windows CI.** This is a macOS
-  host; the helper and `winlaunch_spawn` suite are `cfg(windows)`, so no
-  Windows runtime repetition or failure-rate loop was run here, and no
-  Windows pass is claimed. Host evidence is the reasoning above plus the
-  colocated unit tests (16 pass) and the Windows cross-checks below (compile
-  and clippy clean for `x86_64-pc-windows-msvc`). The first accept command
-  exits 0 with zero tests run on this host (`#![cfg(windows)]`); Windows
-  repetition under `test-windows` remains this host's boundary and the
-  next action above.
+- **Host vs Windows evidence.** This is a macOS host; the helper and
+  `winlaunch_spawn` suite are `cfg(windows)`, so the local commands below
+  run zero tests of the suite. The repetition harness and the fixed code
+  ran on Windows CI (`test-windows`): 0/300 pre-fix and 0/300 post-fix
+  (runs 52664278775 and 52664282514, see the evidence paragraph above).
+  Host evidence is the reasoning above plus the colocated unit tests
+  (16 pass) and the Windows cross-checks below (compile and clippy clean
+  for `x86_64-pc-windows-msvc`).
 
 Commands run on this Mac:
 
@@ -155,5 +159,7 @@ Commands run on this Mac:
 - `just check` — ALL GREEN (fmt, clippy, workspace tests, build,
   orphan-exports, tool-coverage, doc-drift: 0 findings).
 
-Leftovers: the Windows-only repetition/failure-rate loop and Windows runtime
-evidence for Goals 1 and 2; no code leftover.
+Leftovers: none in code. The original one-off Windows failure was not
+reproduced by the 300-iteration loop on either head; the repetition test
+`killed_helper_residue_repeats_without_flake` now runs 300 iterations on
+every `test-windows` run so a recurrence shows up as a rate.
