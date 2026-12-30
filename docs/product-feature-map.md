@@ -62,6 +62,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78 | M3-10, M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-113, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | M3-31 | M3-120, M3-121 |
+| Web-platform media, colour, motion and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96 | M3-04, M3-65, M3-114, M3-115, M3-128, M3-129, M3-130, M4-01…M4-16, M5-01…M5-09 |
 
 Everything in §3–§7 is **not** in that table. That absence — not
 engine depth — is the gap this map exists to close.
@@ -205,7 +206,71 @@ The policy engine exists (M2-11); the user surface does not.
   management (signed lists from user-configured sources) — shipped
   only through the M3-11 gate; default stays OFF until then.
 
-## 6. Platform completeness beyond the ticketed set
+## 6. Platform completeness
+
+### 6.1 Media, motion, vector and typography plan (filed 2026-12-31)
+
+The 2026 baseline gaps found by the platform/media review are ticketed
+in `tasks/` and inserted in the phase table (§10): M4 for the baseline
+surface that everyday pages need now, M5 for layers that depend on M4
+(colour management, motion scripting, media extensions, GPU evaluation,
+MathML). All M4/M5 tasks are `todo`; `gates/M4.md` holds the M4 rows.
+
+- **Motion and animation**
+  - M4-01 animated GIF/APNG/WebP frame playback on a shared renderer
+    clock; M5-09 animated AVIF/JPEG XL sequences.
+  - M4-02 CSS transforms, transitions and `@keyframes`.
+  - M5-01 Web Animations API and scroll-driven timelines (Baseline 2026).
+  - M5-02 View Transitions, same-document and cross-document (Baseline
+    Newly available 2026).
+- **Vector media and favicons**
+  - M4-03 inline `<svg>` and top-level SVG documents (M3-52 keeps
+    `<img src=svg>` through resvg).
+  - M4-04 favicons: `<link rel=icon>`/`/favicon.ico`, ICO and PNG/SVG
+    decoding in tab/window chrome.
+- **Colour depth and HDR**
+  - M4-05 colour-management foundation: ICC v4/CICP parsing, linear
+    wide-gamut compositing and truthful `color-gamut`.
+  - M4-06 CSS Color 4/5 wide-gamut values (`oklch()`, `color()`,
+    `color-mix()`, gamut mapping).
+  - M5-03 HDR images and ISO 21496-1 gain maps (Ultra HDR JPEG, PQ/HLG
+    AVIF/JXL, HDR output surface with SDR fallback).
+  - M5-04 CSS Color HDR (`rec2100-pq/hlg`, `hdr-color()`,
+    `dynamic-range-limit`) tracking the W3C draft and WPT.
+- **Responsive delivery and CSS-generated visuals**
+  - M4-07 `<picture>/<source>`, `image-set()`, lazy/async image loading
+    and fetch priority (extends M3-65's `srcset`/`sizes`).
+  - M4-08 CSS gradients as background images (extends M3-115).
+  - M4-09 `border-radius`, rounded clipping, `box-shadow` and
+    `text-shadow`.
+- **Typography depth**
+  - M4-10 variable fonts and CSS variation properties.
+  - M4-11 OpenType features and CSS `font-variant-*`.
+  - M4-12 `font-display`, CSS Font Loading API and metric overrides.
+  - M4-13 remaining colour-font tables, TTC/OTC collections and
+    `font-palette` (closes M3-128..M3-130's gaps).
+- **Audio, video and captions**
+  - M3-04 widened to evaluate baseline non-DRM `<audio>`/`<video>`,
+    container/codec and licensing choices, WebVTT, WebCodecs and
+    MSE/EME/ClearKey (Widevine default no).
+  - M4-14 audio/video playback core; M4-15 WebVTT captions.
+  - M5-05 WebCodecs decoders/frames; M5-06 MSE and EME/ClearKey.
+- **Graphics and math**
+  - M4-16 Canvas 2D after M3-12/M3-83/M3-91.
+  - M5-07 WebGL 2 / WebGPU evaluation spike (both Baseline 2026) after
+    M3-12 and Canvas 2D; M5-08 MathML Core and MATH-table fonts after the
+    font-depth tasks.
+
+**Trigger-gated or skipped for now:** HEIC/HEIF (Safari-only, HEVC
+licensing; revisit behind a platform decoder), TIFF/BMP/JPEG 2000/JPEG
+XR/XBM (no web-delivery case; ICO is covered by M4-04), JPEG AI
+(standardisation/early), WebP2 (never shipped), AV2 (spec 1.0 May 2026,
+no shipping browser/hardware; revisit 2027+), VVC (no mainstream browser
+support), H.264/AAC/HEVC (only if M3-04 records a licence decision),
+Widevine (default no, M3-04 legal/trust ADR), WebRTC (ADR-gated, stays
+unticketed).
+
+### 6.2 Remaining candidates
 
 - **Permissions-adjacent APIs** (candidate, sequenced by demand
   measured from the M3-06 corpus): fullscreen, picture-in-picture,
@@ -213,9 +278,6 @@ The policy engine exists (M2-11); the user surface does not.
   §5 prompts where it needs one.
 - **Frames** (candidate): `<iframe>` is not drawn. A frame from
   another site needs its own renderer process, so an ADR comes first.
-- **Canvas 2D, then WebGL/WebGPU** (candidate): sequenced *after*
-  GPU rasterisation (M3-12) proves the tile seam; a spike measures
-  the paint-op gap before any task is written.
 - **PDF** (candidate): print-to-PDF first (§3); a PDF *viewer* is a
   separate ADR (own renderer subset vs embedded vetted decoder)
   because it is a second parser for untrusted documents and must
@@ -323,31 +385,37 @@ with integration sketch required before any task is claimed.
 
 ## 10. Phasing (behavioural exits, no dates)
 
-- **M3 finish (ticketed work only):** the remaining integration
-  waves and sequenced tasks exactly as listed in `STATE.md` (§Next)
-  and `PLAN.md` (M3) — those files own live sequencing, so this map
-  deliberately does not enumerate task IDs here — plus M3-31
-  auto-update. _Exit: Gate M3 passes (`gates/M3.md` holds the
-  criteria)._
-- **M4 — daily-driver desktop:** §3 spine, §4 vault (passkeys per
-  its spike), §5 site controls, §6 accessibility/IME and minimal
-  DevTools, §7 agent surfaces, §9 installers/default-browser.
-  Candidate tasks are numbered only once Gate M3 passes or is
-  waived (ADR 0033); trust-boundary items (vault, permissions,
-  filter lists, import of credentials) carry integration sketches.
-  _Exit sketch:_ a named corpus of everyday flows (sign in with a
-  saved password/passkey, bookmark + sync-export + re-import,
-  permission prompt revoke, private window leaves no trace)
-  passes in the windowed shell with hermetic tests per flow.
-- **M5 — reach:** spike outcomes only — extensions subset (§8.1)
-  if its ADR green-lights, sync pairing/self-host (§8.2), Android
-  client alpha (§8.3) after its on-device spike, PDF viewer and
-  WebGL per §6 gates. _Exit sketch:_ each item exits on its own
+- **M3 — passed 2026-12-31:** Gate M3 (`gates/M3.md`) is passed
+  with every row Met; M3 leftovers such as M3-04, M3-10, M3-65,
+  M3-101, M3-114, M3-115, M3-128..M3-130 stay claimable under the
+  M3 task IDs as backlog drains.
+- **M4 — daily-driver desktop and web-platform baseline:** §3 spine,
+  §4 vault (passkeys per its spike), §5 site controls, §6
+  accessibility/IME and minimal DevTools, §7 agent surfaces, §9
+  installers/default-browser; **plus the M4 platform track M4-01..M4-16**
+  (motion and animated images, inline SVG/favicons, colour management
+  and CSS Color 4/5, responsive delivery, gradients/rounded visuals,
+  font depth, audio/video playback and Canvas 2D). Tasks are
+  numbered now that Gate M3 passed; trust-boundary items (vault,
+  permissions, filter lists, import of credentials, IPC/network
+  paths) carry integration sketches. _Exit:_ `gates/M4.md` holds
+  the criteria (named everyday-flow corpus passes in the windowed
+  shell with hermetic tests per flow, plus every M4 platform row
+  Met).
+- **M5 — reach and platform depth:** spike outcomes — extensions
+  subset (§8.1) if its ADR green-lights, sync pairing/self-host
+  (§8.2), Android client alpha (§8.3) after its on-device spike, PDF
+  viewer and M5-07 WebGL/WebGPU evaluation — plus the dependent
+  layers M5-01..M5-09 (Web Animations/scroll timelines, View
+  Transitions, HDR images/gain maps, CSS Color HDR, WebCodecs,
+  MSE/ClearKey, MathML Core, animated AVIF/JXL), claimable only
+  after Gate M4 passes. _Exit sketch:_ each item exits on its own
   pre-registered gate or is recorded as a no-go with the fallback
   kept (the JIT/Wasmtime precedent, ADR 0014/0015).
 - **M6+ — depth:** full DevTools, WebRTC, translation, richer
-  media/codecs as the corpus and ADRs demand. Deliberately
-  unplanned beyond this paragraph until M5 evidence exists.
+  media/codecs as the corpus and ADRs demand (licence-gated
+  H.264/AAC/HEVC, AV2/VVC horizon). Deliberately unplanned beyond
+  this paragraph until M5 evidence exists.
 
 ## 11. Non-goals (recorded so they stay decided)
 

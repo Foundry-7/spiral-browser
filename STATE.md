@@ -506,6 +506,8 @@ the signing key before I-11.
 
 **Plan check 2026-12-31.** M3-96 (#226), M3-132 (#227) and M3-23 (#228) merged; Gate M3 is passed with every row Met, and the I-11 integration wave is complete. Open follow-ups stay in their task files: M3-128..M3-130 web-font depth, M3-120/M3-121 update apply and owner-gated signing-key provisioning, M3-122 crypto facade, and the parked feature backlog (M3-10, M3-11, M3-12, M3-03, M3-26, M3-32, M3-33, M3-04, M3-29 waits for its trigger). Next wave candidates: M3-128 (WOFF/WOFF2), M3-129 (fallback beyond the bundle), M3-130 (colour emoji), or the feature tasks; M3-101 upstream Speedometer run is unblocked.
 
+**Plan check 2026-12-31 (platform/media plan).** Filed the 2026 baseline web-platform gaps as M4-01..M4-16 and M5-01..M5-09 in `tasks/`, added `gates/M4.md` (pending) with the M4 platform rows beside the unticketed daily-driver spine criteria, widened M3-04 to evaluate baseline `<audio>`/`<video>`, WebVTT, codec licensing and WebCodecs alongside MSE/ClearKey/Widevine, and updated `docs/product-feature-map.md` §2/§6/§10 and `PLAN.md`. M4 platform tasks are claimable once the current wave closes; M5 tasks wait on Gate M4. Trigger-gated/not planned: HEIC, TIFF/BMP/JPEG 2000/XR, JPEG AI, WebP2, AV2/VVC, H.264/AAC/HEVC (until the M3-04 licence ADR), Widevine (default no) and WebRTC (ADR-gated).
+
 Gate M3 (`gates/M3.md`) is passed (2026-12-31); auto-update is M3-31.
 
 **Non-blocking review notes carried (2026-12-31 wave):**

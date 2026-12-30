@@ -138,9 +138,14 @@ extensions (subset spike), account-free sync, mobile (Android
 spike first; iOS ADR-only), and the credential store (OS keychain
 plus encrypted vault) — are recorded in ADR 0035, with per-fork
 implementation ADRs still required before any task is claimed.
-M4 candidates stay unticketed until Gate M3 passes or is waived
-(ADR 0033). Auto-update, the one Gate M3 exit criterion the map
-found unticketed, is ticketed as M3-31.
+Gate M3 passed on 2026-12-31 (`gates/M3.md`), so M4 tickets are open:
+`gates/M4.md` holds the M4 daily-driver and web-platform criteria, and the
+2026-12-31 platform/media plan files M4-01..M4-16 and M5-01..M5-09 for the
+2026 baseline gaps (motion and animated images, inline SVG/favicons, colour
+management/HDR, responsive delivery, gradients/rounded visuals, font depth,
+audio/video and captions, Canvas 2D/WebGL/WebGPU evaluation, MathML Core);
+M5 tasks wait on Gate M4 (ADR 0033). Auto-update, the one Gate M3 exit
+criterion the map found unticketed, is ticketed as M3-31.
 
 ## Decision gates (explicit, dated by phase not calendar)
 
