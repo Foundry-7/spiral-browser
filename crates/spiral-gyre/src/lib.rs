@@ -21,6 +21,7 @@ pub mod style;
 /// UAX #14 line-break segmentation, UAX #9 bidi levels, and
 /// harfrust shaping with script-aware font fallback.
 pub mod text;
+mod woff;
 
 use spiral_core::Result;
 use spiral_dom::{Dom, NodeId};

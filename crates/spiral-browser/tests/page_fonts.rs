@@ -237,6 +237,12 @@ use std::time::{Duration, Instant};
 use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
 use spiral_gyre::{GenericFamily, TextFont};
 
+const SERIF_WOFF: &[u8] = include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-serif.woff");
+const SERIF_WOFF2: &[u8] =
+    include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-serif.woff2");
+const SERIF_BOLD_WOFF2: &[u8] =
+    include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-serif-bold.woff2");
+
 fn bundled(family: GenericFamily, bold: bool) -> Vec<u8> {
     TextFont {
         family,
@@ -310,7 +316,15 @@ fn start_font_server() -> FontServer {
             }
             let request = String::from_utf8_lossy(&received).into_owned();
             let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let (status, headers, body) = font_respond(&path, &serif, &serif_bold, &serif_encoded);
+            let (status, headers, body) = font_respond(
+                &path,
+                &serif,
+                &serif_bold,
+                &serif_encoded,
+                SERIF_WOFF,
+                SERIF_WOFF2,
+                SERIF_BOLD_WOFF2,
+            );
             let head = format!(
                 "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
@@ -328,10 +342,13 @@ fn font_respond(
     serif: &[u8],
     serif_bold: &[u8],
     serif_encoded: &str,
+    serif_woff: &[u8],
+    serif_woff2: &[u8],
+    serif_bold_woff2: &[u8],
 ) -> (&'static str, String, Vec<u8>) {
     let ok = "200 OK";
     let html = "content-type: text/html\r\n";
-    let text = "Hamburgefonstiv";
+    let text = "Hamburgefonstiv É";
     let probe = "font-family: 'Probe Face', sans-serif; font-size: 40px";
     // The shared-budget page (M3-69 review fix): 33 linked
     // sheets (the loader allows 32 fetches per page), then
@@ -374,6 +391,26 @@ fn font_respond(
             ok,
             "content-type: font/ttf\r\n".to_string(),
             serif_bold.to_vec(),
+        ),
+        "/serif.woff" => (
+            ok,
+            "content-type: font/woff\r\n".to_string(),
+            serif_woff.to_vec(),
+        ),
+        "/serif.woff2" => (
+            ok,
+            "content-type: font/woff2\r\n".to_string(),
+            serif_woff2.to_vec(),
+        ),
+        "/serif-bold.woff2" => (
+            ok,
+            "content-type: font/woff2\r\n".to_string(),
+            serif_bold_woff2.to_vec(),
+        ),
+        "/serif-broken.woff2" => (
+            ok,
+            "content-type: font/woff2\r\n".to_string(),
+            serif_woff2[..serif_woff2.len() / 2].to_vec(),
         ),
         "/css/fonts.css" => (
             ok,
@@ -426,6 +463,48 @@ fn font_respond(
                         &format!("url(data:font/ttf;base64,{serif_encoded}) format('truetype')"),
                         ""
                     )
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-woff" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!("<style>{}</style>", font_face_rule("url(/serif.woff)", "")),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-woff2" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!("<style>{}</style>", font_face_rule("url(/serif.woff2)", "")),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-woff2-bold" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/serif-bold.woff2)", "font-weight: 700;")
+                ),
+                "font-family: 'Probe Face', sans-serif; font-weight: bold; font-size: 40px",
+                text,
+            ),
+        ),
+        "/webfont-woff2-broken" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/serif-broken.woff2)", "")
                 ),
                 probe,
                 text,
@@ -577,6 +656,31 @@ fn downloaded_web_fonts_join_selection_and_refusals_fall_back() {
         open_font_page(&mut app, port, "/webfont-bold"),
         serif_bold,
         "bold web font draws exactly the bold serif face"
+    );
+
+    // WOFF 1.0 and WOFF 2.0 candidates decode to the same
+    // sfnt face (M3-128): regular and bold draw pixel-for-
+    // pixel the direct-serif pages, and a truncated WOFF2
+    // payload is refused with the bundled fallback.
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-woff"),
+        serif,
+        "WOFF 1.0 @font-face draws exactly the serif face"
+    );
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-woff2"),
+        serif,
+        "WOFF 2.0 @font-face draws exactly the serif face"
+    );
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-woff2-bold"),
+        serif_bold,
+        "bold WOFF 2.0 @font-face joins weight selection"
+    );
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-woff2-broken"),
+        sans,
+        "a truncated WOFF 2.0 payload falls back to the bundle"
     );
 
     // CSP `font-src 'none'` refuses the fetch per hop in
