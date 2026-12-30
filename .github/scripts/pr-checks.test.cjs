@@ -1,8 +1,11 @@
 // Run: node --test .github/scripts/pr-checks.test.cjs
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { join } = require("node:path");
 
 const checks = require("./pr-checks.cjs");
+const throttle = require("./review-throttle.cjs");
 
 const pr = (body, extra = {}) => ({ body, draft: false, ...extra });
 const files = (...names) => names.map((filename) => ({ filename, status: "modified" }));
@@ -164,4 +167,139 @@ test("a removed label with its marker present reads as waived", () => {
   assert.equal(checks.isWaived(comments, [], check), true);
   assert.equal(checks.isWaived(comments, [check.label], check), false);
   assert.equal(checks.isWaived([], [], check), false);
+});
+
+const THROTTLE_NOW = Date.parse("2026-12-29T00:10:00Z");
+const oldHead = "a".repeat(40);
+const newHead = "b".repeat(40);
+const lastReview = (overrides = {}) => ({
+  head: oldHead,
+  verdict: "pass",
+  created_at: "2026-12-29T00:00:00Z",
+  ...overrides,
+});
+const throttleInput = (overrides = {}) => ({
+  eventName: "pull_request_target",
+  eventAction: "synchronize",
+  lastReview: lastReview(),
+  currentHead: newHead,
+  currentTreeSha: "same-tree",
+  lastReviewedTreeSha: "same-tree",
+  now: THROTTLE_NOW,
+  ...overrides,
+});
+
+test("only synchronize events use the push throttle", () => {
+  assert.deepEqual(
+    throttle.decideReviewThrottle(throttleInput({ eventAction: "edited", currentHead: oldHead })),
+    { decision: "review", verdict: null },
+  );
+  assert.deepEqual(
+    throttle.decideReviewThrottle(throttleInput({ eventName: "issue_comment", currentHead: oldHead })),
+    { decision: "review", verdict: null },
+  );
+});
+
+test("a recent duplicate head skips without comparing trees", () => {
+  assert.deepEqual(
+    throttle.decideReviewThrottle(
+      throttleInput({ currentHead: oldHead, currentTreeSha: "", lastReviewedTreeSha: "" }),
+    ),
+    { decision: "skip", verdict: null },
+  );
+});
+
+test("a recent identical-tree rewrite reuses the last verdict", () => {
+  assert.deepEqual(throttle.decideReviewThrottle(throttleInput()), { decision: "reuse", verdict: "pass" });
+  assert.deepEqual(
+    throttle.decideReviewThrottle(throttleInput({ lastReview: lastReview({ verdict: "blocked" }) })),
+    { decision: "reuse", verdict: "blocked" },
+  );
+});
+
+test("a recent tree-changing push always reviews", () => {
+  assert.deepEqual(
+    throttle.decideReviewThrottle(throttleInput({ lastReviewedTreeSha: "different-tree" })),
+    { decision: "review", verdict: null },
+  );
+});
+
+test("a tree-changing push reviews even after the throttle window", () => {
+  assert.deepEqual(
+    throttle.decideReviewThrottle(
+      throttleInput({
+        lastReview: lastReview({ created_at: "2026-12-28T23:00:00Z" }),
+        lastReviewedTreeSha: "different-tree",
+      }),
+    ),
+    { decision: "review", verdict: null },
+  );
+});
+
+test("an expired throttle reviews even when the tree is unchanged", () => {
+  assert.deepEqual(
+    throttle.decideReviewThrottle(
+      throttleInput({ lastReview: lastReview({ created_at: "2026-12-28T23:00:00Z" }) }),
+    ),
+    { decision: "review", verdict: null },
+  );
+});
+
+test("missing or invalid comparison data fails closed to review", () => {
+  for (const overrides of [
+    { lastReview: null },
+    { currentTreeSha: "" },
+    { lastReviewedTreeSha: "" },
+    { lastReview: lastReview({ verdict: "unknown" }) },
+    { lastReview: lastReview({ created_at: "not-a-date" }) },
+    { now: "not-a-date" },
+    { currentHead: "" },
+  ]) {
+    assert.deepEqual(throttle.decideReviewThrottle(throttleInput(overrides)), {
+      decision: "review",
+      verdict: null,
+    });
+  }
+});
+
+test("the latest bot marker supplies the head, verdict and comment time", () => {
+  const comments = [
+    { user: { login: "someone-else" }, body: "<!-- spiral-review-meta {\"head\":\"fake\",\"verdict\":\"pass\"} -->" },
+    {
+      user: { login: "spiral-bot[bot]" },
+      created_at: "2026-12-29T00:01:00Z",
+      body: "review\n<!-- spiral-review-meta {\"head\":\"abc\",\"verdict\":\"needs-evidence\"} -->",
+    },
+  ];
+  assert.deepEqual(throttle.latestReviewMeta(comments), {
+    head: "abc",
+    verdict: "needs-evidence",
+    created_at: "2026-12-29T00:01:00Z",
+  });
+  assert.equal(throttle.latestReviewMeta([]), null);
+});
+
+test("a malformed latest bot marker does not fall back to an older verdict", () => {
+  const comments = [
+    {
+      user: { login: "spiral-bot[bot]" },
+      created_at: "2026-12-29T00:00:00Z",
+      body: "<!-- spiral-review-meta {\"head\":\"old\",\"verdict\":\"pass\"} -->",
+    },
+    { user: { login: "spiral-bot[bot]" }, body: "<!-- spiral-review-meta not-json -->" },
+    { user: { login: "spiral-bot[bot]" }, body: null },
+  ];
+  assert.equal(throttle.latestReviewMeta(comments), null);
+});
+
+test("the throttle command line emits workflow outputs", () => {
+  const output = execFileSync(
+    process.execPath,
+    [join(__dirname, "review-throttle.cjs"), JSON.stringify(throttleInput())],
+    { encoding: "utf8" },
+  );
+  assert.match(output, /^decision=reuse$/m);
+  assert.match(output, /^skip=false$/m);
+  assert.match(output, /^verdict=pass$/m);
+  assert.match(output, new RegExp(`^reuse_from=${oldHead}$`, "m"));
 });

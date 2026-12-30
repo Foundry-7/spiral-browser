@@ -279,35 +279,28 @@ jobs:
           fi
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
-      - name: Throttle push-burst reviews
+      - name: Decide review throttle
         id: throttle
         if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
+          CURRENT_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
-          if [ "$EVENT_NAME" != "pull_request_target" ] || [ "$EVENT_ACTION" != "synchronize" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          last_review_at="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
-            | jq -r '[.[] | select(.user.login == "spiral-bot[bot]" and (.body | contains("<!-- spiral-review-meta "))) | .created_at] | last // empty')"
-          if [ -z "$last_review_at" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          age="$(( $(date +%s) - $(date -d "$last_review_at" +%s) ))"
-          if [ "$age" -lt 900 ]; then
-            echo "Last review was ${age}s ago; skipping push-triggered re-review (15m throttle)."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+          throttle_output="$RUNNER_TEMP/review-throttle.out"
+          if node .github/scripts/review-throttle.cjs > "$throttle_output"; then
+            while IFS= read -r line; do
+              printf '%s\n' "$line" >> "$GITHUB_OUTPUT"
+            done < "$throttle_output"
           else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Review throttle failed; running a fresh review." >&2
+            printf '%s\n' 'decision=review' 'skip=false' 'verdict=' 'reuse_from=' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Mark review pending
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -390,17 +383,17 @@ jobs:
           Automated review cannot clear changes to its own policy or trust boundary. A maintainer must review it directly."
 
       - name: Debounce new commits
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && steps.throttle.outputs.decision == 'review'
         run: sleep 30
 
       - name: Install opencode
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'
         run: |
           npm install -g "opencode-ai@${OPENCODE_CLI_VERSION}"
           opencode --version
 
       - name: Collect pull request context
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -467,7 +460,7 @@ jobs:
           find "$context" -type f | head -n 200
 
       - name: Read author role and routing
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && (steps.throttle.outputs.decision == 'review' || steps.throttle.outputs.decision == 'reuse')
         id: author
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -504,12 +497,12 @@ jobs:
           printf 'Routing:\n%s\n' "$routing"
 
       - name: Record review start
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'
         id: review-start
         run: echo "started_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
 
       - name: Review pull request
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'
         id: review-run
         env:
           REVIEW_TIMEOUT: 30m
@@ -619,7 +612,7 @@ jobs:
           exit "$review_status"
 
       - name: Post review
-        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'review'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -651,13 +644,55 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
             -f body="${heading}${message#*"$heading"}" > /dev/null
 
-      - name: Verify and enforce review verdict
-        id: verdict
-        if: always() && steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.skip != 'true'
+      - name: Reuse review verdict for an unchanged tree
+        id: reuse
+        if: steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && steps.throttle.outputs.decision == 'reuse'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          REUSE_VERDICT: ${{ steps.throttle.outputs.verdict }}
+          REUSE_FROM_HEAD: ${{ steps.throttle.outputs.reuse_from }}
+        run: |
+          current_head="$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid')"
+          if [ "$current_head" != "$REVIEW_HEAD_SHA" ]; then
+            echo "PR HEAD moved from $REVIEW_HEAD_SHA to $current_head before the verdict could be reused." >&2
+            exit 1
+          fi
+          case "$REUSE_VERDICT" in
+            pass) display_verdict="PASS" ;;
+            needs-evidence) display_verdict="NEEDS_EVIDENCE" ;;
+            blocked) display_verdict="BLOCKED" ;;
+            human-review-required) display_verdict="HUMAN_REVIEW_REQUIRED" ;;
+            *) echo "Cannot reuse an unsupported verdict: $REUSE_VERDICT" >&2; exit 1 ;;
+          esac
+          if [ -z "$REUSE_FROM_HEAD" ]; then
+            echo "Cannot reuse a verdict without its reviewed HEAD." >&2
+            exit 1
+          fi
+          body="<h3>Spiral review</h3>
+
+          **Verdict: $display_verdict**
+
+          Reviewed HEAD: \`$REVIEW_HEAD_SHA\`
+
+          **Bottom line:** The tree is unchanged from \`$REUSE_FROM_HEAD\`; reused the previous verdict without a model run.
+
+          <!-- spiral-review-meta {\"head\":\"$REVIEW_HEAD_SHA\",\"verdict\":\"$REUSE_VERDICT\"} -->"
+          comment_id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -f body="$body" --jq '.id')"
+          echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify and enforce review verdict
+        id: verdict
+        if: always() && steps.pr.outputs.draft == 'false' && steps.safety.outputs.safe == 'true' && (steps.throttle.outputs.decision == 'review' || steps.throttle.outputs.decision == 'reuse')
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          REVIEW_DECISION: ${{ steps.throttle.outputs.decision }}
+          REUSE_COMMENT_ID: ${{ steps.reuse.outputs.comment_id }}
+          REUSE_FROM_HEAD: ${{ steps.throttle.outputs.reuse_from }}
           REVIEW_STARTED_AT: ${{ steps.review-start.outputs.started_at }}
           REVIEW_RUN_OUTCOME: ${{ steps.review-run.outcome }}
           REVIEW_TIMED_OUT: ${{ steps.review-run.outputs.timed_out }}
@@ -681,10 +716,14 @@ jobs:
           }
           post_cross_vendor() {
             local state="$1"
+            local reviewer="$REVIEW_MODEL"
+            if [ "$REVIEW_DECISION" = "reuse" ]; then
+              reviewer="reused $REUSE_FROM_HEAD"
+            fi
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${REVIEW_HEAD_SHA}" \
               -f context="review/cross-vendor" \
               -f state="$state" \
-              -f description="spiral-bot (${REVIEW_MODEL}): $2" \
+              -f description="spiral-bot (${reviewer}): $2" \
               -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null
           }
           fail_automation() {
@@ -698,16 +737,23 @@ jobs:
             fi
             exit 1
           }
-          if [ "$REVIEW_RUN_OUTCOME" != "success" ]; then
-            if [ "$REVIEW_TIMED_OUT" = "true" ]; then
-              fail_automation "OpenCode review timed out after ${REVIEW_DURATION_SECONDS}s."
+          if [ "$REVIEW_DECISION" = "reuse" ]; then
+            if [ -z "$REUSE_COMMENT_ID" ]; then
+              fail_automation "The unchanged-tree reuse step did not create a review comment."
             fi
-            fail_automation "OpenCode review did not complete successfully."
+            review_json="$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${REUSE_COMMENT_ID}")"
+          else
+            if [ "$REVIEW_RUN_OUTCOME" != "success" ]; then
+              if [ "$REVIEW_TIMED_OUT" = "true" ]; then
+                fail_automation "OpenCode review timed out after ${REVIEW_DURATION_SECONDS}s."
+              fi
+              fail_automation "OpenCode review did not complete successfully."
+            fi
+            review_json="$(gh api \
+              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              --paginate \
+              | jq -s --arg started_at "$REVIEW_STARTED_AT" '[.[][] | select(.created_at >= $started_at and .user.login == "spiral-bot[bot]" and (.body | contains("<h3>Spiral review</h3>")) and (.body | contains("<!-- spiral-review-meta ")))] | last // empty')"
           fi
-          review_json="$(gh api \
-            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --paginate \
-            | jq -s --arg started_at "$REVIEW_STARTED_AT" '[.[][] | select(.created_at >= $started_at and .user.login == "spiral-bot[bot]" and (.body | contains("<h3>Spiral review</h3>")) and (.body | contains("<!-- spiral-review-meta ")))] | last // empty')"
           if [ -z "$review_json" ]; then
             fail_automation "Review completed without creating a new structured Spiral Bot PR comment."
           fi
@@ -769,14 +815,19 @@ jobs:
             echo "### Spiral review verdict"
             echo
             echo "- HEAD: \`$REVIEW_HEAD_SHA\`"
-            echo "- Model: \`$REVIEW_MODEL\` (maker $REVIEW_MAKER)"
+            if [ "$REVIEW_DECISION" = "reuse" ]; then
+              echo "- Model: \`none\` (reused from \`$REUSE_FROM_HEAD\`; no model run)"
+              echo "- Duration: 0s"
+            else
+              echo "- Model: \`$REVIEW_MODEL\` (maker $REVIEW_MAKER)"
+              echo "- Duration: ${REVIEW_DURATION_SECONDS}s"
+            fi
             echo "- Verdict: \`$verdict\`"
             echo "- Status: \`$review_label\`"
-            echo "- Duration: ${REVIEW_DURATION_SECONDS}s"
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Mark automation failure
-        if: always() && steps.pr.outputs.draft == 'false' && steps.verdict.outcome != 'success' && steps.safety.outputs.safe != 'false' && steps.throttle.outputs.skip != 'true'
+        if: always() && steps.pr.outputs.draft == 'false' && steps.verdict.outcome != 'success' && steps.safety.outputs.safe != 'false' && (steps.throttle.outputs.decision == 'review' || steps.throttle.outputs.decision == 'reuse')
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
