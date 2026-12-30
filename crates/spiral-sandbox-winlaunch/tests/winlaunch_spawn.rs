@@ -651,7 +651,7 @@ fn killed_helper_residue_is_swept_by_the_next_launch() {
 #[test]
 fn killed_helper_residue_repeats_without_flake() {
     use std::io::Write;
-    const REPETITIONS: u32 = 20;
+    const REPETITIONS: u32 = 300;
     let _guard = hold_spawn_lock();
     init();
     let mut failed: Vec<u32> = Vec::new();
