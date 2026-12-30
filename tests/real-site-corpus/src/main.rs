@@ -918,7 +918,8 @@ fn load_references(path: &Path) -> Result<BTreeMap<String, FrameRef>, String> {
 fn format_references(results: &[EntryResult]) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(
-        "# Committed corpus drawn-page references (task M3-46). Columns:\n\
+        "# Committed corpus drawn-page references (task M3-46; refreshed M3-96\n\
+         # with the CSS deferrals lifted). Columns:\n\
          # name<TAB>width<TAB>height<TAB>fnv1a_hex<TAB>unique_colours. The harness\n\
          # fails an entry whose presented frame differs. Regenerate: --write-references\n",
     );
