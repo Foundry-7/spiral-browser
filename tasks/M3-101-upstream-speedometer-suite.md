@@ -1,9 +1,9 @@
 ---
 id: M3-101
 title: Upstream Speedometer suite run
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-101
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-46
 owns:
