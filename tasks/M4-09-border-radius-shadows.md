@@ -33,8 +33,7 @@ accept:
    multiple) with bounded blur passes and correct stacking order under
    M3-113.
 3. Keep background painting from M3-115 (images, gradients from M4-08) valid
-   inside rounded boxes; leave filters/backdrop-filter as a named leftover
-   with a task if not delivered.
+   inside rounded boxes; filters and backdrop-filter are owned by M4-27.
 
 ## Reachability
 

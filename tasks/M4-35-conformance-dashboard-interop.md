@@ -31,6 +31,10 @@ accept:
 3. Link the honest capability claims in README/STATE/architecture to harness evidence and add a "what we do not claim" section; never compare against Chrome/Firefox/Safari scores unless measured on the same tests/machine.
 4. Prove the dashboard run via the harness accept commands and a CI job/self-test that catches a planted baseline regression.
 
+## Integration sketch
+
+Harness binaries under `tests/` run locally and in the scheduled/CI workflow on GitHub-hosted runners only: `permissions: contents: read`, no secrets, no self-hosted runner, and fork PR code never executes on owner hardware. The workflow consumes the checked-in baselines and public-download fixtures, writes only workflow artefacts/logs, and fails on regression; scheduled wiring reuses M3-97's pattern.
+
 ## Reachability
 
 Developer/CI workflow: harness binaries under `tests/` produce baseline files; scheduled/CI workflow and dashboard docs consume them. No browser binary path; this is the measurement surface behind public claims.

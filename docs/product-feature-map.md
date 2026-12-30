@@ -4,13 +4,15 @@ _Strategy companion to `PLAN.md`. `PLAN.md` owns phases and exit
 metrics; this file owns the user-facing feature inventory `PLAN.md`
 never spelled out. Status tags are honest: **ticketed** (a
 `tasks/*.md` file exists), **partial** (engine or storage pieces
-exist, no user surface), **candidate** (named here, deliberately
-unticketed until Gate M3 passes or is waived, ADR 0033), and
-**ADR-gated** (no implementation task may be written before its
-decision record). No dates are promised anywhere below; phases exit
-on behaviour, not calendars. Owner direction for the four forks in
-§8 was recorded 2026-12-21 (ADR 0035); each still needs its own
-implementation ADR before dispatch._
+exist, no user surface), **candidate** (named here without a task
+file yet), and **ADR-gated** (implementation waits on its decision
+record). Gate M3 passed on 2026-12-31, so the 2026-12-31 M4/M5/M6
+platform tasks are filed; sections below name ticketed items against
+the candidates that remain unticketed. No dates are promised
+anywhere below; phases exit on behaviour, not calendars. Owner
+direction for the four forks in §8 was recorded 2026-12-21
+(ADR 0035); each still needs its own implementation ADR before
+dispatch._
 
 ## 1. Ethos tests every feature must pass
 
@@ -64,10 +66,18 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Auto-update | M3-31 | M3-120, M3-121 |
 | Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96 | M3-04, M3-65, M3-114, M3-115, M3-128, M3-129, M3-130, M4-01…M4-47, M5-01…M5-26, M6-01…M6-07 |
 
-Everything in §3–§7 is **not** in that table. That absence — not
-engine depth — is the gap this map exists to close.
+§3–§7 hold the full inventory and the detailed candidates; the
+2026-12-31 platform tasks are listed in §6.1 and the sections below
+name ticketed items against the candidates that remain unticketed.
+That remaining gap — not engine depth — is what the map tracks.
 
-## 3. Daily-driver spine (candidate, M4)
+## 3. Daily-driver spine (ticketed 2026-12-31 + remaining candidates)
+
+**Ticketed:** M4-38 profiles/settings/private windows, M4-39
+bookmarks/history/downloads/import-export, M4-40 tabs/workspaces/
+sessions, M4-41 omnibox/find/reader/print/zoom, M4-42 spellcheck,
+M4-45 installers/default browser/protocol handlers. Items below not
+covered by those tasks remain candidates.
 
 The features that decide whether anyone can live in the browser.
 Each needs a settings/persistence spine first: today only
@@ -137,7 +147,13 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   refuses snapshots for ephemeral profiles; the shell must stop
   offering to save).
 
-## 4. Credentials and identity (candidate M4 + ADR-gated passkeys)
+## 4. Credentials and identity (ticketed 2026-12-31 + candidates)
+
+**Ticketed:** M5-18 WebAuthn/passkeys/Credential Management (including
+the vault/autofill save flow over M4-38/M4-40 profile storage) and
+M5-19 FedCM + Payment Request. Breach checking and provider API-key
+separation below remain candidates; passkey implementation still
+follows its ADR.
 
 The highest-trust surface in the browser; a trust-boundary feature
 per `AGENTS.md` §4, so its implementation task must carry an
@@ -167,7 +183,12 @@ dispatch. Depends on M3-24 (real form submission semantics).
   vault (M2-18) is a different data class with different grant
   rules; the password vault must not reuse it silently.
 
-## 5. Site controls: permissions, certificates, data (candidate, M4)
+## 5. Site controls: permissions, certificates, data (ticketed 2026-12-31 + candidates)
+
+**Ticketed:** M4-43 permission prompts/per-site controls and M4-44
+certificate viewer, certificate-transparency checks, data controls and
+filter UI (after the M3-11 gate). Safe-browsing-style reputation and any
+items below not named in those tasks remain candidates.
 
 The policy engine exists (M2-11); the user surface does not.
 
@@ -183,10 +204,10 @@ The policy engine exists (M2-11); the user surface does not.
   downgrade. _Moved to M3:_ the page shown when a connection or
   certificate fails, with no override, saying what went wrong and
   what the user can do about it (M3-59).
-- **Certificate Transparency enforcement** (candidate, sequenced
-  after the viewer above): CT log inclusion checks in the policy
-  layer (M2-11 family), measured before any claim; the viewer
-  shows compliance state honestly until then.
+- **Certificate Transparency enforcement** (ticketed within M4-44,
+  sequenced after the viewer): CT log inclusion checks in the policy
+  layer (M2-11 family), measured before any claim; the viewer shows
+  compliance state honestly until then.
 - **Safe-browsing-style reputation filters** (fork, default no):
   a network reputation service sits uneasily with §11 (no
   telemetry pipeline) and the egress ledger — requires its own
@@ -319,34 +340,41 @@ spike tasks above; implementation follows a green-lit ADR).
 
 ### 6.2 Remaining candidates
 
-- **Permissions-adjacent APIs** (candidate, sequenced by demand
-  measured from the M3-06 corpus): fullscreen, picture-in-picture,
-  clipboard, notifications, wake lock, gamepad, MIDI — each behind
-  §5 prompts where it needs one.
-- **Frames** (candidate): `<iframe>` is not drawn. A frame from
-  another site needs its own renderer process, so an ADR comes first.
-- **PDF** (candidate): print-to-PDF first (§3); a PDF *viewer* is a
-  separate ADR (own renderer subset vs embedded vetted decoder)
-  because it is a second parser for untrusted documents and must
-  live in the renderer sandbox.
-- **WebRTC** (ADR-gated): no work before the M3-04 media ADR's
-  implementation lands; NAT/STUN/TURN egress interacts with the
-  egress ledger and needs its own integration sketch.
-- **Accessibility** (candidate M4 basics, depth later): focus
-  order and visible focus, keyboard-only navigation of chrome,
-  forced-colours and reduced-motion honouring, an accessibility
-  tree for assistive tech, screen-reader labels on shell controls.
-  IME/text input is a prerequisite, not a follow-up. _Moved to
-  M3:_ it lands with window forms (M3-55).
-- **DevTools** (candidate): minimal first — console output,
-  view-source, element inspection over the stored DOM; full
-  network/inspector panels only after the corpus renders and
-  WebDriver BiDi (M3-05) shows which protocol surface users need.
-- **Translation and feeds** (optional, late): on-device/opt-in
-  translation only (no cloud MT by default); a local RSS reader is
-  ethos-cheap but displaces nothing — it queues behind the spine.
+- **Permissions-adjacent APIs** (candidates except where ticketed):
+  notifications is ticketed as M5-11; fullscreen, picture-in-picture,
+  clipboard, wake lock, gamepad and MIDI remain candidates behind
+  §5 prompts where they need one (permission broker M4-43).
+- **Frames** (ticketed as M4-17): iframe architecture ADR and
+  implementation; cross-site frames follow the ADR's per-site
+  renderer process isolation path.
+- **PDF** (evaluation ticketed as M5-24): print-to-PDF is M4-41;
+  a PDF *viewer* remains an implementation candidate pending its ADR
+  (own renderer subset vs embedded vetted decoder) because it is a
+  second parser for untrusted documents and must live in the renderer
+  sandbox.
+- **WebRTC** (evaluation ticketed as M6-01; implementation ADR-gated):
+  no implementation before the M6-01 ADR; NAT/STUN/TURN egress
+  interacts with the egress ledger and needs its own integration
+  sketch.
+- **Accessibility** (ticketed 2026-12-31 as M4-34 accessibility tree/
+  ARIA foundation and M5-13 platform bridge/keyboard support; depth
+  beyond those remains candidate): focus order, keyboard-only chrome
+  navigation, forced-colours/reduced-motion, accessibility tree for
+  assistive tech and screen-reader labels. IME/text input is
+  prerequisite M3-70 (M3-55 shipped basic forms).
+- **DevTools** (ticketed 2026-12-31 as M4-37 minimal console/view-source/
+  inspector and M5-20 network/inspector/automation depth; full
+  debugger/inspector panels beyond those remain candidates): console
+  output, view-source and element inspection over the stored DOM.
+- **Translation and feeds** (optional, late candidates): on-device/
+  opt-in translation only (no cloud MT by default); a local RSS reader
+  is ethos-cheap but displaces nothing — it queues behind the spine.
 
-## 7. Agent surfaces the user can see (candidate, M4)
+## 7. Agent surfaces the user can see (ticketed 2026-12-31 + candidates)
+
+**Ticketed:** M4-46 agent surfaces/settings widgets, grants manager,
+ledger viewer/export and per-site agent policy. Copilot+ PC voice
+evaluation and provider breadth below remain candidates.
 
 `spiral-agent` and the MCP bridge ship enforcement (M2-18/21/29);
 the human-facing half is partly data-only today.
@@ -376,7 +404,8 @@ Each is ADR-gated: direction recorded now, implementation ADR
 with integration sketch required before any task is claimed.
 
 1. **Extensions — subset spike, not full WebExtensions, not
-   never.** A sandboxed extension process speaking a WebExtensions
+   never.** Evaluation spike ticketed as M5-21 (ADR go/no-go). A
+   sandboxed extension process speaking a WebExtensions
    *subset*, where every extension is capability-granted like an
    agent (origin × action × data class, ledgered egress) and can
    never read the credential data class. Signed sideloaded packages
@@ -386,7 +415,8 @@ with integration sketch required before any task is claimed.
    in its ADR. "No extensions ever" remains the fallback if the
    spike fails its gates — built-in filter/agent/reader features
    must justify themselves without extension cover.
-2. **Sync — account-free, in three steps.** (a) Encrypted
+2. **Sync — account-free, in three steps.** Evaluation spike ticketed
+   as M5-22 (ADR go/no-go). (a) Encrypted
    export/import bundle (bookmarks/settings first; passwords under
    a separate key and separate opt-in). (b) Direct pairing between
    devices (QR/short-code pairing, device keys, sync over the
@@ -396,8 +426,8 @@ with integration sketch required before any task is claimed.
    tabs and passwords off until explicitly enabled. Conflict
    policy (per-item last-write-wins vs richer merge) decided in
    the sync ADR with vetted crypto crates only.
-3. **Mobile — Android spike in M5; iOS by ADR only.** Android
-   first because it permits our own engine: spike = headless
+3. **Mobile — Android spike ticketed as M5-23; iOS by ADR only.**
+   Android first because it permits our own engine: spike = headless
    fetch→parse→layout→paint on a device under the M3-06 corpus,
    native shell (Kotlin/Swift-class chrome) over the shared Rust
    core, touch/IME/viewport-media-query work itemised from
@@ -408,7 +438,9 @@ with integration sketch required before any task is claimed.
    profile/sync/agent surfaces (the latter must be marketed
    honestly as not our engine).
 4. **Credentials — OS keychain plus internal encrypted vault**
-   (§4). External-manager-only was rejected: users who have no
+   (§4; WebAuthn/passkeys/Credential Management implementation
+   ticketed as M5-18 behind its ADR). External-manager-only was
+   rejected: users who have no
    manager are exactly who built-in passkeys/passwords serve, and
    the Credential Management API gives external managers a clean
    integration point either way.
@@ -446,8 +478,8 @@ with integration sketch required before any task is claimed.
   modern CSS, workers/storage, Intl/Temporal/ES2026, HTTP/3/fetch
   streams, accessibility tree and conformance dashboard; desktop
   spine tasks M4-38..M4-46). Trust-boundary items (vault, permissions,
-  filter lists, import of credentials, IPC/network paths) carry
-  integration sketches. _Exit:_ `gates/M4.md` holds the criteria
+  filter lists, import of credentials, IPC/network paths) must carry
+  integration sketches before dispatch. _Exit:_ `gates/M4.md` holds the criteria
   (named everyday-flow corpus passes in the windowed shell with
   hermetic tests per flow, plus every M4 platform row Met).
 - **M5 — reach and platform depth:** spike outcomes — extensions
