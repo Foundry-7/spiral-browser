@@ -140,7 +140,7 @@ plus encrypted vault) — are recorded in ADR 0035, with per-fork
 implementation ADRs still required before any task is claimed.
 Gate M3 passed on 2026-12-31 (`gates/M3.md`), so M4 tickets are open:
 `gates/M4.md`, `gates/M5.md` and `gates/M6.md` hold the platform rows. The
-2026-12-31 plans file M4-01..M4-47 (media/motion/typography, HTML/DOM
+2026-12-31 plans file M4-01..M4-51 (media/motion/typography, HTML/DOM
 application platform, modern CSS, workers/storage, Intl/Temporal/ES2026,
 HTTP/3/fetch streams, accessibility tree, conformance dashboard and the
 M4-38..M4-46 desktop spine), M5-01..M5-26 (Web Animations/View Transitions,

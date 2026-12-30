@@ -64,7 +64,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78 | M3-10, M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-113, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | M3-31 | M3-120, M3-121 |
-| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96 | M3-04, M3-65, M3-114, M3-115, M3-128, M3-129, M3-130, M4-01…M4-47, M5-01…M5-26, M6-01…M6-07 |
+| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96 | M3-04, M3-65, M3-114, M3-115, M3-128, M3-129, M3-130, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
 
 §3–§7 hold the full inventory and the detailed candidates; the
 2026-12-31 platform tasks are listed in §6.1 and the sections below
@@ -308,7 +308,7 @@ MathML). All M4/M5 tasks are `todo`; `gates/M4.md` holds the M4 rows.
 - **Accessibility and conformance (M4):** M4-34 accessibility tree/ARIA
   foundation (M4-43/M4-44 cover site controls and security UI); M4-35
   WPT/Interop 2026/Test262 conformance dashboard; M3-95/M3-98/M3-100/M3-101
-  harnesses.
+  harnesses; M4-51 Speedometer upstream completion run after the blocker tasks.
 - **Desktop spine (M4):** M4-38 profiles/settings/private windows; M4-39
   bookmarks/history/downloads/import-export; M4-40 tabs/workspaces/sessions;
   M4-41 omnibox/find/reader/print/zoom; M4-42 spellcheck; M4-43 site
@@ -471,7 +471,7 @@ with integration sketch required before any task is claimed.
 - **M4 — daily-driver desktop and web-platform baseline:** §3 spine,
   §4 vault (passkeys per its spike), §5 site controls, §6
   accessibility/IME and minimal DevTools, §7 agent surfaces, §9
-  installers/default-browser; **plus the M4 platform track M4-01..M4-47**
+  installers/default-browser; **plus the M4 platform track M4-01..M4-51**
   (motion and animated images, inline SVG/favicons, colour management
   and CSS Color 4/5, responsive delivery, gradients/rounded visuals,
   font depth, audio/video playback, Canvas 2D; HTML/DOM platform,
