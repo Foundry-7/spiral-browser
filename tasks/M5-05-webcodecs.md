@@ -18,6 +18,7 @@ accept:
   - "cargo test -p spiral-browser --test page_webcodecs"
   - "just check"
 ---
+
 # M5-05 — WebCodecs subset
 
 ## Goal

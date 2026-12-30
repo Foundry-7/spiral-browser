@@ -21,6 +21,7 @@ accept:
   - "cargo run --release --manifest-path tests/layout-wpt/Cargo.toml"
   - "just check"
 ---
+
 # M5-08 — MathML Core and math fonts
 
 ## Goal

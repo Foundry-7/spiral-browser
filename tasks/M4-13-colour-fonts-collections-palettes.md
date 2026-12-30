@@ -21,6 +21,7 @@ accept:
   - "cargo test -p spiral-browser --test page_fonts palette"
   - "just check"
 ---
+
 # M4-13 — Colour-font formats, collections and palettes
 
 ## Goal

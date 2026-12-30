@@ -139,13 +139,18 @@ spike first; iOS ADR-only), and the credential store (OS keychain
 plus encrypted vault) — are recorded in ADR 0035, with per-fork
 implementation ADRs still required before any task is claimed.
 Gate M3 passed on 2026-12-31 (`gates/M3.md`), so M4 tickets are open:
-`gates/M4.md` holds the M4 daily-driver and web-platform criteria, and the
-2026-12-31 platform/media plan files M4-01..M4-16 and M5-01..M5-09 for the
-2026 baseline gaps (motion and animated images, inline SVG/favicons, colour
-management/HDR, responsive delivery, gradients/rounded visuals, font depth,
-audio/video and captions, Canvas 2D/WebGL/WebGPU evaluation, MathML Core);
-M5 tasks wait on Gate M4 (ADR 0033). Auto-update, the one Gate M3 exit
-criterion the map found unticketed, is ticketed as M3-31.
+`gates/M4.md`, `gates/M5.md` and `gates/M6.md` hold the platform rows. The
+2026-12-31 plans file M4-01..M4-47 (media/motion/typography, HTML/DOM
+application platform, modern CSS, workers/storage, Intl/Temporal/ES2026,
+HTTP/3/fetch streams, accessibility tree, conformance dashboard and the
+M4-38..M4-46 desktop spine), M5-01..M5-26 (Web Animations/View Transitions,
+HDR/CSS Color HDR, WebCodecs/MSE, WebGPU evaluation, MathML, PWA, WebAudio,
+WebTransport, WebAssembly/JSPI, accessibility bridge, WebAuthn/FedCM/
+Payments, DevTools/WebDriver, extension/sync/Android/PDF spikes, CSS `if()`)
+and M6-01..M6-07 (WebRTC/WebXR/device APIs/WebNN/HTML-in-Canvas/grid lanes/
+next-gen codecs evaluation). M5 tasks wait on Gate M4 and M6 tasks on Gate
+M5 (ADR 0033). Auto-update, the one Gate M3 exit criterion the map found
+unticketed, is ticketed as M3-31.
 
 ## Decision gates (explicit, dated by phase not calendar)
 

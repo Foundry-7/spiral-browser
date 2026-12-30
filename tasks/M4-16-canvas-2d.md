@@ -22,6 +22,7 @@ accept:
   - "cargo test -p spiral-browser --test page_canvas"
   - "just check"
 ---
+
 # M4-16 — Canvas 2D rendering
 
 ## Goal

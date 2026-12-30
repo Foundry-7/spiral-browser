@@ -62,7 +62,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Networking 2 (HTTP/2, PSL, hardening), storage depth 2, JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78 | M3-10, M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-113, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | M3-31 | M3-120, M3-121 |
-| Web-platform media, colour, motion and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96 | M3-04, M3-65, M3-114, M3-115, M3-128, M3-129, M3-130, M4-01…M4-16, M5-01…M5-09 |
+| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96 | M3-04, M3-65, M3-114, M3-115, M3-128, M3-129, M3-130, M4-01…M4-47, M5-01…M5-26, M6-01…M6-07 |
 
 Everything in §3–§7 is **not** in that table. That absence — not
 engine depth — is the gap this map exists to close.
@@ -261,14 +261,61 @@ MathML). All M4/M5 tasks are `todo`; `gates/M4.md` holds the M4 rows.
     M3-12 and Canvas 2D; M5-08 MathML Core and MATH-table fonts after the
     font-depth tasks.
 
+**Added 2026-12-31 (core web platform, platform completeness and watch tranches):**
+
+- **HTML/DOM application platform (M4):** M4-17 iframes/embedded documents;
+  M4-18 Shadow DOM, custom elements, templates/slots/declarative shadow DOM
+  and scoped registries; M4-19 dialogs, popovers and top layer; M4-20 forms
+  controls/validation/FormData; M4-21 DOM events, observers, rAF and
+  History/Navigation API. Existing M3-70 covers IME/selection/selects;
+  M3-45/M3-71/M3-91 remain the DOM/script/retained-loop background.
+- **Modern CSS/layout (M4):** M4-22 container queries (size + style),
+  nesting, `@scope`, `@property`; M4-23 anchor positioning; M4-24 scroll
+  snap and scrollbars; M4-25 typography, generated content and `zoom`;
+  M4-26 advanced `attr()`, `contrast-color()`, `light-dark()`/`color-scheme`
+  and CSS custom highlights; M4-27 shapes/clip/mask, filters, blend modes
+  and 3D transforms; M3-93 tables and M3-107..M3-119 CSS backlog.
+- **Workers, storage and JS (M4):** M3-03 workers/service workers; M4-28
+  SharedWorker/messaging/OffscreenCanvas/Web Locks; M4-29 Cache API and
+  offline storage; M4-47 Intl, Temporal and ES2026 built-ins; M3-80..M3-85
+  JS engine depth and M3-75 module depth.
+- **Networking, media-adjacent transport and security (M4):** M4-30 HTTP/3
+  + QUIC; M4-31 streaming fetch uploads/FormData/Range/EventSource;
+  M4-32 Blob/File/Streams/URL APIs; M4-33 resource hints and Speculation
+  Rules; M4-36 Trusted Types and Reporting API; M3-103/M3-104/M3-123..125
+  existing fetch/WebSocket/cache depth.
+- **Accessibility and conformance (M4):** M4-34 accessibility tree/ARIA
+  foundation (M4-43/M4-44 cover site controls and security UI); M4-35
+  WPT/Interop 2026/Test262 conformance dashboard; M3-95/M3-98/M3-100/M3-101
+  harnesses.
+- **Desktop spine (M4):** M4-38 profiles/settings/private windows; M4-39
+  bookmarks/history/downloads/import-export; M4-40 tabs/workspaces/sessions;
+  M4-41 omnibox/find/reader/print/zoom; M4-42 spellcheck; M4-43 site
+  controls/permission prompts; M4-44 certificate viewer/transparency/data
+  controls; M4-45 installers/default browser/protocol handlers; M4-46 agent
+  surfaces/grants/ledger UI; M4-37 minimal DevTools (with M5-20 depth).
+- **Platform completeness (M5):** M5-10 Web App Manifest/install; M5-11
+  Notifications/Push; M5-12 WebTransport; M5-13 platform accessibility
+  bridge; M5-14 WebAssembly JS integration/JSPI; M5-15 Web Audio/MediaRecorder;
+  M5-16 Web Speech evaluation/synthesis; M5-17 File System Access; M5-18
+  WebAuthn/passkeys/Credential Management; M5-19 FedCM + Payment Request;
+  M5-20 DevTools depth; M5-25 WebDriver Classic subset; M5-26 CSS `if()`.
+- **Reach/later evaluation tasks (M5/M6):** M5-21 extensions subset spike,
+  M5-22 account-free sync spike, M5-23 Android alpha spike, M5-24 PDF viewer
+  spike; M6-01 WebRTC ADR, M6-02 WebXR ADR, M6-03 powerful device APIs ADR,
+  M6-04 WebNN spike, M6-05 HTML-in-Canvas spike, M6-06 grid lanes/masonry
+  evaluation, M6-07 AV2/VVC codec evaluation. `gates/M5.md` and
+  `gates/M6.md` hold their rows.
+
 **Trigger-gated or skipped for now:** HEIC/HEIF (Safari-only, HEVC
 licensing; revisit behind a platform decoder), TIFF/BMP/JPEG 2000/JPEG
 XR/XBM (no web-delivery case; ICO is covered by M4-04), JPEG AI
-(standardisation/early), WebP2 (never shipped), AV2 (spec 1.0 May 2026,
-no shipping browser/hardware; revisit 2027+), VVC (no mainstream browser
-support), H.264/AAC/HEVC (only if M3-04 records a licence decision),
-Widevine (default no, M3-04 legal/trust ADR), WebRTC (ADR-gated, stays
-unticketed).
+(standardisation/early), WebP2 (never shipped), AV2/VVC (covered by the
+M6-07 watch task; no shipping browser/hardware yet), H.264/AAC/HEVC (only
+if M3-04 records a licence decision), Widevine (default no, M3-04
+legal/trust ADR), WebRTC/WebXR/device APIs/WebNN/HTML-in-Canvas/grid
+lanes/extensions/sync/Android/PDF (covered by the M5/M6 evaluation and
+spike tasks above; implementation follows a green-lit ADR).
 
 ### 6.2 Remaining candidates
 
@@ -392,30 +439,38 @@ with integration sketch required before any task is claimed.
 - **M4 — daily-driver desktop and web-platform baseline:** §3 spine,
   §4 vault (passkeys per its spike), §5 site controls, §6
   accessibility/IME and minimal DevTools, §7 agent surfaces, §9
-  installers/default-browser; **plus the M4 platform track M4-01..M4-16**
+  installers/default-browser; **plus the M4 platform track M4-01..M4-47**
   (motion and animated images, inline SVG/favicons, colour management
   and CSS Color 4/5, responsive delivery, gradients/rounded visuals,
-  font depth, audio/video playback and Canvas 2D). Tasks are
-  numbered now that Gate M3 passed; trust-boundary items (vault,
-  permissions, filter lists, import of credentials, IPC/network
-  paths) carry integration sketches. _Exit:_ `gates/M4.md` holds
-  the criteria (named everyday-flow corpus passes in the windowed
-  shell with hermetic tests per flow, plus every M4 platform row
-  Met).
+  font depth, audio/video playback, Canvas 2D; HTML/DOM platform,
+  modern CSS, workers/storage, Intl/Temporal/ES2026, HTTP/3/fetch
+  streams, accessibility tree and conformance dashboard; desktop
+  spine tasks M4-38..M4-46). Trust-boundary items (vault, permissions,
+  filter lists, import of credentials, IPC/network paths) carry
+  integration sketches. _Exit:_ `gates/M4.md` holds the criteria
+  (named everyday-flow corpus passes in the windowed shell with
+  hermetic tests per flow, plus every M4 platform row Met).
 - **M5 — reach and platform depth:** spike outcomes — extensions
   subset (§8.1) if its ADR green-lights, sync pairing/self-host
   (§8.2), Android client alpha (§8.3) after its on-device spike, PDF
   viewer and M5-07 WebGL/WebGPU evaluation — plus the dependent
   layers M5-01..M5-09 (Web Animations/scroll timelines, View
   Transitions, HDR images/gain maps, CSS Color HDR, WebCodecs,
-  MSE/ClearKey, MathML Core, animated AVIF/JXL), claimable only
-  after Gate M4 passes. _Exit sketch:_ each item exits on its own
-  pre-registered gate or is recorded as a no-go with the fallback
+  MSE/ClearKey, MathML Core, animated AVIF/JXL) and platform
+  completeness M5-10..M5-26 (PWA/install, Notifications/Push,
+  WebTransport, accessibility bridge, WebAssembly/JSPI, Web Audio/
+  MediaRecorder, Web Speech, File System Access, WebAuthn/FedCM/
+  Payment Request, DevTools depth, WebDriver Classic, extensions/
+  sync/Android/PDF spikes, CSS `if()`), claimable only after Gate M4
+  passes. _Exit:_ `gates/M5.md` holds the rows; each item exits on its
+  own pre-registered gate or is recorded as a no-go with the fallback
   kept (the JIT/Wasmtime precedent, ADR 0014/0015).
-- **M6+ — depth:** full DevTools, WebRTC, translation, richer
-  media/codecs as the corpus and ADRs demand (licence-gated
-  H.264/AAC/HEVC, AV2/VVC horizon). Deliberately unplanned beyond
-  this paragraph until M5 evidence exists.
+- **M6+ — depth and watch:** M6-01..M6-07 evaluate WebRTC, WebXR,
+  powerful device APIs, WebNN, HTML-in-Canvas, CSS grid lanes/masonry
+  and AV2/VVC; `gates/M6.md` holds the rows and implementation tasks
+  follow only after green-lit ADRs. Further depth (full DevTools,
+  translation, licence-gated H.264/AAC/HEVC and richer codecs) stays
+  unticketed until M5 evidence exists.
 
 ## 11. Non-goals (recorded so they stay decided)
 

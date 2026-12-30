@@ -19,6 +19,7 @@ accept:
   - "cargo test -p spiral-browser --test page_images avif_sequence"
   - "just check"
 ---
+
 # M5-09 — Animated AVIF and JPEG XL sequences
 
 ## Goal
