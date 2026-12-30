@@ -197,6 +197,14 @@ export function createReviewKeyProxy(options = {}) {
       sendJson(res, 403, { error: { message: "model not allowed" } });
       return;
     }
+    // Re-check and reserve the budget in the same synchronous block as forwarding: the early check above runs
+    // before awaiting the body, so concurrent requests can all pass it while their bodies are still in flight.
+    if (stats.forwarded >= maxRequests) {
+      stats.rejected += 1;
+      console.error(`review-key-proxy: request budget exhausted after ${maxRequests} forwarded requests`);
+      sendJson(res, 429, { error: { message: "review proxy request budget exhausted" } });
+      return;
+    }
 
     stats.forwarded += 1;
     console.log(`review-key-proxy: forwarding request ${stats.forwarded}/${maxRequests} for ${safeModelLabel(model)}`);

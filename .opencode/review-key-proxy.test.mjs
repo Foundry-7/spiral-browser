@@ -62,6 +62,34 @@ function chat(proxy, { token = proxy.token, model = "model-a", path = "/api/v1/c
   });
 }
 
+function chatWithDelayedBody(proxy, body, delayMs) {
+  return new Promise((resolveResponse, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: proxy.port,
+        path: "/api/v1/chat/completions",
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+          authorization: `Bearer ${proxy.token}`,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () =>
+          resolveResponse({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.flushHeaders();
+    setTimeout(() => req.end(body), delayMs);
+  });
+}
+
 test("a valid token and allowlisted model are forwarded with the real key", async () => {
   const upstream = startUpstream();
   const upstreamPort = await listen(upstream.server);
@@ -132,6 +160,34 @@ test("the request budget refuses new requests after its limit", async () => {
     assert.equal((await chat(proxy)).status, 429);
     assert.equal(proxy.stats.forwarded, 2);
     assert.equal(proxy.stats.rejected, 1);
+    assert.equal(upstream.calls.length, 2);
+  } finally {
+    await close(proxy.server);
+    await close(upstream.server);
+  }
+});
+
+test("concurrent requests with bodies in flight cannot exceed the request budget", async () => {
+  const upstream = startUpstream();
+  const upstreamPort = await listen(upstream.server);
+  const proxy = await startProxy({
+    apiKey: "real-openrouter-key",
+    token: "run-token",
+    allowedModels: ["model-a"],
+    maxRequests: 2,
+    upstreamUrl: `http://127.0.0.1:${upstreamPort}/api/v1/chat/completions`,
+  });
+  try {
+    const payload = JSON.stringify({ model: "model-a", messages: [{ role: "user", content: "hi" }] });
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () => chatWithDelayedBody(proxy, payload, 100)),
+    );
+    assert.deepEqual(
+      responses.map((response) => response.status).sort((a, b) => a - b),
+      [200, 200, 429, 429, 429, 429, 429, 429],
+    );
+    assert.equal(proxy.stats.forwarded, 2);
+    assert.equal(proxy.stats.rejected, 6);
     assert.equal(upstream.calls.length, 2);
   } finally {
     await close(proxy.server);

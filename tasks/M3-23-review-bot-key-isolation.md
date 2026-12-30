@@ -79,15 +79,21 @@ Done 2026-12-30.
   `https://openrouter.ai/api/v1/chat/completions` with the real key,
   enforces an 80-request default budget (`REVIEW_PROXY_MAX_REQUESTS`),
   and refuses bad tokens, other paths, unlisted models and over-budget
-  requests before any upstream call.
+  requests before any upstream call. The budget is checked again in the
+  same synchronous block after the body and model are validated, before
+  the counter increments and the request is forwarded, so concurrent
+  requests with bodies in flight cannot overspend it.
 - Updated `.github/workflows/pr-review.yml`: new `Start review key proxy`
-  (`review-key-proxy`) step is the only review-job step whose env names
-  `OPENROUTER_API_KEY`; `Review pull request` (`review-run`) no longer
-  names the key, fails closed if `OPENROUTER_API_KEY` is present or the
-  proxy variables are missing, prints only environment variable names,
-  and runs `opencode run --title ...` against the proxy. An always-run
-  `Stop review key proxy` step kills the proxy and prints its log; the
-  sensitive-file skip pattern now includes `.opencode/review-key-proxy`.
+  (`review-key-proxy`) step is the only step that starts the model path
+  whose env names `OPENROUTER_API_KEY`; `Review pull request`
+  (`review-run`) no longer names the key, fails closed if
+  `OPENROUTER_API_KEY` is present or the proxy variables are missing,
+  prints only environment variable names, and runs `opencode run --title
+  ...` against the proxy. The pre-existing `Post review` step still names
+  `OPENROUTER_API_KEY` for its pre-post secret scan, but does not start
+  opencode. An always-run `Stop review key proxy` step kills the proxy
+  and prints its log; the sensitive-file skip pattern now includes
+  `.opencode/review-key-proxy`.
 - Added colocated proxy tests `.opencode/review-key-proxy.test.mjs` and
   the static workflow-environment proof
   `.opencode/check-review-workflow.py`; replaced the old grep accept
@@ -98,10 +104,10 @@ Done 2026-12-30.
     — passed, no output.
   - `python3 .opencode/check-review-workflow.py` — `OK (opencode step
     environment names no OpenRouter key)`.
-  - `node --test .opencode/review-key-proxy.test.mjs` — 9 passed, 0
+  - `node --test .opencode/review-key-proxy.test.mjs` — 10 passed, 0
     failed (valid forwarding, token/path/method/body/model rejections,
-    budget, upstream failure, parsing helpers, config, GITHUB_ENV
-    handoff).
+    sequential and concurrent delayed-body budget, upstream failure,
+    parsing helpers, config, GITHUB_ENV handoff).
   - `bash scripts/audit-doc-drift.sh` — `OK: 0 doc-drift findings across
     19 check(s)`.
   - `actionlint .github/workflows/pr-review.yml` — clean, no output.
