@@ -80,6 +80,7 @@ use spiral_fmt::{
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 /// One side of a box, for per-side border colour
@@ -600,7 +601,7 @@ fn compute_cached(
     }
     parent.unwrap_or_else(|| ComputedStyle {
         style: ResolvedStyle::default(),
-        custom: HashMap::new(),
+        custom: Rc::new(HashMap::new()),
     })
 }
 
@@ -1127,6 +1128,27 @@ fn canonical_property_name(raw: &str) -> String {
     }
 }
 
+/// Whether `name` is one of the shorthands this engine
+/// expands. Allocation-free companion to
+/// [`shorthand_longhands`], used on the per-element hot path.
+fn is_shorthand(name: &str) -> bool {
+    matches!(
+        name,
+        "margin"
+            | "padding"
+            | "border-width"
+            | "border-color"
+            | "border"
+            | "overflow"
+            | "flex-flow"
+            | "flex"
+            | "gap"
+            | "grid-column"
+            | "grid-row"
+            | "grid-area"
+    )
+}
+
 /// The longhands a shorthand expands to, when it is one
 /// of the shorthands this engine expands.
 fn shorthand_longhands(name: &str) -> Option<Vec<String>> {
@@ -1387,8 +1409,7 @@ fn push_expanded(
     order: usize,
 ) {
     let name = canonical_property_name(&decl.name);
-    if !name.starts_with("--") && contains_var(&decl.value) && shorthand_longhands(&name).is_some()
-    {
+    if !name.starts_with("--") && contains_var(&decl.value) && is_shorthand(&name) {
         out.push(DeclEntry {
             name,
             value: decl.value,
@@ -2830,7 +2851,9 @@ impl CustomEnv {
 
     /// The computed custom-property map for inheritance
     /// by descendants: every resolvable name, with
-    /// `var()` already substituted.
+    /// `var()` already substituted. Reuses `base` (already
+    /// a private copy of the inherited map) instead of
+    /// building a second map.
     fn computed_map(&mut self) -> HashMap<String, Value> {
         let mut names: Vec<String> = self
             .base
@@ -2840,13 +2863,17 @@ impl CustomEnv {
             .collect();
         names.sort();
         names.dedup();
-        let mut out = HashMap::new();
         for name in names {
-            if let Some(value) = self.resolve_custom(&name) {
-                out.insert(name, value);
+            match self.resolve_custom(&name) {
+                Some(value) => {
+                    self.base.insert(name, value);
+                }
+                None => {
+                    self.base.remove(&name);
+                }
             }
         }
-        out
+        std::mem::take(&mut self.base)
     }
 }
 
@@ -2948,7 +2975,7 @@ fn prepare_regular_pool(
         map: computed_custom,
     };
     let mut out = Vec::new();
-    for entry in raw_pool {
+    for mut entry in raw_pool {
         if entry.name.starts_with("--") {
             continue;
         }
@@ -2956,7 +2983,7 @@ fn prepare_regular_pool(
             substitute_vars(&entry.value, &mut src)
                 .unwrap_or_else(|| Value::Keyword("unset".to_string()))
         } else {
-            entry.value.clone()
+            std::mem::replace(&mut entry.value, Value::Keyword("initial".to_string()))
         };
         // A `var()` substitution that lands on an unknown
         // `display`/`white-space` keyword is invalid at
@@ -2972,7 +2999,7 @@ fn prepare_regular_pool(
         } else {
             value
         };
-        if shorthand_longhands(&entry.name).is_some() {
+        if is_shorthand(&entry.name) {
             for (longhand, longhand_value) in expand_declaration(&entry.name, &value) {
                 let mut expanded = entry.clone();
                 expanded.name = longhand;
@@ -2980,9 +3007,8 @@ fn prepare_regular_pool(
                 out.push(expanded);
             }
         } else {
-            let mut substituted = entry;
-            substituted.value = value;
-            out.push(substituted);
+            entry.value = value;
+            out.push(entry);
         }
     }
     out
@@ -3227,7 +3253,7 @@ fn quantity_div(lhs: Quantity, rhs: Quantity) -> Option<Quantity> {
 #[derive(Debug, Clone)]
 pub(crate) struct ComputedStyle {
     style: ResolvedStyle,
-    custom: HashMap<String, Value>,
+    custom: Rc<HashMap<String, Value>>,
 }
 
 /// Compute one node's style against its already-computed
@@ -3248,7 +3274,7 @@ fn compute_one(
         _ => {
             return ComputedStyle {
                 style: ResolvedStyle::default(),
-                custom: HashMap::new(),
+                custom: Rc::new(HashMap::new()),
             };
         }
     };
@@ -3263,14 +3289,26 @@ fn compute_one(
     let parent_style = parent
         .map(|parent| &parent.style)
         .unwrap_or(&default_parent);
-    let parent_custom = parent
-        .map(|parent| parent.custom.clone())
-        .unwrap_or_default();
-
     let raw_pool = collect_declarations(dom, node_id, style_attr.as_deref(), sheets);
-    let mut custom_env = build_custom_env(&raw_pool, &parent_custom);
-    let computed_custom = custom_env.computed_map();
-    let pool = prepare_regular_pool(raw_pool, &computed_custom);
+    let declares_custom = raw_pool.iter().any(|entry| entry.name.starts_with("--"));
+    let (computed_custom, pool) = if declares_custom {
+        let parent_custom = parent
+            .map(|parent| parent.custom.as_ref())
+            .unwrap_or_else(|| {
+                static EMPTY: OnceLock<HashMap<String, Value>> = OnceLock::new();
+                EMPTY.get_or_init(HashMap::new)
+            });
+        let mut custom_env = build_custom_env(&raw_pool, parent_custom);
+        let computed = custom_env.computed_map();
+        let pool = prepare_regular_pool(raw_pool, &computed);
+        (Rc::new(computed), pool)
+    } else {
+        let computed_custom = parent
+            .map(|parent| Rc::clone(&parent.custom))
+            .unwrap_or_else(|| Rc::new(HashMap::new()));
+        let pool = prepare_regular_pool(raw_pool, computed_custom.as_ref());
+        (computed_custom, pool)
+    };
     let style = build_style(&pool, parent_style, &tag);
     ComputedStyle {
         style,
@@ -5118,6 +5156,69 @@ mod tests {
         // re-resolve the inherited custom property.
         assert_eq!(style.width, Some(Value::Length(10.0)));
         assert_eq!(style.height, Some(Value::Length(99.0)));
+    }
+
+    #[test]
+    fn custom_property_maps_are_shared_without_leaking_to_siblings() {
+        // M3-96: nodes that declare no custom properties share
+        // their parent's computed custom map by reference; a
+        // sibling that redeclares a custom property must get
+        // its own map and leave the shared one untouched.
+        let mut dom = Dom::new();
+        let root = dom.create_element("div");
+        dom.append_child(dom.root, root).unwrap();
+        dom.set_attribute(root, "class", "root").unwrap();
+        let plain = dom.create_element("span");
+        dom.append_child(root, plain).unwrap();
+        dom.set_attribute(plain, "class", "plain").unwrap();
+        let override_child = dom.create_element("span");
+        dom.append_child(root, override_child).unwrap();
+        dom.set_attribute(override_child, "class", "override")
+            .unwrap();
+        let grandchild = dom.create_element("em");
+        dom.append_child(override_child, grandchild).unwrap();
+        let sheet = spiral_fmt::parse_css(
+            ".root { --accent: 10px; } \
+             .plain { width: var(--accent); } \
+             .override { --accent: 25px; } \
+             em { height: var(--accent); }",
+        )
+        .expect("css parse");
+        let mut cache = StyleCache::new(&sheet);
+        let _ = cache.resolve(&dom, root);
+        let plain_style = cache.resolve(&dom, plain);
+        let override_style = cache.resolve(&dom, override_child);
+        let grandchild_style = cache.resolve(&dom, grandchild);
+        assert_eq!(plain_style.width, Some(Value::Length(10.0)));
+        assert_eq!(override_style.width, None);
+        assert_eq!(grandchild_style.height, Some(Value::Length(25.0)));
+        // Resolving the plain sibling after the override still
+        // sees the shared root value, not the override's map.
+        let plain_again = ResolvedStyle::resolve(&dom, plain, &sheet);
+        assert_eq!(plain_again.width, Some(Value::Length(10.0)));
+    }
+
+    #[test]
+    fn custom_property_initial_removes_inherited_value_for_descendants() {
+        let mut dom = Dom::new();
+        let parent = dom.create_element("div");
+        dom.append_child(dom.root, parent).unwrap();
+        dom.set_attribute(parent, "class", "parent").unwrap();
+        let child = dom.create_element("span");
+        dom.append_child(parent, child).unwrap();
+        dom.set_attribute(child, "class", "child").unwrap();
+        let grandchild = dom.create_element("em");
+        dom.append_child(child, grandchild).unwrap();
+        let sheet = spiral_fmt::parse_css(
+            ".parent { --accent: 10px; } \
+             .child { --accent: initial; width: var(--accent, 4px); } \
+             em { height: var(--accent, 6px); }",
+        )
+        .expect("css parse");
+        let child_style = ResolvedStyle::resolve(&dom, child, &sheet);
+        let grandchild_style = ResolvedStyle::resolve(&dom, grandchild, &sheet);
+        assert_eq!(child_style.width, Some(Value::Length(4.0)));
+        assert_eq!(grandchild_style.height, Some(Value::Length(6.0)));
     }
 
     #[test]
