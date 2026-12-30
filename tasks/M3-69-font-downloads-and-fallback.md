@@ -106,17 +106,20 @@ defects:
   style, `unicode-range`); the renderer intercepts the
   chunks during stylesheet assembly and `load_page_fonts`
   tries candidates in order: network `url(...)` through
-  `slice::fetch_web_font` (CSP `Font` kind per hop inside
-  the client, mixed content, status, `nosniff` font-type,
-  SRI where declared, count/byte/time budget mirroring
-  the loader's limits, sfnt validation — WOFF/WOFF2 refuse
-  by name until M3-128), `data:` URLs decoded inline
-  under the same budget (`decode_data_font`) after the
-  document CSP judges them, and `local(...)` never
-  honoured (ADR 0054 decision 1). Downloaded faces
-  register per page (`set_page_web_fonts`, invalid bytes
-  refused, previous registry returned/snapshotted for
-  rollback) and join family/weight/style selection with
+  `slice::fetch_web_font` and the shared
+  `SubresourceLoader`'s `Font` kind (`fetch_font`: CSP
+  `Font` per hop inside the client, mixed content, status,
+  `nosniff` font-type, SRI where declared, one whole-page
+  count/byte/time budget shared with stylesheets and
+  images, sfnt validation — WOFF/WOFF2 refuse by name
+  until M3-128), `data:` URLs decoded inline and charged
+  to the same loader (`charge_data_font`,
+  `decode_data_font`) after the document CSP judges them,
+  and `local(...)` never honoured (ADR 0054 decision 1).
+  Downloaded faces register per tab session (session-keyed
+  `WebFontRegistryHandle` carried on `TextFont`; invalid
+  bytes refused, the tab's registry returned and restored
+  for rollback) and join family/weight/style selection with
   `unicode-range` gating and per-face units-per-em in
   both shaped measurement and drawing. Fixes on top of
   the carried code: it did not compile (`Url::as_str`
@@ -156,19 +159,22 @@ defects:
   `unicode-range`-gated pages all draw the bundled sans
   page.
 
-Verification (exact commands, final code):
+Verification (exact commands, final code; the review-round
+details follow below):
 
 - `bash scripts/doctor.sh` — healthy (all checks ok).
 - `cargo test -p spiral-gyre --lib fonts::tests` —
-  8 passed, 0 failed.
-- `cargo test -p spiral-gyre --lib text::tests` —
-  8 passed, 0 failed.
+  10 passed, 0 failed.
+- `cargo test -p spiral-browser --lib subresource::tests` —
+  13 passed, 0 failed.
 - `cargo test -p spiral-browser --lib slice::tests` —
   7 passed, 0 failed.
+- `cargo test -p spiral-render -p spiral-paint` — all
+  passed.
 - `cargo test -p spiral-browser --test page_fonts` —
   5 passed, 0 failed, 1 ignored (screenshot capture);
   accept command 1.
-- `cargo clippy -p spiral-gyre -p spiral-render -p spiral-browser --all-targets -- -D warnings`
+- `cargo clippy -p spiral-gyre -p spiral-render -p spiral-paint -p spiral-browser --all-targets -- -D warnings`
   — clean (only the pre-existing workspace manifest
   warnings).
 - `bash scripts/audit-orphan-exports.sh` — OK, 0 orphan
@@ -177,8 +183,9 @@ Verification (exact commands, final code):
 - `just check` — **ALL GREEN** (fmt, clippy, full test
   suite, build, both audits); accept command 2.
 
-Leftovers (task files for the orchestrator to create —
-this PR's `owns:` cannot add `tasks/*` files):
+Leftovers (ticketed on main by glue PR #224; M3-131 is
+absorbed and implemented here as the loader `Font` kind,
+so no separate task file remains):
 
 - `tasks/M3-128-woff-woff2-web-fonts.md` — decode
   WOFF/WOFF2 payloads (`format()` hints currently skip
@@ -190,9 +197,6 @@ this PR's `owns:` cannot add `tasks/*` files):
 - `tasks/M3-130-colour-emoji.md` — COLR/CPAL or
   bitmap-strike colour emoji in the rasteriser
   (ADR 0054 decision 5).
-- `tasks/M3-131-loader-font-kind.md` — fold font fetches
-  into `SubresourceLoader`'s shared accounting (one
-  page budget instead of the mirrored font budget).
 
 ### Review fix round (2026-12-30, PR #223)
 
