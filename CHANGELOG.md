@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Element and control click listeners on the retained loop (M3-91).** Vortex's identity-cached live-node builder is now exposed to hosts through `Vortex::live_node`, so the renderer resolves the hit node and its ancestors to the same wrappers script lookups see. Window clicks now run element click listeners during the target/bubble walk with the hit node as `event.target` and the current bubble node as `event.currentTarget`/`this`, each under the per-callback execution deadline, and clicks that land on a form control dispatch click listeners before the control activates.
 - **Script-driven storage in the windowed shell (M3-10).** Vortex now exposes `localStorage`/`sessionStorage`, `indexedDB`, and OPFS/`navigator.storage` over a per-renderer page storage channel whose partition is decided by the browser process from its own navigation records (ADR 0055). `spiral-storage` grew inline `keyPath` stores, unique/`multiEntry` indexes, directional cursors, and atomic multi-request transactions (snapshot format v2). IndexedDB record values are JSON-representable and transactions auto-commit at the microtask boundary; WPT storage harness subsets remain M3-95.
 
 ### Changed

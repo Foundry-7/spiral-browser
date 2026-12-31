@@ -94,7 +94,9 @@ use spiral_vortex::builtins::fetch::{
     WsData, WsOp,
 };
 #[cfg(any(unix, windows))]
-use spiral_vortex::dom_bindings::{dispatch_page_event, new_listener_registry, PageDom};
+use spiral_vortex::dom_bindings::{
+    dispatch_page_event, dispatch_page_event_with_current_target, new_listener_registry, PageDom,
+};
 #[cfg(any(unix, windows))]
 use spiral_vortex::{JsValue, Vortex};
 #[cfg(any(unix, windows))]
@@ -1465,19 +1467,12 @@ struct RetainedRuntime {
 #[cfg(any(unix, windows))]
 impl RetainedRuntime {
     /// The live JS wrapper for arena node `id`, built from
-    /// the shared arena through Vortex's public surface.
-    /// `None` for unknown ids and the document root.
-    ///
-    /// Vortex's identity-cached live builder is crate-private
-    /// (M3-91 owns exposing it); until then this builds a
-    /// shallow element object carrying the arena id in its
-    /// internal slot is not possible from outside the crate,
-    /// so only nodes the page already resolved keep identity.
-    /// Returns `None` — dispatch still bubbles through
-    /// `document`/`window`, and page listeners that look
-    /// nodes up by id (the subset's common shape) run there.
-    fn live_node(&mut self, _id: spiral_dom::NodeId) -> Option<JsValue> {
-        None
+    /// the shared arena through Vortex's public lookup, so
+    /// host dispatch resolves the same identity-cached
+    /// wrapper script lookups see. `None` for unknown ids and
+    /// the document root.
+    fn live_node(&mut self, id: spiral_dom::NodeId) -> Option<JsValue> {
+        self.vortex.live_node(id)
     }
 }
 
@@ -3382,13 +3377,12 @@ impl RendererSession {
     /// changed (so the caller repaints after the usual
     /// link/form handling).
     ///
-    /// The event's `target` is the hit node's live wrapper
-    /// when the retained runtime can build one through
-    /// Vortex's public surface; listeners that only mutate
-    /// the DOM by id (the subset's common shape) do not need
-    /// it. `currentTarget`/`this` follow the dispatch target,
-    /// as in `dispatch_page_event`. Building the live wrapper
-    /// from the renderer is the M3-91 leftover.
+    /// Element listeners receive the hit node's live wrapper as
+    /// `event.target` and the current bubble node's wrapper as
+    /// `event.currentTarget` (and `this`), matching
+    /// `dispatch_page_event`; the wrappers come from Vortex's
+    /// identity cache, so they are the objects script lookups
+    /// return.
     fn dispatch_click_listeners(&mut self, x: f32, y: f32) -> bool {
         if self.page_runtime.is_none() {
             return false;
@@ -3416,6 +3410,7 @@ impl RendererSession {
         if let Some(dom) = &self.dom {
             *runtime.dom.borrow_mut() = dom.clone();
         }
+        let hit_value = hit.and_then(|id| runtime.live_node(id));
         let mut ran = false;
         for id in &chain {
             let target = format!("node:{id}");
@@ -3423,14 +3418,16 @@ impl RendererSession {
                 Some(value) => value,
                 None => continue,
             };
+            let event_target = hit_value.as_ref().unwrap_or(&value);
             runtime
                 .vortex
                 .set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
-            let result = dispatch_page_event(
+            let result = dispatch_page_event_with_current_target(
                 &mut runtime.vortex,
                 &runtime.listeners,
                 &target,
                 "click",
+                event_target,
                 &value,
             );
             runtime.vortex.set_execution_deadline(None);
@@ -3888,16 +3885,16 @@ impl RendererSession {
         caret
     }
 
-    /// Handle a window pointer click for form purposes
-    /// (M3-55): returns `(handled, focused, submit)`.
-    /// A link encountered before any control is not
-    /// handled, so the existing `Click` link path runs.
-    fn field_click(&mut self, x: f32, y: f32) -> (bool, bool, Option<WindowSubmitPlan>) {
+    /// The form control or link target under viewport-logical
+    /// `(x, y)`: `(node, control kind, disabled, is link)`.
+    fn form_control_hit(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(spiral_dom::NodeId, spiral_gyre::ControlKind, bool, bool)> {
         let page_x = x;
         let page_y = y + self.scroll_y;
-        // Immutable walk first (collect the decision), then
-        // mutate: the DOM borrow cannot live across calls.
-        let found = self.deepest_at(page_x, page_y).and_then(|start| {
+        self.deepest_at(page_x, page_y).and_then(|start| {
             let dom = self.dom.as_ref()?;
             let mut current = start;
             loop {
@@ -3914,8 +3911,18 @@ impl RendererSession {
                 }
                 current = dom.get_parent(current)?;
             }
-        });
-        let Some((id, kind, disabled, is_link)) = found else {
+        })
+    }
+
+    /// Handle a window pointer click for form purposes
+    /// (M3-55): returns `(handled, focused, submit)`.
+    /// A link encountered before any control is not
+    /// handled, so the existing `Click` link path runs.
+    fn field_click(&mut self, x: f32, y: f32) -> (bool, bool, Option<WindowSubmitPlan>) {
+        let page_x = x;
+        // Immutable walk first (collect the decision), then
+        // mutate: the DOM borrow cannot live across calls.
+        let Some((id, kind, disabled, is_link)) = self.form_control_hit(x, y) else {
             self.forms.focused = None;
             return (false, false, None);
         };
@@ -5180,7 +5187,15 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             IPCMessage::BrowserToRenderer(BrowserToRenderer::FieldClick { tab_id, x, y }) => {
                 let (handled, focused, submit) = match sessions.get_mut(&tab_id) {
-                    Some(session) => session.field_click(x, y),
+                    Some(session) => {
+                        let control_click = session
+                            .form_control_hit(x, y)
+                            .is_some_and(|(_, _, disabled, is_link)| !disabled && !is_link);
+                        if control_click {
+                            session.dispatch_click_listeners(x, y);
+                        }
+                        session.field_click(x, y)
+                    }
                     None => (false, false, None),
                 };
                 transport
