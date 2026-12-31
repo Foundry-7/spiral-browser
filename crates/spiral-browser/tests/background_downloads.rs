@@ -26,13 +26,15 @@ fn start_server() -> (u16, Arc<AtomicBool>) {
     let port = listener.local_addr().expect("addr").port();
     let release = Arc::new(AtomicBool::new(false));
     let page_hits = Arc::new(AtomicUsize::new(0));
+    let slow_hits = Arc::new(AtomicUsize::new(0));
     let server_release = Arc::clone(&release);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
             let release = Arc::clone(&server_release);
             let page_hits = Arc::clone(&page_hits);
-            std::thread::spawn(move || handle(stream, &release, &page_hits));
+            let slow_hits = Arc::clone(&slow_hits);
+            std::thread::spawn(move || handle(stream, &release, &page_hits, &slow_hits));
         }
     });
     (port, release)
@@ -59,18 +61,32 @@ fn request_path(stream: &mut TcpStream) -> String {
         .to_string()
 }
 
-fn handle(mut stream: TcpStream, release: &AtomicBool, page_hits: &AtomicUsize) {
+fn handle(
+    mut stream: TcpStream,
+    release: &AtomicBool,
+    page_hits: &AtomicUsize,
+    slow_hits: &AtomicUsize,
+) {
     match request_path(&mut stream).as_str() {
         "/page" => {
             let hit = page_hits.fetch_add(1, Ordering::SeqCst) + 1;
             if hit == 1 {
                 serve_html(&mut stream, "Page", "first page");
             } else {
-                serve_slow(&mut stream, release);
+                serve_slow(&mut stream, release, None);
             }
         }
         "/other" => serve_html(&mut stream, "Other", "other page"),
-        "/file" => serve_file(&mut stream),
+        "/file" => serve_file(&mut stream, "report.bin"),
+        "/secondfile" => serve_file(&mut stream, "second.bin"),
+        "/slowfile" => {
+            let hit = slow_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if hit == 1 {
+                serve_file(&mut stream, "slow.bin");
+            } else {
+                serve_slow(&mut stream, release, Some("slow.bin"));
+            }
+        }
         _ => {
             let _ = stream.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -92,11 +108,11 @@ fn serve_html(stream: &mut TcpStream, title: &str, body_text: &str) {
     let _ = stream.flush();
 }
 
-fn serve_file(stream: &mut TcpStream) {
+fn serve_file(stream: &mut TcpStream, filename: &str) {
     let body = vec![b'f'; 2000];
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-         Content-Disposition: attachment; filename=\"report.bin\"\r\n\
+         Content-Disposition: attachment; filename=\"{filename}\"\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
@@ -105,10 +121,13 @@ fn serve_file(stream: &mut TcpStream) {
     let _ = stream.flush();
 }
 
-fn serve_slow(stream: &mut TcpStream, release: &AtomicBool) {
+fn serve_slow(stream: &mut TcpStream, release: &AtomicBool, filename: Option<&str>) {
+    let disposition = filename.map_or_else(String::new, |name| {
+        format!("Content-Disposition: attachment; filename=\"{name}\"\r\n")
+    });
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-         Content-Length: {TOTAL}\r\nConnection: close\r\n\r\n"
+         {disposition}Content-Length: {TOTAL}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(head.as_bytes()).is_err() {
         return;
@@ -363,5 +382,112 @@ fn offered_file_background_download_shows_the_saved_page() {
     );
     assert_eq!(app.document_title().as_deref(), Some("File saved"));
     assert!(part_files(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn offered_download_does_not_hijack_a_newer_page() {
+    let (port, release) = start_server();
+    let dir = temp_downloads("offer-navigate");
+    let mut app = shell(dir.clone());
+    app.navigate_to(&url(port, "/slowfile")).expect("navigate");
+    settle_nav(&mut app);
+    assert!(
+        app.document_title()
+            .unwrap_or_default()
+            .contains("file to download"),
+        "the slow file is offered"
+    );
+
+    app.start_download_current().expect("start download");
+    wait_until(&mut app, "the first chunk", |app| {
+        app.active_download()
+            .is_some_and(|active| active.progress.bytes >= FIRST_CHUNK as u64)
+    });
+
+    open(&mut app, &url(port, "/other"));
+    assert_eq!(app.document_title().as_deref(), Some("Other"));
+
+    release.store(true, Ordering::SeqCst);
+    wait_until(&mut app, "the download to finish", |app| {
+        app.active_download().is_none()
+    });
+    let notice = app.last_download().expect("download notice");
+    assert_eq!(notice.state, DownloadState::Complete);
+    assert_eq!(notice.filename, "slow.bin");
+    assert_eq!(
+        std::fs::read(dir.join("slow.bin")).expect("saved").len(),
+        TOTAL
+    );
+    assert_eq!(app.current_url(), url(port, "/other"));
+    assert_eq!(app.document_title().as_deref(), Some("Other"));
+    assert!(
+        app.status_line().contains("Saved slow.bin"),
+        "{}",
+        app.status_line()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn offered_download_does_not_clobber_a_newer_offer() {
+    let (port, release) = start_server();
+    let dir = temp_downloads("offer-clobber");
+    let mut app = shell(dir.clone());
+    app.navigate_to(&url(port, "/slowfile")).expect("navigate");
+    settle_nav(&mut app);
+    assert!(
+        app.document_title()
+            .unwrap_or_default()
+            .contains("file to download"),
+        "the slow file is offered"
+    );
+
+    app.start_download_current().expect("start download");
+    wait_until(&mut app, "the first chunk", |app| {
+        app.active_download()
+            .is_some_and(|active| active.progress.bytes >= FIRST_CHUNK as u64)
+    });
+
+    app.navigate_to(&url(port, "/secondfile"))
+        .expect("navigate to second offer");
+    settle_nav(&mut app);
+    assert_eq!(app.current_url(), url(port, "/secondfile"));
+    assert_eq!(
+        app.document_title().as_deref(),
+        Some("This is a file to download")
+    );
+
+    release.store(true, Ordering::SeqCst);
+    wait_until(&mut app, "the first download to finish", |app| {
+        app.active_download().is_none() && app.last_download().is_some()
+    });
+    let notice = app.last_download().expect("download notice");
+    assert_eq!(notice.state, DownloadState::Complete);
+    assert_eq!(notice.filename, "slow.bin");
+    assert_eq!(app.current_url(), url(port, "/secondfile"));
+    assert_eq!(
+        app.document_title().as_deref(),
+        Some("This is a file to download"),
+        "the newer offer page stays on screen"
+    );
+
+    // The second offer is still intact: saving it uses its own
+    // server-given name rather than a plain page download of its URL.
+    app.start_download_current().expect("start second download");
+    wait_until(&mut app, "the second download", |app| {
+        app.active_download().is_none()
+            && app
+                .last_download()
+                .is_some_and(|notice| notice.filename == "second.bin")
+    });
+    let second = app.last_download().expect("second notice");
+    assert_eq!(second.state, DownloadState::Complete);
+    assert_eq!(second.filename, "second.bin");
+    assert_eq!(
+        std::fs::read(dir.join("second.bin")).expect("saved").len(),
+        2000
+    );
+    assert_eq!(app.document_title().as_deref(), Some("File saved"));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -46,8 +46,9 @@ notice. No renderer is involved.
 destination → `DownloadCommand` to the download worker thread →
 `DownloadManager::download_with_progress` → progress and finished
 events → `ShellApp::poll_downloads` (window `about_to_wait` and
-`RedrawRequested`) → status strip and, for an offered file,
-`error_page`'s saved/failed/cancelled page. Cancel is the status-strip
+`RedrawRequested`) → status strip and, for an offered file that is
+still the one on screen, `error_page`'s saved/failed/cancelled page.
+Cancel is the status-strip
 Cancel zone, Escape, or `cancel_download`; `WindowEvent::CloseRequested`
 and `Drop` cancel and join the worker so the `.part` file is removed
 before close. `background_downloads.rs` serves a slow file and shows the
@@ -91,8 +92,23 @@ Done 2026-01-01.
   one is in flight is refused with "a download is already in progress"
   rather than queued. The worker is stopped and joined on close, with
   cancellation breaking a stalled chunk wait promptly.
+- **Fix round 1 (PR #247 review).** A finished offered-file download in
+  `apply_download_event` now presents its saved/failed/cancelled result
+  page only when the shell is still showing that offer (no navigation
+  in flight, `download_offer` is still the transfer's offer, and the
+  current URL is still the offered URL). Otherwise it records the
+  outcome in `last_download`/the status strip only, and never clears a
+  `download_offer` that belongs to a newer page or offer. Added two
+  regression tests in `background_downloads.rs` (`offered_download_does_not_hijack_a_newer_page`,
+  `offered_download_does_not_clobber_a_newer_offer`) that hold an
+  offered slow transfer, navigate away or to a second offer, release
+  the server, and assert the window stays on the newer page/offer, the
+  notice is `Complete`, and the second offer still saves under its own
+  server-given name.
 
 Commands run, with outcomes:
+
+Initial implementation:
 
 - `bash scripts/doctor.sh`: healthy.
 - `cargo check -p spiral-browser --all-targets`: compiled (workspace
@@ -128,5 +144,20 @@ Commands run, with outcomes:
   1 passed), and a second `just check` ended `=== just check: ALL GREEN ===`
   (fmt, clippy, all workspace tests, build, orphan exports,
   tool-coverage and doc-drift all passed).
+
+Fix round 1:
+
+- `bash scripts/doctor.sh`: healthy.
+- `cargo test -p spiral-browser --test background_downloads`: first
+  run of the new regression tests failed because the `/slowfile`
+  navigation was served slowly and timed out, and the second because
+  `open` asserted `navigation_error() == None` on an offered-file page;
+  after serving the offered file fast on the navigation request and
+  waiting with `settle_nav`: 7 passed, 0 failed (the 5 original tests
+  plus `offered_download_does_not_hijack_a_newer_page` and
+  `offered_download_does_not_clobber_a_newer_offer`).
+- `just check`: `=== just check: ALL GREEN ===` (fmt, clippy, all
+  workspace tests including all 7 `background_downloads` tests, build,
+  orphan exports, tool-coverage and doc-drift all passed).
 
 Leftovers: none.

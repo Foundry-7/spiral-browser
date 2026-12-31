@@ -5521,15 +5521,25 @@ impl ShellApp {
                     state,
                 });
                 if let Some(offer) = active.offer {
-                    let html = match &result {
-                        Ok(record) => {
-                            self.download_offer = None;
-                            offer.saved_page(&record.dest)
-                        }
-                        Err(DownloadError::Cancelled) => offer.cancelled_page(),
-                        Err(err) => offer.failed_page(err),
-                    };
-                    self.show_built_in(&active.url, &html);
+                    // Backgrounding lets the user leave the offer page
+                    // (or open a newer offer) while the file arrives, so
+                    // only present the result page when this offer is
+                    // still the one on screen and nothing else is
+                    // navigating (M3-63 fix round).
+                    let still_presenting_offer = !self.navigation_in_flight
+                        && self.download_offer.as_ref() == Some(&offer)
+                        && self.current_url() == active.url;
+                    if still_presenting_offer {
+                        let html = match &result {
+                            Ok(record) => {
+                                self.download_offer = None;
+                                offer.saved_page(&record.dest)
+                            }
+                            Err(DownloadError::Cancelled) => offer.cancelled_page(),
+                            Err(err) => offer.failed_page(err),
+                        };
+                        self.show_built_in(&active.url, &html);
+                    }
                 }
                 self.refresh_download_status();
                 self.finished_download = Some((id, result));
