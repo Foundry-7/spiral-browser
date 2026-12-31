@@ -119,3 +119,30 @@ checks.
 Leftovers: none for M3-65. Existing `tasks/M4-07-responsive-image-delivery.md`
 continues to own `<picture>`, CSS `image-set()`, lazy loading and the
 shared selection surface across them.
+
+Fix round (review finding 1, unbounded `sizes` `calc()` recursion):
+
+- Bounded `CalcParser` recursion with `MAX_CALC_DEPTH = 16`, threading a
+  depth counter through `sum`/`product`/`factor`/`number` and covering
+  all three recursion entries: parenthesised groups, unary `+`/`-` and
+  nested `calc(`. Expressions deeper than the cap return `None`, so
+  `sizes` falls back to the default `100vw` source size instead of
+  exhausting the renderer stack.
+- Added the regression test
+  `srcset_deep_calc_falls_back_without_overflow` in
+  `crates/spiral-browser/tests/page_images.rs` with three pages
+  (`/page-srcset-deep-parens`, `/page-srcset-deep-nested`,
+  `/page-srcset-deep-unary`) whose `sizes` expressions nest 4096 levels
+  deep; each asserts the default `100vw` selection (the 800w candidate)
+  draws and the 400w candidate is not requested.
+
+Commands run in the fix round and outcomes:
+
+- `bash scripts/doctor.sh` — `doctor: healthy`.
+- `cargo fmt --all` — no changes.
+- `cargo test -p spiral-browser --test page_images` — 7 passed, 0
+  failed, 1 ignored (`capture_image_screenshot`).
+- `just check` — ALL GREEN: fmt, clippy `--locked --workspace
+  --all-targets -- -D warnings`, workspace tests, build, orphan-exports
+  (0 orphan exports across 25 crates), tool-coverage, doc-drift
+  (0 findings across 19 checks).

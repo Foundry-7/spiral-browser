@@ -1444,13 +1444,16 @@ fn parse_calc_length(expression: &str, context: &SrcsetSelectionContext) -> Opti
         pos: 0,
         context: *context,
     };
-    let value = parser.sum()?;
+    let value = parser.sum(0)?;
     parser.skip_whitespace();
     if parser.pos != expression.len() || !value.length || !value.px.is_finite() {
         return None;
     }
     Some(value.px)
 }
+
+#[cfg(any(unix, windows))]
+const MAX_CALC_DEPTH: usize = 16;
 
 #[cfg(any(unix, windows))]
 impl<'a> CalcParser<'a> {
@@ -1464,8 +1467,8 @@ impl<'a> CalcParser<'a> {
         self.text.as_bytes().get(self.pos).copied()
     }
 
-    fn sum(&mut self) -> Option<CalcValue> {
-        let mut value = self.product()?;
+    fn sum(&mut self, depth: usize) -> Option<CalcValue> {
+        let mut value = self.product(depth)?;
         loop {
             self.skip_whitespace();
             let operator = match self.peek() {
@@ -1475,7 +1478,7 @@ impl<'a> CalcParser<'a> {
                 _ => return None,
             };
             self.pos += 1;
-            let rhs = self.product()?;
+            let rhs = self.product(depth)?;
             if value.length != rhs.length {
                 return None;
             }
@@ -1488,14 +1491,14 @@ impl<'a> CalcParser<'a> {
         Some(value)
     }
 
-    fn product(&mut self) -> Option<CalcValue> {
-        let mut value = self.factor()?;
+    fn product(&mut self, depth: usize) -> Option<CalcValue> {
+        let mut value = self.factor(depth)?;
         loop {
             self.skip_whitespace();
             match self.peek() {
                 Some(b'*') => {
                     self.pos += 1;
-                    let rhs = self.factor()?;
+                    let rhs = self.factor(depth)?;
                     match (value.length, rhs.length) {
                         (true, true) => return None,
                         (false, false) => {
@@ -1509,7 +1512,7 @@ impl<'a> CalcParser<'a> {
                 }
                 Some(b'/') => {
                     self.pos += 1;
-                    let rhs = self.factor()?;
+                    let rhs = self.factor(depth)?;
                     if rhs.length || !rhs.px.is_finite() || rhs.px == 0.0 {
                         return None;
                     }
@@ -1522,12 +1525,15 @@ impl<'a> CalcParser<'a> {
         Some(value)
     }
 
-    fn factor(&mut self) -> Option<CalcValue> {
+    fn factor(&mut self, depth: usize) -> Option<CalcValue> {
+        if depth > MAX_CALC_DEPTH {
+            return None;
+        }
         self.skip_whitespace();
         match self.peek()? {
             b'(' => {
                 self.pos += 1;
-                let value = self.sum()?;
+                let value = self.sum(depth + 1)?;
                 self.skip_whitespace();
                 if self.peek() != Some(b')') {
                     return None;
@@ -1537,22 +1543,22 @@ impl<'a> CalcParser<'a> {
             }
             b'+' => {
                 self.pos += 1;
-                self.factor()
+                self.factor(depth + 1)
             }
             b'-' => {
                 self.pos += 1;
-                let mut value = self.factor()?;
+                let mut value = self.factor(depth + 1)?;
                 value.px = -value.px;
                 Some(value)
             }
-            _ => self.number(),
+            _ => self.number(depth),
         }
     }
 
-    fn number(&mut self) -> Option<CalcValue> {
+    fn number(&mut self, depth: usize) -> Option<CalcValue> {
         if self.text[self.pos..].starts_with("calc(") {
             self.pos += 5;
-            let value = self.sum()?;
+            let value = self.sum(depth + 1)?;
             self.skip_whitespace();
             if self.peek() != Some(b')') {
                 return None;

@@ -69,6 +69,15 @@ fn img_page(head: &str, body: &str) -> Vec<u8> {
     format!("<html><head><title>Images</title>{head}</head><body>{body}</body></html>").into_bytes()
 }
 
+/// An `<img>` whose `srcset` uses width descriptors and
+/// whose `sizes` is a deep `calc()` expression (M3-65).
+fn deep_calc_page(sizes: &str) -> Vec<u8> {
+    img_page(
+        "",
+        &format!("<img srcset=\"/small.svg 400w, /large.svg 800w\" sizes=\"{sizes}\">"),
+    )
+}
+
 /// `(status, extra headers, body)` for a path.
 fn respond(
     path: &str,
@@ -276,6 +285,29 @@ fn respond(
                 "",
                 "<img srcset=\"/small.svg 400w, /large.svg 800w\" sizes=\"calc(50vw - 212px)\">",
             ),
+        ),
+        "/page-srcset-deep-parens" => (
+            ok,
+            html,
+            deep_calc_page(&format!(
+                "calc({}300px{})",
+                "(".repeat(4096),
+                ")".repeat(4096)
+            )),
+        ),
+        "/page-srcset-deep-nested" => (
+            ok,
+            html,
+            deep_calc_page(&format!(
+                "calc({}300px{})",
+                "calc(".repeat(4096),
+                ")".repeat(4096)
+            )),
+        ),
+        "/page-srcset-deep-unary" => (
+            ok,
+            html,
+            deep_calc_page(&format!("calc({}300px)", "+".repeat(4096))),
         ),
         "/page-srcset-fallback" => (
             ok,
@@ -675,6 +707,38 @@ fn srcset_selects_by_density_and_sizes() {
         !paths.iter().any(|path| path == "/large.svg"),
         "the non-selected candidate was not requested: {paths:?}"
     );
+}
+
+#[test]
+fn srcset_deep_calc_falls_back_without_overflow() {
+    let (port, requests) = start_server();
+    let mut app = shell();
+
+    for path in [
+        "/page-srcset-deep-parens",
+        "/page-srcset-deep-nested",
+        "/page-srcset-deep-unary",
+    ] {
+        clear_requests(&requests);
+        open(&mut app, port, path);
+        assert!(
+            bbox_matching(&app, bluish).is_some(),
+            "{path}: the default 100vw source size picks the 800w candidate"
+        );
+        assert!(
+            bbox_matching(&app, exact_red).is_none(),
+            "{path}: the 400w candidate is not chosen"
+        );
+        let paths = recorded_paths(&requests);
+        assert!(
+            paths.iter().any(|request| request == "/large.svg"),
+            "{path}: the default-selected candidate was requested: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|request| request == "/small.svg"),
+            "{path}: the deeply nested calc candidate was not requested: {paths:?}"
+        );
+    }
 }
 
 #[test]
