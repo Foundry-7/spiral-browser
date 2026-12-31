@@ -1,4 +1,4 @@
-# Bundled Noto faces (M3-57, ADR 0047)
+# Bundled Noto faces (M3-57, ADR 0047; M3-129, ADR 0056)
 
 Ten subsetted Noto TrueType faces (Noto Sans ×4,
 Noto Serif ×4, Noto Sans Mono ×2 — Mono has no italic
@@ -8,6 +8,12 @@ Licence: `LICENSE-Noto-OFL.txt` (SIL Open Font License
 1.1; identical for all three families, from
 google/fonts `ofl/notosans`, `ofl/notoserif` and
 `ofl/notosansmono`).
+
+Plus three full regular script fallback faces (M3-129,
+ADR 0056) appended after the family faces during shaping:
+Noto Sans Arabic, Noto Sans Devanagari and Noto Sans JP. They
+serve uncovered scripts (Arabic, Devanagari, CJK ideographs) and
+are not subsetted.
 
 ## Provenance
 
@@ -54,3 +60,20 @@ All faces share units-per-em 1000 (asserted in
 - `cab89e24a90e0a0d7ea896d72716ea8ba677d477fc54d40ed1d9e491db4e140b` NotoSerif-BoldItalic.ttf
 - `ff08a4c024bf5e0225a1110ecf999d202ed3fdad0e5a7abafc40e773f0998a60` NotoSerif-Italic.ttf
 - `a12f6a635de37113d8fdab1a4064821fc342d6e2493d923e34aeb7500104af8d` NotoSerif.ttf
+
+## Script fallback faces (vendored full faces, M3-129)
+
+Fetched 2026-12-31 as static regular TTFs from the Google Fonts
+CSS API with the legacy user-agent block (which serves full TTF
+instances rather than WOFF2 slices): Noto Sans Arabic v33
+(192,144 bytes; Arabic block 256/256), Noto Sans Devanagari v33
+(215,028 bytes; Devanagari block 128/128) and Noto Sans JP v57
+(5,703,608 bytes; CJK ideographs 12,747/20,992, hiragana 93/96,
+katakana 96/96). All three share the Noto OFL 1.1 licence
+above and units-per-em 1000 (asserted in `spiral_gyre::fonts`
+tests). They are full faces, not subsetted; see ADR 0056 for
+the measured size decision.
+
+- `146b2193f4aee343a8da5e2295255b04db547d74339a12be51763b3a0081868d` NotoSansArabic.ttf
+- `1ec0511798a17f5a137aa83671fded50120f79cecafa7189ad76cc55803bc4ee` NotoSansDevanagari.ttf
+- `f037d714109f22d57ce75fd9a6b9d23439c903061fb11106c070b2dcc03f2021` NotoSansJP.ttf

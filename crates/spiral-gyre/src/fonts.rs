@@ -25,6 +25,13 @@
 //! session — never process-global: one tab's navigation
 //! cannot replace another tab's faces (the same-site
 //! isolation the multi-tab `run` loop needs).
+//!
+//! Script fallback beyond the bundle (M3-129, ADR 0056):
+//! [`TextFont::fallback_faces`] appends the bundled Arabic,
+//! Devanagari and CJK faces after the family faces, so text
+//! in scripts the original subset did not cover draws real
+//! glyphs while a page's covering `@font-face` still wins
+//! (web faces come first).
 
 pub use crate::woff::{decode_font_bytes, FontDecodeError, MAX_DECODED_FONT_BYTES};
 
@@ -111,6 +118,14 @@ const FACES: [&[u8]; 12] = [
     MONO_BOLD_OBLIQUE,
 ];
 
+// Script fallback faces (M3-129, ADR 0056): full regular Noto
+// cuts for scripts the original subset never covered. Appended
+// after the family faces in [`TextFont::fallback_faces`].
+const SCRIPT_ARABIC: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic.ttf");
+const SCRIPT_DEVANAGARI: &[u8] = include_bytes!("../assets/fonts/NotoSansDevanagari.ttf");
+const SCRIPT_CJK: &[u8] = include_bytes!("../assets/fonts/NotoSansJP.ttf");
+const SCRIPT_FALLBACK_FACES: [&[u8]; 3] = [SCRIPT_ARABIC, SCRIPT_DEVANAGARI, SCRIPT_CJK];
+
 impl TextFont {
     /// Index into the bundled face table for this exact
     /// descriptor.
@@ -140,7 +155,10 @@ impl TextFont {
     /// its registered faces first (best weight/style match
     /// first, then the rest of the family in registration
     /// order), then the bundled order for its generic
-    /// family.
+    /// family, then the bundled script fallback faces
+    /// (M3-129; Arabic, Devanagari, CJK) for characters no
+    /// earlier face covers. Since web faces precede the
+    /// bundled faces, a covering `@font-face` still wins.
     #[must_use]
     pub fn fallback_faces(self) -> Vec<FaceRef> {
         let mut out: Vec<FaceRef> = Vec::new();
@@ -156,6 +174,9 @@ impl TextFont {
         }
         for idx in self.bundled_fallback_indices() {
             push_unique(&mut out, FaceRef::Bundled(FACES[idx]));
+        }
+        for bytes in SCRIPT_FALLBACK_FACES {
+            push_unique(&mut out, FaceRef::Bundled(bytes));
         }
         out
     }
@@ -400,15 +421,22 @@ impl FaceRef {
     pub fn cache_key(&self) -> (usize, usize) {
         match self {
             FaceRef::Bundled(bytes) => {
-                let index = FACES
-                    .iter()
-                    .position(|face| std::ptr::eq(*face, *bytes))
-                    .unwrap_or(usize::MAX);
+                let index = bundled_face_index(bytes).unwrap_or(usize::MAX);
                 (index, bytes.len())
             }
             FaceRef::Web(bytes, _) => (Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()),
         }
     }
+}
+
+fn bundled_face_index(bytes: &[u8]) -> Option<usize> {
+    if let Some(index) = FACES.iter().position(|face| std::ptr::eq(*face, bytes)) {
+        return Some(index);
+    }
+    SCRIPT_FALLBACK_FACES
+        .iter()
+        .position(|face| std::ptr::eq(*face, bytes))
+        .map(|index| FACES.len() + index)
 }
 
 fn push_unique(out: &mut Vec<FaceRef>, face: FaceRef) {
@@ -1133,18 +1161,20 @@ fn bundled_extents_for_index(face_index: usize) -> (f32, f32) {
 }
 
 fn bundled_extents_em(bytes: &[u8]) -> (f32, f32) {
-    match FACES.iter().position(|face| std::ptr::eq(*face, bytes)) {
+    match bundled_face_index(bytes) {
         Some(index) => bundled_extents_table()[index],
         None => (0.8, 0.2),
     }
 }
 
-fn bundled_extents_table() -> &'static [(f32, f32); 12] {
+const BUNDLED_FACE_COUNT: usize = FACES.len() + SCRIPT_FALLBACK_FACES.len();
+
+fn bundled_extents_table() -> &'static [(f32, f32); BUNDLED_FACE_COUNT] {
     use skrifa::MetadataProvider;
-    static EXTENTS: OnceLock<[(f32, f32); 12]> = OnceLock::new();
+    static EXTENTS: OnceLock<[(f32, f32); BUNDLED_FACE_COUNT]> = OnceLock::new();
     EXTENTS.get_or_init(|| {
-        let mut out = [(0.8f32, 0.2f32); 12];
-        for (idx, bytes) in FACES.iter().enumerate() {
+        let mut out = [(0.8f32, 0.2f32); BUNDLED_FACE_COUNT];
+        for (idx, bytes) in FACES.iter().chain(SCRIPT_FALLBACK_FACES.iter()).enumerate() {
             if let Ok(face) = skrifa::FontRef::new(bytes) {
                 let metrics = face.metrics(
                     skrifa::instance::Size::new(UNITS_PER_EM),
@@ -1279,7 +1309,7 @@ mod tests {
 
     #[test]
     fn every_face_parses_with_expected_upem() {
-        for (idx, bytes) in FACES.iter().enumerate() {
+        for (idx, bytes) in FACES.iter().chain(SCRIPT_FALLBACK_FACES.iter()).enumerate() {
             let font =
                 skrifa::FontRef::new(bytes).unwrap_or_else(|_| panic!("face {idx} must parse"));
             let metrics = font.metrics(Size::new(16.0), skrifa::instance::LocationRef::default());
@@ -1347,9 +1377,31 @@ mod tests {
         let faces = font.fallback_faces();
         // Duplicated mono oblique aliases are dropped, so
         // the twelve index slots yield the ten distinct
-        // embedded files (M3-69 FaceRef dedup).
-        assert_eq!(faces.len(), 10);
+        // embedded files (M3-69 FaceRef dedup), followed by
+        // the three script fallback faces (M3-129).
+        assert_eq!(faces.len(), 13);
         assert_eq!(faces[0].as_slice(), MONO_BOLD);
+        assert_eq!(faces[10].as_slice(), SCRIPT_ARABIC);
+        assert_eq!(faces[11].as_slice(), SCRIPT_DEVANAGARI);
+        assert_eq!(faces[12].as_slice(), SCRIPT_CJK);
+    }
+
+    #[test]
+    fn script_fallback_faces_cover_uncovered_scripts() {
+        let font = TextFont::default();
+        let faces = font.fallback_faces();
+        let shape_faces: Vec<crate::text::ShapeFace<'_>> =
+            faces.iter().map(FaceRef::shape_face).collect();
+        for (text, expected_face) in [("م", 10), ("क", 11), ("你", 12)] {
+            let glyphs = crate::text::shape_with_faces(text, &shape_faces, 0);
+            assert_eq!(glyphs.len(), 1, "{text:?}");
+            assert_eq!(glyphs[0].font_index, expected_face, "{text:?}");
+            assert_ne!(glyphs[0].glyph_id, 0, "{text:?} must map to a real glyph");
+            assert!(
+                shaped_width_em(text, font) > 0.0,
+                "{text:?} must measure with its fallback face"
+            );
+        }
     }
 
     #[test]
