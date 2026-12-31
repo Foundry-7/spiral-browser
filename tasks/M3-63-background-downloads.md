@@ -1,9 +1,9 @@
 ---
 id: M3-63
 title: Download files without freezing the window
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-63
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-59
 owns:
