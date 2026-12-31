@@ -164,7 +164,11 @@ from broker records, Vortex bindings over a StorageBackend trait,
 IndexedDB indexes/cursors/inline keys/transactions; M3-10);
 0056 fallback beyond the bundle (measured wider bundled subset:
 full regular Noto Arabic, Devanagari and Japanese faces, no system
-font reads or sandbox rule, web faces still first; M3-129).
+font reads or sandbox rule, web faces still first; M3-129);
+0057 media stack (royalty-free AV1/VP9/Opus/Vorbis/FLAC baseline,
+H.264/AAC/HEVC behind a licence decision, sandboxed renderer decode
+with browser-owned audio output/PCM IPC, WebVTT, MSE and ClearKey,
+Widevine default no; M3-04).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.
