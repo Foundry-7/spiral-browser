@@ -20,19 +20,19 @@ path, with a covering `@font-face` still winning.
 
 ## Measurement
 
-The current bundle is 2,007,640 bytes across ten subsetted Noto
+The current bundle is 2,027,640 bytes across ten subsetted Noto
 faces. Candidate full static regular Noto TTF instances from the
 Google Fonts CSS API (v33 Arabic and Devanagari, v57 Japanese,
 requested 2026-12-31 with the legacy user-agent TTF block) measure:
 
 | Face | Bytes | Script coverage (cmap) |
 |---|---:|---|
-| `NotoSansArabic.ttf` | 192,144 | Arabic block 256/256, 3,122 codepoints total |
-| `NotoSansDevanagari.ttf` | 215,028 | Devanagari block 128/128, 1,102 codepoints total |
-| `NotoSansJP.ttf` | 5,703,608 | CJK unified ideographs 12,747/20,992, hiragana 93/96, katakana 96/96, 33,464 codepoints total |
+| `NotoSansArabic.ttf` | 192,144 | Arabic block 256/256, 1,561 codepoints total |
+| `NotoSansDevanagari.ttf` | 215,028 | Devanagari block 128/128, 551 codepoints total |
+| `NotoSansJP.ttf` | 5,703,608 | CJK unified ideographs 12,747/20,992, hiragana 93/96, katakana 96/96, 16,732 codepoints total |
 
 All three parse with skrifa and share units-per-em 1000. Adding
-them takes the embedded bundle from 2,007,640 to 8,118,420 bytes
+them takes the embedded bundle from 2,027,640 to 8,138,420 bytes
 (+6,110,780 bytes, 4.0× total); the Japanese face is 93% of the
 increase.
 

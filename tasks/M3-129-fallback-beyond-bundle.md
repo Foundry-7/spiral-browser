@@ -61,10 +61,12 @@ remains refused; fallback is engine-chosen.
 Done (ADR 0056). Wider bundled subset chosen over system fonts after
 measurement: three full regular Noto script faces embedded in
 `spiral-gyre` (Arabic 192,144 B, Devanagari 215,028 B, Japanese
-5,703,608 B; +6,110,780 B, bundle 2,007,640 → 8,118,420 B; all
-units-per-em 1000). Measured coverage: Arabic block 256/256,
-Devanagari 128/128, CJK ideographs 12,747/20,992, hiragana 93/96,
-katakana 96/96. System-font design rejected because it would add a
+5,703,608 B; +6,110,780 B, bundle 2,027,640 → 8,138,420 B; all
+units-per-em 1000). Measured coverage: Arabic block 256/256
+(1,561 distinct codepoints total), Devanagari 128/128 (551),
+CJK ideographs 12,747/20,992, hiragana 93/96, katakana 96/96,
+16,732 distinct codepoints total for the Japanese face. System-font
+design rejected because it would add a
 new renderer sandbox read surface and per-platform discovery while
 making rendering host-dependent (the macOS stand-in Arial Unicode.ttf
 is 23,278,008 B); no sandbox rule changed. `TextFont::fallback_faces`
@@ -90,6 +92,21 @@ Commands run in this worktree (macOS):
   winning over the bundled fallback.
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`, workspace
   tests, build, orphan-exports, doc-drift).
+
+Fix round (review 2026-12-31): corrected two factual errors in the
+measurement record in ADR 0056 and this Result — the bundle totals
+(`wc -c` over the ten original faces is 2,027,640 B; with the three
+added faces 8,138,420 B; delta unchanged at +6,110,780 B) and the
+total-codepoint counts (an independent format-12 cmap parse gives
+1,561 Arabic, 551 Devanagari and 16,732 Japanese distinct codepoints;
+the earlier figures had double-counted the duplicate unicode
+subtables). Added the missing trailing newline to ADR 0056. No code
+changed. Commands run in this fix round: `bash scripts/doctor.sh` —
+healthy; `wc -c` over the thirteen `crates/spiral-gyre/assets/fonts/`
+TTFs — 8,138,420 total (ten originals 2,027,640); independent cmap
+distinct-codepoint parse (Node helper, removed after use) — 1,561 /
+551 / 16,732; `cargo test -p spiral-browser --test page_fonts` — 6
+passed, 0 failed, 1 ignored; `just check` — ALL GREEN.
 
 Leftovers (each names its owner): colour emoji → M3-130;
 TTC/OTC collections and colour-font tables → M4-13. The fallback
