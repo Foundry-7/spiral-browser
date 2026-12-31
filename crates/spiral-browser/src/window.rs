@@ -54,7 +54,8 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::downloads::{
-    default_downloads_dir, suggested_filename, DownloadManager, DownloadRecord,
+    default_downloads_dir, suggested_filename, DownloadCancel, DownloadError, DownloadManager,
+    DownloadProgress, DownloadRecord, DownloadResult, DownloadState,
 };
 use crate::error_page::{failure_page, DownloadOffer};
 use crate::local_network::{LocalNetworkAccess, PermissionPrompt, PromptAnswer, SavedPermission};
@@ -618,7 +619,15 @@ fn render_permissions_view(
 
 /// Cache key for the rendered status strip (M3-54, M3-60):
 /// status text, back/forward availability, loading state, viewport triple.
-type StatusCacheKey = (String, bool, bool, bool, Option<String>, (f32, f32, f32));
+type StatusCacheKey = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+    (f32, f32, f32),
+);
 
 /// One back/forward stack entry (M3-54): where the entry
 /// landed, who started it, and the scroll offset to
@@ -2723,6 +2732,111 @@ async fn exchange_find(
     None
 }
 
+/// One validated download request ready for the worker.
+struct PreparedDownload {
+    url: String,
+    dest: PathBuf,
+    page_url: String,
+    offer: Option<DownloadOffer>,
+    filename: String,
+}
+
+/// Text the status strip shows for a finished download.
+fn download_notice_text(notice: &DownloadNotice) -> String {
+    match &notice.state {
+        DownloadState::Complete => {
+            format!("Saved {} ({} bytes)", notice.filename, notice.bytes)
+        }
+        DownloadState::Cancelled => format!("Download cancelled: {}", notice.filename),
+        DownloadState::Failed(reason) => {
+            format!("Download failed: {}: {reason}", notice.filename)
+        }
+    }
+}
+
+/// A download the worker is transferring (M3-63).
+struct ActiveDownload {
+    id: u64,
+    url: String,
+    filename: String,
+    offer: Option<DownloadOffer>,
+    progress: DownloadProgress,
+    cancel: DownloadCancel,
+}
+
+/// Snapshot of the transfer in flight, for tests and chrome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadActivity {
+    /// Source URL.
+    pub url: String,
+    /// File name shown to the user.
+    pub filename: String,
+    /// Bytes written so far and the declared total, if any.
+    pub progress: DownloadProgress,
+}
+
+/// The outcome of the most recent download, shown in the chrome
+/// until the next navigation or download (M3-63).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadNotice {
+    /// Source URL.
+    pub url: String,
+    /// File name shown to the user.
+    pub filename: String,
+    /// Path actually written, when the file landed.
+    pub dest: Option<PathBuf>,
+    /// Bytes written (`0` unless complete).
+    pub bytes: u64,
+    /// Final outcome.
+    pub state: DownloadState,
+}
+
+/// One request to the download worker thread.
+struct DownloadCommand {
+    id: u64,
+    url: String,
+    dest: PathBuf,
+    page_url: String,
+    cancel: DownloadCancel,
+}
+
+/// Updates posted by the download worker thread.
+enum DownloadEvent {
+    Progress {
+        id: u64,
+        progress: DownloadProgress,
+    },
+    Finished {
+        id: u64,
+        result: DownloadResult<DownloadRecord>,
+    },
+}
+
+/// Download worker thread body: owns the `DownloadManager` and a
+/// current-thread runtime, serving one transfer at a time off the
+/// window's thread and posting progress and outcomes back (M3-63).
+fn download_worker(
+    mut manager: DownloadManager,
+    runtime: tokio::runtime::Runtime,
+    cmd_rx: std::sync::mpsc::Receiver<DownloadCommand>,
+    events: std::sync::mpsc::Sender<DownloadEvent>,
+) {
+    while let Ok(command) = cmd_rx.recv() {
+        let progress_events = events.clone();
+        let id = command.id;
+        let result = runtime.block_on(manager.download_with_progress(
+            &command.url,
+            &command.dest,
+            Some(&command.page_url),
+            &command.cancel,
+            |progress| {
+                let _ = progress_events.send(DownloadEvent::Progress { id, progress });
+            },
+        ));
+        let _ = events.send(DownloadEvent::Finished { id, result });
+    }
+}
+
 pub struct ShellApp {
     config: WindowConfig,
     fixture: &'static FixturePage,
@@ -2860,13 +2974,26 @@ pub struct ShellApp {
     history: HistoryStore,
     /// Durable history snapshot path, when configured.
     history_path: Option<PathBuf>,
-    /// Download manager (M3-02; user/agent clients split in M3-21).
-    downloads: DownloadManager,
+    /// Download manager worker (M3-02; user/agent clients split
+    /// in M3-21; runs off the window thread from M3-63): command
+    /// sent to the worker, events it posts back, and its join
+    /// handle.
+    download_cmd: Option<std::sync::mpsc::Sender<DownloadCommand>>,
+    download_worker: Option<std::thread::JoinHandle<()>>,
+    download_rx: std::sync::mpsc::Receiver<DownloadEvent>,
+    /// Monotonic download id counter.
+    download_seq: u64,
+    /// The download transfer currently in flight, if any.
+    active_download: Option<ActiveDownload>,
+    /// Outcome of the most recent download, shown until the next
+    /// navigation or download.
+    last_download: Option<DownloadNotice>,
+    /// Text the status strip shows for the download in flight or
+    /// its result; takes precedence over hover/URL text.
+    download_status: Option<String>,
+    /// The last finished result, for synchronous callers.
+    finished_download: Option<(u64, DownloadResult<DownloadRecord>)>,
     downloads_dir: Option<PathBuf>,
-    /// Runs the blocking fetch work for the event loop's
-    /// synchronous handlers (slice-scale pages; a loading
-    /// indicator is shell polish, not plumbing).
-    runtime: tokio::runtime::Runtime,
     mode: ChromeMode,
     /// Local Network Access permissions, shared with every
     /// renderer's broker.
@@ -2886,6 +3013,17 @@ pub struct ShellApp {
 
 impl Drop for ShellApp {
     fn drop(&mut self) {
+        // Closing the window during a download cancels it and waits
+        // for the worker to remove its `.part` file (M3-63).
+        if let Some(active) = self.active_download.take() {
+            active.cancel.cancel();
+        }
+        drop(self.download_cmd.take());
+        if let Some(worker) = self.download_worker.take() {
+            if worker.join().is_err() {
+                log::error!("download worker panicked");
+            }
+        }
         // Closing the channel ends the host worker loop; waiting
         // for the thread keeps its shutdown persistence from
         // racing whatever the caller does with the profile next.
@@ -3045,10 +3183,20 @@ impl ShellApp {
                 }
             }
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let download_runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| WindowError::Session(err.to_string()))?;
+        let (download_cmd_tx, download_cmd_rx) = std::sync::mpsc::channel();
+        let (download_event_tx, download_event_rx) = std::sync::mpsc::channel();
+        let download_thread = std::thread::spawn(move || {
+            download_worker(
+                downloads,
+                download_runtime,
+                download_cmd_rx,
+                download_event_tx,
+            );
+        });
         // Never the working directory (M3-21): no configured or
         // home Downloads directory means downloads are refused.
         let downloads_dir = config.downloads_dir.clone().or_else(default_downloads_dir);
@@ -3111,9 +3259,15 @@ impl ShellApp {
             page_height: 0.0,
             history,
             history_path,
-            downloads,
+            download_cmd: Some(download_cmd_tx),
+            download_worker: Some(download_thread),
+            download_rx: download_event_rx,
+            download_seq: 0,
+            active_download: None,
+            last_download: None,
+            download_status: None,
+            finished_download: None,
             downloads_dir,
-            runtime,
             mode: ChromeMode::Normal,
             permissions,
             shown_prompt: None,
@@ -3305,6 +3459,11 @@ impl ShellApp {
             self.press_field_key(spiral_core::FieldKey::Blur);
             self.request_redraw();
             false
+        } else if self.mode == ChromeMode::Normal && self.active_download.is_some() {
+            // Escape cancels a running download before it
+            // may close the window (M3-63).
+            self.cancel_download();
+            false
         } else if self.mode == ChromeMode::Normal {
             true
         } else {
@@ -3452,6 +3611,10 @@ impl ShellApp {
         self.sync_ime();
         self.navigation_error = None;
         self.status_line.clear();
+        if self.active_download.is_none() {
+            self.last_download = None;
+            self.download_status = None;
+        }
         if let Some(name) = url
             .strip_prefix("spiral-fixture://")
             .map(|rest| rest.trim_end_matches('/'))
@@ -3676,7 +3839,10 @@ impl ShellApp {
     /// and while the MCP server runs so the window can say so and
     /// offer one stop action (M3-61).
     fn shows_status_strip(&self) -> bool {
-        self.kind == PageKind::Remote || self.mcp_server_running()
+        self.kind == PageKind::Remote
+            || self.mcp_server_running()
+            || self.active_download.is_some()
+            || self.last_download.is_some()
     }
 
     /// The viewport triple sent to a renderer (logical
@@ -3812,6 +3978,10 @@ impl ShellApp {
                 "Reload"
             }),
             248.0..312.0 if self.mcp_server_running() => Some("Stop MCP"),
+            248.0..312.0 if self.active_download.is_some() => Some("Cancel"),
+            316.0..384.0 if self.mcp_server_running() && self.active_download.is_some() => {
+                Some("Cancel")
+            }
             _ => None,
         }
     }
@@ -3820,6 +3990,9 @@ impl ShellApp {
     /// the hovered link, else the presented page's URL.
     #[must_use]
     pub fn status_line(&self) -> &str {
+        if let Some(status) = &self.download_status {
+            return status;
+        }
         if self.status_line.is_empty() {
             self.current_url()
         } else {
@@ -4027,6 +4200,9 @@ impl ShellApp {
                 Some("Stop") => {
                     self.stop_loading();
                 }
+                Some("Cancel") => {
+                    self.cancel_download();
+                }
                 Some("Reload") => {
                     if let Err(err) = self.reload() {
                         log::error!("reload failed: {err}");
@@ -4088,6 +4264,7 @@ impl ShellApp {
         let can_back = self.can_go_back();
         let can_forward = self.can_go_forward();
         let loading = self.navigation_in_flight;
+        let download_active = self.active_download.is_some();
         let text = self.status_line().to_string();
         let mcp = self.mcp_server_status();
         let key = (
@@ -4095,6 +4272,7 @@ impl ShellApp {
             can_back,
             can_forward,
             loading,
+            download_active,
             mcp.clone(),
             (self.viewport.0, self.viewport.1, self.scale_factor),
         );
@@ -4109,12 +4287,21 @@ impl ShellApp {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        let stop_mcp = if mcp.is_some() {
+            "<span style=\"color:#111111;padding-left:12px\">Stop MCP</span>"
+        } else {
+            ""
+        };
+        let cancel_control = if download_active {
+            "<span style=\"color:#111111;padding-left:12px\">Cancel</span>"
+        } else {
+            ""
+        };
         let mcp_controls = mcp
             .as_ref()
             .map(|label| {
                 format!(
-                    "<span style=\"color:#111111;padding-left:12px\">Stop MCP</span>\
-                     <span style=\"padding-left:12px\">{}</span>",
+                    "<span style=\"padding-left:12px\">{}</span>",
                     label
                         .replace('&', "&amp;")
                         .replace('<', "&lt;")
@@ -4128,7 +4315,7 @@ impl ShellApp {
              <span style=\"color:{}\">&lt; Back</span>\
              <span style=\"color:{};padding-left:12px\">Forward &gt;</span>\
              <span style=\"color:#111111;padding-left:12px\">{action_label}</span>\
-             {mcp_controls}\
+             {stop_mcp}{cancel_control}{mcp_controls}\
              <span style=\"padding-left:12px\">{escaped}</span></div>",
             dim(can_back),
             dim(can_forward),
@@ -5073,7 +5260,56 @@ impl ShellApp {
     /// (a taken name gets a numbered suffix; never overwrites).
     /// On a page offering a file, save that file under the name
     /// shown and say how it went.
+    ///
+    /// This synchronous form waits for the worker's result and is
+    /// kept for callers that want the saved record; the window's
+    /// own Cmd/Ctrl+D handler uses [`Self::start_download_current`]
+    /// so the event loop never blocks (M3-63).
     pub fn download_current(&mut self) -> WindowResult<DownloadRecord> {
+        if self.active_download.is_some() {
+            return Err(WindowError::Download(
+                "a download is already in progress".to_string(),
+            ));
+        }
+        let prepared = self.prepare_download()?;
+        let id = self.start_prepared_download(prepared)?;
+        loop {
+            self.poll_downloads();
+            if let Some((done_id, result)) = self.finished_download.take() {
+                if done_id == id {
+                    return result.map_err(|err| WindowError::Download(err.to_string()));
+                }
+                self.finished_download = Some((done_id, result));
+            }
+            match self.download_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => {
+                    self.apply_download_event(event);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(WindowError::Download("download worker stopped".to_string()));
+                }
+            }
+        }
+    }
+
+    /// Start downloading the current page URL without waiting for it
+    /// (M3-63): the transfer runs in the download worker and the
+    /// window keeps navigating, scrolling and redrawing. Progress and
+    /// the result show in the status strip (and a result page for an
+    /// offered file); [`Self::cancel_download`] stops it.
+    pub fn start_download_current(&mut self) -> WindowResult<()> {
+        if self.active_download.is_some() {
+            return Err(WindowError::Download(
+                "a download is already in progress".to_string(),
+            ));
+        }
+        let prepared = self.prepare_download()?;
+        self.start_prepared_download(prepared)?;
+        Ok(())
+    }
+
+    fn prepare_download(&self) -> WindowResult<PreparedDownload> {
         // The shell-tracked URL (fixture session or renderer
         // report), never a browser-process parse of the page.
         let url = self.current_url().to_string();
@@ -5093,10 +5329,11 @@ impl ShellApp {
             )
         })?;
         let offer = self.download_offer.clone();
-        let dest = dir.join(match &offer {
+        let filename = match &offer {
             Some(offer) => offer.filename.clone(),
             None => suggested_filename(&url),
-        });
+        };
+        let dest = dir.join(&filename);
         // Judge the re-fetch under the offering page's
         // context when this download came from an offer;
         // a plain page download is its own document.
@@ -5104,20 +5341,201 @@ impl ShellApp {
             Some(offer) if !offer.offered_from.is_empty() => offer.offered_from.clone(),
             _ => url.clone(),
         };
-        let result = self
-            .runtime
-            .block_on(self.downloads.download(&url, &dest, Some(&page_url)));
-        if let Some(offer) = offer {
-            let html = match &result {
-                Ok(record) => {
-                    self.download_offer = None;
-                    offer.saved_page(&record.dest)
-                }
-                Err(err) => offer.failed_page(err),
-            };
-            self.show_built_in(&url, &html);
+        Ok(PreparedDownload {
+            url,
+            dest,
+            page_url,
+            offer,
+            filename,
+        })
+    }
+
+    fn start_prepared_download(&mut self, prepared: PreparedDownload) -> WindowResult<u64> {
+        let id = self.download_seq + 1;
+        let cancel = DownloadCancel::new();
+        let Some(command) = &self.download_cmd else {
+            return Err(WindowError::Download(
+                "download worker unavailable".to_string(),
+            ));
+        };
+        command
+            .send(DownloadCommand {
+                id,
+                url: prepared.url.clone(),
+                dest: prepared.dest,
+                page_url: prepared.page_url,
+                cancel: cancel.clone(),
+            })
+            .map_err(|_| WindowError::Download("download worker unavailable".to_string()))?;
+        self.download_seq = id;
+        self.finished_download = None;
+        self.active_download = Some(ActiveDownload {
+            id,
+            url: prepared.url,
+            filename: prepared.filename,
+            offer: prepared.offer,
+            progress: DownloadProgress {
+                bytes: 0,
+                total: None,
+            },
+            cancel,
+        });
+        self.refresh_download_status();
+        self.request_redraw();
+        Ok(id)
+    }
+
+    /// The transfer in flight, if any.
+    #[must_use]
+    pub fn active_download(&self) -> Option<DownloadActivity> {
+        self.active_download
+            .as_ref()
+            .map(|active| DownloadActivity {
+                url: active.url.clone(),
+                filename: active.filename.clone(),
+                progress: active.progress,
+            })
+    }
+
+    /// The outcome of the most recent download, kept until the next
+    /// navigation or download.
+    #[must_use]
+    pub fn last_download(&self) -> Option<&DownloadNotice> {
+        self.last_download.as_ref()
+    }
+
+    /// Cancel the transfer in flight; returns whether one was still
+    /// running. The worker removes its `.part` file, and a later
+    /// [`Self::poll_downloads`] clears the activity and records the
+    /// cancelled outcome.
+    pub fn cancel_download(&mut self) -> bool {
+        let Some(active) = self.active_download.as_ref() else {
+            return false;
+        };
+        if active.cancel.is_cancelled() {
+            return false;
         }
-        result.map_err(|err| WindowError::Download(err.to_string()))
+        active.cancel.cancel();
+        self.refresh_download_status();
+        self.request_redraw();
+        true
+    }
+
+    /// Stop any download in flight and wait for the worker to clean up
+    /// its `.part` file before the window closes (M3-63).
+    fn stop_downloads_for_close(&mut self) {
+        if let Some(active) = &self.active_download {
+            active.cancel.cancel();
+            self.refresh_download_status();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.active_download.is_some() && Instant::now() < deadline {
+            self.poll_downloads();
+            if self.active_download.is_none() {
+                break;
+            }
+            match self.download_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(event) => {
+                    self.apply_download_event(event);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if self.active_download.is_some() {
+            log::warn!("download still stopping at window close; drop will finish cleanup");
+        }
+    }
+
+    /// Collect progress and outcomes posted by the download worker.
+    /// Returns whether anything changed; called from the window loop
+    /// and by headless tests.
+    pub fn poll_downloads(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.download_rx.try_recv() {
+            if self.apply_download_event(event) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.request_redraw();
+        }
+        changed
+    }
+
+    fn refresh_download_status(&mut self) {
+        self.download_status = if let Some(active) = &self.active_download {
+            Some(if active.cancel.is_cancelled() {
+                format!("Cancelling {}...", active.filename)
+            } else if let Some(total) = active.progress.total {
+                format!(
+                    "Downloading {}: {} of {} bytes",
+                    active.filename, active.progress.bytes, total
+                )
+            } else {
+                format!(
+                    "Downloading {}: {} bytes",
+                    active.filename, active.progress.bytes
+                )
+            })
+        } else {
+            self.last_download.as_ref().map(download_notice_text)
+        };
+    }
+
+    fn apply_download_event(&mut self, event: DownloadEvent) -> bool {
+        match event {
+            DownloadEvent::Progress { id, progress } => {
+                let Some(active) = self.active_download.as_mut() else {
+                    return false;
+                };
+                if active.id != id || active.progress == progress {
+                    return false;
+                }
+                active.progress = progress;
+                self.refresh_download_status();
+                true
+            }
+            DownloadEvent::Finished { id, result } => {
+                let Some(active) = self.active_download.take() else {
+                    return false;
+                };
+                if active.id != id {
+                    self.active_download = Some(active);
+                    return false;
+                }
+                let (state, dest, bytes) = match &result {
+                    Ok(record) => (
+                        record.state.clone(),
+                        Some(record.dest.clone()),
+                        record.bytes,
+                    ),
+                    Err(DownloadError::Cancelled) => (DownloadState::Cancelled, None, 0),
+                    Err(err) => (DownloadState::Failed(err.to_string()), None, 0),
+                };
+                self.last_download = Some(DownloadNotice {
+                    url: active.url.clone(),
+                    filename: active.filename.clone(),
+                    dest,
+                    bytes,
+                    state,
+                });
+                if let Some(offer) = active.offer {
+                    let html = match &result {
+                        Ok(record) => {
+                            self.download_offer = None;
+                            offer.saved_page(&record.dest)
+                        }
+                        Err(DownloadError::Cancelled) => offer.cancelled_page(),
+                        Err(err) => offer.failed_page(err),
+                    };
+                    self.show_built_in(&active.url, &html);
+                }
+                self.refresh_download_status();
+                self.finished_download = Some((id, result));
+                true
+            }
+        }
     }
 
     /// Bring the prompt on screen in line with the oldest waiting
@@ -5372,15 +5790,14 @@ impl ShellApp {
                 self.paste_text();
                 self.request_redraw();
             }
-            KeyCode::KeyD if command => match self.download_current() {
-                Ok(record) => log::info!(
-                    "downloaded {} ({} bytes) to {}",
-                    record.url,
-                    record.bytes,
-                    record.dest.display()
-                ),
-                Err(err) => log::error!("download failed: {err}"),
-            },
+            KeyCode::KeyD if command && !repeat => {
+                let url = self.current_url().to_string();
+                match self.start_download_current() {
+                    Ok(()) => log::info!("download started for {url}"),
+                    Err(err) => log::error!("download failed: {err}"),
+                }
+                self.request_redraw();
+            }
             KeyCode::KeyP if command => self.begin_permissions_view(),
             KeyCode::Escape => {
                 if self.handle_escape_key() {
@@ -5739,6 +6156,9 @@ impl ApplicationHandler for ShellApp {
         if self.service_mcp(Instant::now()) {
             self.request_redraw();
         }
+        if self.poll_downloads() {
+            self.request_redraw();
+        }
         if self.poll_frames() {
             self.request_redraw();
         }
@@ -5760,6 +6180,7 @@ impl ApplicationHandler for ShellApp {
             || self.view_outstanding > 0
             || self.hover_outstanding
             || pumping
+            || self.active_download.is_some()
             || self.mcp_server.is_some()
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -5777,7 +6198,12 @@ impl ApplicationHandler for ShellApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // A running download is cancelled and its `.part`
+                // file cleaned up before the window closes (M3-63).
+                self.stop_downloads_for_close();
+                event_loop.exit();
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
@@ -5856,6 +6282,7 @@ impl ApplicationHandler for ShellApp {
                 self.draw();
             }
             WindowEvent::RedrawRequested => {
+                let _ = self.poll_downloads();
                 let _ = self.poll_frames();
                 self.draw();
             }
@@ -6531,6 +6958,102 @@ mod tests {
             }
             other => panic!("expected fixture download refusal, got {other:?}"),
         }
+    }
+
+    fn fake_active_download(app: &mut ShellApp, id: u64) -> DownloadCancel {
+        let cancel = DownloadCancel::new();
+        app.active_download = Some(ActiveDownload {
+            id,
+            url: "https://a.example/file.bin".to_string(),
+            filename: "file.bin".to_string(),
+            offer: None,
+            progress: DownloadProgress {
+                bytes: 0,
+                total: None,
+            },
+            cancel: cancel.clone(),
+        });
+        app.refresh_download_status();
+        cancel
+    }
+
+    #[test]
+    fn start_download_current_refuses_fixture_pages() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        match app.start_download_current() {
+            Err(WindowError::Download(message)) => {
+                assert!(message.contains("fixture"), "{message}");
+            }
+            other => panic!("expected fixture download refusal, got {other:?}"),
+        }
+        assert!(app.active_download().is_none());
+        assert_eq!(app.last_download(), None);
+        assert!(!app.cancel_download());
+        assert!(!app.poll_downloads());
+    }
+
+    #[test]
+    fn download_progress_and_notice_reach_the_status_strip() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        let cancel = fake_active_download(&mut app, 1);
+        app.active_download.as_mut().expect("active").progress = DownloadProgress {
+            bytes: 512,
+            total: Some(4096),
+        };
+        app.refresh_download_status();
+        assert_eq!(app.status_line(), "Downloading file.bin: 512 of 4096 bytes");
+        assert_eq!(
+            app.active_download().expect("active").progress,
+            DownloadProgress {
+                bytes: 512,
+                total: Some(4096)
+            }
+        );
+        assert_eq!(app.active_download().expect("active").filename, "file.bin");
+        // Cancellation shows while the worker stops, then the final
+        // notice replaces the activity.
+        app.cancel_download();
+        assert!(cancel.is_cancelled());
+        assert_eq!(app.status_line(), "Cancelling file.bin...");
+        app.active_download = None;
+        for (state, expected) in [
+            (DownloadState::Complete, "Saved file.bin (512 bytes)"),
+            (DownloadState::Cancelled, "Download cancelled: file.bin"),
+            (
+                DownloadState::Failed("network: offline".to_string()),
+                "Download failed: file.bin: network: offline",
+            ),
+        ] {
+            app.last_download = Some(DownloadNotice {
+                url: "https://a.example/file.bin".to_string(),
+                filename: "file.bin".to_string(),
+                dest: (state == DownloadState::Complete).then(|| PathBuf::from("/d/file.bin")),
+                bytes: 512,
+                state,
+            });
+            app.refresh_download_status();
+            assert_eq!(app.status_line(), expected);
+            assert!(app.shows_status_strip());
+        }
+        assert!(app.status_strip_pixels().is_some());
+    }
+
+    #[test]
+    fn escape_cancels_a_download_before_closing_the_window() {
+        let alpha = fixture_by_name("alpha").expect("alpha");
+        let mut app = ShellApp::new(WindowConfig::default(), alpha).expect("shell app");
+        let cancel = fake_active_download(&mut app, 1);
+        assert!(
+            !app.handle_escape_key(),
+            "the window stays open while cancelling"
+        );
+        assert!(cancel.is_cancelled());
+        // Clicking the strip's Cancel zone cancels too.
+        let cancel = fake_active_download(&mut app, 2);
+        app.click_at(270.0, app.viewport.1 - 4.0);
+        assert!(cancel.is_cancelled());
     }
 
     fn sample_approval(parameters: serde_json::Value) -> PendingApproval {

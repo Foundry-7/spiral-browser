@@ -261,6 +261,18 @@ impl DownloadOffer {
             ],
         )
     }
+
+    /// Say the user stopped it, and that nothing was left behind.
+    pub(crate) fn cancelled_page(&self) -> String {
+        page(
+            "Download cancelled",
+            &[
+                format!("{} was not saved.", shorten(&self.filename)),
+                "Nothing was saved, and no partial file was left behind.".to_string(),
+                format!("Press {SAVE} to try again."),
+            ],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -322,5 +334,19 @@ mod tests {
             "https://a.example/",
         );
         assert_eq!(offer.filename, "r.pdf");
+    }
+
+    #[test]
+    fn a_cancelled_offer_says_nothing_was_left_behind() {
+        let offer = DownloadOffer::new(
+            "https://a.example/files/report.pdf",
+            "",
+            "https://a.example/",
+        );
+        let page = offer.cancelled_page();
+        assert!(page.contains("Download cancelled"), "{page}");
+        assert!(page.contains("report.pdf was not saved"), "{page}");
+        assert!(page.contains("no partial file was left behind"), "{page}");
+        assert!(page.contains("+D to try again"), "{page}");
     }
 }
