@@ -178,6 +178,14 @@ async fn renderer_host_spawns_confined() {
     let runtime2 = TempRoot::new("runtime2");
     let outside = TempRoot::new("outside");
     std::fs::write(outside.dir.join("secret.txt"), "secret-data").unwrap();
+    let snapshot_root = TempRoot::new("storage-root");
+    let snapshot_path = snapshot_root.dir.join("storage.postcard");
+    let snapshot_bytes =
+        spiral_storage::StorageEngine::new(spiral_storage::ProfileMode::Persistent)
+            .snapshot()
+            .expect("persistent storage snapshot");
+    std::fs::write(&snapshot_path, &snapshot_bytes).unwrap();
+    let renderer_dir = snapshot_root.dir.join("renderer");
     let listener = TcpListener::bind("127.0.0.1:0").expect("probe tcp listener");
     let tcp_port = listener.local_addr().unwrap().port();
 
@@ -192,9 +200,12 @@ async fn renderer_host_spawns_confined() {
     std::env::set_var("SPIRAL_M3_08_OUTSIDE_DIR", &outside.dir);
     std::env::set_var("SPIRAL_M3_08_SECRET", outside.dir.join("secret.txt"));
     std::env::set_var("SPIRAL_M3_08_TCP_PORT", tcp_port.to_string());
+    std::env::set_var("SPIRAL_M3_08_SNAPSHOT", &snapshot_path);
 
     let probe_program = env!("CARGO_BIN_EXE_spiral-confined-probe");
-    let mut host = RendererHost::new(probe_program, &runtime2.dir, Vec::new(), None).unwrap();
+    let mut host =
+        RendererHost::new(probe_program, &runtime2.dir, Vec::new(), Some(renderer_dir)).unwrap();
+    host.set_storage_profile_root(Some(snapshot_root.dir.clone()));
     let probe_url = format!("http://127.0.0.1:{tcp_port}/probe");
     let outcome = host
         .ensure_renderer(TabId(9), &probe_url, (800.0, 600.0))
@@ -213,6 +224,7 @@ async fn renderer_host_spawns_confined() {
     std::env::remove_var("SPIRAL_M3_08_OUTSIDE_DIR");
     std::env::remove_var("SPIRAL_M3_08_SECRET");
     std::env::remove_var("SPIRAL_M3_08_TCP_PORT");
+    std::env::remove_var("SPIRAL_M3_08_SNAPSHOT");
     drop(listener);
 
     let report = std::fs::read_to_string(scratch_dir.join("probe-report.txt"))
@@ -242,6 +254,20 @@ async fn renderer_host_spawns_confined() {
     assert!(
         line("TCP_CONNECT:").starts_with("TCP_CONNECT:ERR"),
         "the renderer profile must deny the probe's own connect (the broker is the only path):\n{report}"
+    );
+    assert!(
+        line("SNAPSHOT_WRITE:").starts_with("SNAPSHOT_WRITE:ERR"),
+        "confined probe replaced the browser-only storage snapshot:\n{report}"
+    );
+    #[cfg(unix)]
+    assert!(
+        line("SNAPSHOT_READ:").starts_with("SNAPSHOT_READ:ERR"),
+        "confined probe read the browser-only storage snapshot:\n{report}"
+    );
+    assert_eq!(
+        std::fs::read(&snapshot_path).unwrap(),
+        snapshot_bytes,
+        "the browser-only storage snapshot changed after the confined spawn"
     );
     #[cfg(unix)]
     assert!(

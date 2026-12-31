@@ -31,7 +31,7 @@
 //!   silent mis-scoping.
 //!
 //! Persistence is snapshot-based: `snapshot()` serialises the
-//! durable pool (postcard, format version 1) for the browser
+//! durable pool (postcard, format version 2) for the browser
 //! process to store atomically; `restore_snapshot()` validates
 //! quota and key invariants before replacing pool state. There
 //! is no direct file I/O in this crate — where bytes land is the
@@ -190,7 +190,18 @@ struct PersistedSnapshot {
     partitions: BTreeMap<String, Partition>,
 }
 
-const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+
+/// One open IndexedDB cursor snapshot held by the engine
+/// (not persisted: cursor handles are process-local).
+#[derive(Debug)]
+pub(crate) struct CursorState {
+    pub(crate) pool_key: PoolKey,
+    pub(crate) database: String,
+    pub(crate) store: String,
+    pub(crate) entries: Vec<crate::idb::IdbCursorEntry>,
+    pub(crate) position: usize,
+}
 
 /// The origin-partitioned storage engine. Single-threaded by
 /// design: the browser process owns one engine behind its own
@@ -201,6 +212,8 @@ pub struct StorageEngine {
     config: QuotaConfig,
     partitions: HashMap<PoolKey, Partition>,
     session_areas: HashMap<(SessionId, StorageKey), WebArea>,
+    pub(crate) cursor_states: HashMap<u64, CursorState>,
+    pub(crate) next_cursor_id: u64,
     clock: u64,
 }
 
@@ -214,6 +227,8 @@ impl StorageEngine {
             config: QuotaConfig::default(),
             partitions: HashMap::new(),
             session_areas: HashMap::new(),
+            cursor_states: HashMap::new(),
+            next_cursor_id: 1,
             clock: 0,
         }
     }
@@ -226,6 +241,8 @@ impl StorageEngine {
             config,
             partitions: HashMap::new(),
             session_areas: HashMap::new(),
+            cursor_states: HashMap::new(),
+            next_cursor_id: 1,
             clock: 0,
         })
     }
@@ -896,6 +913,7 @@ impl StorageEngine {
             restored.insert((None, key), partition.clone());
         }
         self.partitions = restored;
+        self.cursor_states.clear();
         self.clock = snapshot.clock;
         Ok(())
     }

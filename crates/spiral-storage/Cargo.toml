@@ -9,5 +9,6 @@ description = "Spiral — origin-partitioned storage suite (Web Storage, Indexed
 [dependencies]
 spiral-context.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
