@@ -810,7 +810,7 @@ fn shallow_node_object(arena: &Dom, id: NodeId) -> Option<JsValue> {
 /// its arena id, live accessors, and mutating methods.
 /// Repeated lookups return the identical object.
 /// `None` for unknown ids and the document root.
-fn live_node_value(
+pub(crate) fn live_node_value(
     interp: &mut Interpreter,
     dom: &PageDom,
     listeners: &PageListeners,
@@ -1292,14 +1292,14 @@ fn enrich_document(
 
 /// Install the live `document`/`window` globals for a page
 /// whose arena DOM is `dom` (M3-24), and return the
-/// `(document, window)` values for host-side event dispatch
-/// ([`dispatch_page_event`]). Called once per navigation on
-/// a fresh runtime.
+/// `(document, window, node cache)` values for host-side event
+/// dispatch ([`dispatch_page_event`]) and live-node lookup.
+/// Called once per navigation on a fresh runtime.
 pub(crate) fn install_page_dom(
     interp: &mut Interpreter,
     dom: PageDom,
     listeners: PageListeners,
-) -> (JsValue, JsValue) {
+) -> (JsValue, JsValue, PageNodeCache) {
     // Shallow document object (review round 1): the
     // snapshot `create_document_object` recurses through
     // the whole subtree building frozen child collections
@@ -1341,7 +1341,7 @@ pub(crate) fn install_page_dom(
     interp.define_global("document", document.clone());
     interp.define_global("window", window.clone());
     interp.define_global("self", window.clone());
-    (document, window)
+    (document, window, cache)
 }
 
 /// Dispatch one lifecycle event (`DOMContentLoaded`, `load`)
@@ -1359,6 +1359,30 @@ pub fn dispatch_page_event(
     ty: &str,
     target_value: &JsValue,
 ) -> VortexResult<usize> {
+    dispatch_page_event_with_current_target(
+        vortex,
+        listeners,
+        target,
+        ty,
+        target_value,
+        target_value,
+    )
+}
+
+/// Dispatch one event to the listeners registered for
+/// `target` with separate `event.target` and
+/// `event.currentTarget` values: the click bubble uses the
+/// hit node as the target and each ancestor wrapper as the
+/// current target. `this` binds to the current target, as
+/// in [`dispatch_page_event`].
+pub fn dispatch_page_event_with_current_target(
+    vortex: &mut Vortex,
+    listeners: &PageListeners,
+    target: &str,
+    ty: &str,
+    event_target: &JsValue,
+    current_target: &JsValue,
+) -> VortexResult<usize> {
     let callbacks: Vec<JsValue> = {
         let registry = listeners.borrow();
         registry
@@ -1373,12 +1397,17 @@ pub fn dispatch_page_event(
         ran += 1;
         let event = JsObject::new("Event");
         event.set("type", JsValue::String(ty.to_string()));
-        event.set("target", target_value.clone());
-        event.set("currentTarget", target_value.clone());
-        event.set("bubbles", JsValue::Bool(target == "document"));
-        if let Err(err) =
-            vortex.call_value(callback, target_value.clone(), vec![JsValue::Object(event)])
-        {
+        event.set("target", event_target.clone());
+        event.set("currentTarget", current_target.clone());
+        event.set(
+            "bubbles",
+            JsValue::Bool(target == "document" || target.starts_with("node:")),
+        );
+        if let Err(err) = vortex.call_value(
+            callback,
+            current_target.clone(),
+            vec![JsValue::Object(event)],
+        ) {
             if first_error.is_none() {
                 first_error = Some(err);
             }
@@ -1521,6 +1550,64 @@ mod tests {
             1
         );
         assert_eq!(text_content_of(&handle.borrow(), app), "Loaded");
+    }
+
+    #[test]
+    fn dispatch_page_event_with_current_target_distinguishes_target_and_bubble() {
+        let (handle, app, body) = sample_page();
+        let listeners = new_listener_registry();
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.attach_page_dom(Rc::clone(&handle), Rc::clone(&listeners));
+        vortex
+            .execute(
+                "document.body.id = 'page'; \
+                 document.getElementById('app').addEventListener('click', function(event) { \
+                     globalThis.__app = event.target.id + '>' + event.currentTarget.id + ':' \
+                         + (event.target === event.currentTarget) + ':' \
+                         + (this === event.currentTarget); \
+                 }); \
+                 document.body.addEventListener('click', function(event) { \
+                     globalThis.__body = event.target.id + '>' + event.currentTarget.id + ':' \
+                         + (event.target === event.currentTarget) + ':' \
+                         + (this === event.currentTarget); \
+                 });",
+            )
+            .expect("listener scripts run");
+        let app_value = vortex.live_node(app).expect("app wrapper");
+        let body_value = vortex.live_node(body).expect("body wrapper");
+        assert_eq!(
+            dispatch_page_event_with_current_target(
+                &mut vortex,
+                &listeners,
+                &format!("node:{app}"),
+                "click",
+                &app_value,
+                &app_value,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            dispatch_page_event_with_current_target(
+                &mut vortex,
+                &listeners,
+                &format!("node:{body}"),
+                "click",
+                &app_value,
+                &body_value,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__app").unwrap(),
+            JsValue::String("app>app:true:true".to_string())
+        );
+        assert_eq!(
+            vortex.execute("globalThis.__body").unwrap(),
+            JsValue::String("app>page:false:true".to_string())
+        );
     }
 
     #[test]

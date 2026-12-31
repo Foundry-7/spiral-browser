@@ -14,6 +14,11 @@
 //!   pixels (not only the renderer DOM find queries);
 //! - a microtask queued by a post-paint click listener
 //!   runs and repaints the presented frame;
+//! - an element listener on the clicked band runs with the
+//!   hit node (identity-cached live wrapper) as
+//!   `event.target`;
+//! - a click on a form control dispatches element click
+//!   listeners before activation;
 //! - a pump repaint landing during a click miss exchange
 //!   (the pump was queued just before the click) reaches
 //!   the presented frame, with no later pump needed;
@@ -73,6 +78,54 @@ fn late_click_page(app_text: &str) -> String {
          <script>setTimeout(() => {{ \
          window.addEventListener('click', () => {{ \
          document.getElementById('app').textContent = 'Clicked'; }}); }}, 2000);</script>\
+         </body></html>"
+    )
+}
+
+/// A page whose click listener sits on the clicked band
+/// itself and mutates `#app` through `event.target`.
+fn element_click_page(app_text: &str) -> String {
+    format!(
+        "<html><head><title>Element Click</title></head>\
+         <body><div id=\"band\" style=\"height:60px;background-color:#336699\">band</div>\
+         <div id=\"app\">{app_text}</div>\
+         <script>const band = document.getElementById('band'); \
+         band.addEventListener('click', (event) => {{ \
+         document.getElementById('app').textContent = \
+         (event.target === band ? 'same:' : 'other:') + event.target.id; }});</script>\
+         </body></html>"
+    )
+}
+
+/// A page whose document and window click listeners report
+/// `event.target` identity and id into `#doc` / `#win`.
+fn document_click_page(doc_text: &str, win_text: &str) -> String {
+    format!(
+        "<html><head><title>Document Click</title></head>\
+         <body><div id=\"band\" style=\"height:60px;background-color:#336699\">band</div>\
+         <div id=\"doc\">{doc_text}</div><div id=\"win\">{win_text}</div>\
+         <script>const band = document.getElementById('band'); \
+         document.addEventListener('click', (event) => {{ \
+         document.getElementById('doc').textContent = \
+         'doc-' + (event.target === band ? 'same:' : 'other:') + event.target.id; }}); \
+         window.addEventListener('click', (event) => {{ \
+         document.getElementById('win').textContent = \
+         'win-' + (event.target === band ? 'same:' : 'other:') + event.target.id; }});</script>\
+         </body></html>"
+    )
+}
+
+/// A page whose checkbox click listener mutates `#state`
+/// through `event.target`, exercised on the form-control
+/// `FieldClick` path.
+fn field_click_page(state_text: &str) -> String {
+    format!(
+        "<html><head><title>Control Click</title></head>\
+         <body><form style=\"display:block\" action=\"/echo-get\" method=\"get\">\
+         <div style=\"height:60px\"><input type=\"checkbox\" id=\"cb\" name=\"agree\"> agree</div>\
+         <span id=\"state\">{state_text}</span></form>\
+         <script>document.getElementById('cb').addEventListener('click', (event) => {{ \
+         document.getElementById('state').textContent = 'on:' + event.target.id; }});</script>\
          </body></html>"
     )
 }
@@ -152,6 +205,9 @@ fn start_server() -> u16 {
                 "/late-timer" => late_timer_page("Original"),
                 "/late-click" => late_click_page("Waiting"),
                 "/late-microtask" => microtask_page("Waiting"),
+                "/element-click" => element_click_page("Waiting"),
+                "/document-click" => document_click_page("doc:waiting", "win:waiting"),
+                "/field-click" => field_click_page("off"),
                 "/tick" => tick_page(),
                 "/plain" => plain_page(),
                 "/runaway" => runaway_page(),
@@ -383,6 +439,110 @@ fn click_queued_microtask_mutates_the_presented_frame() {
         original.pixels(),
         "control: the microtask mutation differs from the presented-at-load page"
     );
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn element_click_listener_uses_hit_target_and_mutates_presented_frame() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/element-click"));
+
+    let original = expected_frame(element_click_page("Waiting"));
+    assert_eq!(
+        app.frame().pixels(),
+        original.pixels(),
+        "first presented frame must not yet show the element click mutation"
+    );
+
+    app.click_at(200.0, 30.0);
+    settle_nav(&mut app);
+    pump_until(
+        &mut app,
+        |app| app.find_text("same:band").1 == 1,
+        "element click listener",
+    );
+
+    let clicked = expected_frame(element_click_page("same:band"));
+    let expected_pixels = clicked.pixels().to_vec();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.frame().pixels() != expected_pixels.as_slice() {
+        let _ = app.poll_renderer();
+        assert!(
+            Instant::now() < deadline,
+            "presented frame never showed the element listener mutation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.frame().pixels(),
+        expected_pixels.as_slice(),
+        "element listener mutation must be what the shell presents"
+    );
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn element_click_on_text_inside_band_targets_the_element() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/element-click"));
+
+    app.click_at(12.0, 10.0);
+    settle_nav(&mut app);
+    pump_until(
+        &mut app,
+        |app| app.find_text("same:band").1 == 1,
+        "element click on band glyphs",
+    );
+    assert_eq!(app.find_text("same:band").1, 1);
+    assert_eq!(app.find_text("other:").1, 0);
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn document_and_window_click_listeners_target_the_hit_element() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/document-click"));
+
+    app.click_at(12.0, 10.0);
+    settle_nav(&mut app);
+    pump_until(
+        &mut app,
+        |app| app.find_text("doc-same:band").1 == 1 && app.find_text("win-same:band").1 == 1,
+        "document and window click listener targets",
+    );
+    assert_eq!(app.find_text("doc-same:band").1, 1);
+    assert_eq!(app.find_text("win-same:band").1, 1);
+    assert_eq!(app.find_text("other:").1, 0);
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn control_click_dispatches_element_listeners_before_activation() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/field-click"));
+    assert_eq!(app.find_text("off").1, 1);
+
+    app.click_at(20.0, 18.0);
+    settle_nav(&mut app);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = app.poll_renderer();
+        if app.find_text("on:cb").1 == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "control click listener never ran (error: {:?})",
+            app.navigation_error()
+        );
+        assert_eq!(app.navigation_error(), None);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.find_text("on:cb").1, 1);
     assert_eq!(app.navigation_error(), None);
 }
 

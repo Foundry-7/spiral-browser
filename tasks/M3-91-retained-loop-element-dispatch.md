@@ -1,9 +1,9 @@
 ---
 id: M3-91
 title: Element-target listener dispatch on the retained loop
-status: todo
+status: done
 branch: task/M3-91
-agent:
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-71
 owns:
@@ -47,10 +47,65 @@ in `spiral-renderer.rs` returns `None` until then.
 
 `main.rs --window` → `ShellApp::click_at` → renderer
 `dispatch_click_listeners` → element listeners run with
-the hit node as `event.target`. `retained_event_loop.rs`
-gains an element-listener case (listener on the clicked
-band itself, mutating by id via `event.target`).
+the hit node as `event.target`. Clicks that land on an
+enabled form control go `ShellApp::click_at` →
+`BrowserToRenderer::FieldClick` → renderer
+`dispatch_click_listeners` → `field_click` activation.
+`retained_event_loop.rs` covers both an element listener on
+the clicked band itself (mutating by id via `event.target`)
+and a control click listener before activation.
 
 ## Result
 
-_Not started._
+Done. Fix round for PR #237 review blockers.
+
+What changed:
+
+- `spiral-renderer`: `dispatch_click_listeners` now
+  resolves the event target to the nearest Element ancestor of
+  the layout hit (a text-run hit no longer becomes a Text-node
+  `event.target`), walks only Element nodes in the bubble
+  chain, and dispatches the `document`/`window` stages through
+  `dispatch_page_event_with_current_target` with the same
+  resolved hit element as `event.target` (falling back to the
+  document/window wrapper on empty viewport space).
+- Tests: `retained_event_loop.rs` adds
+  `element_click_on_text_inside_band_targets_the_element`
+  (clicking the band glyphs at `(12, 10)` still targets `#band`)
+  and
+  `document_and_window_click_listeners_target_the_hit_element`
+  (document and window listeners both see `event.target === band`
+  on a glyph click).
+- `spiral-vortex`: corrected the `install_page_dom` doc comment
+  to describe its `(document, window, node cache)` triple.
+- Earlier M3-91 work still in this PR: `spiral-vortex`
+  `Vortex::live_node(id)` over the identity-cached
+  `live_node_value` builder; public
+  `dispatch_page_event_with_current_target` with separate
+  `event.target`/`event.currentTarget`; renderer
+  `RetainedRuntime::live_node`; `field_click` target walk
+  factored into `form_control_hit`, with `FieldClick` dispatching
+  click listeners on enabled form controls before activation;
+  element-listener and control-click tests; `CHANGELOG.md`
+  records the user-visible change.
+
+Commands run in this worktree (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo fmt --all` — clean.
+- `cargo test -p spiral-browser --test retained_event_loop
+  document_and_window_click_listeners_target_the_hit_element` —
+  first run failed on the new test's expected text prefix (test
+  expectation bug, fixed by prefixing the page's document/window
+  report strings); reran: 1 passed.
+- `cargo test -p spiral-browser --test retained_event_loop` —
+  10 passed, 0 failed.
+- `cargo test -p spiral-vortex` — 241 unit passed (2 ignored) +
+  38 surface passed, 0 failed.
+- `just check` — **ALL GREEN** (fmt, clippy `-D warnings`, full
+  workspace tests and doc-tests, build, orphan-exports,
+  tool-coverage, doc-drift 0 findings).
+
+Leftovers: none. Element listeners remain click-only on
+this loop; the broader event/observer surface stays in
+M4-21.
