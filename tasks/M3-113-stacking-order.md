@@ -1,9 +1,9 @@
 ---
 id: M3-113
 title: Full stacking-context paint order
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-113
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-78
 owns:
