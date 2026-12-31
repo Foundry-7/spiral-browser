@@ -61,8 +61,9 @@ parity is M3-64).
 
 ## Result
 
-Implemented M3-128 in Gyre's font-bytes path, keeping all changes
-inside `owns:` (plus `Cargo.lock` and `CHANGELOG.md`):
+Implemented M3-128 in Gyre's font-bytes path, with changes inside
+`owns:` (plus the widened-scope paths named below, `Cargo.lock` and
+`CHANGELOG.md`):
 
 - **Decoder (`crates/spiral-gyre/src/woff.rs`).** New private module
   re-exported through `fonts`: `decode_font_bytes`,
@@ -98,23 +99,38 @@ inside `owns:` (plus `Cargo.lock` and `CHANGELOG.md`):
 - **Audit-named doc line.** `docs/product-feature-map.md` moved
   M3-128 from its open column to landed (the path
   `scripts/audit-doc-drift.sh` named when the task flipped to done).
-- **Scope note (outside `owns:`).** The renderer's `format()` hint
-  allowlist in `crates/spiral-browser/src/bin/spiral-renderer.rs`
-  (M3-69) still skips explicit `format('woff')`/`format('woff2')`
-  candidates; WOFF/WOFF2 candidates with a bare `url(...)` or `data:`
-  reference now decode end to end. That file is not in this task's
-  `owns:`, so it was not edited; the new `page_fonts` WOFF/WOFF2
-  routes exercise the bare-`url(...)` path and the data-URL path goes
-  through the same `is_valid_font_bytes` decoder.
+- **Fix round: `format()` hints and CI advisories.** Widened scope
+  beyond `owns:` (why recorded here): `spiral-renderer.rs`'s
+  `format()` allowlist now accepts `woff` and `woff2`, so the
+  canonical `src: url(/f.woff2) format('woff2')` candidate reaches the
+  decoder instead of being skipped; `page_fonts.rs` adds
+  `/webfont-woff-format` and `/webfont-woff2-format` loopback routes
+  asserting pixel-for-pixel serif output. `Cargo.lock` moves
+  `zbus`/`zbus_macros` to 5.19.2 and `zvariant` to 5.15.2 (with
+  `zvariant_utils` 4.2.1), clearing RUSTSEC-2026-0740 and
+  RUSTSEC-2026-0741. `eventsource-stream` 0.2.3 has no fixed release,
+  so `deny.toml` carries a reasoned time-boxed ignore for
+  RUSTSEC-2026-0733 and the exit is tracked in
+  `tasks/M3-133-eventsource-stream-bom-ignore.md` (the M3-102
+  pattern); the ignore and that task file are the widened-scope paths.
+  `CHANGELOG.md` records both. The `check` CI job failure on the
+  reviewed head was not included in `.agent/fix.md` (only the `deny`
+  job log was); every `just check` step reproduced green locally and
+  the new head's CI run is the evidence for `check`.
 
 Verification (exact commands, final code):
 
-- `bash scripts/doctor.sh` — healthy (all checks ok).
-- `cargo test -p spiral-gyre --lib woff::tests` — 4 passed, 0 failed.
+- `cargo update -p zbus --precise 5.19.2` — updated zbus/zbus_macros
+  to 5.19.2, zvariant to 5.15.2, zvariant_utils to 4.2.1.
+- `cargo update -p eventsource-stream` — 0 packages locked (no newer
+  release).
+- `cargo deny check advisories` — passed (only the pre-existing
+  `RUSTSEC-2026-0724` advisory-not-detected warning).
+- `cargo deny check` — advisories, bans, licences and sources all ok
+  (duplicate warnings only).
+- `cargo fmt --check` — clean (no output).
 - `cargo test -p spiral-browser --test page_fonts` — 5 passed,
-  0 failed, 1 ignored (screenshot capture); accept command 1.
-- `cargo clippy --locked -p spiral-gyre -p spiral-browser
-  --all-targets -- -D warnings` — clean (only the pre-existing
-  workspace manifest warnings).
+  0 failed, 1 ignored (screenshot capture); accept command 1,
+  including the new `format('woff')`/`format('woff2')` cases.
 - `just check` — **ALL GREEN** (fmt, clippy, full test suite, build,
   orphan exports, tool-coverage and doc drift); accept command 2.

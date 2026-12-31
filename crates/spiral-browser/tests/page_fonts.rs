@@ -486,6 +486,30 @@ fn font_respond(
                 text,
             ),
         ),
+        "/webfont-woff-format" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/serif.woff) format('woff')", "")
+                ),
+                probe,
+                text,
+            ),
+        ),
+        "/webfont-woff2-format" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/serif.woff2) format('woff2')", "")
+                ),
+                probe,
+                text,
+            ),
+        ),
         "/webfont-woff2-bold" => (
             ok,
             html.to_string(),
@@ -671,6 +695,19 @@ fn downloaded_web_fonts_join_selection_and_refusals_fall_back() {
         open_font_page(&mut app, port, "/webfont-woff2"),
         serif,
         "WOFF 2.0 @font-face draws exactly the serif face"
+    );
+    // The canonical `format('woff')`/`format('woff2')`
+    // hints must reach the decoder rather than skipping the
+    // candidate (M3-128 review fix).
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-woff-format"),
+        serif,
+        "format('woff') candidate decodes and draws the serif face"
+    );
+    assert_eq!(
+        open_font_page(&mut app, port, "/webfont-woff2-format"),
+        serif,
+        "format('woff2') candidate decodes and draws the serif face"
     );
     assert_eq!(
         open_font_page(&mut app, port, "/webfont-woff2-bold"),
