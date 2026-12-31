@@ -466,7 +466,7 @@ with integration sketch required before any task is claimed.
 
 - **M3 — passed 2026-12-31:** Gate M3 (`gates/M3.md`) is passed
   with every row Met; M3 leftovers such as M3-04, M3-10, M3-65,
-  M3-101, M3-114, M3-115, M3-128..M3-130 stay claimable under the
+  M3-114, M3-115, M3-129, M3-130 stay claimable under the
   M3 task IDs as backlog drains.
 - **M4 — daily-driver desktop and web-platform baseline:** §3 spine,
   §4 vault (passkeys per its spike), §5 site controls, §6
