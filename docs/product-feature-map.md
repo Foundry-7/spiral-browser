@@ -58,13 +58,13 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Agent (MCP) server started from the browser | M3-61 | — |
 | Page JavaScript execution | M3-24, M3-45, M3-71, M3-90, M3-10, M3-91 | M3-72, M3-74, M3-75, M3-103, M3-104 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
-| Media evaluation (MSE/ClearKey; Widevine gate) | — | M3-04 |
+| Media evaluation (MSE/ClearKey; Widevine gate) | M3-04 | — |
 | WebDriver BiDi subset | M3-05 | M3-88, M3-89 |
 | Measurement closure (corpus, layout WPT, Speedometer) | M3-06, M3-46, M3-101 | M3-100, M3-94, M3-95, M3-98 |
 | Networking 2 (HTTP/2, PSL, hardening), JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78 | M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-113, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | M3-31 | M3-120, M3-121 |
-| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96, M3-129 | M3-04, M3-65, M3-114, M3-115, M3-130, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
+| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96, M3-129 | M3-65, M3-114, M3-115, M3-130, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
 
 §3–§7 hold the full inventory and the detailed candidates; the
 2026-12-31 platform tasks are listed in §6.1 and the sections below
@@ -104,8 +104,8 @@ and M3-02 explicitly left settings/downloads UI surfaces open.
   from the start). Next, straight after basic tabs: two tabs side by
   side, which Chrome 145 and Firefox 149 both added in 2026. Later:
   hover previews, and a sidebar for bookmarks, history and downloads.
-  Muting a tab and media controls on it wait for sound, which needs
-  the M3-04 media decision first.
+  Muting a tab and media controls on it wait for sound, which ADR 0057
+  decides and M4-14 implements.
 - **Workspaces with separate sign-ins.** Named tab sets inside one
   profile, each with its own cookies and site storage, so two
   accounts on one site work side by side. History, bookmarks and
@@ -271,7 +271,7 @@ MathML). All M4/M5 tasks are `todo`; `gates/M4.md` holds the M4 rows.
   - M4-13 remaining colour-font tables, TTC/OTC collections and
     `font-palette` (closes M3-128..M3-130's gaps).
 - **Audio, video and captions**
-  - M3-04 widened to evaluate baseline non-DRM `<audio>`/`<video>`,
+  - M3-04 (ADR 0057) evaluated baseline non-DRM `<audio>`/`<video>`,
     container/codec and licensing choices, WebVTT, WebCodecs and
     MSE/EME/ClearKey (Widevine default no).
   - M4-14 audio/video playback core; M4-15 WebVTT captions.
@@ -465,7 +465,7 @@ with integration sketch required before any task is claimed.
 ## 10. Phasing (behavioural exits, no dates)
 
 - **M3 — passed 2026-12-31:** Gate M3 (`gates/M3.md`) is passed
-  with every row Met; M3 leftovers such as M3-04, M3-65,
+  with every row Met; M3 leftovers such as M3-65,
   M3-114, M3-115, M3-130 stay claimable under the
   M3 task IDs as backlog drains.
 - **M4 — daily-driver desktop and web-platform baseline:** §3 spine,
