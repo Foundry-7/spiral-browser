@@ -51,9 +51,9 @@ use std::time::{Duration, Instant};
 
 use spiral_crypto::Crypto;
 
-use crate::advisory_classify::{Claim, RiskLabel};
-use crate::advisory_escalation::EscalationPayload;
-use crate::advisory_voice::{parse_claim_lines, AdvisoryVoice, VoiceError};
+use advisory_tier1::{parse_claim_lines, AdvisoryVoice, VoiceError};
+use spiral_advisory_core::advisory_classify::{Claim, RiskLabel};
+use spiral_advisory_core::advisory_payload::EscalationPayload;
 
 /// Per-call kill timeout for one `llama-completion` run, mirroring
 /// the Tier 1 shim timeout. A single verbalisation generates at
@@ -485,9 +485,9 @@ pub fn bonsai_voice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::advisory::{CertificateState, FormSignal, PageSignals};
-    use crate::advisory_classify::assess;
-    use crate::advisory_escalation::build_payload;
+    use spiral_advisory_core::advisory::{CertificateState, FormSignal, PageSignals};
+    use spiral_advisory_core::advisory_classify::assess;
+    use spiral_advisory_core::advisory_payload::build_payload;
 
     /// SHA-256 of the 25-byte fixture content below.
     const FAKE_SHA256: &str = "e53e6f04a63d04c89832e09226c8d7f21290c0d652d0a214c3c191104d39ea51";
@@ -816,12 +816,15 @@ mod tests {
             Err(other) => panic!("expected Ok or typed open refusal, got {other:?}"),
         };
         let payload = phishing_payload();
-        match crate::advisory_voice::verbalise_verified(&*voice, &payload) {
+        match advisory_tier1::verbalise_verified(&*voice, &payload) {
             Ok(verified) => {
                 assert_eq!(verified.voice, "bonsai-1bit-4b");
                 assert_eq!(verified.advisory.label, payload.label);
-                crate::advisory_classify::verify_advisory(&verified.advisory, &payload.facts)
-                    .expect("re-verify");
+                spiral_advisory_core::advisory_classify::verify_advisory(
+                    &verified.advisory,
+                    &payload.facts,
+                )
+                .expect("re-verify");
             }
             Err(VoiceError::Refused { .. })
             | Err(VoiceError::MalformedOutput { .. })

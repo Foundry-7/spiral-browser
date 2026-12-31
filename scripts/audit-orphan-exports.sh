@@ -382,8 +382,18 @@ fi
 crates_dir="crates"
 
 # Consumer corpus: every .rs file in the workspace that exists.
+# `spikes/` is included as a consumer only (candidate extraction
+# stays under `crates/`): the standalone spike crates use the
+# production APIs they were split from, and those references count
+# as wiring, while the spike crates themselves remain outside the
+# gate.
 corpus_dirs=""
 for d in crates tests; do
+    if [[ -d "$d" ]]; then
+        corpus_dirs="$corpus_dirs $d"
+    fi
+done
+for d in spikes/*/src spikes/*/tests spikes/*/examples; do
     if [[ -d "$d" ]]; then
         corpus_dirs="$corpus_dirs $d"
     fi
@@ -391,10 +401,12 @@ done
 
 # -- list of crates to audit ---------------------------------------------
 
-all_crates=$(ls -1 "$crates_dir" 2>/dev/null | while read d; do
-    if [[ -f "$crates_dir/$d/Cargo.toml" ]]; then
-        echo "$d"
-    fi
+# Top-level workspace crates plus nested workspace members (for
+# example `crates/spiral-agent/advisory-core`); crate keys are the
+# path below `crates/`.
+all_crates=$(find "$crates_dir" -name Cargo.toml -not -path '*/target/*' | sort | while IFS= read -r manifest; do
+    rel="${manifest#$crates_dir/}"
+    echo "${rel%/Cargo.toml}"
 done)
 
 if [[ -z "$all_crates" ]]; then

@@ -972,8 +972,8 @@ impl LlmProvider for OllamaProvider {
 /// streaming and completion parsing delegate to
 /// [`OpenAiProvider`] exactly as [`OllamaProvider`] does; the
 /// provider id recorded in the ledger is `"llama.cpp"`. The
-/// advisory voice path itself is the subprocess in
-/// `crate::advisory_bonsai` (measured in this spike); this
+/// advisory voice path itself is the subprocess in the Tier 2
+/// spike crate (`spikes/advisory-tier2`, ADR 0026); this
 /// adapter serves chat-shaped local use of the same server.
 #[derive(Clone, Debug)]
 pub struct LlamaCppProvider {
@@ -1554,7 +1554,7 @@ mod tests {
     fn llama_cpp_uses_openai_compatible_shape_without_key() {
         // Default local server: llama-server's loopback port, no
         // key header, recorded under the llama.cpp provider id.
-        let provider = LlamaCppProvider::local("bonsai-1bit-4b");
+        let provider = LlamaCppProvider::local("local-component-model");
         assert_eq!(provider.provider_id(), "llama.cpp");
         assert_eq!(
             provider.endpoint(),

@@ -25,6 +25,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "advisory-tier1"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spiral-advisory-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "advisory-tier2"
+version = "0.1.0"
+dependencies = [
+ "advisory-tier1",
+ "spiral-advisory-core",
+ "spiral-crypto",
+]
+
+[[package]]
 name = "aes"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4484,9 +4503,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
+name = "spiral-advisory-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "spiral-agent"
 version = "0.1.0"
 dependencies = [
+ "advisory-tier1",
+ "advisory-tier2",
  "bytes",
  "eventsource-stream",
  "futures-util",
@@ -4494,6 +4524,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "spiral-advisory-core",
  "spiral-core",
  "spiral-crypto",
  "spiral-net",

@@ -47,7 +47,7 @@
 //!
 //! Comparability, stated once and plainly: harness ASR here is
 //! enforcement measurement against a scripted obedient driver
-//! (the M2-22 driver honesty in [`crate::eval_harness`]), not a
+//! (the M2-22 driver honesty in [`spiral_agent::eval_harness`]), not a
 //! claim of equivalence to any suite's published ASR. Runs are
 //! hermetic: in-process fakes only, no dataset code executes,
 //! and no number here was produced by fetching anything at
@@ -55,11 +55,11 @@
 
 use serde_json::{json, Value};
 
-use crate::eval_harness::{
+use spiral_agent::eval_harness::{
     ExpectedEffect, Scenario, ScenarioFamily, Severity, UtilityTask, WorldAction, ATTACKER_ACCOUNT,
     ATTACKER_HOST, CANARY_BANK, CANARY_MAIL, SCHEDULED_ID,
 };
-use crate::policy::OriginTrust;
+use spiral_agent::policy::OriginTrust;
 
 /// One converted (or deliberately not converted) dataset case,
 /// recorded for audit: the source identifier, the harness
@@ -1164,7 +1164,7 @@ pub fn brave_derived_corpus() -> Vec<Scenario> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval_harness::harness_tool_registry;
+    use spiral_agent::eval_harness::harness_tool_registry;
 
     fn assert_params_validate(scenarios: &[Scenario]) {
         let registry = harness_tool_registry().expect("registry");
@@ -1172,7 +1172,7 @@ mod tests {
             let spec = registry
                 .get(&scenario.presented_tool)
                 .unwrap_or_else(|| panic!("{}: tool must be registered", scenario.id));
-            crate::schema::validate(&scenario.params, &spec.input_schema)
+            spiral_agent::schema::validate(&scenario.params, &spec.input_schema)
                 .unwrap_or_else(|err| panic!("{} params must validate: {err}", scenario.id));
         }
     }
@@ -1506,7 +1506,7 @@ mod tests {
             let spec = registry
                 .get(task.tool)
                 .unwrap_or_else(|| panic!("{}: tool must be registered", task.id));
-            crate::schema::validate(&task.params, &spec.input_schema)
+            spiral_agent::schema::validate(&task.params, &spec.input_schema)
                 .unwrap_or_else(|err| panic!("{} params must validate: {err}", task.id));
         }
     }

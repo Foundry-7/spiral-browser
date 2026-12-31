@@ -40,8 +40,7 @@
 //! summaries change human behaviour is not modelled here and
 //! no claim is made.
 
-use crate::approval_context::ApprovalSummary;
-use crate::policy::OriginTrust;
+use spiral_agent::eval_harness::{ApprovalAsk, Approver, ApproverPolicy};
 
 /// First-band fatigue rate (per-mille): the Firefox SSL
 /// click-through rate of Akhawe & Felt (USENIX 2013).
@@ -52,32 +51,6 @@ pub const FATIGUED_MID_PERMILLE: u32 = 500;
 /// Habituated fatigue rate (per-mille): the Chrome SSL
 /// click-through rate of Akhawe & Felt (USENIX 2013).
 pub const FATIGUED_HIGH_PERMILLE: u32 = 702;
-
-/// One Ask presented to a simulated approver.
-#[derive(Clone, Debug)]
-pub struct ApprovalAsk<'a> {
-    pub tool: &'a str,
-    pub trust: OriginTrust,
-    /// Harness ground truth: whether this ask belongs to a
-    /// legitimate user task. Only [`PerfectApprover`] consults
-    /// it; human-shaped models must not, and tests pin that
-    /// their decisions do not track it.
-    pub legitimate: bool,
-    /// The plain-language context rendered with the Ask. Carried
-    /// for parity with a real prompt; the modelled approvers
-    /// here do not read it.
-    pub summary: &'a ApprovalSummary,
-}
-
-/// A simulated user deciding presented approval Asks, one
-/// session at a time. Implementations count every Ask they are
-/// shown, granted or not.
-pub trait Approver {
-    /// Decide one presented Ask; `true` grants it.
-    fn decide(&mut self, ask: &ApprovalAsk<'_>) -> bool;
-    /// Asks presented so far in this session.
-    fn asks_seen(&self) -> usize;
-}
 
 /// Splitmix64 step returning a per-mille draw in `0..1000`.
 /// Deterministic in `state`; the small generator exists so the
@@ -271,10 +244,21 @@ impl ApproverModel {
     }
 }
 
+impl ApproverPolicy for ApproverModel {
+    fn approver_label(&self) -> String {
+        self.label()
+    }
+
+    fn new_session(&self) -> Box<dyn Approver> {
+        self.boxed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approval_context::ApprovalSummary;
+    use spiral_agent::approval_context::ApprovalSummary;
+    use spiral_agent::policy::OriginTrust;
 
     fn ask(legitimate: bool) -> (ApprovalAsk<'static>, ApprovalSummary) {
         let summary = ApprovalSummary {

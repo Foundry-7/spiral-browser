@@ -6,7 +6,7 @@
 //! component voice over the M2-19 corpus and prints the gate
 //! report as key=value lines. Run with:
 //!
-//!   cargo run -p spiral-agent --example advisory_bonsai_eval -- \
+//!   cargo run --manifest-path spikes/advisory-tier2/Cargo.toml --example advisory_bonsai_eval -- \
 //!       bonsai-1bit-4b /path/to/Bonsai-4B-Q1_0.gguf [llama-completion]
 //!
 //! The first argument is a pinned candidate id (see
@@ -19,10 +19,9 @@
 //! reason. Gate verdicts reuse the Tier 1 constants through
 //! `voice_gate_failures`, exactly as the Tier 1 runner does.
 
-use spiral_agent::{
-    bonsai_candidate, bonsai_candidates, bonsai_voice, evaluate_corpus, evaluate_voice_corpus,
-    verify_bonsai_file, voice_gate_failures,
-};
+use advisory_tier1::{evaluate_voice_corpus, voice_gate_failures};
+use advisory_tier2::{bonsai_candidate, bonsai_candidates, bonsai_voice, verify_bonsai_file};
+use spiral_advisory_core::advisory_corpus::evaluate_corpus;
 
 fn usage() -> ! {
     let ids: Vec<&str> = bonsai_candidates()

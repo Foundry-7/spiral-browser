@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/spiral-core",
+    "crates/spiral-agent/advisory-core",
     "crates/spiral-browser",
     "crates/spiral-css",
     "crates/spiral-gyre",
@@ -24,6 +25,7 @@ members = [
     "crates/spiral-storage",
     "crates/spiral-agent",
 ]
+exclude = ["spikes"]
 resolver = "2"
 
 [workspace.package]

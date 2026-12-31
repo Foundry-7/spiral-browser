@@ -19,26 +19,11 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::advisory::Fact;
-use crate::advisory_classify::{Assessment, RiskLabel};
 use crate::contracts::{ChatRequest, ChatResponse};
 use crate::provider::{ProviderClient, ProviderError};
-
-/// Schema version of [`EscalationPayload`].
-pub const ESCALATION_SCHEMA_VERSION: u32 = 1;
-
-/// Facts-only escalation payload. The complete field list is the
-/// structural exclusion guarantee: facts (templated from
-/// structural signals), the Tier 0 label, and its score. There
-/// is no field for page text, form values, credentials, URLs
-/// with queries, or anything else a page could plant.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EscalationPayload {
-    pub schema_version: u32,
-    pub label: RiskLabel,
-    pub score: u32,
-    pub facts: Vec<Fact>,
-}
+pub use spiral_advisory_core::advisory_payload::{
+    build_payload, EscalationPayload, ESCALATION_SCHEMA_VERSION,
+};
 
 /// Explicit per-action consent for one escalation. `granted` must
 /// be true and `action_id` must name the action being consented
@@ -83,19 +68,6 @@ pub enum EscalationError {
     Provider(#[from] ProviderError),
     #[error("payload serialisation failed: {0}")]
     Serialise(String),
-}
-
-/// Build the facts-only payload from a verified Tier 0
-/// assessment. Takes the assessment by type: signals, page text
-/// and form values are not reachable from here at all.
-#[must_use]
-pub fn build_payload(assessment: &Assessment) -> EscalationPayload {
-    EscalationPayload {
-        schema_version: ESCALATION_SCHEMA_VERSION,
-        label: assessment.classification.label,
-        score: assessment.classification.score,
-        facts: assessment.facts.clone(),
-    }
 }
 
 /// The chat request carrying one payload: a fixed system prompt

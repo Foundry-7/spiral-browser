@@ -6,8 +6,8 @@
 //! the M2-19 corpus and prints the gate report as key=value
 //! lines. Run with:
 //!
-//!   cargo run -p spiral-agent --example advisory_tier1_eval
-//!   cargo run -p spiral-agent --example advisory_tier1_eval -- permissive-string
+//!   cargo run --manifest-path spikes/advisory-tier1/Cargo.toml --example advisory_tier1_eval
+//!   cargo run --manifest-path spikes/advisory-tier1/Cargo.toml --example advisory_tier1_eval -- permissive-string
 //!
 //! The default (no argument) is the M2-24 guided control; the
 //! `permissive-string` argument selects the M2-31 permissive
@@ -17,10 +17,11 @@
 //! unsupported-platform refusal and the report shows zero
 //! coverage (the honest off-macOS measurement).
 
-use spiral_agent::{
-    apple_foundation_voice, apple_permissive_string_voice, evaluate_corpus, evaluate_voice_corpus,
+use advisory_tier1::{
+    apple_foundation_voice, apple_permissive_string_voice, evaluate_voice_corpus,
     voice_gate_failures, AdvisoryVoice,
 };
+use spiral_advisory_core::advisory_corpus::evaluate_corpus;
 
 fn main() {
     let mode_arg = std::env::args().nth(1);
