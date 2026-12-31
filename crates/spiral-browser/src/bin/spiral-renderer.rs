@@ -1026,15 +1026,961 @@ async fn page_stylesheet(
     (sheet, font_faces)
 }
 
-/// One image reference collected for loading (M3-52):
-/// an `<img>` element's `src` (with its node id for layout
-/// sizing and its `integrity`), or a CSS `background-image`
-/// URL found by resolving styles against the page sheet.
+/// One resolved `srcset` candidate (M3-65): its absolute
+/// URL and parsed width/density descriptor. Candidates
+/// with no descriptor default to a density of 1x.
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, PartialEq)]
+struct SrcsetCandidate {
+    url: String,
+    descriptor: SrcsetDescriptor,
+}
+
+/// The descriptor a `srcset` candidate carries.
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SrcsetDescriptor {
+    /// A width descriptor (`400w`), in CSS pixels.
+    Width(u32),
+    /// A density descriptor (`2x`).
+    Density(f32),
+}
+
+/// The viewport facts candidate selection evaluates against
+/// (M3-65): the logical viewport size for `sizes` and the
+/// device pixel ratio for density comparisons.
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Copy)]
+struct SrcsetSelectionContext {
+    viewport_width: f32,
+    viewport_height: f32,
+    device_pixel_ratio: f32,
+}
+
+#[cfg(any(unix, windows))]
+impl SrcsetSelectionContext {
+    fn new(viewport_width: f32, viewport_height: f32, scale: f32) -> Self {
+        Self {
+            viewport_width: if viewport_width.is_finite() && viewport_width > 0.0 {
+                viewport_width
+            } else {
+                0.0
+            },
+            viewport_height: if viewport_height.is_finite() && viewport_height > 0.0 {
+                viewport_height
+            } else {
+                0.0
+            },
+            device_pixel_ratio: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
+        }
+    }
+
+    fn default_source_size(self) -> f32 {
+        if self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Parse a `srcset` attribute (M3-65) into resolved
+/// candidates: comma-separated URL + optional width/density
+/// descriptor entries, with the HTML tokenizer's trailing-
+/// comma rule and parenthesis-aware descriptor tokens.
+/// Invalid candidates are logged and skipped; a candidate
+/// with no descriptor defaults to `1x`.
+#[cfg(any(unix, windows))]
+fn parse_srcset(value: &str, document: &Url) -> Vec<SrcsetCandidate> {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum DescriptorState {
+        InDescriptor,
+        InParens,
+        AfterDescriptor,
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut candidates = Vec::new();
+    while i < len {
+        while i < len && (chars[i].is_ascii_whitespace() || chars[i] == ',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len && !chars[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut url: String = chars[start..i].iter().collect();
+        let mut descriptors: Vec<String> = Vec::new();
+        if url.ends_with(',') {
+            while url.ends_with(',') {
+                url.pop();
+            }
+        } else {
+            while i < len && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut current = String::new();
+            let mut state = DescriptorState::InDescriptor;
+            while i < len {
+                let c = chars[i];
+                match state {
+                    DescriptorState::InDescriptor => {
+                        if c.is_ascii_whitespace() {
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                            }
+                            i += 1;
+                            state = DescriptorState::AfterDescriptor;
+                        } else if c == ',' {
+                            i += 1;
+                            break;
+                        } else if c == '(' {
+                            current.push(c);
+                            i += 1;
+                            state = DescriptorState::InParens;
+                        } else {
+                            current.push(c);
+                            i += 1;
+                        }
+                    }
+                    DescriptorState::InParens => {
+                        current.push(c);
+                        i += 1;
+                        if c == ')' {
+                            state = DescriptorState::InDescriptor;
+                        }
+                    }
+                    DescriptorState::AfterDescriptor => {
+                        if c.is_ascii_whitespace() {
+                            i += 1;
+                        } else if c == ',' {
+                            i += 1;
+                            break;
+                        } else {
+                            state = DescriptorState::InDescriptor;
+                            current.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if matches!(
+                state,
+                DescriptorState::InDescriptor | DescriptorState::InParens
+            ) && !current.is_empty()
+            {
+                descriptors.push(current);
+            }
+        }
+        if url.is_empty() {
+            continue;
+        }
+        let descriptor = match parse_srcset_descriptors(&descriptors) {
+            Ok(descriptor) => descriptor,
+            Err(reason) => {
+                eprintln!("spiral-renderer: srcset candidate {url:?} skipped: {reason}");
+                continue;
+            }
+        };
+        match Url::parse_with_base(&url, document) {
+            Ok(resolved) => candidates.push(SrcsetCandidate {
+                url: resolved.as_str().to_string(),
+                descriptor,
+            }),
+            Err(err) => {
+                eprintln!("spiral-renderer: unresolvable srcset URL {url:?}: {err}");
+            }
+        }
+    }
+    candidates
+}
+
+/// Parse a candidate's descriptor tokens into one width or
+/// density descriptor, defaulting to `1x` when there are
+/// none. An invalid, repeated or conflicting descriptor
+/// drops the candidate (M3-65).
+#[cfg(any(unix, windows))]
+fn parse_srcset_descriptors(descriptors: &[String]) -> Result<SrcsetDescriptor, &'static str> {
+    let mut width: Option<u32> = None;
+    let mut density: Option<f32> = None;
+    for raw in descriptors {
+        let descriptor = raw.trim();
+        if descriptor.is_empty() {
+            continue;
+        }
+        let lower = descriptor.to_ascii_lowercase();
+        if let Some(number) = lower.strip_suffix('w') {
+            if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid width descriptor");
+            }
+            let value: u32 = number
+                .parse()
+                .map_err(|_| "integer width descriptor out of range")?;
+            if value == 0 {
+                return Err("zero width descriptor");
+            }
+            if width.is_some() || density.is_some() {
+                return Err("conflicting descriptors");
+            }
+            width = Some(value);
+        } else if let Some(number) = lower.strip_suffix('x') {
+            let first = number.chars().next();
+            if !matches!(first, Some(c) if c.is_ascii_digit() || c == '.') {
+                return Err("invalid density descriptor");
+            }
+            let value: f32 = number.parse().map_err(|_| "invalid density descriptor")?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err("density descriptor must be finite and positive");
+            }
+            if width.is_some() || density.is_some() {
+                return Err("conflicting descriptors");
+            }
+            density = Some(value);
+        } else {
+            return Err("unknown descriptor");
+        }
+    }
+    if let Some(width) = width {
+        Ok(SrcsetDescriptor::Width(width))
+    } else {
+        Ok(SrcsetDescriptor::Density(density.unwrap_or(1.0)))
+    }
+}
+
+/// Select the `srcset` candidate for the given viewport
+/// (M3-65): candidates with width descriptors compute their
+/// density as width divided by the `sizes` source size
+/// (default `100vw`); candidates with density descriptors
+/// use their descriptor directly. The candidate with the
+/// smallest density at or above the device pixel ratio
+/// wins, or the highest density when every candidate is
+/// below it, preserving source order on ties.
+#[cfg(any(unix, windows))]
+fn select_srcset_candidate(
+    candidates: &[SrcsetCandidate],
+    sizes: Option<&str>,
+    context: &SrcsetSelectionContext,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let uses_width = candidates
+        .iter()
+        .any(|candidate| matches!(candidate.descriptor, SrcsetDescriptor::Width(_)));
+    let source_size = if uses_width {
+        evaluate_source_size(sizes, context)
+    } else {
+        1.0
+    };
+    let target = context.device_pixel_ratio;
+    let mut best_above: Option<(f32, usize)> = None;
+    let mut best_below: Option<(f32, usize)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let density = match candidate.descriptor {
+            SrcsetDescriptor::Width(width) => width as f32 / source_size,
+            SrcsetDescriptor::Density(density) => density,
+        };
+        if !density.is_finite() || density <= 0.0 {
+            continue;
+        }
+        if density >= target {
+            if best_above.is_none_or(|(best, _)| density < best) {
+                best_above = Some((density, index));
+            }
+        } else if best_below.is_none_or(|(best, _)| density > best) {
+            best_below = Some((density, index));
+        }
+    }
+    best_above
+        .or(best_below)
+        .map(|(_, index)| candidates[index].url.clone())
+}
+
+/// Evaluate a `sizes` attribute against the viewport
+/// (M3-65): the first entry whose media condition matches
+/// (an entry without one always matches) supplies its
+/// source size length; `auto` and a missing or unmatched
+/// list default to `100vw`.
+#[cfg(any(unix, windows))]
+fn evaluate_source_size(sizes: Option<&str>, context: &SrcsetSelectionContext) -> f32 {
+    let Some(sizes) = sizes.map(str::trim).filter(|sizes| !sizes.is_empty()) else {
+        return context.default_source_size();
+    };
+    for entry in split_top_level_commas(sizes) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((condition, length)) = split_sizes_entry(entry) else {
+            continue;
+        };
+        let Some(length) = parse_source_size_length(length, context) else {
+            continue;
+        };
+        if length.is_finite()
+            && length > 0.0
+            && condition.is_none_or(|condition| media_condition_matches(condition, context))
+        {
+            return length;
+        }
+    }
+    context.default_source_size()
+}
+
+/// Split a comma-separated list without splitting inside
+/// parentheses (media conditions and `calc()` values).
+#[cfg(any(unix, windows))]
+fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&text[start..index]);
+                start = index + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Split one `sizes` entry into an optional media condition
+/// and its trailing source-size length token. The length is
+/// the last top-level whitespace-separated token, keeping
+/// `calc()` and similar parenthesised values together.
+#[cfg(any(unix, windows))]
+fn split_sizes_entry(entry: &str) -> Option<(Option<&str>, &str)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut token_start = 0usize;
+    let mut index = bytes.len();
+    while index > 0 {
+        index -= 1;
+        match bytes[index] {
+            b')' => depth += 1,
+            b'(' => depth -= 1,
+            byte if byte.is_ascii_whitespace() && depth <= 0 => {
+                token_start = index + 1;
+                break;
+            }
+            _ => {}
+        }
+        if index == 0 {
+            token_start = 0;
+        }
+    }
+    let token = &trimmed[token_start..];
+    if token.is_empty() {
+        return None;
+    }
+    let condition = trimmed[..token_start].trim();
+    Some((
+        if condition.is_empty() {
+            None
+        } else {
+            Some(condition)
+        },
+        token,
+    ))
+}
+
+/// Parse one `sizes` source size value: `auto` means the
+/// default source size, otherwise a CSS length.
+#[cfg(any(unix, windows))]
+fn parse_source_size_length(text: &str, context: &SrcsetSelectionContext) -> Option<f32> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("auto") {
+        return Some(context.default_source_size());
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("calc(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return parse_calc_length(inner, context);
+    }
+    parse_css_length(text, context)
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Copy)]
+struct CalcValue {
+    px: f32,
+    length: bool,
+}
+
+#[cfg(any(unix, windows))]
+struct CalcParser<'a> {
+    text: &'a str,
+    pos: usize,
+    context: SrcsetSelectionContext,
+}
+
+/// Evaluate a `sizes` `calc()` expression (M3-65): lengths
+/// and unitless scalars with `+`, `-`, `*`, `/`, unary
+/// signs and parentheses, rejecting mixed length/number
+/// addition and division by zero.
+#[cfg(any(unix, windows))]
+fn parse_calc_length(expression: &str, context: &SrcsetSelectionContext) -> Option<f32> {
+    let mut parser = CalcParser {
+        text: expression,
+        pos: 0,
+        context: *context,
+    };
+    let value = parser.sum()?;
+    parser.skip_whitespace();
+    if parser.pos != expression.len() || !value.length || !value.px.is_finite() {
+        return None;
+    }
+    Some(value.px)
+}
+
+#[cfg(any(unix, windows))]
+impl<'a> CalcParser<'a> {
+    fn skip_whitespace(&mut self) {
+        while self.pos < self.text.len() && self.text.as_bytes()[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn sum(&mut self) -> Option<CalcValue> {
+        let mut value = self.product()?;
+        loop {
+            self.skip_whitespace();
+            let operator = match self.peek() {
+                Some(b'+') => b'+',
+                Some(b'-') => b'-',
+                Some(b')') | None => break,
+                _ => return None,
+            };
+            self.pos += 1;
+            let rhs = self.product()?;
+            if value.length != rhs.length {
+                return None;
+            }
+            if operator == b'+' {
+                value.px += rhs.px;
+            } else {
+                value.px -= rhs.px;
+            }
+        }
+        Some(value)
+    }
+
+    fn product(&mut self) -> Option<CalcValue> {
+        let mut value = self.factor()?;
+        loop {
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    let rhs = self.factor()?;
+                    match (value.length, rhs.length) {
+                        (true, true) => return None,
+                        (false, false) => {
+                            value.length = false;
+                        }
+                        _ => {
+                            value.length = true;
+                        }
+                    }
+                    value.px *= rhs.px;
+                }
+                Some(b'/') => {
+                    self.pos += 1;
+                    let rhs = self.factor()?;
+                    if rhs.length || !rhs.px.is_finite() || rhs.px == 0.0 {
+                        return None;
+                    }
+                    value.px /= rhs.px;
+                }
+                Some(b')') | Some(b'+') | Some(b'-') | None => break,
+                _ => return None,
+            }
+        }
+        Some(value)
+    }
+
+    fn factor(&mut self) -> Option<CalcValue> {
+        self.skip_whitespace();
+        match self.peek()? {
+            b'(' => {
+                self.pos += 1;
+                let value = self.sum()?;
+                self.skip_whitespace();
+                if self.peek() != Some(b')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(value)
+            }
+            b'+' => {
+                self.pos += 1;
+                self.factor()
+            }
+            b'-' => {
+                self.pos += 1;
+                let mut value = self.factor()?;
+                value.px = -value.px;
+                Some(value)
+            }
+            _ => self.number(),
+        }
+    }
+
+    fn number(&mut self) -> Option<CalcValue> {
+        if self.text[self.pos..].starts_with("calc(") {
+            self.pos += 5;
+            let value = self.sum()?;
+            self.skip_whitespace();
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(value);
+        }
+        let bytes = self.text.as_bytes();
+        let start = self.pos;
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos < bytes.len() && bytes[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        if self.pos < bytes.len() && (bytes[self.pos] == b'e' || bytes[self.pos] == b'E') {
+            let mut next = self.pos + 1;
+            if next < bytes.len() && (bytes[next] == b'+' || bytes[next] == b'-') {
+                next += 1;
+            }
+            if next < bytes.len() && bytes[next].is_ascii_digit() {
+                self.pos = next;
+                while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+        }
+        let number_end = self.pos;
+        while self.pos < bytes.len()
+            && (bytes[self.pos].is_ascii_alphabetic() || bytes[self.pos] == b'%')
+        {
+            self.pos += 1;
+        }
+        let token = &self.text[start..self.pos];
+        if number_end == start {
+            return None;
+        }
+        if number_end == self.pos {
+            let px: f32 = token.parse().ok()?;
+            if !px.is_finite() {
+                return None;
+            }
+            Some(CalcValue { px, length: false })
+        } else {
+            let px = parse_css_length(token, &self.context)?;
+            Some(CalcValue { px, length: true })
+        }
+    }
+}
+
+/// Parse a CSS length to CSS pixels against the viewport.
+/// `em`/`rem` use the initial 16px font size, viewport
+/// units use the selection viewport and absolute units use
+/// the CSS 96px-per-inch anchor; a unitless value is valid
+/// only for zero and negative values are rejected.
+#[cfg(any(unix, windows))]
+fn parse_css_length(text: &str, context: &SrcsetSelectionContext) -> Option<f32> {
+    let text = text.trim().to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if bytes[i] == b'-' {
+            return None;
+        }
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut has_digit = i > digits_start;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let fraction_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_digit |= i > fraction_start;
+    }
+    if !has_digit {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let (number, unit) = text.split_at(i);
+    let value: f32 = number.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let pixels = match unit.trim() {
+        "" => {
+            if value == 0.0 {
+                0.0
+            } else {
+                return None;
+            }
+        }
+        "px" => value,
+        "em" | "rem" => value * 16.0,
+        "vw" | "vi" => value * context.viewport_width / 100.0,
+        "vh" | "vb" => value * context.viewport_height / 100.0,
+        "vmin" => value * context.viewport_width.min(context.viewport_height) / 100.0,
+        "vmax" => value * context.viewport_width.max(context.viewport_height) / 100.0,
+        "in" => value * 96.0,
+        "cm" => value * 96.0 / 2.54,
+        "mm" => value * 96.0 / 25.4,
+        "pt" => value * 96.0 / 72.0,
+        "pc" => value * 16.0,
+        _ => return None,
+    };
+    Some(pixels)
+}
+
+/// Evaluate one `sizes` media condition against the
+/// viewport: parenthesised width/height/orientation/media
+/// features joined by `and`/`or`, with `not` and `only`
+/// prefix handling. Unsupported or malformed conditions do
+/// not match.
+#[cfg(any(unix, windows))]
+fn media_condition_matches(condition: &str, context: &SrcsetSelectionContext) -> bool {
+    evaluate_media_condition(condition.trim(), context, 0)
+}
+
+#[cfg(any(unix, windows))]
+fn evaluate_media_condition(text: &str, context: &SrcsetSelectionContext, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if let Some(parts) = split_media_logical(text, "or") {
+        return parts
+            .iter()
+            .any(|part| evaluate_media_condition(part, context, depth + 1));
+    }
+    if let Some(parts) = split_media_logical(text, "and") {
+        return parts
+            .iter()
+            .all(|part| evaluate_media_condition(part, context, depth + 1));
+    }
+    if let Some(rest) = strip_media_keyword(text, "not") {
+        return !evaluate_media_condition(rest, context, depth + 1);
+    }
+    if let Some(rest) = strip_media_keyword(text, "only") {
+        return evaluate_media_condition(rest, context, depth + 1);
+    }
+    if let Some(inner) = strip_outer_parens(text) {
+        if let Some(result) = evaluate_media_feature(inner, context) {
+            return result;
+        }
+        return evaluate_media_condition(inner, context, depth + 1);
+    }
+    if let Some(result) = evaluate_media_feature(text, context) {
+        return result;
+    }
+    text.eq_ignore_ascii_case("screen") || text.eq_ignore_ascii_case("all")
+}
+
+#[cfg(any(unix, windows))]
+fn strip_media_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let trimmed = text.trim_start();
+    if trimmed.len() < keyword.len() {
+        return None;
+    }
+    if !trimmed.as_bytes()[..keyword.len()].eq_ignore_ascii_case(keyword.as_bytes()) {
+        return None;
+    }
+    let rest = trimmed[keyword.len()..].trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('(') || rest.len() < trimmed.len() - keyword.len() {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn split_media_logical(text: &str, keyword: &str) -> Option<Vec<String>> {
+    let tokens = top_level_media_tokens(text);
+    if !tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case(keyword))
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for token in tokens {
+        if token.eq_ignore_ascii_case(keyword) {
+            parts.push(current.join(" "));
+            current.clear();
+        } else {
+            current.push(token);
+        }
+    }
+    parts.push(current.join(" "));
+    Some(parts)
+}
+
+#[cfg(any(unix, windows))]
+fn top_level_media_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (index, c) in text.char_indices() {
+        if start.is_none() {
+            if c.is_ascii_whitespace() {
+                continue;
+            }
+            start = Some(index);
+        }
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && c.is_ascii_whitespace() {
+            if let Some(token_start) = start.take() {
+                if index > token_start {
+                    tokens.push(&text[token_start..index]);
+                }
+            }
+        }
+    }
+    if let Some(token_start) = start {
+        tokens.push(&text[token_start..]);
+    }
+    tokens
+}
+
+#[cfg(any(unix, windows))]
+fn strip_outer_parens(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (index, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && index + c.len_utf8() != text.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Some(text[1..text.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+/// Evaluate one parenthesised media feature. Returns
+/// `None` when the text is not a feature (a grouping to
+/// descend into instead).
+#[cfg(any(unix, windows))]
+fn evaluate_media_feature(text: &str, context: &SrcsetSelectionContext) -> Option<bool> {
+    let inner = text.trim();
+    if let Some(result) = evaluate_media_range(inner, context) {
+        return Some(result);
+    }
+    let (name, value) = split_top_level_colon(inner)?;
+    let name = name.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Some(false);
+    }
+    let result =
+        match name.as_str() {
+            "width" | "device-width" => parse_css_length(&value, context)
+                .is_some_and(|limit| (context.viewport_width - limit).abs() < 1e-3),
+            "min-width" | "min-device-width" => parse_css_length(&value, context)
+                .is_some_and(|limit| context.viewport_width >= limit),
+            "max-width" | "max-device-width" => parse_css_length(&value, context)
+                .is_some_and(|limit| context.viewport_width <= limit),
+            "height" | "device-height" => parse_css_length(&value, context)
+                .is_some_and(|limit| (context.viewport_height - limit).abs() < 1e-3),
+            "min-height" | "min-device-height" => parse_css_length(&value, context)
+                .is_some_and(|limit| context.viewport_height >= limit),
+            "max-height" | "max-device-height" => parse_css_length(&value, context)
+                .is_some_and(|limit| context.viewport_height <= limit),
+            "orientation" => match value.as_str() {
+                "landscape" => context.viewport_width > context.viewport_height,
+                "portrait" => context.viewport_height >= context.viewport_width,
+                _ => false,
+            },
+            "prefers-color-scheme" => value == "light",
+            "prefers-reduced-motion" => value == "no-preference",
+            "hover" | "any-hover" => value == "hover",
+            "pointer" | "any-pointer" => value == "fine",
+            _ => false,
+        };
+    Some(result)
+}
+
+#[cfg(any(unix, windows))]
+fn split_top_level_colon(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (index, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => return Some((&text[..index], &text[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Evaluate a range media feature such as
+/// `width > 600px` or `400px <= width < 800px`; returns
+/// `None` when the text has no range comparator.
+#[cfg(any(unix, windows))]
+fn evaluate_media_range(text: &str, context: &SrcsetSelectionContext) -> Option<bool> {
+    let bytes = text.as_bytes();
+    let mut operands: Vec<&str> = Vec::new();
+    let mut operators: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut depth = 0i32;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => {
+                depth += 1;
+                index += 1;
+                continue;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth != 0 {
+            index += 1;
+            continue;
+        }
+        let op_start = index;
+        match bytes[index] {
+            b'<' | b'>' => {
+                index += 1;
+                if index < bytes.len() && bytes[index] == b'=' {
+                    index += 1;
+                }
+            }
+            b'=' => index += 1,
+            _ => {
+                index += 1;
+                continue;
+            }
+        }
+        operands.push(text[start..op_start].trim());
+        operators.push(&text[op_start..index]);
+        start = index;
+    }
+    if operators.is_empty() {
+        return None;
+    }
+    operands.push(text[start..].trim());
+    if operands.len() != operators.len() + 1 {
+        return Some(false);
+    }
+    let value_of = |operand: &str| -> Option<f32> {
+        match operand.trim().to_ascii_lowercase().as_str() {
+            "width" | "device-width" => Some(context.viewport_width),
+            "height" | "device-height" => Some(context.viewport_height),
+            _ => parse_css_length(operand, context),
+        }
+    };
+    for ((lhs, op), rhs) in operands
+        .iter()
+        .zip(operators.iter())
+        .zip(operands.iter().skip(1))
+    {
+        let (Some(left), Some(right)) = (value_of(lhs), value_of(rhs)) else {
+            return Some(false);
+        };
+        let matched = match *op {
+            "<" => left < right,
+            "<=" => left <= right,
+            ">" => left > right,
+            ">=" => left >= right,
+            "=" => (left - right).abs() < 1e-3,
+            _ => false,
+        };
+        if !matched {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// One image reference collected for loading (M3-52,
+/// M3-65): an `<img>` element's selected `srcset` candidate
+/// or `src` fallback (with its node id for layout sizing
+/// and its `integrity`), or a CSS `background-image` URL
+/// found by resolving styles against the page sheet.
 #[cfg(any(unix, windows))]
 struct ImageRef {
     node: Option<spiral_dom::NodeId>,
     url: String,
     integrity: Option<String>,
+    rewrite_src: bool,
 }
 
 #[cfg(any(unix, windows))]
@@ -1042,12 +1988,16 @@ fn collect_image_refs(
     dom: &spiral_dom::Dom,
     document: &Url,
     stylesheet: &spiral_fmt::Stylesheet,
+    viewport: (f32, f32),
+    scale: f32,
 ) -> Vec<ImageRef> {
+    let selection = SrcsetSelectionContext::new(viewport.0, viewport.1, scale);
     fn walk(
         dom: &spiral_dom::Dom,
         id: spiral_dom::NodeId,
         document: &Url,
         stylesheet: &spiral_fmt::Stylesheet,
+        selection: &SrcsetSelectionContext,
         hidden: bool,
         out: &mut Vec<ImageRef>,
     ) {
@@ -1056,23 +2006,50 @@ fn collect_image_refs(
                 .get_tag(child)
                 .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
             {
-                dom.get_attribute(child, "src")
+                let src = dom
+                    .get_attribute(child, "src")
                     .map(str::trim)
-                    .filter(|src| !src.is_empty())
+                    .filter(|src| !src.is_empty());
+                let srcset = dom
+                    .get_attribute(child, "srcset")
+                    .map(str::trim)
+                    .filter(|srcset| !srcset.is_empty());
+                let selected = srcset.and_then(|srcset| {
+                    let candidates = parse_srcset(srcset, document);
+                    let selected = select_srcset_candidate(
+                        &candidates,
+                        dom.get_attribute(child, "sizes"),
+                        selection,
+                    );
+                    if selected.is_none() && src.is_some() {
+                        eprintln!(
+                            "spiral-renderer: srcset selection found no candidate; using src fallback"
+                        );
+                    }
+                    selected
+                });
+                let resolved = match (selected, src) {
+                    (Some(url), _) => Some((url, true)),
+                    (None, Some(src)) => match Url::parse_with_base(src, document) {
+                        Ok(resolved) => Some((resolved.as_str().to_string(), false)),
+                        Err(err) => {
+                            eprintln!("spiral-renderer: unresolvable img src {src:?}: {err}");
+                            None
+                        }
+                    },
+                    (None, None) => None,
+                };
+                resolved
             } else {
                 None
             };
-            if let Some(src) = img_src {
-                match Url::parse_with_base(src, document) {
-                    Ok(resolved) => out.push(ImageRef {
-                        node: Some(child),
-                        url: resolved.as_str(),
-                        integrity: dom.get_attribute(child, "integrity").map(str::to_string),
-                    }),
-                    Err(err) => {
-                        eprintln!("spiral-renderer: unresolvable img src {src:?}: {err}");
-                    }
-                }
+            if let Some((url, rewrite_src)) = img_src {
+                out.push(ImageRef {
+                    node: Some(child),
+                    url,
+                    integrity: dom.get_attribute(child, "integrity").map(str::to_string),
+                    rewrite_src,
+                });
             }
             // Backgrounds inside a `display: none` subtree
             // never paint, so they are not fetched — and not
@@ -1099,6 +2076,7 @@ fn collect_image_refs(
                             node: None,
                             url: resolved.as_str(),
                             integrity: None,
+                            rewrite_src: false,
                         }),
                         Err(err) => {
                             eprintln!(
@@ -1108,11 +2086,21 @@ fn collect_image_refs(
                     }
                 }
             }
-            walk(dom, child, document, stylesheet, child_hidden, out);
+            walk(
+                dom,
+                child,
+                document,
+                stylesheet,
+                selection,
+                child_hidden,
+                out,
+            );
         }
     }
     let mut refs = Vec::new();
-    walk(dom, dom.root, document, stylesheet, false, &mut refs);
+    walk(
+        dom, dom.root, document, stylesheet, &selection, false, &mut refs,
+    );
     refs
 }
 
@@ -1127,14 +2115,37 @@ fn collect_image_refs(
 /// decode there.
 #[cfg(any(unix, windows))]
 async fn load_page_images(
-    session: &RendererSession,
-    dom: &spiral_dom::Dom,
+    session: &mut RendererSession,
     document: &Url,
     stylesheet: &spiral_fmt::Stylesheet,
     loader: &mut spiral_browser::subresource::SubresourceLoader,
 ) -> spiral_browser::slice::RenderImages {
     let mut images = spiral_browser::slice::RenderImages::default();
     images.base_url = document.as_str();
+    let references = match session.dom.as_ref() {
+        Some(dom) => collect_image_refs(dom, document, stylesheet, session.viewport, session.scale),
+        None => {
+            eprintln!("spiral-renderer: no DOM to load images for {document} after first paint");
+            return images;
+        }
+    };
+    // Paint resolves `<img>` content from the element's `src`
+    // attribute, so a `srcset` selection is written back there
+    // for the chosen candidate to draw and survive later
+    // scroll/resize repaints. A `src` fallback already resolves
+    // to its own URL and needs no rewrite.
+    if let Some(dom) = session.dom.as_mut() {
+        for reference in &references {
+            if !reference.rewrite_src {
+                continue;
+            }
+            if let Some(node) = reference.node {
+                if let Err(err) = dom.set_attribute(node, "src", &reference.url) {
+                    eprintln!("spiral-renderer: could not record srcset selection on img: {err}");
+                }
+            }
+        }
+    }
     // One decoded buffer per distinct URL, shared (Arc)
     // between the store, the cache and every display op
     // that draws it; the store's decoded-byte cap bounds
@@ -1145,12 +2156,13 @@ async fn load_page_images(
     // (review round 2 note).
     let mut decoded: std::collections::HashMap<(String, String), Option<spiral_paint::PaintImage>> =
         std::collections::HashMap::new();
-    for reference in collect_image_refs(dom, document, stylesheet) {
+    let client = &session.client;
+    for reference in references {
         let url = reference.url.clone();
         let cache_key = (url.clone(), reference.integrity.clone().unwrap_or_default());
         if !decoded.contains_key(&cache_key) {
             let result = match loader
-                .fetch_image(&session.client, &url, reference.integrity.as_deref())
+                .fetch_image(client, &url, reference.integrity.as_deref())
                 .await
             {
                 Ok(loaded) => spiral_imagedecoder::ImageDecoder::new()
@@ -4542,13 +5554,13 @@ async fn serve_navigation(
         return send_navigate_complete(transport, tab_id, &final_url, &title).await;
     };
     let images = {
-        let Some(dom) = session.dom.as_ref() else {
+        if session.dom.is_none() {
             eprintln!(
                 "spiral-renderer: no DOM to load images for {url} after first paint; completing with the first frame"
             );
             return send_navigate_complete(transport, tab_id, &final_url, &title).await;
-        };
-        load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await
+        }
+        load_page_images(session, &document_url, &stylesheet, &mut loader).await
     };
     if images.store.is_empty() && images.sizes.is_empty() {
         return send_navigate_complete(transport, tab_id, &final_url, &title).await;
@@ -4713,15 +5725,15 @@ async fn present_adopted_page(
             .map_err(|err| err.to_string());
     };
     let mut images = {
-        let Some(dom) = session.dom.as_ref() else {
+        if session.dom.is_none() {
             eprintln!(
                 "spiral-renderer: no DOM to load images for adopted POST page {url} after first paint; completing with the first frame"
             );
             return send_navigate_complete(transport, tab_id, &final_url, &title)
                 .await
                 .map_err(|err| err.to_string());
-        };
-        load_page_images(session, dom, &document_url, &stylesheet, &mut loader).await
+        }
+        load_page_images(session, &document_url, &stylesheet, &mut loader).await
     };
     images.forms = session.forms.clone();
     if images.store.is_empty() && images.sizes.is_empty() {
