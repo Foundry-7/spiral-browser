@@ -15,6 +15,18 @@ use crate::lexer;
 use crate::parser;
 use crate::value::JsValue;
 use crate::vm::interpreter::Interpreter;
+use std::rc::Rc;
+
+/// The live page DOM handles installed by
+/// [`Vortex::attach_page_dom`]: the shared arena, the
+/// listener registry, and the identity cache for live node
+/// wrappers, so host-side lookups resolve through the same
+/// wrappers script code sees.
+struct PageLookup {
+    dom: crate::dom_bindings::PageDom,
+    listeners: crate::dom_bindings::PageListeners,
+    cache: crate::dom_bindings::PageNodeCache,
+}
 
 /// The Vortex JavaScript runtime.
 pub struct Vortex {
@@ -25,6 +37,8 @@ pub struct Vortex {
     heap: VortexHeap,
     /// Whether the runtime has been initialized.
     initialized: bool,
+    /// The live page DOM attached to this runtime, if any.
+    page_lookup: Option<PageLookup>,
 }
 
 impl Vortex {
@@ -34,6 +48,7 @@ impl Vortex {
             interpreter: Interpreter::new(),
             heap: VortexHeap::new(),
             initialized: false,
+            page_lookup: None,
         }
     }
 
@@ -72,7 +87,33 @@ impl Vortex {
         dom: crate::dom_bindings::PageDom,
         listeners: crate::dom_bindings::PageListeners,
     ) -> (JsValue, JsValue) {
-        crate::dom_bindings::install_page_dom(&mut self.interpreter, dom, listeners)
+        let (document, window, cache) = crate::dom_bindings::install_page_dom(
+            &mut self.interpreter,
+            Rc::clone(&dom),
+            Rc::clone(&listeners),
+        );
+        self.page_lookup = Some(PageLookup {
+            dom,
+            listeners,
+            cache,
+        });
+        (document, window)
+    }
+
+    /// The live JS wrapper for arena node `id` on the attached
+    /// page DOM: the same identity-cached object the page
+    /// bindings return to script lookups, built on first use.
+    /// `None` when no page DOM is attached, for unknown ids,
+    /// and for the document root.
+    pub fn live_node(&mut self, id: spiral_dom::NodeId) -> Option<JsValue> {
+        let lookup = self.page_lookup.as_ref()?;
+        crate::dom_bindings::live_node_value(
+            &mut self.interpreter,
+            &lookup.dom,
+            &lookup.listeners,
+            &lookup.cache,
+            id,
+        )
     }
 
     /// Attach the page storage globals (M3-10): install
@@ -398,6 +439,39 @@ mod tests {
             other => panic!("expected count, got {other:?}"),
         };
         assert_eq!(before, after_clear, "cleared interval must not fire again");
+    }
+
+    #[test]
+    fn live_node_lookup_is_identity_cached_and_rootless() {
+        let mut dom = spiral_dom::Dom::new();
+        let app = dom.create_element("div");
+        dom.set_attribute(app, "id", "app").unwrap();
+        let body = dom.create_element("body");
+        dom.append_child(body, app).unwrap();
+        let html = dom.create_element("html");
+        dom.append_child(html, body).unwrap();
+        dom.append_child(dom.root, html).unwrap();
+        let root = dom.root;
+        let handle: crate::dom_bindings::PageDom = Rc::new(std::cell::RefCell::new(dom));
+        let listeners = crate::dom_bindings::new_listener_registry();
+
+        let mut unattached = Vortex::new();
+        assert!(unattached.live_node(app).is_none());
+
+        let mut vortex = Vortex::new();
+        vortex.init().unwrap();
+        vortex.attach_page_dom(Rc::clone(&handle), listeners);
+        let first = vortex.live_node(app).expect("app wrapper");
+        let second = vortex.live_node(app).expect("cached app wrapper");
+        assert_eq!(first, second, "one cached wrapper per arena node");
+        assert!(
+            vortex.live_node(root).is_none(),
+            "document root has no wrapper"
+        );
+        assert!(
+            vortex.live_node(usize::MAX).is_none(),
+            "unknown id has no wrapper"
+        );
     }
 
     #[test]
