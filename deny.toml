@@ -8,17 +8,12 @@ all-features = false
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-# RUSTSEC-2026-0724 (zbus 5.x stops reading a D-Bus
-# connection on an unknown header field; fixed in zbus 6).
-# Present via keyring v4's Linux Secret Service store
-# (secret-service 5.2.0 and zbus-secret-service-keyring-store
-# 1.0.1 both require zbus ^5; no patched 5.x exists). On
-# Linux the vault does use that store, so a local peer that
-# can send D-Bus messages could stall credential access —
-# accepted until the keyring chain allows zbus 6; removal
-# is owned by tasks/M3-102-remove-zbus-deny-ignore.md.
+# RUSTSEC-2026-0733: eventsource-stream 0.2.3 panics on a leading UTF-8
+# BOM and has no fixed release. spiral-agent strips a leading BOM before
+# passing the stream to the parser (provider.rs strip_leading_utf8_bom);
+# the ignore is removed when a fixed release lands, tracked by M3-133.
 ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.x via keyring Linux secret-service store; no patched 5.x and dependents cap zbus ^5 (fix in zbus 6, tracked by M3-102)" },
+    { id = "RUSTSEC-2026-0733", reason = "eventsource-stream 0.2.3 has no fixed release; spiral-agent strips a leading UTF-8 BOM before parsing (workaround per advisory), removal tracked by M3-133" },
 ]
 # cargo-deny >= 0.16 removed severity-threshold (all advisories deny by
 # default; PR#681). Unmaintained only fails for direct workspace deps.

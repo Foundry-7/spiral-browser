@@ -12,6 +12,7 @@ spiral-crypto.workspace = true
 spiral-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
