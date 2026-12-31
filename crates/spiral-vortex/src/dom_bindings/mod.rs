@@ -1292,9 +1292,9 @@ fn enrich_document(
 
 /// Install the live `document`/`window` globals for a page
 /// whose arena DOM is `dom` (M3-24), and return the
-/// `(document, window)` values for host-side event dispatch
-/// ([`dispatch_page_event`]). Called once per navigation on
-/// a fresh runtime.
+/// `(document, window, node cache)` values for host-side event
+/// dispatch ([`dispatch_page_event`]) and live-node lookup.
+/// Called once per navigation on a fresh runtime.
 pub(crate) fn install_page_dom(
     interp: &mut Interpreter,
     dom: PageDom,

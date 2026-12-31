@@ -57,54 +57,53 @@ and a control click listener before activation.
 
 ## Result
 
-Done.
+Done. Fix round for PR #237 review blockers.
 
 What changed:
 
-- `spiral-vortex`: `install_page_dom` returns its
-  identity cache, `Vortex` retains the attached page's DOM,
-  listener registry and cache, and `Vortex::live_node(id)` is
-  the public host lookup over the existing
-  `live_node_value` builder. `dispatch_page_event` now
-  delegates to the new public
-  `dispatch_page_event_with_current_target`, which takes
-  separate `event.target` and `event.currentTarget` values
-  (with `this` bound to the current target, and `bubbles`
-  true for document and element targets).
-- `spiral-renderer`: `RetainedRuntime::live_node` uses
-  `Vortex::live_node`. `dispatch_click_listeners` resolves
-  the hit node's wrapper once as the event target and each
-  chain ancestor as the current target during the target and
-  bubble walk, keeping the per-callback `PAGE_EXEC_BUDGET`
-  deadline. `field_click`'s target walk is factored into
-  `form_control_hit`; the `FieldClick` handler dispatches
-  click listeners on enabled form controls before
-  `field_click` focuses or activates them. Links and
-  unhandled clicks still dispatch once on the `Click` path;
-  disabled controls do not dispatch click listeners.
-- Tests: colocated Vortex tests cover `live_node` identity
-  caching / root / unknown-id / unattached cases and separate
-  target vs current-target dispatch; `retained_event_loop.rs`
-  adds an element-listener case (identity with
-  `document.getElementById`, mutation of `#app` through
-  `event.target.id`, presented-frame pixels) and a control
-  click listener case on a checkbox through `FieldClick`.
-- `CHANGELOG.md` records the user-visible change.
+- `spiral-renderer`: `dispatch_click_listeners` now
+  resolves the event target to the nearest Element ancestor of
+  the layout hit (a text-run hit no longer becomes a Text-node
+  `event.target`), walks only Element nodes in the bubble
+  chain, and dispatches the `document`/`window` stages through
+  `dispatch_page_event_with_current_target` with the same
+  resolved hit element as `event.target` (falling back to the
+  document/window wrapper on empty viewport space).
+- Tests: `retained_event_loop.rs` adds
+  `element_click_on_text_inside_band_targets_the_element`
+  (clicking the band glyphs at `(12, 10)` still targets `#band`)
+  and
+  `document_and_window_click_listeners_target_the_hit_element`
+  (document and window listeners both see `event.target === band`
+  on a glyph click).
+- `spiral-vortex`: corrected the `install_page_dom` doc comment
+  to describe its `(document, window, node cache)` triple.
+- Earlier M3-91 work still in this PR: `spiral-vortex`
+  `Vortex::live_node(id)` over the identity-cached
+  `live_node_value` builder; public
+  `dispatch_page_event_with_current_target` with separate
+  `event.target`/`event.currentTarget`; renderer
+  `RetainedRuntime::live_node`; `field_click` target walk
+  factored into `form_control_hit`, with `FieldClick` dispatching
+  click listeners on enabled form controls before activation;
+  element-listener and control-click tests; `CHANGELOG.md`
+  records the user-visible change.
 
 Commands run in this worktree (each as its own call):
 
 - `bash scripts/doctor.sh` — healthy.
 - `cargo fmt --all` — clean.
-- `cargo test -p spiral-vortex live_node_lookup_is_identity_cached_and_rootless` — 1 passed.
-- `cargo test -p spiral-vortex dispatch_page_event_with_current_target_distinguishes_target_and_bubble` — 1 passed.
-- `cargo test -p spiral-browser --test retained_event_loop` — 8 passed, 0 failed.
-- `cargo test -p spiral-vortex` — 241 unit passed (2 ignored) + 38 surface passed, 0 failed.
-- `just check` — first run passed fmt, clippy, full
-  workspace tests, build, orphan-exports and tool-coverage;
-  the docs audit flagged `docs/product-feature-map.md:59`
-  still listing M3-91 as open, which was updated in this PR.
-  Final run after that fix: **ALL GREEN** (fmt, clippy
-  `-D warnings`, full workspace tests, build, orphan-exports,
+- `cargo test -p spiral-browser --test retained_event_loop
+  document_and_window_click_listeners_target_the_hit_element` —
+  first run failed on the new test's expected text prefix (test
+  expectation bug, fixed by prefixing the page's document/window
+  report strings); reran: 1 passed.
+- `cargo test -p spiral-browser --test retained_event_loop` —
+  10 passed, 0 failed.
+- `cargo test -p spiral-vortex` — 241 unit passed (2 ignored) +
+  38 surface passed, 0 failed.
+- `just check` — **ALL GREEN** (fmt, clippy `-D warnings`, full
+  workspace tests and doc-tests, build, orphan-exports,
   tool-coverage, doc-drift 0 findings).
 
 Leftovers: none. Element listeners remain click-only on

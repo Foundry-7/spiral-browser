@@ -3377,12 +3377,16 @@ impl RendererSession {
     /// changed (so the caller repaints after the usual
     /// link/form handling).
     ///
-    /// Element listeners receive the hit node's live wrapper as
-    /// `event.target` and the current bubble node's wrapper as
-    /// `event.currentTarget` (and `this`), matching
+    /// Element listeners receive the hit element's live wrapper
+    /// as `event.target` and the current bubble node's wrapper
+    /// as `event.currentTarget` (and `this`), matching
     /// `dispatch_page_event`; the wrappers come from Vortex's
     /// identity cache, so they are the objects script lookups
-    /// return.
+    /// return. A hit on a text run inside an element resolves to
+    /// the nearest Element ancestor, as browsers never dispatch
+    /// element events with a Text-node target. Document and
+    /// window listeners get the same element target, falling
+    /// back to their own wrapper on empty viewport space.
     fn dispatch_click_listeners(&mut self, x: f32, y: f32) -> bool {
         if self.page_runtime.is_none() {
             return false;
@@ -3397,7 +3401,11 @@ impl RendererSession {
         let mut chain: Vec<spiral_dom::NodeId> = Vec::new();
         let mut current = hit;
         while let Some(id) = current {
-            chain.push(id);
+            if self.dom.as_ref().and_then(|dom| dom.node_kind(id))
+                == Some(spiral_dom::NodeKind::Element)
+            {
+                chain.push(id);
+            }
             current = self.dom.as_ref().and_then(|dom| dom.get_parent(id));
         }
         let Some(runtime) = self.page_runtime.as_mut() else {
@@ -3410,7 +3418,7 @@ impl RendererSession {
         if let Some(dom) = &self.dom {
             *runtime.dom.borrow_mut() = dom.clone();
         }
-        let hit_value = hit.and_then(|id| runtime.live_node(id));
+        let hit_value = chain.first().copied().and_then(|id| runtime.live_node(id));
         let mut ran = false;
         for id in &chain {
             let target = format!("node:{id}");
@@ -3443,14 +3451,16 @@ impl RendererSession {
             ("document", runtime.document.clone()),
             ("window", runtime.window.clone()),
         ] {
+            let event_target = hit_value.as_ref().unwrap_or(&value);
             runtime
                 .vortex
                 .set_execution_deadline(Some(std::time::Instant::now() + PAGE_EXEC_BUDGET));
-            let result = dispatch_page_event(
+            let result = dispatch_page_event_with_current_target(
                 &mut runtime.vortex,
                 &runtime.listeners,
                 target,
                 "click",
+                event_target,
                 &value,
             );
             runtime.vortex.set_execution_deadline(None);

@@ -97,6 +97,24 @@ fn element_click_page(app_text: &str) -> String {
     )
 }
 
+/// A page whose document and window click listeners report
+/// `event.target` identity and id into `#doc` / `#win`.
+fn document_click_page(doc_text: &str, win_text: &str) -> String {
+    format!(
+        "<html><head><title>Document Click</title></head>\
+         <body><div id=\"band\" style=\"height:60px;background-color:#336699\">band</div>\
+         <div id=\"doc\">{doc_text}</div><div id=\"win\">{win_text}</div>\
+         <script>const band = document.getElementById('band'); \
+         document.addEventListener('click', (event) => {{ \
+         document.getElementById('doc').textContent = \
+         'doc-' + (event.target === band ? 'same:' : 'other:') + event.target.id; }}); \
+         window.addEventListener('click', (event) => {{ \
+         document.getElementById('win').textContent = \
+         'win-' + (event.target === band ? 'same:' : 'other:') + event.target.id; }});</script>\
+         </body></html>"
+    )
+}
+
 /// A page whose checkbox click listener mutates `#state`
 /// through `event.target`, exercised on the form-control
 /// `FieldClick` path.
@@ -188,6 +206,7 @@ fn start_server() -> u16 {
                 "/late-click" => late_click_page("Waiting"),
                 "/late-microtask" => microtask_page("Waiting"),
                 "/element-click" => element_click_page("Waiting"),
+                "/document-click" => document_click_page("doc:waiting", "win:waiting"),
                 "/field-click" => field_click_page("off"),
                 "/tick" => tick_page(),
                 "/plain" => plain_page(),
@@ -460,6 +479,43 @@ fn element_click_listener_uses_hit_target_and_mutates_presented_frame() {
         expected_pixels.as_slice(),
         "element listener mutation must be what the shell presents"
     );
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn element_click_on_text_inside_band_targets_the_element() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/element-click"));
+
+    app.click_at(12.0, 10.0);
+    settle_nav(&mut app);
+    pump_until(
+        &mut app,
+        |app| app.find_text("same:band").1 == 1,
+        "element click on band glyphs",
+    );
+    assert_eq!(app.find_text("same:band").1, 1);
+    assert_eq!(app.find_text("other:").1, 0);
+    assert_eq!(app.navigation_error(), None);
+}
+
+#[test]
+fn document_and_window_click_listeners_target_the_hit_element() {
+    let port = start_server();
+    let mut app = shell();
+    open(&mut app, &url(port, "/document-click"));
+
+    app.click_at(12.0, 10.0);
+    settle_nav(&mut app);
+    pump_until(
+        &mut app,
+        |app| app.find_text("doc-same:band").1 == 1 && app.find_text("win-same:band").1 == 1,
+        "document and window click listener targets",
+    );
+    assert_eq!(app.find_text("doc-same:band").1, 1);
+    assert_eq!(app.find_text("win-same:band").1, 1);
+    assert_eq!(app.find_text("other:").1, 0);
     assert_eq!(app.navigation_error(), None);
 }
 
