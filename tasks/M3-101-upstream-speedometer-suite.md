@@ -141,19 +141,27 @@ budget through the retained loop, `fetch`, `structuredClone`,
 ### Leftovers / next action
 
 - Prerequisite engine/DOM/platform surfaces for the suite are listed
-  per surface in `tests/speedometer/blockers.tsv`. Existing tasks that
-  already cover parts: M3-10 (`localStorage` bindings), M3-75 (module
-  semantics, including dynamic import/top-level await), M3-91
-  (element-target event dispatch). The remaining surfaces (rAF,
-  `performance`, `MessageChannel`/`ResizeObserver`, `URL`/
-  `URLSearchParams`, `Event` constructors, iframe/shadow DOM, geometry/
-  style/scroll/click/focus APIs, `window.location`/`history`/
-  `postMessage`) need engine/platform tasks filed by the orchestrator:
-  `tasks/` admits only this task's own file under `owns:`, so new task
-  files cannot ride in this PR (the same runner-scope constraint M3-46
-  recorded in its research doc).
-- Once those blockers clear, the follow-up run must vendor the upstream
-  workload payloads (~104 MiB under `suites/`), replace the re-deferral
-  path with a completion run, and publish a Speedometer score with
-  machine and method; the harness currently fails closed if the entry
-  initialises.
+  per surface in `tests/speedometer/blockers.tsv`; every missing surface
+  now names an owning `tasks/<id>` file:
+  - `requestAnimationFrame`, `raf-callback`, `ResizeObserver` → M4-21;
+    `performance`, `performance-mark-startTime` → M4-48.
+  - `MessageChannel`, `message-channel-message` → M4-28.
+  - `localStorage` → M3-10.
+  - `URL`, `URLSearchParams`, `Event`, `MouseEvent`, `KeyboardEvent`,
+    `WheelEvent`, `document-createEvent` → M4-49.
+  - `document-baseURI`, `document-elementFromPoint`,
+    `document-ownerDocument-defaultView`, `dom-getBoundingClientRect`,
+    `dom-scrollIntoView`, `dom-scroll-properties`, `dom-focus`,
+    `dom-click`, `dom-dispatchEvent`, `dom-firstChild`, `dom-style`,
+    `window-innerWidth` → M4-50 (with M4-21 for dispatch).
+  - `window-location`, `window-history` → M4-21; `window-postMessage`
+    → M4-21/M4-17.
+  - `dom-iframe`, `iframe-contentDocument`, `iframe-onload`,
+    `iframe-contentWindow-body` → M4-17; `dom-shadowRoot` → M4-18.
+  - `es-module-dynamic-import`, `es-module-top-level-await` → M3-75.
+  - Element-target event dispatch background → M3-91 (with M4-21).
+- `suite-entry` and the full completion run: once the blockers clear,
+  M4-51 vendors the upstream workload payloads (~104 MiB under `suites/`),
+  replaces the re-deferral path with a completion run, and publishes a
+  Speedometer score with machine and method; the harness currently fails
+  closed if the entry initialises.
