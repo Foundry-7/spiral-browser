@@ -30,7 +30,8 @@ composes single-colour glyph outlines only.
 1. Compose colour emoji glyphs in the software rasteriser for COLR/CPAL
    layered outlines and/or embedded bitmap strikes (CBDT/sbix); the ADR
    records which format is supported and which remains a named gap with
-   its own follow-up task.
+   its own follow-up task. The remaining colour-font tables, TTC/OTC
+   collections and `font-palette` are owned by M4-13.
 2. The emoji advance comes from the chosen font's metrics and its ink
    from the colour layers/strike, drawn on the page's text run at the
    correct baseline; single-colour text paths stay unchanged.
