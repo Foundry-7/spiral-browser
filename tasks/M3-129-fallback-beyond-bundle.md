@@ -1,9 +1,9 @@
 ---
 id: M3-129
 title: Fallback beyond the bundle for uncovered scripts
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-129
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-69
 owns:
