@@ -1,7 +1,7 @@
 ---
 id: M3-129
 title: Fallback beyond the bundle for uncovered scripts
-status: claimed
+status: done
 branch: task/M3-129
 agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
@@ -51,9 +51,50 @@ crossed only then: renderer → OS font files under its existing sandbox.
 ## Reachability
 
 `main.rs` (`--window` and agent sessions) → renderer text layout/paint →
-fallback face selection → `SoftwareRenderer`. A page still cannot name a
-local file: `local()` remains refused; fallback is engine-chosen.
+`TextFont::fallback_faces` (web faces, then bundled family faces, then
+the bundled Arabic/Devanagari/CJK script fallback faces) →
+`SoftwareRenderer`. A page still cannot name a local file: `local()`
+remains refused; fallback is engine-chosen.
 
 ## Result
 
-_Not started._
+Done (ADR 0056). Wider bundled subset chosen over system fonts after
+measurement: three full regular Noto script faces embedded in
+`spiral-gyre` (Arabic 192,144 B, Devanagari 215,028 B, Japanese
+5,703,608 B; +6,110,780 B, bundle 2,007,640 → 8,118,420 B; all
+units-per-em 1000). Measured coverage: Arabic block 256/256,
+Devanagari 128/128, CJK ideographs 12,747/20,992, hiragana 93/96,
+katakana 96/96. System-font design rejected because it would add a
+new renderer sandbox read surface and per-platform discovery while
+making rendering host-dependent (the macOS stand-in Arial Unicode.ttf
+is 23,278,008 B); no sandbox rule changed. `TextFont::fallback_faces`
+appends the three faces after web and family faces, so a covering
+`@font-face` still wins and Latin/Greek/Cyrillic keep their existing
+faces; measurement, extents and `spiral-render` drawing share the same
+list. Provenance, subsetting note and sha256 hashes are in
+`crates/spiral-gyre/assets/fonts/README.md`; `noto-devanagari-bold.ttf`
+is a test-only fixture noted in `crates/spiral-gyre/tests/fixtures/fonts/README.md`.
+
+Commands run in this worktree (macOS):
+
+- `cargo test -p spiral-gyre fonts` — 12 passed, 0 failed (includes
+  `script_fallback_faces_cover_uncovered_scripts` checking Arabic,
+  Devanagari and CJK map to real non-`.notdef` glyphs from their
+  fallback face and measure with it).
+- `cargo test -p spiral-browser --test page_fonts` — 6 passed, 0
+  failed, 1 ignored (`capture_fonts_screenshot`); includes
+  `uncovered_script_text_draws_real_glyphs` (distinct same-length
+  words in Arabic, Devanagari and CJK draw distinct ink) and the
+  loopback shell test drawing Devanagari/CJK/Arabic fallback through
+  the confined renderer with a covering Devanagari `@font-face`
+  winning over the bundled fallback.
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, workspace
+  tests, build, orphan-exports, doc-drift).
+
+Leftovers (each names its owner): colour emoji → M3-130;
+TTC/OTC collections and colour-font tables → M4-13. The fallback
+faces are regular cuts only (bold/italic requests on uncovered scripts
+draw the regular fallback), and scripts outside Arabic, Devanagari and
+the Japanese face's coverage still draw `.notdef`; this covers the
+three scripts named in ADR 0054 and the task goal without widening the
+bundle further.

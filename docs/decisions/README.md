@@ -161,7 +161,10 @@ rejected for now, colour emoji the recorded gap; M3-69);
 0055 page storage channel and bindings (separate per-renderer
 storage socket with per-spawn token, browser-decided partition
 from broker records, Vortex bindings over a StorageBackend trait,
-IndexedDB indexes/cursors/inline keys/transactions; M3-10).
+IndexedDB indexes/cursors/inline keys/transactions; M3-10);
+0056 fallback beyond the bundle (measured wider bundled subset:
+full regular Noto Arabic, Devanagari and Japanese faces, no system
+font reads or sandbox rule, web faces still first; M3-129).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

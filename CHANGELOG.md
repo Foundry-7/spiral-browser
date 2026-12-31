@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Fallback beyond the bundle for Arabic, Devanagari and CJK text (M3-129, ADR 0056).** Gyre embeds three full regular Noto script fallback faces (Arabic, Devanagari and Noto Sans JP, +6.11 MB measured; no system-font reads and no new renderer sandbox rule) after the web and family faces in shaping order, so uncovered-script text on a page without `@font-face` draws real outlines instead of `.notdef` boxes while a covering `@font-face` still wins for its characters. `page_fonts` proves distinct glyph ink for all three scripts and a downloaded Devanagari face beating the bundled fallback through the confined renderer.
 - **Script-driven storage in the windowed shell (M3-10).** Vortex now exposes `localStorage`/`sessionStorage`, `indexedDB`, and OPFS/`navigator.storage` over a per-renderer page storage channel whose partition is decided by the browser process from its own navigation records (ADR 0055). `spiral-storage` grew inline `keyPath` stores, unique/`multiEntry` indexes, directional cursors, and atomic multi-request transactions (snapshot format v2). IndexedDB record values are JSON-representable and transactions auto-commit at the microtask boundary; WPT storage harness subsets remain M3-95.
 
 ### Changed

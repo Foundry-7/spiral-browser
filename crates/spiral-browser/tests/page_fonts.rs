@@ -202,6 +202,42 @@ fn layout_wraps_at_shaped_advances() {
     );
 }
 
+#[test]
+fn uncovered_script_text_draws_real_glyphs() {
+    // M3-129 (ADR 0056): the bundled script fallback faces
+    // draw real glyphs for scripts the original subset did
+    // not cover, through the layout → paint → rasteriser
+    // path. Two distinct same-length words per script must
+    // not render as the same row of .notdef boxes.
+    for (script, first, second) in [
+        ("arabic", "كتاب", "سلام"),
+        ("devanagari", "नदी", "कमल"),
+        ("cjk", "你好世界", "日本語中"),
+    ] {
+        let render_word =
+            |text: &str| render(&page(&format!("<p style=\"font-size: 64px\">{text}</p>")));
+        let first_frame = render_word(first);
+        let second_frame = render_word(second);
+        let first_ink = ink_pixels(&first_frame);
+        let second_ink = ink_pixels(&second_frame);
+        assert!(
+            first_ink.len() > 100,
+            "{script} {first:?} must draw substantial ink, got {} px",
+            first_ink.len()
+        );
+        assert!(
+            second_ink.len() > 100,
+            "{script} {second:?} must draw substantial ink, got {} px",
+            second_ink.len()
+        );
+        assert_ne!(
+            first_frame.pixels(),
+            second_frame.pixels(),
+            "{script} distinct words must draw distinct glyphs, not identical .notdef boxes"
+        );
+    }
+}
+
 /// Rendered-output evidence capture (as in `window_links`):
 /// writes a fonts showcase page as a PNG to
 /// `$SPIRAL_SCREENSHOT_OUT`.
@@ -242,6 +278,8 @@ const SERIF_WOFF2: &[u8] =
     include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-serif.woff2");
 const SERIF_BOLD_WOFF2: &[u8] =
     include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-serif-bold.woff2");
+const DEVANAGARI_BOLD_TTF: &[u8] =
+    include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-devanagari-bold.ttf");
 
 fn bundled(family: GenericFamily, bold: bool) -> Vec<u8> {
     TextFont {
@@ -605,6 +643,38 @@ fn font_respond(
             html.to_string(),
             font_page("", "font-family: serif; font-size: 40px", text),
         ),
+        "/devanagari" => (
+            ok,
+            html.to_string(),
+            font_page("", "font-size: 40px", "नमस्ते"),
+        ),
+        "/devanagari-webfont" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!(
+                    "<style>{}</style>",
+                    font_face_rule("url(/devanagari-bold.ttf) format('truetype')", "")
+                ),
+                "font-family: 'Probe Face', sans-serif; font-size: 40px",
+                "नमस्ते",
+            ),
+        ),
+        "/devanagari-bold.ttf" => (
+            ok,
+            "content-type: font/ttf\r\n".to_string(),
+            DEVANAGARI_BOLD_TTF.to_vec(),
+        ),
+        "/cjk" => (
+            ok,
+            html.to_string(),
+            font_page("", "font-size: 40px", "你好世界"),
+        ),
+        "/arabic" => (
+            ok,
+            html.to_string(),
+            font_page("", "font-size: 40px", "مرحبا"),
+        ),
         "/serif-bold" => (
             ok,
             html.to_string(),
@@ -762,6 +832,21 @@ fn downloaded_web_fonts_join_selection_and_refusals_fall_back() {
         sans,
         "unicode-range excludes gated-out Latin text"
     );
+    // The bundled script fallback faces draw real glyphs
+    // through the confined renderer too (M3-129, ADR 0056);
+    // a covering @font-face for Devanagari still wins: the
+    // probe page draws the downloaded bold face instead of
+    // the bundled regular fallback.
+    let devanagari = open_font_page(&mut app, port, "/devanagari");
+    let devanagari_web = open_font_page(&mut app, port, "/devanagari-webfont");
+    assert_ne!(
+        devanagari_web, devanagari,
+        "covering @font-face must draw the downloaded Devanagari face, not the bundled fallback"
+    );
+    let cjk = open_font_page(&mut app, port, "/cjk");
+    let arabic = open_font_page(&mut app, port, "/arabic");
+    assert!(cjk.len() > 100, "CJK fallback text must draw ink");
+    assert!(arabic.len() > 100, "Arabic fallback text must draw ink");
     // One whole-page budget (M3-69 review fix): 33 linked
     // sheets spend the loader's 32 fetches before the
     // inline `@font-face` is tried, so the font fetch
