@@ -1,9 +1,9 @@
 ---
 id: M3-04
 title: Media stack evaluation (baseline playback, codecs/licensing, MSE/ClearKey; Widevine gate)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-04
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-01
   - M3-24
