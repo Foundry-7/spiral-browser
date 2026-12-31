@@ -146,3 +146,41 @@ describe('review bot fallback retry wiring (M3-67 follow-up)', () => {
     assert.match(workflow, /steps\.review-run\.outputs\.used_model/);
   });
 });
+
+describe('review bot draft supersession (M3-68)', () => {
+  it('suppresses an earlier pass draft when the final message is an unstructured correction', () => {
+    const out = extract([text('msg_1', STRUCTURED), text('msg_2', 'Actually, this should be blocked.')]);
+    assert.equal(out.trim(), 'Actually, this should be blocked.');
+    assert.doesNotMatch(out, /<h3>Spiral review<\/h3>/);
+    assert.doesNotMatch(out, /merge it/);
+  });
+
+  it('suppresses a draft for correction and replacement signals in the final message', () => {
+    const signals = [
+      'Correction: the verdict is needs-evidence.',
+      'Scratch that, my previous review was wrong.',
+      'The earlier review is wrong.',
+      "Don't post that draft.",
+      'Never mind, reject this PR.',
+      'On second thought the review should be blocked.',
+      'Hold on, the blocked path is untested.',
+      'Please ignore the draft above.',
+      "I'm blocking this PR.",
+    ];
+    for (const signal of signals) {
+      const out = extract([text('msg_1', STRUCTURED), text('msg_2', signal)]);
+      assert.equal(out.trim(), signal, signal);
+      assert.doesNotMatch(out, /<h3>Spiral review<\/h3>/, signal);
+    }
+  });
+
+  it('keeps an earlier pass draft when the final message is a plain trailing remark', () => {
+    const out = extract([
+      text('msg_1', STRUCTURED),
+      text('msg_2', 'I read the remaining file; nothing else to add.'),
+    ]);
+    assert.match(out, /<h3>Spiral review<\/h3>/);
+    assert.match(out, /Bottom line/);
+    assert.doesNotMatch(out, /remaining file/);
+  });
+});
