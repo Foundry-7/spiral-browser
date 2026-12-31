@@ -150,7 +150,7 @@ budget through the retained loop, `fetch`, `structuredClone`,
   - `URL`, `URLSearchParams`, `Event`, `MouseEvent`, `KeyboardEvent`,
     `WheelEvent`, `document-createEvent` → M4-49.
   - `document-baseURI`, `document-elementFromPoint`,
-    `document-ownerDocument-defaultView`, `dom-getBoundingClientRect`,
+    `dom-ownerDocument-defaultView`, `dom-getBoundingClientRect`,
     `dom-scrollIntoView`, `dom-scroll-properties`, `dom-focus`,
     `dom-click`, `dom-dispatchEvent`, `dom-firstChild`, `dom-style`,
     `window-innerWidth` → M4-50 (with M4-21 for dispatch).
