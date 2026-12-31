@@ -1185,10 +1185,11 @@ async fn load_page_images(
 /// `local(...)` is never honoured (a page supplies font
 /// bytes only through this fetch path, never by naming a
 /// local file), `format()` hints this engine cannot read
-/// (WOFF/WOFF2/EOT/SVG until M3-128) skip to the next
-/// candidate, and a refused fetch (CSP `font-src`, mixed
-/// content, limits, integrity, unparseable bytes — each
-/// named in the log) likewise falls through. `data:`
+/// (EOT/SVG) skip to the next candidate, and a refused fetch (CSP
+/// `font-src`, mixed content, limits, integrity, unparseable
+/// bytes — each named in the log) likewise falls through.
+/// WOFF and WOFF2 hints are accepted: M3-128 decodes both
+/// containers in Gyre's font-bytes path. `data:`
 /// candidates decode inline under the same shared budget
 /// after the document CSP judges them. Relative URLs
 /// resolve against the owning sheet's base, as CSS
@@ -1210,7 +1211,10 @@ async fn load_page_fonts(
                 continue;
             };
             if let Some(format) = candidate.format.as_deref() {
-                if !matches!(format, "truetype" | "opentype" | "ttf" | "otf") {
+                if !matches!(
+                    format,
+                    "truetype" | "opentype" | "ttf" | "otf" | "woff" | "woff2"
+                ) {
                     continue;
                 }
             }

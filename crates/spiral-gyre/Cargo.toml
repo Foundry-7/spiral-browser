@@ -25,6 +25,10 @@ icu_properties.workspace = true
 unicode-bidi.workspace = true
 harfrust.workspace = true
 skrifa.workspace = true
+# M3-128 WOFF/WOFF2 decoding: zlib table compression and
+# Brotli container decompression (both already vetted workspace deps).
+flate2.workspace = true
+brotli.workspace = true
 
 [dev-dependencies]
 spiral-css.workspace = true

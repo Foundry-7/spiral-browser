@@ -4619,6 +4619,8 @@ dependencies = [
 name = "spiral-gyre"
 version = "0.1.0"
 dependencies = [
+ "brotli",
+ "flate2",
  "harfrust",
  "icu_normalizer",
  "icu_properties",

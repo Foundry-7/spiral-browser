@@ -26,6 +26,8 @@
 //! cannot replace another tab's faces (the same-site
 //! isolation the multi-tab `run` loop needs).
 
+pub use crate::woff::{decode_font_bytes, FontDecodeError, MAX_DECODED_FONT_BYTES};
+
 use spiral_fmt::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -427,16 +429,23 @@ fn face_units_per_em(bytes: &[u8]) -> Option<f32> {
 }
 
 /// Whether `bytes` parse as an sfnt font with a charmap —
-/// the acceptance test for a downloaded web font (M3-69).
-/// WOFF/WOFF2/EOT/SVG payloads fail here and the caller
+/// the acceptance test for a downloaded web font.
+pub(crate) fn validate_sfnt_face(bytes: &[u8]) -> Result<(), ()> {
+    use skrifa::MetadataProvider;
+    match skrifa::FontRef::new(bytes) {
+        Ok(face) if face.charmap().has_map() => Ok(()),
+        _ => Err(()),
+    }
+}
+
+/// Whether `bytes` are a usable web font (M3-128): raw sfnt
+/// faces and WOFF 1.0/WOFF 2.0 containers decoded to an sfnt
+/// face with a charmap. Malformed, truncated, oversized or
+/// unsupported-transform payloads fail here and the caller
 /// tries the next `src` candidate.
 #[must_use]
 pub fn is_valid_font_bytes(bytes: &[u8]) -> bool {
-    use skrifa::MetadataProvider;
-    match skrifa::FontRef::new(bytes) {
-        Ok(face) => face.charmap().has_map(),
-        Err(_) => false,
-    }
+    decode_font_bytes(bytes).is_ok()
 }
 
 /// One downloaded `@font-face` face ready to register
@@ -451,7 +460,8 @@ pub struct WebFontFace {
     pub weight: u16,
     /// Descriptor `font-style: italic|oblique`.
     pub italic: bool,
-    /// Font bytes (validated sfnt by the fetcher).
+    /// Font bytes as supplied (sfnt, WOFF or WOFF2; WOFF
+    /// containers are decoded to sfnt at registration).
     pub bytes: Arc<[u8]>,
     /// Inclusive `unicode-range` codepoint ranges; empty
     /// covers every codepoint.
@@ -486,13 +496,17 @@ impl WebFontRegistry {
         let mut registry = WebFontRegistry::default();
         let mut accepted: Vec<WebFontFace> = Vec::new();
         for face in faces {
-            if !is_valid_font_bytes(&face.bytes) {
-                log::warn!(
-                    "web font family {:?} refused: bytes do not parse as a font",
-                    face.family
-                );
-                continue;
-            }
+            let decoded = match decode_font_bytes(&face.bytes) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    log::warn!("web font family {:?} refused: {err}", face.family);
+                    continue;
+                }
+            };
+            let bytes: Arc<[u8]> = match decoded {
+                std::borrow::Cow::Borrowed(_) => Arc::clone(&face.bytes),
+                std::borrow::Cow::Owned(bytes) => Arc::from(bytes.into_boxed_slice()),
+            };
             let name = normalise_family_name(&face.family);
             if name.is_empty() {
                 log::warn!("web font with an empty family name refused");
@@ -504,7 +518,7 @@ impl WebFontRegistry {
                 family_id,
                 weight: face.weight,
                 italic: face.italic,
-                bytes: Arc::clone(&face.bytes),
+                bytes,
                 unicode_ranges: Arc::from(face.unicode_ranges.as_slice()),
             });
             accepted.push(face);
