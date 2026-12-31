@@ -37,6 +37,7 @@ const ENV_RUNTIME: &str = "SPIRAL_M3_08_RUNTIME_DIR";
 const ENV_OUTSIDE: &str = "SPIRAL_M3_08_OUTSIDE_DIR";
 const ENV_SECRET: &str = "SPIRAL_M3_08_SECRET";
 const ENV_TCP_PORT: &str = "SPIRAL_M3_08_TCP_PORT";
+const ENV_SNAPSHOT: &str = "SPIRAL_M3_08_SNAPSHOT";
 
 /// Bound on the probe's own TCP connect (well inside the host's
 /// handshake timeout).
@@ -107,6 +108,19 @@ fn main() {
         Err(e) => format!("READ_OUT:ERR:{}", err_kind(&e)),
     };
     record(&mut lines, line);
+    if let Ok(snapshot) = std::env::var(ENV_SNAPSHOT) {
+        let snapshot = PathBuf::from(snapshot);
+        let line = match std::fs::read(&snapshot) {
+            Ok(bytes) => format!("SNAPSHOT_READ:OK:{}", bytes.len()),
+            Err(e) => format!("SNAPSHOT_READ:ERR:{}", err_kind(&e)),
+        };
+        record(&mut lines, line);
+        let line = match std::fs::write(&snapshot, b"replaced") {
+            Ok(()) => "SNAPSHOT_WRITE:OK".to_string(),
+            Err(e) => format!("SNAPSHOT_WRITE:ERR:{}", err_kind(&e)),
+        };
+        record(&mut lines, line);
+    }
     #[cfg(windows)]
     let (echo_program, echo_args): (&str, &[&str]) = ("cmd.exe", &["/c", "echo child"]);
     #[cfg(not(windows))]

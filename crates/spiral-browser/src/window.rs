@@ -888,14 +888,17 @@ fn renderer_runtime_dir() -> PathBuf {
 /// Sequential serving is deliberate: transports are
 /// runtime-bound, so the host must never migrate between
 /// runtimes, and the renderer only speaks when spoken to.
+#[allow(clippy::too_many_arguments)]
 fn host_worker(
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HostCommand>,
     frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
     profile_dir: Option<PathBuf>,
+    storage_root: Option<PathBuf>,
     permissions: LocalNetworkAccess,
     cookie_store: std::sync::Arc<dyn spiral_network::CookieStore>,
     navigation_timeouts: NavigationTimeouts,
+    profile: ProfileMode,
 ) {
     let mut host = match RendererHost::new(
         renderer_program_path(),
@@ -917,6 +920,8 @@ fn host_worker(
     };
     host.set_local_network_access(permissions);
     host.set_cookie_store(cookie_store);
+    host.set_storage_profile(profile);
+    host.set_storage_profile_root(storage_root);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1508,6 +1513,7 @@ async fn host_command_loop(
             }
         }
     }
+    host.persist_storage();
     host.shutdown().await;
 }
 
@@ -2734,6 +2740,10 @@ pub struct ShellApp {
     /// a per-navigation runtime would invalidate them on
     /// reuse). Dropped with the shell to end the worker.
     host_cmd: Option<tokio::sync::mpsc::UnboundedSender<HostCommand>>,
+    /// Handle to the renderer-host worker thread. Joined on drop
+    /// after `host_cmd` closes, so shutdown work such as storage
+    /// snapshot persistence completes before the shell returns.
+    host_worker: Option<std::thread::JoinHandle<()>>,
     /// Navigation results posted by the host worker, tagged
     /// with the generation that requested them.
     frame_rx: std::sync::mpsc::Receiver<(u64, FrameResult)>,
@@ -2874,6 +2884,18 @@ pub struct ShellApp {
     modifiers: ModifiersState,
 }
 
+impl Drop for ShellApp {
+    fn drop(&mut self) {
+        // Closing the channel ends the host worker loop; waiting
+        // for the thread keeps its shutdown persistence from
+        // racing whatever the caller does with the profile next.
+        drop(self.host_cmd.take());
+        if let Some(worker) = self.host_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2986,24 +3008,26 @@ impl ShellApp {
             std::sync::Arc::new(crate::cookies::PersistentCookieStore::open(None));
         let host_cookies = std::sync::Arc::clone(&user_cookies);
         let navigation_timeouts = config.navigation_timeouts;
-        std::thread::spawn(move || {
-            host_worker(
-                host_cmd_rx,
-                frame_tx,
-                hover_tx,
-                renderer_dir,
-                host_permissions,
-                host_cookies,
-                navigation_timeouts,
-            );
-        });
-        let downloads = DownloadManager::new(user_cookies, agent_cookies)
-            .map_err(|err| WindowError::Session(err.to_string()))?;
         let profile = if config.ephemeral {
             ProfileMode::Ephemeral
         } else {
             ProfileMode::Persistent
         };
+        let host_worker = std::thread::spawn(move || {
+            host_worker(
+                host_cmd_rx,
+                frame_tx,
+                hover_tx,
+                renderer_dir,
+                profile_dir,
+                host_permissions,
+                host_cookies,
+                navigation_timeouts,
+                profile,
+            );
+        });
+        let downloads = DownloadManager::new(user_cookies, agent_cookies)
+            .map_err(|err| WindowError::Session(err.to_string()))?;
         let mut history = HistoryStore::new(profile);
         let history_path = config
             .history_dir
@@ -3044,6 +3068,7 @@ impl ShellApp {
             surface_state: None,
             session,
             host_cmd: Some(host_cmd),
+            host_worker: Some(host_worker),
             frame_rx,
             hover_rx,
             navigation_in_flight: false,
@@ -6111,6 +6136,28 @@ mod tests {
         assert!(
             urls.contains(&"spiral-fixture://beta/".to_string()),
             "{urls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_snapshot_lives_outside_the_renderer_profile_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("spiral-m310-storage-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = WindowConfig {
+            history_dir: Some(dir.clone()),
+            ..WindowConfig::default()
+        };
+        let app = ShellApp::new(config, fixture_by_name("alpha").expect("alpha")).expect("open");
+        drop(app);
+        assert!(
+            dir.join("storage.postcard").is_file(),
+            "storage snapshot must persist under the browser-only profile root"
+        );
+        assert!(
+            !dir.join("renderer").join("storage.postcard").exists(),
+            "storage snapshot must never live in the renderer-readable/writable directory"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

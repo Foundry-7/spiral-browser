@@ -118,6 +118,8 @@ struct RendererArgs {
     profile_dir: Option<std::path::PathBuf>,
     broker: String,
     broker_token: String,
+    storage: String,
+    storage_token: String,
 }
 
 #[cfg(any(unix, windows))]
@@ -130,6 +132,8 @@ fn parse_args() -> Result<RendererArgs, String> {
     let mut profile_dir: Option<std::path::PathBuf> = None;
     let mut broker: Option<String> = None;
     let mut broker_token: Option<String> = None;
+    let mut storage: Option<String> = None;
+    let mut storage_token: Option<String> = None;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -170,6 +174,8 @@ fn parse_args() -> Result<RendererArgs, String> {
             "--profile-dir" => profile_dir = Some(std::path::PathBuf::from(value)),
             "--broker" => broker = Some(value.clone()),
             "--broker-token" => broker_token = Some(value.clone()),
+            "--storage" => storage = Some(value.clone()),
+            "--storage-token" => storage_token = Some(value.clone()),
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 2;
@@ -185,6 +191,8 @@ fn parse_args() -> Result<RendererArgs, String> {
         profile_dir,
         broker: broker.ok_or("--broker is required")?,
         broker_token: broker_token.ok_or("--broker-token is required")?,
+        storage: storage.ok_or("--storage is required")?,
+        storage_token: storage_token.ok_or("--storage-token is required")?,
     })
 }
 
@@ -1427,6 +1435,10 @@ struct RendererSession {
     /// the registry and DOM handle). `None` until a page with
     /// scripts is adopted.
     page_runtime: Option<RetainedRuntime>,
+    /// This tab's browser-mediated storage backend (M3-10):
+    /// attached to each page runtime so script storage calls
+    /// reach the browser process over the storage channel.
+    storage: std::rc::Rc<dyn spiral_vortex::builtins::storage::StorageBackend>,
 }
 
 /// The adopted page's retained JS runtime (M3-71): the
@@ -2639,6 +2651,7 @@ impl RendererSession {
         // Connect context at each script-stage boundary.
         let network_queue = new_page_network_queue();
         vortex.attach_page_network(Rc::clone(&network_queue), &final_url.as_str());
+        vortex.attach_page_storage(std::rc::Rc::clone(&self.storage));
         let mut network = PageNetworkHost::new(Rc::clone(&network_queue));
         let eval_allowed = headers.csp_policies().iter().all(csp_allows_eval);
         vortex.set_eval_allowed(eval_allowed);
@@ -4210,6 +4223,7 @@ impl RendererSession {
 fn make_session(
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
+    storage: &std::sync::Arc<spiral_browser::storage_ipc::StorageClient>,
     tab_id: TabId,
     viewport: (f32, f32, f32),
 ) -> Result<RendererSession, String> {
@@ -4244,6 +4258,10 @@ fn make_session(
         forms: spiral_paint::FormState::default(),
         web_fonts: spiral_gyre::fonts::WebFontRegistryHandle::new(),
         page_runtime: None,
+        storage: std::rc::Rc::new(spiral_browser::storage_ipc::RendererStorageBackend::new(
+            tab_id.0,
+            std::sync::Arc::clone(storage),
+        )),
     })
 }
 
@@ -4306,18 +4324,21 @@ async fn serve_navigation(
     max_redirects: u8,
     profile_dir: &Option<std::path::PathBuf>,
     broker: &std::sync::Arc<BrokerClient>,
+    storage: &std::sync::Arc<spiral_browser::storage_ipc::StorageClient>,
     viewport: (f32, f32, f32),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::hash_map::Entry;
     let session = match sessions.entry(tab_id) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => match make_session(profile_dir, broker, tab_id, viewport) {
-            Ok(session) => entry.insert(session),
-            Err(err) => {
-                eprintln!("spiral-renderer: {err}");
-                return send_bare_complete(transport, tab_id, url.to_string()).await;
+        Entry::Vacant(entry) => {
+            match make_session(profile_dir, broker, storage, tab_id, viewport) {
+                Ok(session) => entry.insert(session),
+                Err(err) => {
+                    eprintln!("spiral-renderer: {err}");
+                    return send_bare_complete(transport, tab_id, url.to_string()).await;
+                }
             }
-        },
+        }
     };
     session.refresh_hsts(profile_dir);
     // Snapshot the committed page so a render/validation
@@ -4858,6 +4879,12 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
         ))
         .await?;
     let broker = connect_broker(&args.broker, &args.broker_token).await?;
+    let storage =
+        spiral_browser::storage_ipc::StorageClient::connect(&args.storage, &args.storage_token)
+            .await
+            .map_err(|err| -> Box<dyn std::error::Error> {
+                Box::new(std::io::Error::other(format!("storage channel: {err}")))
+            })?;
 
     // One page session per tab served by this process (a site
     // process may serve several tabs of the same site).
@@ -4891,6 +4918,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     5,
                     &args.profile_dir,
                     &broker,
+                    &storage,
                     viewport,
                 )
                 .await?;
@@ -4915,6 +4943,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                     max_redirects,
                     &args.profile_dir,
                     &broker,
+                    &storage,
                     viewport,
                 )
                 .await?;
@@ -4939,6 +4968,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                             5,
                             &args.profile_dir,
                             &broker,
+                            &storage,
                             viewport,
                         )
                         .await?;
@@ -5240,7 +5270,7 @@ async fn run(args: RendererArgs) -> Result<(), Box<dyn std::error::Error>> {
                 let session = match sessions.entry(tab_id) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        match make_session(&args.profile_dir, &broker, tab_id, viewport) {
+                        match make_session(&args.profile_dir, &broker, &storage, tab_id, viewport) {
                             Ok(session) => entry.insert(session),
                             Err(_) => {
                                 send_bare_complete(&mut transport, tab_id, url).await?;

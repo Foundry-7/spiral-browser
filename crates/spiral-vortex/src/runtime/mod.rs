@@ -75,6 +75,18 @@ impl Vortex {
         crate::dom_bindings::install_page_dom(&mut self.interpreter, dom, listeners)
     }
 
+    /// Attach the page storage globals (M3-10): install
+    /// `localStorage`, `sessionStorage`, `indexedDB`, and
+    /// `navigator.storage` on top of `backend`. The renderer
+    /// supplies a browser-mediated backend; the engine itself
+    /// owns only value/key conversion and the script surface.
+    pub fn attach_page_storage(
+        &mut self,
+        backend: std::rc::Rc<dyn crate::builtins::storage::StorageBackend>,
+    ) {
+        crate::builtins::storage::install(&mut self.interpreter, backend);
+    }
+
     /// Attach the page-network surface (M3-90): install the
     /// `fetch`/`WebSocket`/`Response`/`Headers` globals
     /// whose natives enqueue work into `queue` (shared with

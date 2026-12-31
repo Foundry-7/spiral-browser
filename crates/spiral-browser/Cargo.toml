@@ -53,6 +53,9 @@ serde_json.workspace = true
 # state files, tar + flate2 for verifying and extracting the
 # staged bundle archive.
 serde.workspace = true
+# M3-10: the page storage channel frames postcard payloads over
+# its own socket (main IPC carries IPCMessage from spiral-core).
+postcard.workspace = true
 ed25519-dalek = "3"
 tar = "0.4"
 flate2.workspace = true

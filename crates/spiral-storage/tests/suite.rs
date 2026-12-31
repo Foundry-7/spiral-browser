@@ -42,6 +42,7 @@ fn suite_exercise_across_areas_snapshot_and_clear() {
             "entries",
             IdbStoreOptions {
                 auto_increment: true,
+                key_path: None,
             },
         )
         .expect("create store");

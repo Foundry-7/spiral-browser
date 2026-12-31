@@ -4511,6 +4511,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "log",
+ "postcard",
  "reqwest",
  "rmcp",
  "serde",
@@ -4771,6 +4772,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "serde_json",
  "spiral-context",
  "thiserror 2.0.21",
 ]
