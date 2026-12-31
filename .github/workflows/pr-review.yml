@@ -620,8 +620,12 @@ jobs:
           # (Post review strips it); a final message that attempts a
           # review at all (heading or marker at a line start) always
           # wins over earlier drafts, however its marker is spaced.
-          # With no structured message the last message is used so
-          # unstructured runs fail closed.
+          # An earlier strict-shaped draft is selected only when the
+          # final message carries no correction/replacement signal
+          # (M3-68): an unstructured correction after a draft suppresses
+          # the draft so the run fails closed at Post review. With no
+          # structured message the last message is used so unstructured
+          # runs fail closed.
           extract_review() { jq -Rrs '[split("\n")[] | fromjson? | select(.type == "text")] as $texts
             | (reduce $texts[] as $t ([]; if index($t.part.messageID) then . else . + [$t.part.messageID] end)) as $ids
             | ([$ids[] as $id | [$texts[] | select(.part.messageID == $id) | .part.text] | join("\n\n")]) as $messages
@@ -629,8 +633,28 @@ jobs:
               def final_shape: ((split("\n") | any(. == "<h3>Spiral review</h3>")) and marker_ok);
               def strict_shape: (startswith("<h3>Spiral review</h3>") and marker_ok);
               def attempts_review: ((split("\n") | any(startswith("<h3>Spiral review</h3>"))) or (split("\n") | any(test("^\\s*<!-- spiral-review-meta "))));
+              def correction_signal: test(("(?i)(^|[^a-z0-9_])("
+                + "correction|corrected|correcting|revise|revised|revision|amend|amended|amendment"
+                + "|rewrite|rewritten|replace|replaces|replaced|replacing|replacement"
+                + "|supersede|supersedes|superseded|superseding|retract|retracts|retracted|retracting"
+                + "|withdraw|withdraws|withdrawn|withdrawing|override|overrides|overridden|overriding"
+                + "|disregard|ignore|scratch that|take (it|that) back|never ?mind|on second thought"
+                + "|changed my mind|change my mind|chang(e|ed|ing) (the |my |this |that )?(verdict|review|draft|comment|mind)"
+                + "|update (the |my |this |that )?(verdict|review|draft|comment)"
+                + "|i was wrong|was wrong|wrong|mistake|no longer valid|not valid|instead|actually"
+                + "|do not merge|don\\x27t merge|do not approve|don\\x27t approve|do not post|don\\x27t post|do not publish|don\\x27t publish|do not use|don\\x27t use"
+                + "|should be blocked|should be rejected|should be held|should be failed|should block|should reject|should hold"
+                + "|should not (be )?(pass|merge|approve|publish|post)|must not (be )?(pass|merge|approve|publish|post)"
+                + "|does not pass|doesn\\x27t pass|cannot pass|can\\x27t pass|will not (pass|merge)|won\\x27t (pass|merge)"
+                + "|should fail|must fail|will fail|cannot approve|can\\x27t approve"
+                + "|needs to be blocked|needs to be rejected|needs to be held|must be blocked|must be rejected|must be held"
+                + "|block it|block this|block the pr|block the pull request|blocking it|blocking this|blocking the pr|blocking the pull request"
+                + "|reject it|reject this|reject the pr|reject the pull request|rejecting it|rejecting this|rejecting the pr"
+                + "|hold it|hold on|holding it|holding this|holding the pr|blocked|rejected|needs[- ]evidence|human[- ]review[- ]required"
+                + ")([^a-z0-9_]|$)"));
               (($messages | last) // "") as $final
             | (if (($final | final_shape) or ($final | attempts_review)) then $final
+               elif ($final | correction_signal) then $final
                else ([$messages[] | select(strict_shape)] | last) // $final end)' "$1" \
             > "$RUNNER_TEMP/review-message.md"; }
           extract_review "$output"
