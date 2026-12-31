@@ -59,7 +59,6 @@
 #[cfg(any(unix, windows))]
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-#[cfg(any(unix, windows))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -527,8 +526,10 @@ pub struct RendererHost {
     /// Browser-owned origin-partitioned storage engine shared by
     /// every renderer's page-storage channel (M3-10).
     storage: Arc<Mutex<StorageEngine>>,
-    /// Durable storage snapshot path under the profile directory,
-    /// when configured.
+    /// Browser-only storage snapshot path under the profile
+    /// root (never under `profile_dir`, which renderers can
+    /// read and write). Configured by the shell through
+    /// [`RendererHost::set_storage_profile_root`].
     storage_snapshot_path: Option<PathBuf>,
     #[cfg(any(unix, windows))]
     state: HostState,
@@ -549,20 +550,8 @@ impl RendererHost {
         profile_dir: Option<PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(runtime_dir.as_ref())?;
-        let storage_snapshot_path = profile_dir.as_ref().map(|dir| dir.join("storage.postcard"));
-        let mut storage = StorageEngine::new(ProfileMode::Persistent);
-        if let Some(path) = &storage_snapshot_path {
-            if path.is_file() {
-                match std::fs::read(path) {
-                    Ok(bytes) => {
-                        if let Err(err) = storage.restore_snapshot(&bytes) {
-                            log::warn!("discarding unreadable storage snapshot {path:?}: {err}");
-                        }
-                    }
-                    Err(err) => log::warn!("storage snapshot read failed {path:?}: {err}"),
-                }
-            }
-        }
+        let storage_snapshot_path: Option<PathBuf> = None;
+        let storage = StorageEngine::new(ProfileMode::Persistent);
         #[cfg(not(any(unix, windows)))]
         let _ = (program.as_ref(), &storage_snapshot_path);
         #[cfg(any(unix, windows))]
@@ -612,24 +601,30 @@ impl RendererHost {
             .expect("existing quota configuration stays valid");
         if profile == ProfileMode::Persistent {
             if let Some(path) = &self.storage_snapshot_path {
-                if path.is_file() {
-                    match std::fs::read(path) {
-                        Ok(bytes) => {
-                            if let Err(err) = engine.restore_snapshot(&bytes) {
-                                log::warn!(
-                                    "discarding unreadable storage snapshot {path:?}: {err}"
-                                );
-                            }
-                        }
-                        Err(err) => log::warn!("storage snapshot read failed {path:?}: {err}"),
-                    }
-                }
+                load_storage_snapshot(path, &mut engine);
             }
         }
         *self
             .storage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = engine;
+    }
+
+    /// Point the durable storage snapshot at the browser-only
+    /// profile root (never a renderer-readable directory), and
+    /// load it when the profile is persistent.
+    pub fn set_storage_profile_root(&mut self, root: Option<PathBuf>) {
+        self.storage_snapshot_path = root.map(|dir| dir.join("storage.postcard"));
+        let Some(path) = &self.storage_snapshot_path else {
+            return;
+        };
+        let mut engine = self
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if engine.profile() == ProfileMode::Persistent {
+            load_storage_snapshot(path, &mut engine);
+        }
     }
 
     /// Persist the durable storage pool to the profile snapshot
@@ -1951,6 +1946,20 @@ impl Drop for SpawnCleanup {
 fn kill_child(child: &mut std::process::Child) {
     if let Err(err) = child.kill() {
         warn!("failed to kill renderer child {child:?}: {err}");
+    }
+}
+
+fn load_storage_snapshot(path: &Path, engine: &mut StorageEngine) {
+    if !path.is_file() {
+        return;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            if let Err(err) = engine.restore_snapshot(&bytes) {
+                log::warn!("discarding unreadable storage snapshot {path:?}: {err}");
+            }
+        }
+        Err(err) => log::warn!("storage snapshot read failed {path:?}: {err}"),
     }
 }
 

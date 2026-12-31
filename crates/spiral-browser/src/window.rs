@@ -894,6 +894,7 @@ fn host_worker(
     frame_tx: std::sync::mpsc::Sender<(u64, FrameResult)>,
     hover_tx: std::sync::mpsc::Sender<Option<String>>,
     profile_dir: Option<PathBuf>,
+    storage_root: Option<PathBuf>,
     permissions: LocalNetworkAccess,
     cookie_store: std::sync::Arc<dyn spiral_network::CookieStore>,
     navigation_timeouts: NavigationTimeouts,
@@ -920,6 +921,7 @@ fn host_worker(
     host.set_local_network_access(permissions);
     host.set_cookie_store(cookie_store);
     host.set_storage_profile(profile);
+    host.set_storage_profile_root(storage_root);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -3017,6 +3019,7 @@ impl ShellApp {
                 frame_tx,
                 hover_tx,
                 renderer_dir,
+                profile_dir,
                 host_permissions,
                 host_cookies,
                 navigation_timeouts,
@@ -6133,6 +6136,28 @@ mod tests {
         assert!(
             urls.contains(&"spiral-fixture://beta/".to_string()),
             "{urls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_snapshot_lives_outside_the_renderer_profile_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("spiral-m310-storage-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = WindowConfig {
+            history_dir: Some(dir.clone()),
+            ..WindowConfig::default()
+        };
+        let app = ShellApp::new(config, fixture_by_name("alpha").expect("alpha")).expect("open");
+        drop(app);
+        assert!(
+            dir.join("storage.postcard").is_file(),
+            "storage snapshot must persist under the browser-only profile root"
+        );
+        assert!(
+            !dir.join("renderer").join("storage.postcard").exists(),
+            "storage snapshot must never live in the renderer-readable/writable directory"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

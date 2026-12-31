@@ -390,6 +390,41 @@ pub enum IdbTxOp {
     },
 }
 
+/// One staged schema change inside a version upgrade.
+/// [`StorageEngine::idb_upgrade`] applies the whole list against a
+/// cloned database and commits only when every change succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdbSchemaOp {
+    /// Create an object store.
+    CreateStore {
+        /// Store name.
+        store: String,
+        /// Store options.
+        options: IdbStoreOptions,
+    },
+    /// Delete an object store.
+    DeleteStore {
+        /// Store name.
+        store: String,
+    },
+    /// Create a secondary index.
+    CreateIndex {
+        /// Object store name.
+        store: String,
+        /// Index name.
+        index: String,
+        /// Index options.
+        options: IdbIndexOptions,
+    },
+    /// Delete a secondary index.
+    DeleteIndex {
+        /// Object store name.
+        store: String,
+        /// Index name.
+        index: String,
+    },
+}
+
 /// The result of one [`IdbTxOp`], in request order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdbTxResult {
@@ -931,6 +966,60 @@ impl StorageEngine {
                 Ok(version)
             }
         }
+    }
+
+    /// Open or upgrade a database atomically: the version bump
+    /// and every staged [`IdbSchemaOp`] apply to a clone of the
+    /// database, commit only when all succeed, and leave the
+    /// stored version and schema untouched on failure. Returns
+    /// `(old_version, new_version)` where `old_version` is `None`
+    /// for a newly created database.
+    pub fn idb_upgrade(
+        &mut self,
+        session: Option<SessionId>,
+        key: &StorageKey,
+        name: &str,
+        version: u64,
+        changes: &[IdbSchemaOp],
+    ) -> Result<(Option<u64>, u64)> {
+        if version == 0 {
+            return Err(StorageError::Version(
+                "database version must be at least 1".to_string(),
+            ));
+        }
+        let pool_key = self.pool_key(session, key)?;
+        let old_partition = self.partition_of(&pool_key).cloned();
+        let old_version = old_partition
+            .as_ref()
+            .and_then(|partition| partition.idbs.get(name))
+            .map(|db| db.version);
+        if let Some(current) = old_version {
+            if current > version {
+                return Err(StorageError::Version(format!(
+                    "database \"{name}\" is at version {current}, cannot open at {version}"
+                )));
+            }
+        }
+        let mut db = old_partition
+            .as_ref()
+            .and_then(|partition| partition.idbs.get(name))
+            .cloned()
+            .unwrap_or_else(|| IdbDb::new(version));
+        db.version = version;
+        for change in changes {
+            apply_schema_op(&mut db, change)?;
+        }
+        let old_usage = old_partition
+            .as_ref()
+            .map_or(0, crate::engine::Partition::usage);
+        let mut new_partition = old_partition.clone().unwrap_or_default();
+        new_partition.idbs.insert(name.to_string(), db.clone());
+        let delta = new_partition.usage() as i128 - old_usage as i128;
+        self.ensure_capacity(&pool_key, delta)?;
+        let partition = self.get_or_create_partition(&pool_key);
+        partition.idbs.insert(name.to_string(), db);
+        self.touch(&pool_key);
+        Ok((old_version, version))
     }
 
     /// Create an object store in an existing database.
@@ -1686,6 +1775,93 @@ impl StorageEngine {
                 "object store \"{store}\" does not exist in \"{database}\""
             ))
         })
+    }
+}
+
+fn apply_schema_op(db: &mut IdbDb, change: &IdbSchemaOp) -> Result<()> {
+    match change {
+        IdbSchemaOp::CreateStore { store, options } => {
+            if db.stores.contains_key(store) {
+                return Err(StorageError::Constraint(format!(
+                    "object store \"{store}\" already exists"
+                )));
+            }
+            if let Some(path) = &options.key_path {
+                if path.is_empty() || path.split('.').any(|segment| segment.is_empty()) {
+                    return Err(StorageError::Data(format!(
+                        "invalid inline key path \"{path}\""
+                    )));
+                }
+            }
+            db.stores
+                .insert(store.clone(), ObjectStore::new(options.clone()));
+            Ok(())
+        }
+        IdbSchemaOp::DeleteStore { store } => {
+            if db.stores.remove(store).is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "object store \"{store}\" does not exist"
+                )));
+            }
+            Ok(())
+        }
+        IdbSchemaOp::CreateIndex {
+            store,
+            index,
+            options,
+        } => {
+            if index.is_empty() {
+                return Err(StorageError::Data(
+                    "index name must not be empty".to_string(),
+                ));
+            }
+            if options.key_path.is_empty()
+                || options
+                    .key_path
+                    .split('.')
+                    .any(|segment| segment.is_empty())
+            {
+                return Err(StorageError::Data(format!(
+                    "invalid index key path \"{}\"",
+                    options.key_path
+                )));
+            }
+            let object_store = db.stores.get(store).ok_or_else(|| {
+                StorageError::NotFound(format!("object store \"{store}\" does not exist"))
+            })?;
+            if object_store.indexes.contains_key(index) {
+                return Err(StorageError::Constraint(format!(
+                    "index \"{index}\" already exists on \"{store}\""
+                )));
+            }
+            if options.unique {
+                let mut seen: Vec<IdbKey> = Vec::new();
+                for value in object_store.records.values() {
+                    for index_key in extract_index_keys(value, options)? {
+                        if seen.contains(&index_key) {
+                            return Err(StorageError::Constraint(format!(
+                                "unique index \"{index}\" would duplicate key {index_key:?}"
+                            )));
+                        }
+                        seen.push(index_key);
+                    }
+                }
+            }
+            let object_store = db.stores.get_mut(store).expect("checked above");
+            object_store.indexes.insert(index.clone(), options.clone());
+            Ok(())
+        }
+        IdbSchemaOp::DeleteIndex { store, index } => {
+            let object_store = db.stores.get_mut(store).ok_or_else(|| {
+                StorageError::NotFound(format!("object store \"{store}\" does not exist"))
+            })?;
+            if object_store.indexes.remove(index).is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "index \"{index}\" does not exist on \"{store}\""
+                )));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2878,6 +3054,92 @@ mod tests {
         assert!(
             !engine.idb_cursor_close(None, &key, reverse.id).unwrap(),
             "exhausted cursor handle is already gone"
+        );
+    }
+
+    #[test]
+    fn upgrade_applies_atomically_and_rolls_back_on_failure() {
+        let mut engine = engine();
+        let key = origin_key("https://example.com");
+        let created = engine
+            .idb_upgrade(
+                None,
+                &key,
+                "db",
+                1,
+                &[IdbSchemaOp::CreateStore {
+                    store: "items".to_string(),
+                    options: IdbStoreOptions::default(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(created, (None, 1));
+        engine
+            .idb_put(
+                None,
+                &key,
+                "db",
+                "items",
+                Some(IdbKey::Text("a".into())),
+                b"1".to_vec(),
+            )
+            .unwrap();
+        let failed = engine.idb_upgrade(
+            None,
+            &key,
+            "db",
+            2,
+            &[
+                IdbSchemaOp::CreateStore {
+                    store: "next".to_string(),
+                    options: IdbStoreOptions::default(),
+                },
+                IdbSchemaOp::CreateStore {
+                    store: "items".to_string(),
+                    options: IdbStoreOptions::default(),
+                },
+            ],
+        );
+        assert!(matches!(failed, Err(StorageError::Constraint(_))));
+        assert_eq!(
+            engine.idb_database_version(None, &key, "db").unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            engine.idb_list_stores(None, &key, "db").unwrap(),
+            vec!["items".to_string()]
+        );
+        assert!(engine
+            .idb_get(None, &key, "db", "items", &IdbKey::Text("a".into()))
+            .unwrap()
+            .is_some());
+        let upgraded = engine
+            .idb_upgrade(
+                None,
+                &key,
+                "db",
+                2,
+                &[
+                    IdbSchemaOp::CreateStore {
+                        store: "next".to_string(),
+                        options: IdbStoreOptions::default(),
+                    },
+                    IdbSchemaOp::CreateIndex {
+                        store: "items".to_string(),
+                        index: "by_value".to_string(),
+                        options: IdbIndexOptions {
+                            key_path: "value".to_string(),
+                            unique: false,
+                            multi_entry: false,
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(upgraded, (Some(1), 2));
+        assert_eq!(
+            engine.idb_list_indexes(None, &key, "db", "items").unwrap(),
+            vec!["by_value".to_string()]
         );
     }
 }

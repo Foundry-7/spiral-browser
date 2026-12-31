@@ -1,7 +1,7 @@
 ---
 id: M3-10
 title: Storage depth 2 — JS bindings and IndexedDB completeness
-status: blocked
+status: done
 branch: task/M3-10
 agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
@@ -193,6 +193,74 @@ Fix-round 2 commands run (each as its own call):
   database refresh, not M3-10 code.
 - `cargo test -p spiral-browser --test page_storage` — 1 passed,
   0 failed.
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, full
+  workspace tests, build, orphan-exports, tool-coverage,
+  doc-drift).
+
+Fix round 3 (review-bot blockers and docs audit, 2026-12-31):
+
+- **Storage snapshot moved out of the renderer-writable root
+  (blocker 1):** `RendererHost::new` no longer derives
+  `storage.postcard` from `profile_dir`; the shell passes
+  `config.history_dir` through the new
+  `RendererHost::set_storage_profile_root`, while renderers keep
+  only the `renderer/` HSTS directory. The confined probe now
+  attempts to read and replace the browser-only snapshot, and
+  `renderer_host_confined` proves both fail (read on Unix; write on
+  every platform) with the snapshot unchanged. New window test
+  `storage_snapshot_lives_outside_the_renderer_profile_directory`
+  pins the shell wiring.
+- **Atomic IndexedDB upgrades (blocker 2):**
+  `StorageBackend::idb_version`/`idb_upgrade` stage version and
+  schema changes in the binding (`createObjectStore`,
+  `deleteObjectStore`, `createIndex`, `deleteIndex` collect into an
+  `UpgradeStage`) and commit once after `onupgradeneeded` succeeds.
+  On handler or commit failure nothing commits and no `onsuccess`
+  fires (a throwing handler fires `onerror` with `AbortError`; a
+  commit failure fires `onerror` with the backend DOM error);
+  `StorageEngine::idb_upgrade` applies schema ops to a cloned
+  database and commits only after capacity checks. StorageOp wire
+  changed `IdbOpen` → `IdbVersion`/`IdbUpgrade` with `IdbSchemaOp`.
+  Regressions: vortex
+  `failed_upgrade_rolls_back_version_and_schema` (throwing upgrade
+  leaves no database and a retry starts clean) and storage
+  `upgrade_applies_atomically_and_rolls_back_on_failure`.
+- **Readonly transactions and versionchange (blocker 3):** `TxState`
+  and `CursorState` carry `TxMode`; `put`/`add`/`delete`/`clear` and
+  `cursor.delete()` reject with `ReadOnlyError` in readonly
+  transactions, and `db.transaction(..., 'versionchange')` is
+  rejected with `TypeError` outside a running upgrade (reserved for
+  upgrades). Regression:
+  `readonly_transactions_reject_mutations_and_reserve_versionchange`
+  checks every mutation, the cursor delete and that only the
+  readwrite put reaches the backend.
+- **OPFS sync-access bounds (blocker 4):**
+  `parse_opfs_offset` rejects non-finite, negative, fractional and
+  out-of-range offsets/sizes; read/write use checked addition; write
+  and truncate check `opfs_stat` size growth against
+  `estimate().quota` before resizing, refusing with
+  `QuotaExceededError`. Regression:
+  `opfs_sync_offsets_reject_malformed_and_over_quota` covers
+  `-1`/`NaN`/`Infinity`/`0.5`/`1e300`/quota-exceeding offsets,
+  malformed read/truncate, and an unchanged 3-byte file.
+- **Status restored to `done`** so the product-feature-map docs
+  audit passes; root deny advisories were merged via main (PR #235).
+
+Fix-round 3 commands run (each as its own call):
+
+- `bash scripts/doctor.sh` — healthy.
+- `cargo test -p spiral-vortex --lib storage` — 7 passed, 0 failed.
+- `cargo test -p spiral-storage` — 61 unit + 2 integration passed,
+  0 failed.
+- `cargo test -p spiral-browser --lib storage_ipc` — 3 passed,
+  0 failed.
+- `cargo test -p spiral-browser --test renderer_host_confined` — 1
+  passed, 0 failed.
+- `cargo test -p spiral-browser --lib window::tests::storage_snapshot_lives_outside_the_renderer_profile_directory`
+  — 1 passed, 0 failed.
+- `cargo test -p spiral-browser --test page_storage` — 1 passed,
+  0 failed.
+- `cargo fmt --all` — applied.
 - `just check` — ALL GREEN (fmt, clippy `-D warnings`, full
   workspace tests, build, orphan-exports, tool-coverage,
   doc-drift).

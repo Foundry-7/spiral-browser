@@ -83,6 +83,39 @@ pub struct IndexOptions {
     pub multi_entry: bool,
 }
 
+/// One staged schema change inside an IndexedDB upgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaChange {
+    /// Create an object store.
+    CreateStore {
+        /// Store name.
+        store: String,
+        /// Store options.
+        options: StoreOptions,
+    },
+    /// Delete an object store.
+    DeleteStore {
+        /// Store name.
+        store: String,
+    },
+    /// Create a secondary index.
+    CreateIndex {
+        /// Store name.
+        store: String,
+        /// Index name.
+        index: String,
+        /// Index options.
+        options: IndexOptions,
+    },
+    /// Delete a secondary index.
+    DeleteIndex {
+        /// Store name.
+        store: String,
+        /// Index name.
+        index: String,
+    },
+}
+
 /// An IndexedDB key on the binding side.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyValue {
@@ -331,8 +364,15 @@ pub trait StorageBackend {
     fn web_clear(&self, area: StorageArea) -> Result<(), StorageFailure>;
     /// Keys in insertion order.
     fn web_keys(&self, area: StorageArea) -> Result<Vec<String>, StorageFailure>;
-    /// Open a database.
-    fn idb_open(&self, name: &str, version: Option<u64>) -> Result<OpenInfo, StorageFailure>;
+    /// The stored version of a database, or `None` when absent.
+    fn idb_version(&self, name: &str) -> Result<Option<u64>, StorageFailure>;
+    /// Atomically apply a version bump and staged schema changes.
+    fn idb_upgrade(
+        &self,
+        name: &str,
+        version: u64,
+        changes: Vec<SchemaChange>,
+    ) -> Result<OpenInfo, StorageFailure>;
     /// Delete a database.
     fn idb_delete_database(&self, name: &str) -> Result<(), StorageFailure>;
     /// List database names.
@@ -770,6 +810,12 @@ fn web_storage_object(
 struct StoreMeta {
     key_path: Option<String>,
     auto_increment: bool,
+    indexes: Vec<String>,
+}
+
+struct UpgradeStage {
+    active: bool,
+    changes: Vec<SchemaChange>,
 }
 
 #[derive(Clone)]
@@ -777,12 +823,26 @@ struct DatabaseState {
     name: String,
     version: u64,
     stores: Rc<RefCell<HashMap<String, StoreMeta>>>,
+    upgrade: Rc<RefCell<UpgradeStage>>,
 }
 
 #[derive(Clone)]
 struct CursorMeta {
     store: String,
     key_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxMode {
+    ReadOnly,
+    ReadWrite,
+    VersionChange,
+}
+
+impl TxMode {
+    fn allows_mutation(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
 }
 
 struct TxRequest {
@@ -793,6 +853,7 @@ struct TxRequest {
 struct TxState {
     backend: Rc<dyn StorageBackend>,
     database: String,
+    mode: TxMode,
     ops: Vec<TxOp>,
     requests: Vec<TxRequest>,
     tx: JsObject,
@@ -811,6 +872,28 @@ fn make_request(class: &'static str) -> JsObject {
     request.set("onsuccess", JsValue::Null);
     request.set("onerror", JsValue::Null);
     request
+}
+
+fn schedule_open_error(
+    interp: &mut Interpreter,
+    request: &JsObject,
+    failure: StorageFailure,
+) -> JsValue {
+    let reason = dom_error_value(interp, &failure.name, &failure.message);
+    request.set("error", reason);
+    request.set("readyState", JsValue::String("done".to_string()));
+    let request_value = JsValue::Object(request.clone());
+    let trigger_request_value = request_value.clone();
+    let trigger = interp.make_native("idbOpenError", 0, move |interp, _this, _args, _new| {
+        fire_handler(interp, &trigger_request_value, "onerror", "error")?;
+        Ok(JsValue::Undefined)
+    });
+    interp.enqueue_job(Job::Call {
+        func: trigger,
+        this: JsValue::Undefined,
+        args: Vec::new(),
+    });
+    request_value
 }
 
 fn make_event(target: &JsValue, event_type: &str) -> JsValue {
@@ -840,6 +923,7 @@ struct CursorState {
     backend: Rc<dyn StorageBackend>,
     database: String,
     store: String,
+    mode: TxMode,
     entries: Vec<CursorEntry>,
     position: usize,
     key_only: bool,
@@ -933,6 +1017,7 @@ fn make_cursor_object(
     backend: Rc<dyn StorageBackend>,
     database: String,
     meta: &CursorMeta,
+    mode: TxMode,
     entries: Vec<CursorEntry>,
     request: Option<JsObject>,
 ) -> FlowResult<JsValue> {
@@ -941,6 +1026,7 @@ fn make_cursor_object(
         backend: Rc::clone(&backend),
         database: database.clone(),
         store: meta.store.clone(),
+        mode,
         entries,
         position: 0,
         key_only: meta.key_only,
@@ -1014,6 +1100,13 @@ fn make_cursor_object(
     let delete_fn = interp.make_native("delete", 0, move |interp, _this, _args, _new| {
         let (backend, database, store, key) = {
             let state = delete_handle.borrow();
+            if !state.mode.allows_mutation() {
+                return Err(dom_error(
+                    interp,
+                    "ReadOnlyError",
+                    "cursor.delete is not allowed in a readonly transaction",
+                ));
+            }
             let entry = state
                 .entries
                 .get(state.position)
@@ -1073,6 +1166,7 @@ fn tx_result_to_js(
     backend: &Rc<dyn StorageBackend>,
     database: &str,
     meta: Option<&CursorMeta>,
+    mode: TxMode,
     request: Option<JsObject>,
 ) -> FlowResult<JsValue> {
     match result {
@@ -1107,6 +1201,7 @@ fn tx_result_to_js(
                 Rc::clone(backend),
                 database.to_string(),
                 meta,
+                mode,
                 entries,
                 request,
             )
@@ -1123,7 +1218,7 @@ fn tx_result_to_js(
 }
 
 fn commit_transaction(interp: &mut Interpreter, handle: &TxHandle) -> FlowResult<()> {
-    let (backend, database, ops, requests, tx_obj) = {
+    let (backend, database, mode, ops, requests, tx_obj) = {
         let mut state = handle.borrow_mut();
         if state.committed || state.aborted {
             return Ok(());
@@ -1132,6 +1227,7 @@ fn commit_transaction(interp: &mut Interpreter, handle: &TxHandle) -> FlowResult
         (
             Rc::clone(&state.backend),
             state.database.clone(),
+            state.mode,
             std::mem::take(&mut state.ops),
             std::mem::take(&mut state.requests),
             state.tx.clone(),
@@ -1151,6 +1247,7 @@ fn commit_transaction(interp: &mut Interpreter, handle: &TxHandle) -> FlowResult
                     &backend,
                     &database,
                     request.cursor.as_ref(),
+                    mode,
                     request_for_cursor,
                 ) {
                     Ok(value) => value,
@@ -1201,6 +1298,13 @@ fn commit_transaction(interp: &mut Interpreter, handle: &TxHandle) -> FlowResult
     }
 }
 
+fn tx_op_mutates(op: &TxOp) -> bool {
+    matches!(
+        op,
+        TxOp::Put { .. } | TxOp::Add { .. } | TxOp::Delete { .. } | TxOp::Clear { .. }
+    )
+}
+
 fn push_tx_request(
     interp: &mut Interpreter,
     handle: &TxHandle,
@@ -1216,6 +1320,13 @@ fn push_tx_request(
                 interp,
                 "TransactionInactiveError",
                 "transaction is no longer active",
+            ));
+        }
+        if tx_op_mutates(&op) && !state.mode.allows_mutation() {
+            return Err(dom_error(
+                interp,
+                "ReadOnlyError",
+                "readonly transactions cannot mutate records",
             ));
         }
         state.ops.push(op);
@@ -1576,8 +1687,8 @@ fn make_tx_store(interp: &mut Interpreter, handle: &TxHandle, store_name: &str) 
 
 fn make_upgrade_store(
     interp: &mut Interpreter,
-    backend: Rc<dyn StorageBackend>,
-    database: &str,
+    stores: Rc<RefCell<HashMap<String, StoreMeta>>>,
+    stage: Rc<RefCell<UpgradeStage>>,
     store_name: &str,
     meta: StoreMeta,
 ) -> JsValue {
@@ -1591,10 +1702,17 @@ fn make_upgrade_store(
     );
     obj.set("autoIncrement", JsValue::Bool(meta.auto_increment));
 
-    let create_backend = Rc::clone(&backend);
-    let create_database = database.to_string();
+    let create_stores = Rc::clone(&stores);
+    let create_stage = Rc::clone(&stage);
     let create_store = store_name.to_string();
     let create_index = interp.make_native("createIndex", 3, move |interp, _this, args, _new| {
+        if !create_stage.borrow().active {
+            return Err(dom_error(
+                interp,
+                "InvalidStateError",
+                "createIndex may only be called during an upgrade",
+            ));
+        }
         let name = arg_string(interp, &args, 0)?;
         let key_path_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
         let key_path = match &key_path_value {
@@ -1607,65 +1725,118 @@ fn make_upgrade_store(
                 ))
             }
         };
+        if key_path.is_empty() || key_path.split('.').any(|segment| segment.is_empty()) {
+            return Err(dom_error(
+                interp,
+                "DataError",
+                format!("invalid index key path \"{key_path}\""),
+            ));
+        }
         let options = args.get(2).cloned().unwrap_or(JsValue::Undefined);
         let unique = truthy_option(interp, &options, "unique")?;
         let multi_entry = truthy_option(interp, &options, "multiEntry")?;
-        match create_backend.idb_create_index(
-            &create_database,
-            &create_store,
-            &name,
-            IndexOptions {
-                key_path,
-                unique,
-                multi_entry,
-            },
-        ) {
-            Ok(()) => {
-                let index_obj = JsObject::new("IDBIndex");
-                index_obj.set("name", JsValue::String(name));
-                Ok(JsValue::Object(index_obj))
+        {
+            let mut stores_guard = create_stores.borrow_mut();
+            let Some(meta) = stores_guard.get_mut(&create_store) else {
+                return Err(dom_error(
+                    interp,
+                    "InvalidStateError",
+                    format!("object store \"{create_store}\" no longer exists"),
+                ));
+            };
+            if meta.indexes.iter().any(|existing| existing == &name) {
+                return Err(dom_error(
+                    interp,
+                    "ConstraintError",
+                    format!("index \"{name}\" already exists on \"{create_store}\""),
+                ));
             }
-            Err(failure) => Err(throw_failure(interp, failure)),
+            meta.indexes.push(name.clone());
         }
+        create_stage
+            .borrow_mut()
+            .changes
+            .push(SchemaChange::CreateIndex {
+                store: create_store.clone(),
+                index: name.clone(),
+                options: IndexOptions {
+                    key_path,
+                    unique,
+                    multi_entry,
+                },
+            });
+        let index_obj = JsObject::new("IDBIndex");
+        index_obj.set("name", JsValue::String(name));
+        Ok(JsValue::Object(index_obj))
     });
     obj.set("createIndex", create_index);
 
-    let delete_backend = Rc::clone(&backend);
-    let delete_database = database.to_string();
+    let delete_stores = Rc::clone(&stores);
+    let delete_stage = Rc::clone(&stage);
     let delete_store = store_name.to_string();
     let delete_index = interp.make_native("deleteIndex", 1, move |interp, _this, args, _new| {
-        let name = arg_string(interp, &args, 0)?;
-        match delete_backend.idb_delete_index(&delete_database, &delete_store, &name) {
-            Ok(()) => Ok(JsValue::Undefined),
-            Err(failure) => Err(throw_failure(interp, failure)),
+        if !delete_stage.borrow().active {
+            return Err(dom_error(
+                interp,
+                "InvalidStateError",
+                "deleteIndex may only be called during an upgrade",
+            ));
         }
+        let name = arg_string(interp, &args, 0)?;
+        {
+            let mut stores_guard = delete_stores.borrow_mut();
+            let Some(meta) = stores_guard.get_mut(&delete_store) else {
+                return Err(dom_error(
+                    interp,
+                    "InvalidStateError",
+                    format!("object store \"{delete_store}\" no longer exists"),
+                ));
+            };
+            let Some(position) = meta.indexes.iter().position(|existing| existing == &name) else {
+                return Err(dom_error(
+                    interp,
+                    "NotFoundError",
+                    format!("index \"{name}\" does not exist on \"{delete_store}\""),
+                ));
+            };
+            meta.indexes.remove(position);
+        }
+        delete_stage
+            .borrow_mut()
+            .changes
+            .push(SchemaChange::DeleteIndex {
+                store: delete_store.clone(),
+                index: name,
+            });
+        Ok(JsValue::Undefined)
     });
     obj.set("deleteIndex", delete_index);
 
-    let index_names_backend = Rc::clone(&backend);
-    let index_names_database = database.to_string();
+    let index_names_stores = Rc::clone(&stores);
     let index_names_store = store_name.to_string();
     let index_names_getter =
         interp.make_native("get indexNames", 0, move |interp, _this, _args, _new| {
-            match index_names_backend.idb_list_indexes(&index_names_database, &index_names_store) {
-                Ok(names) => Ok(JsValue::Object({
-                    let arr = JsObject::new("Array");
-                    for (i, name) in names.iter().enumerate() {
-                        arr.set(i.to_string(), JsValue::String(name.clone()));
-                    }
-                    arr.define_descriptor(
-                        "length",
-                        PropDesc::data_attrs(
-                            JsValue::Number(names.len() as f64),
-                            true,
-                            false,
-                            true,
-                        ),
-                    );
-                    arr
-                })),
-                Err(failure) => Err(throw_failure(interp, failure)),
-            }
+            let stores_guard = index_names_stores.borrow();
+            let Some(meta) = stores_guard.get(&index_names_store) else {
+                return Err(dom_error(
+                    interp,
+                    "InvalidStateError",
+                    format!("object store \"{index_names_store}\" no longer exists"),
+                ));
+            };
+            let names = meta.indexes.clone();
+            drop(stores_guard);
+            Ok(JsValue::Object({
+                let arr = JsObject::new("Array");
+                for (i, name) in names.iter().enumerate() {
+                    arr.set(i.to_string(), JsValue::String(name.clone()));
+                }
+                arr.define_descriptor(
+                    "length",
+                    PropDesc::data_attrs(JsValue::Number(names.len() as f64), true, false, true),
+                );
+                arr
+            }))
         });
     obj.define_descriptor(
         "indexNames",
@@ -1686,16 +1857,14 @@ fn make_database_object(
     obj.set("onblocked", JsValue::Null);
     obj.set("onclose", JsValue::Null);
 
-    let names_getter_backend = Rc::clone(&backend);
-    let names_getter_database = state.name.clone();
+    let names_getter_state = state.clone();
     let names_getter = interp.make_native(
         "get objectStoreNames",
         0,
-        move |interp, _this, _args, _new| {
-            let names = match names_getter_backend.idb_list_stores(&names_getter_database) {
-                Ok(names) => names,
-                Err(failure) => return Err(throw_failure(interp, failure)),
-            };
+        move |_interp, _this, _args, _new| {
+            let mut names: Vec<String> =
+                names_getter_state.stores.borrow().keys().cloned().collect();
+            names.sort();
             let arr = JsObject::new("Array");
             for (index, name) in names.iter().enumerate() {
                 arr.set(index.to_string(), JsValue::String(name.clone()));
@@ -1712,10 +1881,16 @@ fn make_database_object(
         PropDesc::accessor(Some(names_getter), None, false, true),
     );
 
-    let create_backend = Rc::clone(&backend);
     let create_state = state.clone();
     let create_object_store =
         interp.make_native("createObjectStore", 2, move |interp, _this, args, _new| {
+            if !create_state.upgrade.borrow().active {
+                return Err(dom_error(
+                    interp,
+                    "InvalidStateError",
+                    "createObjectStore may only be called during an upgrade",
+                ));
+            }
             let name = arg_string(interp, &args, 0)?;
             let options = args.get(1).cloned().unwrap_or(JsValue::Undefined);
             let auto_increment = truthy_option(interp, &options, "autoIncrement")?;
@@ -1736,48 +1911,76 @@ fn make_database_object(
                 }
                 None => None,
             };
-            match create_backend.idb_create_store(
-                &create_state.name,
-                &name,
-                StoreOptions {
-                    auto_increment,
-                    key_path: key_path.clone(),
-                },
-            ) {
-                Ok(()) => {
-                    let meta = StoreMeta {
-                        key_path,
-                        auto_increment,
-                    };
-                    create_state
-                        .stores
-                        .borrow_mut()
-                        .insert(name.clone(), meta.clone());
-                    Ok(make_upgrade_store(
+            if let Some(path) = &key_path {
+                if path.is_empty() || path.split('.').any(|segment| segment.is_empty()) {
+                    return Err(dom_error(
                         interp,
-                        Rc::clone(&create_backend),
-                        &create_state.name,
-                        &name,
-                        meta,
-                    ))
+                        "DataError",
+                        format!("invalid inline key path \"{path}\""),
+                    ));
                 }
-                Err(failure) => Err(throw_failure(interp, failure)),
             }
+            if create_state.stores.borrow().contains_key(&name) {
+                return Err(dom_error(
+                    interp,
+                    "ConstraintError",
+                    format!("object store \"{name}\" already exists"),
+                ));
+            }
+            let meta = StoreMeta {
+                key_path: key_path.clone(),
+                auto_increment,
+                indexes: Vec::new(),
+            };
+            create_state
+                .stores
+                .borrow_mut()
+                .insert(name.clone(), meta.clone());
+            create_state
+                .upgrade
+                .borrow_mut()
+                .changes
+                .push(SchemaChange::CreateStore {
+                    store: name.clone(),
+                    options: StoreOptions {
+                        auto_increment,
+                        key_path,
+                    },
+                });
+            Ok(make_upgrade_store(
+                interp,
+                Rc::clone(&create_state.stores),
+                Rc::clone(&create_state.upgrade),
+                &name,
+                meta,
+            ))
         });
     obj.set("createObjectStore", create_object_store);
 
-    let delete_backend = Rc::clone(&backend);
     let delete_state = state.clone();
     let delete_object_store =
         interp.make_native("deleteObjectStore", 1, move |interp, _this, args, _new| {
-            let name = arg_string(interp, &args, 0)?;
-            match delete_backend.idb_delete_store(&delete_state.name, &name) {
-                Ok(()) => {
-                    delete_state.stores.borrow_mut().remove(&name);
-                    Ok(JsValue::Undefined)
-                }
-                Err(failure) => Err(throw_failure(interp, failure)),
+            if !delete_state.upgrade.borrow().active {
+                return Err(dom_error(
+                    interp,
+                    "InvalidStateError",
+                    "deleteObjectStore may only be called during an upgrade",
+                ));
             }
+            let name = arg_string(interp, &args, 0)?;
+            if delete_state.stores.borrow_mut().remove(&name).is_none() {
+                return Err(dom_error(
+                    interp,
+                    "NotFoundError",
+                    format!("object store \"{name}\" does not exist"),
+                ));
+            }
+            delete_state
+                .upgrade
+                .borrow_mut()
+                .changes
+                .push(SchemaChange::DeleteStore { store: name });
+            Ok(JsValue::Undefined)
         });
     obj.set("deleteObjectStore", delete_object_store);
 
@@ -1796,20 +1999,33 @@ fn make_database_object(
             vec![interp.to_js_string(&stores_value)?]
         });
         let mode_value = args.get(1).cloned().unwrap_or(JsValue::Undefined);
-        let mode = if matches!(mode_value, JsValue::Undefined) {
+        let mode_text = if matches!(mode_value, JsValue::Undefined) {
             "readonly".to_string()
         } else {
             interp.to_js_string(&mode_value)?
         };
-        if !matches!(mode.as_str(), "readonly" | "readwrite" | "versionchange") {
-            return Err(dom_error(
-                interp,
-                "TypeError",
-                format!("invalid transaction mode \"{mode}\""),
-            ));
-        }
+        let upgrade_active = tx_state.upgrade.borrow().active;
+        let mode = match mode_text.as_str() {
+            "readonly" => TxMode::ReadOnly,
+            "readwrite" => TxMode::ReadWrite,
+            "versionchange" if upgrade_active => TxMode::VersionChange,
+            "versionchange" => {
+                return Err(dom_error(
+                    interp,
+                    "TypeError",
+                    "versionchange transactions are reserved for database upgrades",
+                ))
+            }
+            _ => {
+                return Err(dom_error(
+                    interp,
+                    "TypeError",
+                    format!("invalid transaction mode \"{mode_text}\""),
+                ))
+            }
+        };
         let tx_obj = JsObject::new("IDBTransaction");
-        tx_obj.set("mode", JsValue::String(mode));
+        tx_obj.set("mode", JsValue::String(mode_text));
         tx_obj.set("error", JsValue::Null);
         tx_obj.set("oncomplete", JsValue::Null);
         tx_obj.set("onerror", JsValue::Null);
@@ -1817,6 +2033,7 @@ fn make_database_object(
         let handle: TxHandle = Rc::new(RefCell::new(TxState {
             backend: Rc::clone(&tx_backend),
             database: tx_state.name.clone(),
+            mode,
             ops: Vec::new(),
             requests: Vec::new(),
             tx: tx_obj.clone(),
@@ -1998,11 +2215,34 @@ fn install_indexed_db(interp: &mut Interpreter, backend: Rc<dyn StorageBackend>)
         let request = make_request("IDBOpenDBRequest");
         request.set("onupgradeneeded", JsValue::Null);
         request.set("onblocked", JsValue::Null);
+        request.set("readyState", JsValue::String("pending".to_string()));
         let request_value = JsValue::Object(request.clone());
-        match open_backend.idb_open(&name, version) {
-            Ok(info) => {
-                let stores = Rc::new(RefCell::new(HashMap::new()));
-                if let Ok(names) = open_backend.idb_list_stores(&name) {
+        let old_version = match open_backend.idb_version(&name) {
+            Ok(version) => version,
+            Err(failure) => {
+                return Ok(schedule_open_error(interp, &request, failure));
+            }
+        };
+        if let (Some(current), Some(requested)) = (old_version, version) {
+            if requested < current {
+                return Ok(schedule_open_error(
+                    interp,
+                    &request,
+                    StorageFailure::new(
+                        "VersionError",
+                        format!(
+                            "database \"{name}\" is at version {current}, cannot open at {requested}"
+                        ),
+                    ),
+                ));
+            }
+        }
+        let target = version.unwrap_or_else(|| old_version.unwrap_or(1));
+        let upgrade = old_version != Some(target);
+        let stores = Rc::new(RefCell::new(HashMap::new()));
+        if old_version.is_some() {
+            match open_backend.idb_list_stores(&name) {
+                Ok(names) => {
                     let mut guard = stores.borrow_mut();
                     for store_name in names {
                         guard.insert(
@@ -2010,61 +2250,99 @@ fn install_indexed_db(interp: &mut Interpreter, backend: Rc<dyn StorageBackend>)
                             StoreMeta {
                                 key_path: None,
                                 auto_increment: false,
+                                indexes: Vec::new(),
                             },
                         );
                     }
                 }
-                let db_value = make_database_object(
-                    interp,
-                    Rc::clone(&open_backend),
-                    DatabaseState {
-                        name: name.clone(),
-                        version: info.version,
-                        stores,
-                    },
-                );
-                request.set("result", db_value.clone());
-                request.set("readyState", JsValue::String("done".to_string()));
-                let upgrade = info.old_version != Some(info.version);
-                let trigger_request_value = request_value.clone();
-                let trigger =
-                    interp.make_native("idbOpen", 0, move |interp, _this, _args, _new| {
-                        if upgrade {
+                Err(failure) => {
+                    return Ok(schedule_open_error(interp, &request, failure));
+                }
+            }
+        }
+        let stage = Rc::new(RefCell::new(UpgradeStage {
+            active: upgrade,
+            changes: Vec::new(),
+        }));
+        let db_value = make_database_object(
+            interp,
+            Rc::clone(&open_backend),
+            DatabaseState {
+                name: name.clone(),
+                version: target,
+                stores: Rc::clone(&stores),
+                upgrade: Rc::clone(&stage),
+            },
+        );
+        request.set("result", db_value.clone());
+        let trigger_request = request.clone();
+        let trigger_request_value = request_value.clone();
+        let trigger_backend = Rc::clone(&open_backend);
+        let trigger_name = name.clone();
+        let trigger =
+            interp.make_native("idbOpen", 0, move |interp, _this, _args, _new| {
+                if upgrade {
+                    let handler_result = fire_handler(
+                        interp,
+                        &trigger_request_value,
+                        "onupgradeneeded",
+                        "upgradeneeded",
+                    );
+                    stage.borrow_mut().active = false;
+                    if let Err(err) = handler_result {
+                        let thrown = interp.thrown_value(&err);
+                        let message = thrown
+                            .as_object()
+                            .and_then(|obj| obj.get("message"))
+                            .and_then(|value| match value {
+                                JsValue::String(text) => Some(text),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "upgrade transaction aborted".to_string());
+                        trigger_request.set("result", JsValue::Undefined);
+                        return Ok(schedule_open_error(
+                            interp,
+                            &trigger_request,
+                            StorageFailure::new("AbortError", message),
+                        ));
+                    }
+                    let changes = std::mem::take(&mut stage.borrow_mut().changes);
+                    match trigger_backend.idb_upgrade(&trigger_name, target, changes) {
+                        Ok(_) => {
+                            trigger_request.set("error", JsValue::Null);
+                            trigger_request.set(
+                                "readyState",
+                                JsValue::String("done".to_string()),
+                            );
                             fire_handler(
                                 interp,
                                 &trigger_request_value,
-                                "onupgradeneeded",
-                                "upgradeneeded",
+                                "onsuccess",
+                                "success",
                             )?;
                         }
-                        fire_handler(interp, &trigger_request_value, "onsuccess", "success")?;
-                        Ok(JsValue::Undefined)
-                    });
-                interp.enqueue_job(Job::Call {
-                    func: trigger,
-                    this: JsValue::Undefined,
-                    args: Vec::new(),
-                });
-                Ok(request_value)
-            }
-            Err(failure) => {
-                let reason = dom_error_value(interp, &failure.name, &failure.message);
-                request.set("error", reason);
-                request.set("readyState", JsValue::String("done".to_string()));
-                let trigger_request_value = request_value.clone();
-                let trigger =
-                    interp.make_native("idbOpenError", 0, move |interp, _this, _args, _new| {
-                        fire_handler(interp, &trigger_request_value, "onerror", "error")?;
-                        Ok(JsValue::Undefined)
-                    });
-                interp.enqueue_job(Job::Call {
-                    func: trigger,
-                    this: JsValue::Undefined,
-                    args: Vec::new(),
-                });
-                Ok(request_value)
-            }
-        }
+                        Err(failure) => {
+                            trigger_request.set("result", JsValue::Undefined);
+                            return Ok(schedule_open_error(
+                                interp,
+                                &trigger_request,
+                                failure,
+                            ));
+                        }
+                    }
+                } else {
+                    trigger_request.set("error", JsValue::Null);
+                    trigger_request.set("readyState", JsValue::String("done".to_string()));
+                    fire_handler(interp, &trigger_request_value, "onsuccess", "success")?;
+                }
+                Ok(JsValue::Undefined)
+            });
+        interp.enqueue_job(Job::Call {
+            func: trigger,
+            this: JsValue::Undefined,
+            args: Vec::new(),
+        });
+        Ok(request_value)
     });
     idb.set("open", open);
 
@@ -2155,6 +2433,61 @@ fn valid_handle_name(interp: &Interpreter, name: &str) -> FlowResult<()> {
             interp,
             "TypeError",
             format!("invalid OPFS entry name \"{name}\""),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_opfs_offset(interp: &mut Interpreter, value: &JsValue, what: &str) -> FlowResult<usize> {
+    let number = interp.to_number_value(value)?;
+    if !number.is_finite()
+        || number < 0.0
+        || number.fract() != 0.0
+        || number >= 18_446_744_073_709_551_616.0
+    {
+        return Err(dom_error(
+            interp,
+            "TypeError",
+            format!("{what} must be a finite non-negative integer offset"),
+        ));
+    }
+    let raw = number as u64;
+    usize::try_from(raw).map_err(|_| {
+        dom_error(
+            interp,
+            "TypeError",
+            format!("{what} is not representable on this platform"),
+        )
+    })
+}
+
+fn check_opfs_allocation(
+    interp: &Interpreter,
+    backend: &Rc<dyn StorageBackend>,
+    path: &str,
+    new_len: usize,
+) -> FlowResult<()> {
+    let persisted = match backend.opfs_stat(path) {
+        Ok(entry) => entry.size,
+        Err(failure) => return Err(throw_failure(interp, failure)),
+    };
+    let (usage, quota) = match backend.estimate() {
+        Ok(value) => value,
+        Err(failure) => return Err(throw_failure(interp, failure)),
+    };
+    let new_len_u64 = u64::try_from(new_len).map_err(|_| {
+        dom_error(
+            interp,
+            "QuotaExceededError",
+            "OPFS allocation size is out of range",
+        )
+    })?;
+    let additional = new_len_u64.saturating_sub(persisted);
+    if usage.saturating_add(additional) > quota {
+        return Err(dom_error(
+            interp,
+            "QuotaExceededError",
+            format!("OPFS allocation of {new_len} bytes exceeds the storage quota"),
         ));
     }
     Ok(())
@@ -2307,7 +2640,7 @@ fn make_file_handle(
                 let buffer_value = first_arg(&args);
                 let offset = match args.get(1) {
                     Some(value) if !matches!(value, JsValue::Undefined) => {
-                        interp.to_number_value(value)? as usize
+                        parse_opfs_offset(interp, value, "read offset")?
                     }
                     _ => 0,
                 };
@@ -2320,7 +2653,10 @@ fn make_file_handle(
                 }
                 let length = interp.array_like_values(&buffer_value)?.len();
                 let data = read_contents.borrow();
-                let end = (offset + length).min(data.len());
+                let end = offset.checked_add(length).ok_or_else(|| {
+                    dom_error(interp, "TypeError", "read range overflows the offset space")
+                })?;
+                let end = end.min(data.len());
                 let slice = if offset < data.len() {
                     &data[offset..end]
                 } else {
@@ -2338,11 +2674,13 @@ fn make_file_handle(
             handle.set("read", read_fn);
 
             let write_contents = Rc::clone(&contents);
+            let write_backend = Rc::clone(&sync_backend);
+            let write_path = sync_path.clone();
             let write_fn = interp.make_native("write", 2, move |interp, _this, args, _new| {
                 let data_value = first_arg(&args);
                 let offset = match args.get(1) {
                     Some(value) if !matches!(value, JsValue::Undefined) => {
-                        interp.to_number_value(value)? as usize
+                        parse_opfs_offset(interp, value, "write offset")?
                     }
                     _ => 0,
                 };
@@ -2374,10 +2712,18 @@ fn make_file_handle(
                     ));
                 };
                 let mut contents = write_contents.borrow_mut();
-                if contents.len() < offset + bytes.len() {
-                    contents.resize(offset + bytes.len(), 0);
+                let end = offset.checked_add(bytes.len()).ok_or_else(|| {
+                    dom_error(
+                        interp,
+                        "TypeError",
+                        "write range overflows the offset space",
+                    )
+                })?;
+                if contents.len() < end {
+                    check_opfs_allocation(interp, &write_backend, &write_path, end)?;
+                    contents.resize(end, 0);
                 }
-                contents[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                contents[offset..end].copy_from_slice(&bytes);
                 Ok(JsValue::Number(bytes.len() as f64))
             });
             handle.set("write", write_fn);
@@ -2389,16 +2735,15 @@ fn make_file_handle(
             handle.set("getSize", get_size);
 
             let truncate_contents = Rc::clone(&contents);
+            let truncate_backend = Rc::clone(&sync_backend);
+            let truncate_path = sync_path.clone();
             let truncate = interp.make_native("truncate", 1, move |interp, _this, args, _new| {
-                let size = interp.to_number_value(&first_arg(&args))?;
-                if !size.is_finite() || size < 0.0 {
-                    return Err(dom_error(
-                        interp,
-                        "TypeError",
-                        "truncate size must be non-negative",
-                    ));
+                let size = parse_opfs_offset(interp, &first_arg(&args), "truncate size")?;
+                let mut contents = truncate_contents.borrow_mut();
+                if size > contents.len() {
+                    check_opfs_allocation(interp, &truncate_backend, &truncate_path, size)?;
                 }
-                truncate_contents.borrow_mut().resize(size as usize, 0);
+                contents.resize(size, 0);
                 Ok(JsValue::Undefined)
             });
             handle.set("truncate", truncate);
@@ -2641,12 +2986,26 @@ mod tests {
     use super::*;
     use crate::runtime::Vortex;
 
+    #[derive(Default, Clone)]
+    struct FakeStore {
+        key_path: Option<String>,
+        auto_increment: bool,
+        indexes: Vec<String>,
+    }
+
+    #[derive(Default, Clone)]
+    struct FakeDb {
+        version: u64,
+        stores: HashMap<String, FakeStore>,
+    }
+
     #[derive(Default)]
     struct FakeStorage {
         local: RefCell<HashMap<String, String>>,
         session: RefCell<HashMap<String, String>>,
         ops: RefCell<Vec<String>>,
         files: RefCell<HashMap<String, Vec<u8>>>,
+        dbs: RefCell<HashMap<String, FakeDb>>,
     }
 
     impl FakeStorage {
@@ -2679,32 +3038,148 @@ mod tests {
         fn web_keys(&self, area: StorageArea) -> Result<Vec<String>, StorageFailure> {
             Ok(self.area(area).borrow().keys().cloned().collect())
         }
-        fn idb_open(&self, _name: &str, version: Option<u64>) -> Result<OpenInfo, StorageFailure> {
-            let version = version.unwrap_or(1);
+        fn idb_version(&self, name: &str) -> Result<Option<u64>, StorageFailure> {
+            Ok(self.dbs.borrow().get(name).map(|db| db.version))
+        }
+        fn idb_upgrade(
+            &self,
+            name: &str,
+            version: u64,
+            changes: Vec<SchemaChange>,
+        ) -> Result<OpenInfo, StorageFailure> {
+            let old_version = self.dbs.borrow().get(name).map(|db| db.version);
+            if let Some(current) = old_version {
+                if current > version {
+                    return Err(StorageFailure::new(
+                        "VersionError",
+                        format!("database is at version {current}, cannot open at {version}"),
+                    ));
+                }
+            }
+            let mut db = self
+                .dbs
+                .borrow()
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| FakeDb {
+                    version,
+                    stores: HashMap::new(),
+                });
+            db.version = version;
+            for change in changes {
+                match change {
+                    SchemaChange::CreateStore { store, options } => {
+                        if db.stores.contains_key(&store) {
+                            return Err(StorageFailure::new(
+                                "ConstraintError",
+                                format!("object store \"{store}\" already exists"),
+                            ));
+                        }
+                        db.stores.insert(
+                            store,
+                            FakeStore {
+                                key_path: options.key_path,
+                                auto_increment: options.auto_increment,
+                                indexes: Vec::new(),
+                            },
+                        );
+                    }
+                    SchemaChange::DeleteStore { store } => {
+                        if db.stores.remove(&store).is_none() {
+                            return Err(StorageFailure::new(
+                                "NotFoundError",
+                                format!("object store \"{store}\" does not exist"),
+                            ));
+                        }
+                    }
+                    SchemaChange::CreateIndex {
+                        store,
+                        index,
+                        options: _,
+                    } => {
+                        let target = db.stores.get_mut(&store).ok_or_else(|| {
+                            StorageFailure::new(
+                                "NotFoundError",
+                                format!("object store \"{store}\" does not exist"),
+                            )
+                        })?;
+                        if target.indexes.iter().any(|existing| existing == &index) {
+                            return Err(StorageFailure::new(
+                                "ConstraintError",
+                                format!("index \"{index}\" already exists on \"{store}\""),
+                            ));
+                        }
+                        target.indexes.push(index);
+                    }
+                    SchemaChange::DeleteIndex { store, index } => {
+                        let target = db.stores.get_mut(&store).ok_or_else(|| {
+                            StorageFailure::new(
+                                "NotFoundError",
+                                format!("object store \"{store}\" does not exist"),
+                            )
+                        })?;
+                        let Some(position) = target
+                            .indexes
+                            .iter()
+                            .position(|existing| existing == &index)
+                        else {
+                            return Err(StorageFailure::new(
+                                "NotFoundError",
+                                format!("index \"{index}\" does not exist on \"{store}\""),
+                            ));
+                        };
+                        target.indexes.remove(position);
+                    }
+                }
+            }
+            self.dbs.borrow_mut().insert(name.to_string(), db);
             Ok(OpenInfo {
-                old_version: None,
+                old_version,
                 version,
             })
         }
-        fn idb_delete_database(&self, _name: &str) -> Result<(), StorageFailure> {
+        fn idb_delete_database(&self, name: &str) -> Result<(), StorageFailure> {
+            self.dbs.borrow_mut().remove(name);
             Ok(())
         }
         fn idb_list_databases(&self) -> Result<Vec<String>, StorageFailure> {
-            Ok(vec!["db".to_string()])
+            Ok(self.dbs.borrow().keys().cloned().collect())
         }
         fn idb_create_store(
             &self,
-            _database: &str,
-            _store: &str,
-            _options: StoreOptions,
+            database: &str,
+            store: &str,
+            options: StoreOptions,
         ) -> Result<(), StorageFailure> {
+            let mut dbs = self.dbs.borrow_mut();
+            let db = dbs
+                .get_mut(database)
+                .ok_or_else(|| StorageFailure::new("NotFoundError", "missing database"))?;
+            db.stores.insert(
+                store.to_string(),
+                FakeStore {
+                    key_path: options.key_path,
+                    auto_increment: options.auto_increment,
+                    indexes: Vec::new(),
+                },
+            );
             Ok(())
         }
-        fn idb_delete_store(&self, _database: &str, _store: &str) -> Result<(), StorageFailure> {
+        fn idb_delete_store(&self, database: &str, store: &str) -> Result<(), StorageFailure> {
+            let mut dbs = self.dbs.borrow_mut();
+            let db = dbs
+                .get_mut(database)
+                .ok_or_else(|| StorageFailure::new("NotFoundError", "missing database"))?;
+            db.stores.remove(store);
             Ok(())
         }
-        fn idb_list_stores(&self, _database: &str) -> Result<Vec<String>, StorageFailure> {
-            Ok(Vec::new())
+        fn idb_list_stores(&self, database: &str) -> Result<Vec<String>, StorageFailure> {
+            Ok(self
+                .dbs
+                .borrow()
+                .get(database)
+                .map(|db| db.stores.keys().cloned().collect())
+                .unwrap_or_default())
         }
         fn idb_create_index(
             &self,
@@ -2725,10 +3200,16 @@ mod tests {
         }
         fn idb_list_indexes(
             &self,
-            _database: &str,
-            _store: &str,
+            database: &str,
+            store: &str,
         ) -> Result<Vec<String>, StorageFailure> {
-            Ok(Vec::new())
+            Ok(self
+                .dbs
+                .borrow()
+                .get(database)
+                .and_then(|db| db.stores.get(store))
+                .map(|meta| meta.indexes.clone())
+                .unwrap_or_default())
         }
         fn idb_transaction(
             &self,
@@ -2748,7 +3229,15 @@ mod tests {
                     }
                     TxOp::GetAllKeys { .. } => TxResult::Keys(vec![KeyValue::Number(1.0)]),
                     TxOp::Count { .. } => TxResult::Count(1),
-                    TxOp::OpenCursor { .. } => TxResult::Cursor(Vec::new()),
+                    TxOp::OpenCursor { key_only, .. } => TxResult::Cursor(vec![CursorEntry {
+                        key: KeyValue::Text("k".to_string()),
+                        primary_key: KeyValue::Text("k".to_string()),
+                        value: if key_only {
+                            None
+                        } else {
+                            Some(b"\"stored\"".to_vec())
+                        },
+                    }]),
                     TxOp::IndexGet { .. } => TxResult::Value(Some(b"2".to_vec())),
                     TxOp::IndexGetAll { .. } => TxResult::IndexRecords(Vec::new()),
                     TxOp::IndexGetAllKeys { .. } => TxResult::Keys(Vec::new()),
@@ -2952,6 +3441,149 @@ mod tests {
         assert_eq!(
             fake.files.borrow().get("note.txt").cloned(),
             Some(b"hello".to_vec())
+        );
+    }
+
+    #[test]
+    fn failed_upgrade_rolls_back_version_and_schema() {
+        let (mut vortex, fake) = attached();
+        vortex
+            .execute(
+                "globalThis.log = ''; \
+                 const req = indexedDB.open('rollback', 1); \
+                 req.onupgradeneeded = () => { \
+                     req.result.createObjectStore('partial', { keyPath: 'id' }); \
+                     log += 'up;'; \
+                     throw new Error('boom'); \
+                 }; \
+                 req.onerror = () => { log += 'error:' + req.error.name + ';'; }; \
+                 req.onsuccess = () => { log += 'success;'; };",
+            )
+            .expect("open with throwing upgrade runs");
+        assert_eq!(eval_string(&mut vortex, "log"), "up;error:AbortError;");
+        assert!(
+            fake.dbs.borrow().get("rollback").is_none(),
+            "failed upgrade left a committed database: {:?}",
+            fake.dbs.borrow().get("rollback").map(|db| db.version)
+        );
+        vortex
+            .execute(
+                "globalThis.log2 = ''; \
+                 const req2 = indexedDB.open('rollback', 1); \
+                 req2.onupgradeneeded = () => { \
+                     log2 += 'upgrade:' + req2.result.objectStoreNames.length + ';'; \
+                     req2.result.createObjectStore('good'); \
+                 }; \
+                 req2.onsuccess = () => { log2 += 'ok:' + req2.result.version; };",
+            )
+            .expect("retry open succeeds");
+        assert_eq!(eval_string(&mut vortex, "log2"), "upgrade:0;ok:1");
+        let dbs = fake.dbs.borrow();
+        let db = dbs.get("rollback").expect("committed database");
+        assert_eq!(db.version, 1);
+        assert!(!db.stores.contains_key("partial"));
+        let good = db.stores.get("good").expect("created store");
+        assert_eq!(good.key_path, None);
+        assert!(!good.auto_increment);
+    }
+
+    #[test]
+    fn readonly_transactions_reject_mutations_and_reserve_versionchange() {
+        let (mut vortex, fake) = attached();
+        vortex
+            .execute(
+                "globalThis.results = []; \
+                 const req = indexedDB.open('ro', 1); \
+                 req.onupgradeneeded = () => { req.result.createObjectStore('s'); }; \
+                 req.onsuccess = () => { \
+                     const db = req.result; \
+                     try { db.transaction('s', 'versionchange'); results.push('vc:ok'); } \
+                     catch (e) { results.push('vc:' + e.name); } \
+                     const ro = db.transaction('s', 'readonly'); \
+                     const store = ro.objectStore('s'); \
+                     try { store.put({ a: 1 }); results.push('put:ok'); } \
+                     catch (e) { results.push('put:' + e.name); } \
+                     try { store.add({ a: 2 }); results.push('add:ok'); } \
+                     catch (e) { results.push('add:' + e.name); } \
+                     try { store.delete('k'); results.push('del:ok'); } \
+                     catch (e) { results.push('del:' + e.name); } \
+                     try { store.clear(); results.push('clear:ok'); } \
+                     catch (e) { results.push('clear:' + e.name); } \
+                     const cur = store.openCursor(); \
+                     cur.onsuccess = () => { \
+                         try { cur.result.delete(); results.push('cur:ok'); } \
+                         catch (e) { results.push('cur:' + e.name); } \
+                     }; \
+                     ro.oncomplete = () => { results.push('ro-done'); }; \
+                     const rw = db.transaction('s', 'readwrite'); \
+                     const put = rw.objectStore('s').put({ a: 3 }); \
+                     put.onsuccess = () => { results.push('rw-put'); }; \
+                 };",
+            )
+            .expect("readonly script runs");
+        assert_eq!(
+            eval_string(&mut vortex, "results.join(',')"),
+            "vc:TypeError,put:ReadOnlyError,add:ReadOnlyError,del:ReadOnlyError,clear:ReadOnlyError,cur:ReadOnlyError,ro-done,rw-put"
+        );
+        let writes = fake
+            .ops
+            .borrow()
+            .iter()
+            .filter(|op| op.starts_with("Put"))
+            .count();
+        assert_eq!(
+            writes,
+            1,
+            "only the readwrite transaction's put reached the backend: {:?}",
+            fake.ops.borrow()
+        );
+    }
+
+    #[test]
+    fn opfs_sync_offsets_reject_malformed_and_over_quota() {
+        let (mut vortex, fake) = attached();
+        fake.files
+            .borrow_mut()
+            .insert("blob.bin".to_string(), b"abc".to_vec());
+        vortex
+            .execute(
+                "globalThis.out = ''; \
+                 (async () => { \
+                     const out = []; \
+                     const root = await navigator.storage.getDirectory(); \
+                     const file = await root.getFileHandle('blob.bin', { create: false }); \
+                     const handle = await file.createSyncAccessHandle(); \
+                     try { handle.write([1], -1); out.push('neg:ok'); } \
+                     catch (e) { out.push('neg:' + e.name); } \
+                     try { handle.write([1], NaN); out.push('nan:ok'); } \
+                     catch (e) { out.push('nan:' + e.name); } \
+                     try { handle.write([1], Infinity); out.push('inf:ok'); } \
+                     catch (e) { out.push('inf:' + e.name); } \
+                     try { handle.write([1], 0.5); out.push('frac:ok'); } \
+                     catch (e) { out.push('frac:' + e.name); } \
+                     try { handle.write([1], 1e300); out.push('huge:ok'); } \
+                     catch (e) { out.push('huge:' + e.name); } \
+                     try { handle.write([1], 10000); out.push('quota:ok'); } \
+                     catch (e) { out.push('quota:' + e.name); } \
+                     try { handle.read([0], -5); out.push('rneg:ok'); } \
+                     catch (e) { out.push('rneg:' + e.name); } \
+                     try { handle.truncate(1e300); out.push('tbig:ok'); } \
+                     catch (e) { out.push('tbig:' + e.name); } \
+                     try { handle.truncate(10000); out.push('tquota:ok'); } \
+                     catch (e) { out.push('tquota:' + e.name); } \
+                     out.push('size:' + handle.getSize()); \
+                     globalThis.out = out.join(','); \
+                 })();",
+            )
+            .expect("opfs offset script runs");
+        vortex.pump().unwrap();
+        assert_eq!(
+            eval_string(&mut vortex, "out"),
+            "neg:TypeError,nan:TypeError,inf:TypeError,frac:TypeError,huge:TypeError,quota:QuotaExceededError,rneg:TypeError,tbig:TypeError,tquota:QuotaExceededError,size:3"
+        );
+        assert_eq!(
+            fake.files.borrow().get("blob.bin").cloned(),
+            Some(b"abc".to_vec())
         );
     }
 }

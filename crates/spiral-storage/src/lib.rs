@@ -60,7 +60,7 @@ pub use error::{Result, StorageError};
 pub use history::{HistoryEntry, HistoryStore, MAX_HISTORY_ENTRIES};
 pub use idb::{
     IdbCursor, IdbCursorDirection, IdbCursorEntry, IdbIndexOptions, IdbIndexRecord, IdbKey,
-    IdbKeyRange, IdbStoreOptions, IdbTxOp, IdbTxResult,
+    IdbKeyRange, IdbSchemaOp, IdbStoreOptions, IdbTxOp, IdbTxResult,
 };
 pub use opfs::{OpfsEntry, OpfsNodeKind};
 pub use spiral_context::{StorageDurability, StorageKey};

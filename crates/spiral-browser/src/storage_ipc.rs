@@ -32,8 +32,8 @@ use spiral_core::TabId;
 use spiral_network::{Origin, StorageKey};
 use spiral_storage::{
     IdbCursor, IdbCursorDirection, IdbCursorEntry, IdbIndexOptions, IdbIndexRecord, IdbKey,
-    IdbKeyRange, IdbStoreOptions, IdbTxOp, IdbTxResult, OpfsEntry, ProfileMode, SessionId,
-    StorageEngine, StorageError,
+    IdbKeyRange, IdbSchemaOp, IdbStoreOptions, IdbTxOp, IdbTxResult, OpfsEntry, ProfileMode,
+    SessionId, StorageEngine, StorageError,
 };
 
 use crate::broker::NavigationGrants;
@@ -93,12 +93,19 @@ pub enum StorageOp {
         /// Area.
         area: StorageAreaWire,
     },
-    /// Open an IndexedDB database.
-    IdbOpen {
+    /// Query an IndexedDB database's version.
+    IdbVersion {
         /// Database name.
         name: String,
-        /// Requested version, or `None` for the current/default.
-        version: Option<u64>,
+    },
+    /// Atomically apply an IndexedDB upgrade (version and schema).
+    IdbUpgrade {
+        /// Database name.
+        name: String,
+        /// Target version.
+        version: u64,
+        /// Staged schema changes.
+        changes: Vec<IdbSchemaOp>,
     },
     /// Delete an IndexedDB database.
     IdbDeleteDatabase {
@@ -738,13 +745,17 @@ fn execute_op(
                 engine.session_keys(session, &storage_key),
             )),
         },
-        StorageOp::IdbOpen { name, version } => {
-            let old_version = engine
-                .idb_database_version(pool_session, &storage_key, &name)
-                .map_err(fail)?;
-            let target = version.unwrap_or_else(|| old_version.unwrap_or(1));
-            let opened = engine
-                .idb_open(pool_session, &storage_key, &name, target)
+        StorageOp::IdbVersion { name } => engine
+            .idb_database_version(pool_session, &storage_key, &name)
+            .map(StorageReply::OptionalNumber)
+            .map_err(fail),
+        StorageOp::IdbUpgrade {
+            name,
+            version,
+            changes,
+        } => {
+            let (old_version, opened) = engine
+                .idb_upgrade(pool_session, &storage_key, &name, version, &changes)
                 .map_err(fail)?;
             Ok(StorageReply::OpenInfo {
                 old_version,
@@ -1018,6 +1029,38 @@ fn direction_wire(direction: vs::CursorDirection) -> IdbCursorDirection {
     }
 }
 
+fn schema_change_wire(change: &vs::SchemaChange) -> IdbSchemaOp {
+    match change {
+        vs::SchemaChange::CreateStore { store, options } => IdbSchemaOp::CreateStore {
+            store: store.clone(),
+            options: IdbStoreOptions {
+                auto_increment: options.auto_increment,
+                key_path: options.key_path.clone(),
+            },
+        },
+        vs::SchemaChange::DeleteStore { store } => IdbSchemaOp::DeleteStore {
+            store: store.clone(),
+        },
+        vs::SchemaChange::CreateIndex {
+            store,
+            index,
+            options,
+        } => IdbSchemaOp::CreateIndex {
+            store: store.clone(),
+            index: index.clone(),
+            options: IdbIndexOptions {
+                key_path: options.key_path.clone(),
+                unique: options.unique,
+                multi_entry: options.multi_entry,
+            },
+        },
+        vs::SchemaChange::DeleteIndex { store, index } => IdbSchemaOp::DeleteIndex {
+            store: store.clone(),
+            index: index.clone(),
+        },
+    }
+}
+
 fn tx_op_wire(op: &vs::TxOp) -> IdbTxOp {
     match op {
         vs::TxOp::Put { store, key, value } => IdbTxOp::Put {
@@ -1211,14 +1254,26 @@ impl vs::StorageBackend for RendererStorageBackend {
         }
     }
 
-    fn idb_open(
+    fn idb_version(&self, name: &str) -> Result<Option<u64>, vs::StorageFailure> {
+        match self.call(StorageOp::IdbVersion {
+            name: name.to_string(),
+        })? {
+            StorageReply::OptionalNumber(version) => Ok(version),
+            _ => Err(Self::unexpected("idb_version")),
+        }
+    }
+
+    fn idb_upgrade(
         &self,
         name: &str,
-        version: Option<u64>,
+        version: u64,
+        changes: Vec<vs::SchemaChange>,
     ) -> Result<vs::OpenInfo, vs::StorageFailure> {
-        match self.call(StorageOp::IdbOpen {
+        let wire_changes = changes.iter().map(schema_change_wire).collect();
+        match self.call(StorageOp::IdbUpgrade {
             name: name.to_string(),
             version,
+            changes: wire_changes,
         })? {
             StorageReply::OpenInfo {
                 old_version,
@@ -1227,7 +1282,7 @@ impl vs::StorageBackend for RendererStorageBackend {
                 old_version,
                 version,
             }),
-            _ => Err(Self::unexpected("idb_open")),
+            _ => Err(Self::unexpected("idb_upgrade")),
         }
     }
 
@@ -1544,9 +1599,10 @@ mod tests {
 
         assert!(call(
             1,
-            StorageOp::IdbOpen {
+            StorageOp::IdbUpgrade {
                 name: "db".to_string(),
-                version: Some(1),
+                version: 1,
+                changes: Vec::new(),
             }
         )
         .is_ok());
