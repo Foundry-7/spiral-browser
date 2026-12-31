@@ -1,9 +1,9 @@
 ---
 id: M3-65
 title: Responsive images (srcset and sizes)
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-65
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-52
 owns:
