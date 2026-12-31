@@ -1,9 +1,9 @@
 ---
 id: M3-91
 title: Element-target listener dispatch on the retained loop
-status: todo
+status: claimed
 branch: task/M3-91
-agent:
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-71
 owns:
