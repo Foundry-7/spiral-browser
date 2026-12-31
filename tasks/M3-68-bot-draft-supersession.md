@@ -1,9 +1,9 @@
 ---
 id: M3-68
 title: Never publish a superseded bot review draft
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-68
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-67
 owns:
