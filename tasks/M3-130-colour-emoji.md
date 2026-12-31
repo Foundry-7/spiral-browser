@@ -1,9 +1,9 @@
 ---
 id: M3-130
 title: Colour emoji glyph rendering
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-130
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-69
 owns:
