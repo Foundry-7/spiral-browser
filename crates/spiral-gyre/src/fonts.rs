@@ -446,6 +446,53 @@ fn push_unique(out: &mut Vec<FaceRef>, face: FaceRef) {
     }
 }
 
+/// One layer of a COLRv0 colour glyph with its resolved CPAL
+/// colour (M3-130, ADR 0058): layers paint in record order at
+/// the glyph's baseline and pen origin, composited over one
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorLayer {
+    /// Outline glyph id of the layer in the same face.
+    pub glyph_id: u32,
+    /// Straight RGBA colour from the font's default (palette 0).
+    pub color: [u8; 4],
+}
+
+/// Resolve the COLRv0 layered-outline colour glyph for
+/// `glyph_id` in `bytes` against its CPAL palette 0 (M3-130,
+/// ADR 0058). Returns `None` when the bytes do not parse, the
+/// face has no COLRv0 records for the glyph, or its CPAL
+/// palette is missing or inconsistent — the caller then keeps
+/// the single-colour outline path (fail closed). COLRv1 paint
+/// graphs, embedded bitmap strikes (`CBDT`/`CBLC`, `sbix`) and
+/// OpenType-SVG tables are the remaining colour-format gap
+/// owned by M4-13.
+#[must_use]
+pub fn color_layers(bytes: &[u8], glyph_id: u32) -> Option<Vec<ColorLayer>> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(bytes).ok()?;
+    let colr = font.colr().ok()?;
+    let cpal = font.cpal().ok()?;
+    let range = colr.v0_base_glyph(skrifa::GlyphId::new(glyph_id)).ok()??;
+    if range.is_empty() {
+        return None;
+    }
+    let palette_start = usize::from(cpal.color_record_indices().first()?.get());
+    let entries = usize::from(cpal.num_palette_entries());
+    let records = cpal.color_records_array()?.ok()?;
+    let palette = records.get(palette_start..palette_start.checked_add(entries)?)?;
+    let mut layers = Vec::with_capacity(range.len());
+    for index in range {
+        let (layer_glyph, palette_index) = colr.v0_layer(index).ok()?;
+        let color = palette.get(usize::from(palette_index))?;
+        layers.push(ColorLayer {
+            glyph_id: layer_glyph.to_u32(),
+            color: [color.red(), color.green(), color.blue(), color.alpha()],
+        });
+    }
+    Some(layers)
+}
+
 fn face_units_per_em(bytes: &[u8]) -> Option<f32> {
     use skrifa::MetadataProvider;
     let face = skrifa::FontRef::new(bytes).ok()?;
@@ -1787,5 +1834,79 @@ mod tests {
             "in-range run takes the web face's extents"
         );
         handle.clear_page_web_fonts();
+    }
+
+    const TWEMOJI: &[u8] = include_bytes!("../tests/fixtures/fonts/twemoji-colr.ttf");
+
+    #[test]
+    fn color_layers_read_colrv0_cpal_layers_and_fail_closed() {
+        use skrifa::MetadataProvider;
+        let font = skrifa::FontRef::new(TWEMOJI).expect("fixture parses");
+        let grinning = font
+            .charmap()
+            .map('\u{1F600}')
+            .expect("fixture covers emoji");
+        let layers = color_layers(TWEMOJI, grinning.to_u32()).expect("COLRv0 layers resolve");
+        assert!(!layers.is_empty(), "emoji must carry colour layers");
+        // Grinning face: yellow face, dark eyes, white teeth
+        // (CPAL palette 0, RGBA from the BGRA color records).
+        assert_eq!(layers.len(), 3, "{layers:?}");
+        assert_eq!(layers[0].color, [255, 204, 77, 255], "{layers:?}");
+        assert_eq!(layers[2].color, [255, 255, 255, 255], "{layers:?}");
+        for layer in &layers {
+            assert_ne!(layer.glyph_id, 0, "{layer:?}");
+        }
+        // A face with no COLR/CPAL tables, the .notdef glyph
+        // and unparseable bytes all resolve to no colour
+        // glyph (the single-colour path applies).
+        assert!(color_layers(SANS, grinning.to_u32()).is_none());
+        assert!(color_layers(TWEMOJI, 0).is_none());
+        assert!(color_layers(b"not a font", grinning.to_u32()).is_none());
+        // Truncating the tables away from the font header
+        // fails closed rather than panicking or guessing.
+        assert!(color_layers(&TWEMOJI[..16], grinning.to_u32()).is_none());
+    }
+
+    #[test]
+    fn colour_emoji_advance_comes_from_the_chosen_face() {
+        // The Twemoji face has units-per-em 512 and a 512
+        // unit emoji advance: shaped width is one em, not the
+        // bundled .notdef advance, and the face shapes the
+        // emoji before the bundle falls back.
+        let handle = WebFontRegistryHandle::new();
+        let previous = begin_web_font_session(handle.session());
+        let _ = handle.set_page_web_fonts(vec![WebFontFace {
+            family: "Colour Emoji Probe".to_string(),
+            weight: 400,
+            italic: false,
+            bytes: Arc::from(TWEMOJI),
+            unicode_ranges: Vec::new(),
+        }]);
+        let font = TextFont::from_values(
+            Some(&Value::String("Colour Emoji Probe".to_string())),
+            None,
+            None,
+        );
+        assert_ne!(font.webfont_id, 0);
+        let faces = font.fallback_faces();
+        assert_eq!(faces[0].as_slice(), TWEMOJI);
+        assert_eq!(faces[0].units_per_em(), 512.0);
+        let width = shaped_width_em("\u{1F600}", font);
+        assert!((width - 1.0).abs() < 1e-6, "emoji advance {width} em");
+        assert!(
+            face_has_color_glyph(TWEMOJI, '\u{1F600}'),
+            "chosen face must own the colour glyph"
+        );
+        handle.clear_page_web_fonts();
+        end_web_font_session(previous);
+    }
+
+    fn face_has_color_glyph(bytes: &[u8], ch: char) -> bool {
+        use skrifa::MetadataProvider;
+        let font = skrifa::FontRef::new(bytes).expect("fixture parses");
+        font.charmap()
+            .map(ch)
+            .and_then(|glyph| color_layers(bytes, glyph.to_u32()))
+            .is_some()
     }
 }

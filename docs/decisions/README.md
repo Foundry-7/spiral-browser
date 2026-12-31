@@ -168,7 +168,11 @@ font reads or sandbox rule, web faces still first; M3-129);
 0057 media stack (royalty-free AV1/VP9/Opus/Vorbis/FLAC baseline,
 H.264/AAC/HEVC behind a licence decision, sandboxed renderer decode
 with browser-owned audio output/PCM IPC, WebVTT, MSE and ClearKey,
-Widevine default no; M3-04).
+Widevine default no; M3-04);
+0058 colour emoji (COLRv0/CPAL layered outlines composed by the
+software rasteriser at the face's metric advance, other colour tables
+COLRv1/bitmap strikes/SVG, collections and palettes named as the
+M4-13 gap; M3-130).
 Archived ADRs remain the record of why those choices
 were made; where they conflict with `PLAN.md`, `PLAN.md` and
 the newer ADR win.

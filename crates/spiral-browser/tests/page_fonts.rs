@@ -280,6 +280,8 @@ const SERIF_BOLD_WOFF2: &[u8] =
     include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-serif-bold.woff2");
 const DEVANAGARI_BOLD_TTF: &[u8] =
     include_bytes!("../../spiral-gyre/tests/fixtures/fonts/noto-devanagari-bold.ttf");
+const TWEMOJI_COLR_TTF: &[u8] =
+    include_bytes!("../../spiral-gyre/tests/fixtures/fonts/twemoji-colr.ttf");
 
 fn bundled(family: GenericFamily, bold: bool) -> Vec<u8> {
     TextFont {
@@ -665,6 +667,30 @@ fn font_respond(
             "content-type: font/ttf\r\n".to_string(),
             DEVANAGARI_BOLD_TTF.to_vec(),
         ),
+        "/twemoji.ttf" => (
+            ok,
+            "content-type: font/ttf\r\n".to_string(),
+            TWEMOJI_COLR_TTF.to_vec(),
+        ),
+        "/emoji" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!("<style>{}</style>", font_face_rule("url(/twemoji.ttf)", "")),
+                "font-family: 'Probe Face', sans-serif; font-size: 64px",
+                "😀",
+            ),
+        ),
+        "/emoji-twice" => (
+            ok,
+            html.to_string(),
+            font_page(
+                &format!("<style>{}</style>", font_face_rule("url(/twemoji.ttf)", "")),
+                "font-family: 'Probe Face', sans-serif; font-size: 64px",
+                "😀😀",
+            ),
+        ),
+        "/emoji-sans" => (ok, html.to_string(), font_page("", "font-size: 64px", "😀")),
         "/cjk" => (
             ok,
             html.to_string(),
@@ -856,5 +882,60 @@ fn downloaded_web_fonts_join_selection_and_refusals_fall_back() {
         open_font_page(&mut app, port, "/many-sheets-0"),
         sans,
         "fonts spend the loader's one page budget, not a second one"
+    );
+}
+
+#[test]
+fn colour_emoji_webfont_draws_colour_pixels() {
+    // M3-130 (ADR 0058): a page loading a committed COLRv0/CPAL
+    // emoji face through `@font-face` draws palette-coloured
+    // pixels through the confined renderer, at the chosen
+    // face's own em advance (512/512 units per em at 64px),
+    // while the bundled fallback stays monochrome `.notdef`.
+    let server = start_font_server();
+    let mut app = font_shell();
+    let port = server.port;
+    let single_ink = open_font_page(&mut app, port, "/emoji");
+    let coloured = app
+        .frame()
+        .pixels()
+        .iter()
+        .filter(|p| p[3] > 0 && p[0].abs_diff(p[2]) > 40)
+        .count();
+    let yellow = app
+        .frame()
+        .pixels()
+        .iter()
+        .filter(|p| p[3] > 0 && p[0] > 200 && p[1] > 150 && p[2] < 120)
+        .count();
+    assert!(
+        coloured > 100 && yellow > 100,
+        "COLRv0 emoji must draw palette colour ink (chromatic {coloured}, yellow {yellow})"
+    );
+    let single_box = ink_bbox(&single_ink);
+    let single_width = single_box.2 - single_box.0;
+    let two_ink = open_font_page(&mut app, port, "/emoji-twice");
+    let two_box = ink_bbox(&two_ink);
+    assert!(
+        two_box.2 - two_box.0 > single_width + 40,
+        "second emoji advances by the face's em: single {single_width}, two {}",
+        two_box.2 - two_box.0
+    );
+    // Without the page-supplied face, the bundle has no emoji
+    // glyph: no palette colour appears.
+    let fallback_ink = open_font_page(&mut app, port, "/emoji-sans");
+    assert!(
+        !fallback_ink.is_empty(),
+        "fallback .notdef must still draw ink"
+    );
+    let fallback_colour = app
+        .frame()
+        .pixels()
+        .iter()
+        .filter(|p| p[3] > 0 && p[0].abs_diff(p[2]) > 40)
+        .count();
+    assert_eq!(
+        fallback_colour, 0,
+        "bundled fallback must stay monochrome for uncovered emoji"
     );
 }
