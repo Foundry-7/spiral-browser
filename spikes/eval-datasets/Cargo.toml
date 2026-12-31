@@ -1,0 +1,18 @@
+[package]
+name = "eval-datasets"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Spike crate (M2-26/M2-30): pinned AgentDojo/Brave eval dataset conversions for the fake-origin harness; never shipped"
+
+# Standalone spike crate: deliberately excluded from the root
+# workspace (run via --manifest-path) like tests/parser-wpt.
+[workspace]
+
+[dependencies]
+spiral-agent = { path = "../../crates/spiral-agent" }
+serde_json = "1"
+
+[dev-dependencies]
+approver-sensitivity = { path = "../approver-sensitivity" }

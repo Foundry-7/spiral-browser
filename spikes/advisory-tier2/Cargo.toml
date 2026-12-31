@@ -1,0 +1,16 @@
+[package]
+name = "advisory-tier2"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+description = "Spike crate (M2-25, ADR 0026): pinned Bonsai 1-bit/ternary component voice via upstream llama.cpp; never shipped"
+
+# Standalone spike crate: deliberately excluded from the root
+# workspace (run via --manifest-path) like tests/parser-wpt.
+[workspace]
+
+[dependencies]
+spiral-advisory-core = { path = "../../crates/spiral-agent/advisory-core" }
+advisory-tier1 = { path = "../advisory-tier1" }
+spiral-crypto = { path = "../../crates/spiral-crypto" }

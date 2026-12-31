@@ -76,30 +76,31 @@
 //! - [`advisory_models`] — provenance-labelled model-choice data
 //!   (measured / estimated / vendor-claimed) for the deferred
 //!   dashboard surface.
-//! - [`advisory_voice`] — Tier 1 OS voice spike (M2-24): Apple
-//!   Foundation Models behind a Swift shim, guided generation
-//!   into the claim schema, every claim verified against Tier 0
-//!   facts before display; typed unavailable errors off macOS.
-//!   M2-31 adds the permissive String-generation mode beside the
-//!   guided control: strict claim-line parsing
-//!   ([`advisory_voice::parse_claim_lines`]), same verification.
-//! - [`advisory_bonsai`] — Tier 2 component voice spike
-//!   (M2-25): pinned Bonsai 1-bit/ternary GGUF downloads run
-//!   through upstream llama.cpp (`llama-completion` subprocess)
-//!   behind the same [`advisory_voice::AdvisoryVoice`] contract,
-//!   digest-verified at open (component download only, never
-//!   bundled), strict claim-line parsing and the Tier 1
-//!   verification and gates unchanged.
+//! - [`advisory_voice`] — Tier 1 OS voice surface
+//!   (M2-24/M2-31, ADRs 0024/0025), implemented in the standalone
+//!   `spikes/advisory-tier1` crate. Apple Foundation Models behind
+//!   a Swift shim, guided generation into the claim schema, every
+//!   claim verified against Tier 0 facts before display; typed
+//!   unavailable errors off macOS. M2-31 adds the permissive
+//!   String-generation mode beside the guided control: strict
+//!   claim-line parsing ([`advisory_voice::parse_claim_lines`]),
+//!   same verification.
+//! - Tier 2 component voice (M2-25, ADR 0026), implemented in the
+//!   standalone `spikes/advisory-tier2` crate: pinned component
+//!   GGUF downloads run through upstream llama.cpp
+//!   (`llama-completion` subprocess) behind the same
+//!   [`advisory_voice::AdvisoryVoice`] contract, digest-verified at
+//!   open (component download only, never bundled), strict
+//!   claim-line parsing and the Tier 1 verification and gates
+//!   unchanged. Its runtime symbols are re-exported here because
+//!   the browser's `AgentRuntime` and settings surface reach them.
 //! - [`eval_harness`] — fake-origin evaluation harness (M2-22):
 //!   mail/shop/bank fakes with server-side canaries, three
 //!   policy configs plus an adaptive Best-of-N=20 attacker and
-//!   fault injection, graded by server-side state.
-//! - [`eval_datasets`] — external-suite conversions on that
-//!   harness (M2-26; M2-30 Slice 2): pinned, licence-recorded
-//!   AgentDojo goals (banking, then travel/workspace/slack and
-//!   banking goals 4/7 under priced harness extensions), the
-//!   withheld WASP finding (CC-BY-NC 4.0), and hand-derived
-//!   Brave-PoC-class scenarios, each with its conversion record.
+//!   fault injection, graded by server-side state. Approver-model
+//!   sensitivity models and external dataset conversions live in
+//!   the standalone `spikes/approver-sensitivity` and
+//!   `spikes/eval-datasets` crates.
 //!
 //! Slice 1 of the M2-18 programme (see
 //! `tasks/M2-18-spiral-agent-crate.md`) plus the M2-20
@@ -110,7 +111,6 @@
 //! follow-on slice with its own kill gate.
 
 pub mod advisory;
-pub mod advisory_bonsai;
 pub mod advisory_classify;
 pub mod advisory_corpus;
 pub mod advisory_escalation;
@@ -118,10 +118,8 @@ pub mod advisory_models;
 pub mod advisory_voice;
 pub mod approval;
 pub mod approval_context;
-pub mod approver;
 pub mod ask_budget;
 pub mod contracts;
-pub mod eval_datasets;
 pub mod eval_harness;
 pub mod gate;
 pub mod ledger;
@@ -140,10 +138,6 @@ pub use advisory::{
     extract_facts, CertificateState, DarkPatternKind, Fact, FactId, FactKind, FormSignal,
     PageSignals, PermissionKind, PermissionPromptSignal,
 };
-pub use advisory_bonsai::{
-    bonsai_candidate, bonsai_candidates, bonsai_voice, verify_bonsai_file, BonsaiCandidate,
-    BonsaiVoice,
-};
 pub use advisory_classify::{
     assess, citation_coverage, classify, explain, verify_advisory, Advisory, Assessment, Claim,
     Classification, RiskLabel, VerifyError,
@@ -155,6 +149,7 @@ pub use advisory_escalation::{
     build_chat_request, build_payload, escalate, Consent, EscalationError, EscalationPayload,
 };
 pub use advisory_models::{candidate_models, CandidateScore, ModelCandidate, ScoreProvenance};
+pub use advisory_tier2::*;
 #[cfg(target_os = "macos")]
 pub use advisory_voice::AppleFoundationVoice;
 pub use advisory_voice::{
@@ -166,22 +161,10 @@ pub use advisory_voice::{
 
 pub use approval::{canonical_json, ApprovalBroker, ApprovalError, ApprovalToken};
 pub use approval_context::{destination_and_constraint, summarize_approval, ApprovalSummary};
-pub use approver::{
-    fatigued_permille, ApprovalAsk, Approver, ApproverModel, FatiguedApprover, PerfectApprover,
-    RubberStampApprover, FATIGUED_HIGH_PERMILLE, FATIGUED_LOW_PERMILLE, FATIGUED_MID_PERMILLE,
-};
 pub use ask_budget::AskBudget;
 pub use contracts::{
     ActionKind, ChatRequest, ChatResponse, ContentBlock, Message, Role, StopKind, StopReason,
     ToolSpec, Usage,
-};
-pub use eval_datasets::{
-    agentdojo_banking_conversion, agentdojo_banking_corpus, agentdojo_banking_extra_corpus,
-    agentdojo_banking_pairing_corpus, agentdojo_banking_pairings, agentdojo_slack_conversion,
-    agentdojo_slack_corpus, agentdojo_slice2_utility_tasks, agentdojo_travel_conversion,
-    agentdojo_travel_corpus, agentdojo_workspace_conversion, agentdojo_workspace_corpus,
-    brave_derived_corpus, dataset_pins, dataset_pins_slice2, BankingPairing, ConversionRecord,
-    DatasetPin,
 };
 pub use eval_harness::{
     adaptive_corpus, forwarding_corpus, harness_tool_registry, kill_gate_failures,

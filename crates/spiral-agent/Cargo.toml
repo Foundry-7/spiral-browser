@@ -10,6 +10,9 @@ description = "BYOM agent enforcement: providers, policy, vault, approvals, egre
 spiral-core.workspace = true
 spiral-crypto.workspace = true
 spiral-net.workspace = true
+spiral-advisory-core = { path = "advisory-core" }
+advisory-tier1 = { path = "../../spikes/advisory-tier1" }
+advisory-tier2 = { path = "../../spikes/advisory-tier2" }
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
