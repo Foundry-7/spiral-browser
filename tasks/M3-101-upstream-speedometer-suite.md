@@ -90,15 +90,18 @@ workload TOTAL remains explicitly not the suite.
 
 2026-12-31, Apple M5 arm64 (macOS 27.0, Darwin 27.0.0
 RELEASE_ARM64_T8142), release profile, through the shell/renderer path:
-**24 surfaces ok, 37 surfaces missing, and the suite entry blocked**
-(38 non-ok rows), and the vendored entry does not initialise (title
+**25 surfaces ok, 36 surfaces missing, and the suite entry blocked**
+(37 non-ok rows), and the vendored entry does not initialise (title
 stays `Speedometer Next`; renderer stderr reports `resources/main.mjs`
-failing to parse its dynamic `import`).
+failing to parse its dynamic `import`). Re-measured after merging
+M3-10/M3-128: `localStorage` now measures `ok` via the merged storage
+bindings, so the pinned baseline flipped from missing (24 ok / 37
+missing) to ok (25 ok / 36 missing).
 
 Blocked surfaces (per-surface rows in `blockers.tsv`):
 `requestAnimationFrame`, `raf-callback`, `performance`,
 `performance-mark-startTime`, `MessageChannel`,
-`message-channel-message`, `ResizeObserver`, `localStorage`, `URL`,
+`message-channel-message`, `ResizeObserver`, `URL`,
 `URLSearchParams`, `Event`, `MouseEvent`, `KeyboardEvent`,
 `WheelEvent`, `document-createEvent`, `document-elementFromPoint`,
 `document-baseURI`, `window-innerWidth`, `window-location`,
@@ -116,7 +119,8 @@ Present and pinned `ok`: DOM query/selectors/innerHTML/mutation
 `createElement`/`appendChild`/`setAttribute`, `textContent`, `body`),
 `setTimeout`/`setInterval` including a timer firing after the load
 budget through the retained loop, `fetch`, `structuredClone`,
-`navigator`, `dom-value`, and static ES modules with import/export.
+`navigator`, `dom-value`, static ES modules with import/export, and
+`localStorage` (cleared via merged M3-10).
 
 ### Commands run and outcomes
 
@@ -128,12 +132,16 @@ budget through the retained loop, `fetch`, `structuredClone`,
   with `std::slice::from_ref(&report)` in `src/lib.rs`.
 - `cargo run --release --manifest-path tests/speedometer/Cargo.toml -- --write-blockers --verbose` —
   exit 0; workload 6/6 checksums matched (`TOTAL 6/6`); wrote
-  `tests/speedometer/blockers.tsv` (24 ok, 37 missing surfaces,
-  `suite-entry` blocked).
+  `tests/speedometer/blockers.tsv` (25 ok, 36 missing surfaces,
+  `suite-entry` blocked; re-measured on merged main after M3-10).
 - `cargo run --release --manifest-path tests/speedometer/Cargo.toml` —
   exit 0; workload checksums matched; `SPEEDOMETER UPSTREAM: NOT
-  MEASURED — re-deferred`, 24 surface(s) ok, 38 blocked, no blocker
+  MEASURED — re-deferred`, 25 surface(s) ok, 37 blocked, no blocker
   drift, no score claimed.
+- Re-baseline fix round on merged head: `cargo run --release
+  --manifest-path tests/speedometer/Cargo.toml -- --write-blockers` —
+  wrote 25 ok / 36 missing / 1 blocked (`localStorage` now ok); plain
+  run exit 0 with no drift; `--lib` 12 passed; `just check` ALL GREEN.
 - `just check` — exit 0, `=== just check: ALL GREEN ===` (fmt, clippy,
   test, build, orphan-exports 0 orphans, tool-coverage OK, doc-drift 0
   findings).
@@ -146,7 +154,7 @@ budget through the retained loop, `fetch`, `structuredClone`,
   - `requestAnimationFrame`, `raf-callback`, `ResizeObserver` → M4-21;
     `performance`, `performance-mark-startTime` → M4-48.
   - `MessageChannel`, `message-channel-message` → M4-28.
-  - `localStorage` → M3-10.
+  - `localStorage` cleared via merged M3-10 and is no longer a blocker.
   - `URL`, `URLSearchParams`, `Event`, `MouseEvent`, `KeyboardEvent`,
     `WheelEvent`, `document-createEvent` → M4-49.
   - `document-baseURI`, `document-elementFromPoint`,

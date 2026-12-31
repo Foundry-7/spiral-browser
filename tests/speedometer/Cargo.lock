@@ -4344,6 +4344,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 name = "spiral-agent"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "eventsource-stream",
  "futures-util",
  "keyring",
@@ -4367,6 +4368,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "log",
+ "postcard",
  "rmcp",
  "serde",
  "serde_json",
@@ -4461,6 +4463,8 @@ dependencies = [
 name = "spiral-gyre"
 version = "0.1.0"
 dependencies = [
+ "brotli",
+ "flate2",
  "harfrust",
  "icu_normalizer",
  "icu_properties",
@@ -4592,6 +4596,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "serde_json",
  "spiral-context",
  "thiserror 2.0.24",
 ]

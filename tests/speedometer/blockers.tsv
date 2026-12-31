@@ -47,7 +47,7 @@ iframe-contentWindow-body	missing	probe reported missing
 iframe-element	ok	measured present
 iframe-onload	missing	probe reported missing
 iframe-probe-ran	ok	measured present
-localStorage	missing	probe reported missing
+localStorage	ok	measured present
 message-channel-message	missing	probe reported missing
 module-dynamic-probe-ran	ok	measured present
 module-static-probe-ran	ok	measured present

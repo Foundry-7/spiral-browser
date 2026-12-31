@@ -79,10 +79,11 @@ rather than a new deferral). No upstream score is claimed while
 `blockers.tsv` has blockers.
 
 Measured 2026-12-31 (Apple M5 arm64, macOS 27.0 / Darwin 27.0.0,
-release profile): 24 surfaces ok, 37 surfaces missing and the suite
+release profile): 25 surfaces ok, 36 surfaces missing and the suite
 entry blocked, and the vendored entry does not initialise (title stays
 `Speedometer Next`; the renderer also reports `resources/main.mjs`
-failing to parse its dynamic `import`).
+failing to parse its dynamic `import`). `localStorage` cleared after
+merged M3-10; the baseline was re-measured on that merged head.
 The re-deferral blockers per missing surface are in `blockers.tsv`.
 Full vendoring of the workload payloads and the end-to-end run are the
 follow-up once those prerequisite surfaces land; the prerequisite work
