@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>speedometer async probe</title>
+</head>
+<body>
+<pre id="out">pending</pre>
+<script>
+(function () {
+  var names = ["async-probe-ran", "raf-callback", "setTimeout-across-frames", "message-channel-message"];
+  var state = {};
+  function render() {
+    var lines = [];
+    for (var i = 0; i < names.length; i++) {
+      lines.push("SURF:" + names[i] + "=" + (state[names[i]] || "missing"));
+    }
+    document.getElementById("out").textContent = lines.join("\n");
+  }
+  function set(name, status) {
+    state[name] = status;
+    render();
+  }
+  for (var i = 0; i < names.length; i++) state[names[i]] = "missing";
+  state["async-probe-ran"] = "ok";
+  render();
+  if (typeof window.requestAnimationFrame === "function") {
+    try {
+      window.requestAnimationFrame(function () {
+        set("raf-callback", "ok");
+      });
+      setTimeout(function () {
+        if (state["raf-callback"] !== "ok") set("raf-callback", "missing");
+      }, 400);
+    } catch (e) {}
+  }
+  if (typeof setTimeout === "function") {
+    try {
+      setTimeout(function () {
+        set("setTimeout-across-frames", "ok");
+      }, 1050);
+    } catch (e) {}
+  }
+  if (typeof MessageChannel === "function") {
+    try {
+      var channel = new MessageChannel();
+      channel.port1.addEventListener("message", function () {
+        set("message-channel-message", "ok");
+      }, { once: true });
+      channel.port1.start();
+      channel.port2.postMessage("speedometer");
+      setTimeout(function () {
+        if (state["message-channel-message"] !== "ok") set("message-channel-message", "missing");
+      }, 400);
+    } catch (e) {}
+  }
+})();
+</script>
+</body>
+</html>

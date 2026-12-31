@@ -1,0 +1,202 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>speedometer surfaces probe</title>
+</head>
+<body>
+<pre id="out">pending</pre>
+<script>
+(function () {
+  var results = [];
+  function report(name, status) {
+    results.push("SURF:" + name + "=" + status);
+  }
+  function check(name, fn) {
+    var status = "missing";
+    try {
+      if (fn()) status = "ok";
+    } catch (e) {
+      status = "missing";
+    }
+    report(name, status);
+  }
+  function el(tag) {
+    return document.createElement(tag);
+  }
+  check("document-bindings", function () {
+    var out = document.getElementById("out");
+    if (!out) return false;
+    out.textContent = "";
+    return out.textContent === "";
+  });
+  check("dom-createElement", function () {
+    return !!el("div");
+  });
+  check("dom-appendChild", function () {
+    return typeof el("div").appendChild === "function";
+  });
+  check("dom-insertBefore-removeChild", function () {
+    var d = el("div");
+    return typeof d.insertBefore === "function" && typeof d.removeChild === "function";
+  });
+  check("dom-setAttribute", function () {
+    var d = el("div");
+    d.setAttribute("data-x", "1");
+    return typeof d.getAttribute === "function" && d.getAttribute("data-x") === "1";
+  });
+  check("dom-querySelector", function () {
+    return typeof document.querySelector === "function" && document.querySelector("body") !== null;
+  });
+  check("dom-querySelectorAll", function () {
+    return typeof document.querySelectorAll === "function" && document.querySelectorAll("body").length === 1;
+  });
+  check("dom-innerHTML", function () {
+    var d = el("div");
+    d.innerHTML = "<b>x</b>";
+    return typeof d.innerHTML === "string" && d.innerHTML.indexOf("b") >= 0;
+  });
+  check("dom-textContent", function () {
+    var d = el("div");
+    d.textContent = "x";
+    return d.textContent === "x";
+  });
+  check("dom-body", function () {
+    return !!document.body;
+  });
+  check("setTimeout", function () {
+    return typeof setTimeout === "function";
+  });
+  check("setInterval", function () {
+    return typeof setInterval === "function";
+  });
+  check("fetch", function () {
+    return typeof fetch === "function";
+  });
+  check("structuredClone", function () {
+    return typeof structuredClone === "function";
+  });
+  check("navigator", function () {
+    return typeof navigator === "object" && navigator !== null;
+  });
+  check("requestAnimationFrame", function () {
+    return typeof window.requestAnimationFrame === "function";
+  });
+  check("performance", function () {
+    return typeof performance === "object" && performance !== null &&
+      typeof performance.now === "function" &&
+      typeof performance.mark === "function" &&
+      typeof performance.measure === "function";
+  });
+  check("performance-mark-startTime", function () {
+    var mark = performance.mark("probe-mark");
+    return !!mark && typeof mark.startTime === "number";
+  });
+  check("MessageChannel", function () {
+    return typeof MessageChannel === "function";
+  });
+  check("ResizeObserver", function () {
+    return typeof ResizeObserver === "function";
+  });
+  check("localStorage", function () {
+    return typeof window.localStorage === "object" && window.localStorage !== null &&
+      typeof window.localStorage.getItem === "function" &&
+      typeof window.localStorage.setItem === "function";
+  });
+  check("URL", function () {
+    return typeof URL === "function";
+  });
+  check("URLSearchParams", function () {
+    return typeof URLSearchParams === "function";
+  });
+  check("Event", function () {
+    return typeof Event === "function";
+  });
+  check("MouseEvent", function () {
+    return typeof MouseEvent === "function";
+  });
+  check("KeyboardEvent", function () {
+    return typeof KeyboardEvent === "function";
+  });
+  check("WheelEvent", function () {
+    return typeof WheelEvent === "function";
+  });
+  check("document-createEvent", function () {
+    return typeof document.createEvent === "function";
+  });
+  check("document-elementFromPoint", function () {
+    return typeof document.elementFromPoint === "function";
+  });
+  check("document-baseURI", function () {
+    return typeof document.baseURI === "string";
+  });
+  check("window-innerWidth", function () {
+    return typeof window.innerWidth === "number" && typeof window.innerHeight === "number";
+  });
+  check("window-location", function () {
+    return typeof window.location === "object" && window.location !== null;
+  });
+  check("window-history", function () {
+    return typeof window.history === "object" && window.history !== null &&
+      typeof window.history.pushState === "function";
+  });
+  check("window-postMessage", function () {
+    return typeof window.postMessage === "function";
+  });
+  check("dom-iframe", function () {
+    var f = el("iframe");
+    return !!f && "contentDocument" in f && "contentWindow" in f;
+  });
+  check("dom-shadowRoot", function () {
+    var d = el("div");
+    if (typeof d.attachShadow !== "function") return false;
+    var root = d.attachShadow({ mode: "open" });
+    return d.shadowRoot === root;
+  });
+  check("dom-getBoundingClientRect", function () {
+    var d = el("div");
+    return typeof d.getBoundingClientRect === "function" &&
+      typeof d.getBoundingClientRect().width === "number";
+  });
+  check("dom-scrollIntoView", function () {
+    return typeof el("div").scrollIntoView === "function";
+  });
+  check("dom-scroll-properties", function () {
+    var d = el("div");
+    return typeof d.scrollTop === "number" &&
+      typeof d.scrollHeight === "number" &&
+      typeof d.clientHeight === "number";
+  });
+  check("dom-value", function () {
+    var d = el("input");
+    d.value = "x";
+    return d.value === "x";
+  });
+  check("dom-focus", function () {
+    return typeof el("input").focus === "function";
+  });
+  check("dom-click", function () {
+    return typeof el("button").click === "function";
+  });
+  check("dom-dispatchEvent", function () {
+    return typeof el("div").dispatchEvent === "function";
+  });
+  check("dom-style", function () {
+    var d = el("div");
+    return typeof d.style === "object" && d.style !== null &&
+      typeof d.style.setProperty === "function";
+  });
+  check("dom-ownerDocument-defaultView", function () {
+    var d = el("div");
+    return typeof d.ownerDocument === "object" && d.ownerDocument !== null &&
+      typeof d.ownerDocument.defaultView === "object" &&
+      d.ownerDocument.defaultView !== null;
+  });
+  check("dom-firstChild", function () {
+    return document.body !== null && typeof document.body.firstChild !== "undefined";
+  });
+  document.getElementById("out").textContent = results.join("\n");
+})();
+</script>
+</body>
+</html>

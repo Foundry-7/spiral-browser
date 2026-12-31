@@ -1,0 +1,68 @@
+# Measured Speedometer 3.x surface blockers (task M3-101). Columns:
+# surface<TAB>status<TAB>note. Status is ok, missing, blocked (the
+# vendored suite entry did not initialise) or initialised (it did).
+# The harness fails closed when the measured set differs from this
+# baseline; regenerate only when recording a new measured run with
+# --write-blockers and the change described in the task Result.
+Event	missing	probe reported missing
+KeyboardEvent	missing	probe reported missing
+MessageChannel	missing	probe reported missing
+MouseEvent	missing	probe reported missing
+ResizeObserver	missing	probe reported missing
+URL	missing	probe reported missing
+URLSearchParams	missing	probe reported missing
+WheelEvent	missing	probe reported missing
+async-probe-ran	ok	measured present
+document-baseURI	missing	probe reported missing
+document-bindings	ok	measured present
+document-createEvent	missing	probe reported missing
+document-elementFromPoint	missing	probe reported missing
+dom-appendChild	ok	measured present
+dom-body	ok	measured present
+dom-click	missing	probe reported missing
+dom-createElement	ok	measured present
+dom-dispatchEvent	missing	probe reported missing
+dom-firstChild	missing	probe reported missing
+dom-focus	missing	probe reported missing
+dom-getBoundingClientRect	missing	probe reported missing
+dom-iframe	missing	probe reported missing
+dom-innerHTML	ok	measured present
+dom-insertBefore-removeChild	ok	measured present
+dom-ownerDocument-defaultView	missing	probe reported missing
+dom-querySelector	ok	measured present
+dom-querySelectorAll	ok	measured present
+dom-scroll-properties	missing	probe reported missing
+dom-scrollIntoView	missing	probe reported missing
+dom-setAttribute	ok	measured present
+dom-shadowRoot	missing	probe reported missing
+dom-style	missing	probe reported missing
+dom-textContent	ok	measured present
+dom-value	ok	measured present
+es-module-dynamic-import	missing	probe did not report (script or surface unavailable)
+es-module-static	ok	measured present
+es-module-top-level-await	missing	probe did not report (script or surface unavailable)
+fetch	ok	measured present
+iframe-contentDocument	missing	probe reported missing
+iframe-contentWindow-body	missing	probe reported missing
+iframe-element	ok	measured present
+iframe-onload	missing	probe reported missing
+iframe-probe-ran	ok	measured present
+localStorage	ok	measured present
+message-channel-message	missing	probe reported missing
+module-dynamic-probe-ran	ok	measured present
+module-static-probe-ran	ok	measured present
+module-tla-probe-ran	ok	measured present
+navigator	ok	measured present
+performance	missing	probe reported missing
+performance-mark-startTime	missing	probe reported missing
+raf-callback	missing	probe reported missing
+requestAnimationFrame	missing	probe reported missing
+setInterval	ok	measured present
+setTimeout	ok	measured present
+setTimeout-across-frames	ok	measured present
+structuredClone	ok	measured present
+suite-entry	blocked	upstream entry did not initialise (title "Speedometer Next")
+window-history	missing	probe reported missing
+window-innerWidth	missing	probe reported missing
+window-location	missing	probe reported missing
+window-postMessage	missing	probe reported missing

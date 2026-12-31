@@ -26,6 +26,8 @@ use std::time::Instant;
 
 use spiral_vortex::{JsValue, Vortex};
 
+pub mod upstream;
+
 /// Repetitions timed per workload (plus one warmup).
 pub const DEFAULT_REPS: usize = 5;
 
@@ -281,10 +283,10 @@ mod tests {
         };
         let mut baseline = BTreeMap::new();
         baseline.insert("numbers".to_string(), "42".to_string());
-        assert!(regressions(&[report.clone()], &baseline).is_empty());
+        assert!(regressions(std::slice::from_ref(&report), &baseline).is_empty());
 
         baseline.insert("numbers".to_string(), "43".to_string());
-        let problems = regressions(&[report.clone()], &baseline);
+        let problems = regressions(std::slice::from_ref(&report), &baseline);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("checksum"), "{problems:?}");
 

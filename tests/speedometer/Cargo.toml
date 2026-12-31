@@ -15,4 +15,5 @@ name = "speedometer"
 path = "src/main.rs"
 
 [dependencies]
+spiral-browser = { path = "../../crates/spiral-browser" }
 spiral-vortex = { path = "../../crates/spiral-vortex" }

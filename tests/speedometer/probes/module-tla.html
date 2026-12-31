@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>speedometer module top-level await probe</title>
+</head>
+<body>
+<pre id="out">pending</pre>
+<script>
+document.getElementById("out").textContent = "SURF:module-tla-probe-ran=ok";
+</script>
+<script type="module">
+var value = await Promise.resolve("ok");
+var out = document.getElementById("out");
+out.textContent = out.textContent + "\nSURF:es-module-top-level-await=" + value;
+</script>
+</body>
+</html>
