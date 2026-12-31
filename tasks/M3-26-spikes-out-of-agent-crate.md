@@ -1,9 +1,9 @@
 ---
 id: M3-26
 title: Move decided M2 spikes out of spiral-agent
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-26
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-20
 owns:
