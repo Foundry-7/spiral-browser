@@ -9,6 +9,7 @@ depends_on:
 owns:
   - crates/spiral-gyre/
   - crates/spiral-render/
+  - crates/spiral-browser/src/bin/spiral-renderer.rs
   - crates/spiral-browser/tests/page_fonts.rs
   - tasks/M3-128-woff-woff2-web-fonts.md
   - CHANGELOG.md
