@@ -1,9 +1,9 @@
 ---
 id: M3-33
 title: Advisory voice enablement in shell — Tier 1/Tier 2 opt-in, Tier 0 default
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-33
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-01
   - M3-20
