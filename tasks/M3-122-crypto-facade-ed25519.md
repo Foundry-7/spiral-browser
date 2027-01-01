@@ -1,9 +1,9 @@
 ---
 id: M3-122
 title: Fold update verification into the spiral-crypto facade
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-122
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-31
 owns:
