@@ -4,13 +4,16 @@
 //! - **CSPRNG**: [`getrandom`] (cross-platform, calls the operating
 //!   system's secure RNG: `getrandom(2)` on Linux, `BCryptGenRandom` on
 //!   Windows, `SecRandomCopyBytes` on macOS).
-//! - **SHA-256**: [`sha2`] (pure Rust, FIPS 180-4 compliant, audited).
+//! - **SHA-256**: [`sha2`] (pure Rust, FIPS 180-4 compliant, audited),
+//!   whole-buffer and incremental.
+//! - **Ed25519**: [`ed25519_dalek`] public-key decoding and signature
+//!   verification (the browser never holds a signing key).
 //!
 //! We do not write custom cryptographic primitives. Every primitive
 //! Spiral uses is a vetted, upstream-maintained library. This crate
 //! is the single Spiral-namespaced entry point so that no business
-//! logic crate (anything below `spiral-browser`) imports `sha2` or
-//! `getrandom` directly.
+//! logic crate (anything below `spiral-browser`) imports `sha2`,
+//! `getrandom` or `ed25519-dalek` directly.
 //!
 //! ## API stability
 //! The previous stub API returned `Vec<u8>` from `random_bytes` and
@@ -21,13 +24,16 @@
 //! typed and more efficient than `Vec<u8>`).
 //!
 //! ## Scope
-//! This crate is the v0.1 surface. Future work (M5+) adds:
+//! This crate is the v0.1 surface: CSPRNG, whole-buffer and
+//! incremental SHA-256, and Ed25519 public-key decoding and
+//! signature verification. Future work (M5+) adds:
 //! - HMAC-SHA-256 (used by HKDF and JWT verification).
 //! - HKDF-Extract / HKDF-Expand (RFC 5869).
 //! - Constant-time equality for MAC / signature comparison.
-//! - Ed25519 signatures (for Subresource Integrity and DevTools
-//!   authenticator handshakes).
+//! - Ed25519 signing stays deliberately absent: the browser only
+//!   verifies signatures and never holds a private key.
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use getrandom::fill;
 use sha2::{Digest, Sha256};
 use spiral_core::{Error, Result};
@@ -101,6 +107,92 @@ impl Crypto {
             out.push(HEX[(byte & 0x0f) as usize] as char);
         }
         out
+    }
+
+    /// Begin an incremental SHA-256 computation.
+    ///
+    /// Feed chunks with [`Sha256Hasher::update`] and finish with
+    /// [`Sha256Hasher::finalize`]. The update checker streams a
+    /// fetched artefact through this so the artefact never has to
+    /// be held whole in memory to be digested.
+    #[must_use]
+    pub fn sha256_hasher(&self) -> Sha256Hasher {
+        Sha256Hasher {
+            inner: Sha256::new(),
+        }
+    }
+
+    /// Decode a 32-byte Ed25519 public key.
+    ///
+    /// Bytes that are not a valid compressed curve point are
+    /// refused here, so a malformed pinned key fails at pinning
+    /// time rather than as a mysterious bad signature later.
+    pub fn ed25519_public_key(&self, bytes: &[u8; 32]) -> Result<Ed25519PublicKey> {
+        Ed25519PublicKey::decode(bytes)
+    }
+}
+
+/// Incremental SHA-256 state from [`Crypto::sha256_hasher`].
+///
+/// Feed input in arbitrary chunks with [`Sha256Hasher::update`];
+/// [`Sha256Hasher::finalize`] returns the same 32-byte digest as
+/// the whole-buffer [`Crypto::sha256`] for the concatenated input.
+pub struct Sha256Hasher {
+    inner: Sha256,
+}
+
+impl Sha256Hasher {
+    /// Feed another chunk of input into the digest.
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finish the digest and return the 32-byte SHA-256 output.
+    ///
+    /// Marked `#[must_use]` for the same reason as
+    /// [`Crypto::sha256`]: discarding a computed digest is almost
+    /// always a programming error.
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        self.inner.finalize().into()
+    }
+}
+
+/// A decoded Ed25519 public (verifying) key.
+///
+/// Constructed only through [`Crypto::ed25519_public_key`], which
+/// rejects bytes that do not decode to a curve point. Signing keys
+/// never enter this facade.
+#[derive(Clone)]
+pub struct Ed25519PublicKey {
+    verifying_key: VerifyingKey,
+    bytes: [u8; 32],
+}
+
+impl Ed25519PublicKey {
+    fn decode(bytes: &[u8; 32]) -> Result<Self> {
+        let verifying_key = VerifyingKey::from_bytes(bytes)
+            .map_err(|err| Error::Crypto(format!("invalid Ed25519 public key: {err}")))?;
+        Ok(Self {
+            verifying_key,
+            bytes: *bytes,
+        })
+    }
+
+    /// The 32-byte compressed encoding of this public key.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.bytes
+    }
+
+    /// Verify an Ed25519 signature over `message`.
+    ///
+    /// Returns `Err` when the signature is malformed or does not
+    /// verify; a verification failure is never swallowed.
+    pub fn verify(&self, message: &[u8], signature: &[u8; 64]) -> Result<()> {
+        self.verifying_key
+            .verify(message, &Signature::from_bytes(signature))
+            .map_err(|err| Error::Crypto(format!("Ed25519 signature did not verify: {err}")))
     }
 }
 
@@ -329,5 +421,79 @@ mod tests {
         // crypto facade is part of the public surface.
         const CRYPTO: Crypto = Crypto::new();
         let _ = CRYPTO.sha256(b"compile-time");
+    }
+
+    // ----------------------------------------------------------------
+    // Incremental SHA-256 tests
+    // ----------------------------------------------------------------
+
+    #[test]
+    fn streaming_sha256_matches_whole_buffer_for_any_chunking() {
+        let crypto = Crypto::new();
+        let input = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let whole = crypto.sha256(input);
+        for chunk_size in [1usize, 2, 3, 7, 13, input.len()] {
+            let mut hasher = crypto.sha256_hasher();
+            for chunk in input.chunks(chunk_size) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finalize(), whole, "chunk size {chunk_size}");
+        }
+        assert_eq!(crypto.sha256(b""), crypto.sha256_hasher().finalize());
+    }
+
+    #[test]
+    fn streaming_sha256_abc_matches_fips_180_2() {
+        let mut hasher = Crypto::new().sha256_hasher();
+        hasher.update(b"a");
+        hasher.update(b"bc");
+        assert_eq!(hasher.finalize(), SHA256_ABC);
+    }
+
+    // ----------------------------------------------------------------
+    // Ed25519 tests
+    // ----------------------------------------------------------------
+
+    #[test]
+    fn ed25519_verifies_a_valid_signature() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        let crypto = Crypto::new();
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let message = b"signed update manifest";
+        let signature = signing.sign(message).to_bytes();
+        let public_key = signing.verifying_key().to_bytes();
+        let key = crypto
+            .ed25519_public_key(&public_key)
+            .expect("public key decodes");
+        assert_eq!(key.to_bytes(), public_key);
+        key.verify(message, &signature).expect("signature verifies");
+    }
+
+    #[test]
+    fn ed25519_refuses_wrong_message_tampered_signature_and_bad_key() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        let crypto = Crypto::new();
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let message = b"signed update manifest";
+        let signature = signing.sign(message).to_bytes();
+        let key = crypto
+            .ed25519_public_key(&signing.verifying_key().to_bytes())
+            .expect("public key decodes");
+        assert!(
+            key.verify(b"tampered", &signature).is_err(),
+            "wrong message must refuse"
+        );
+        let mut tampered = signature;
+        tampered[0] ^= 0x01;
+        assert!(
+            key.verify(message, &tampered).is_err(),
+            "tampered signature must refuse"
+        );
+        let mut bad_key = [0u8; 32];
+        bad_key[0] = 2;
+        assert!(
+            crypto.ed25519_public_key(&bad_key).is_err(),
+            "invalid curve point encoding must refuse"
+        );
     }
 }

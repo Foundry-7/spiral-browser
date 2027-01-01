@@ -7,14 +7,15 @@
 //! whose client is the egress-confined one (manifest and
 //! artefact alike: a signed artefact from a loopback or private
 //! address is still refused), verifies the Ed25519 signature
-//! and expiry before staging anything, stages the verified
-//! bundle without executing it, applies it on the next windowed
-//! launch by swapping bundle directories, and keeps or rolls
-//! back on the first-launch self-check. Updates are off until
-//! the user configures a source; with no pinned release keys
-//! compiled in, every check refuses (fail closed). Renderers
-//! and agents have no API here: nothing in this module is
-//! reachable from page content.
+//! and expiry through the `spiral-crypto` facade before staging
+//! anything, streams the artefact to disk while hashing it
+//! incrementally, stages the verified bundle without executing
+//! it, applies it on the next windowed launch by swapping bundle
+//! directories, and keeps or rolls back on the first-launch
+//! self-check. Updates are off until the user configures a
+//! source; with no pinned release keys compiled in, every check
+//! refuses (fail closed). Renderers and agents have no API here:
+//! nothing in this module is reachable from page content.
 
 pub(crate) mod manifest;
 pub(crate) mod staging;
@@ -24,7 +25,6 @@ pub use manifest::{production_pinned_keys, PinnedKey, UpdateVersion};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use spiral_crypto::Crypto;
 use spiral_net::DnsResolver;
 use spiral_network::Client;
 use thiserror::Error;
@@ -302,6 +302,17 @@ fn cleanup_staging_for_version(state_dir: &Path, version: &UpdateVersion) {
     }
 }
 
+/// Remove a streamed artefact download that failed verification,
+/// warning if cleanup itself fails so the primary refusal stands.
+fn cleanup_refused_download(path: &Path) {
+    if let Err(err) = staging::remove_path(path) {
+        log::warn!(
+            "removing refused artefact download {} failed: {err}",
+            path.display()
+        );
+    }
+}
+
 /// Whether a stored staged entry names the derived staging
 /// bundle and artefact for `version`, both present as real
 /// (non-symlink) files. Anything else is treated as absent so
@@ -515,21 +526,28 @@ impl UpdateChecker {
                 state.staged = None;
             }
         }
-        let artefact = staging::fetch_capped(
+        let downloaded_artefact = self.state_dir.join(format!(
+            "staged-{version}.artefact.download.tmp-{}",
+            std::process::id()
+        ));
+        let fetched = staging::fetch_capped_to_file(
             &self.client,
             &verified.body.artefact_url,
+            &downloaded_artefact,
             MAX_ARTEFACT_BYTES,
             "artefact",
         )
         .await?;
-        if artefact.len() as u64 != verified.body.artefact_len {
+        if fetched.bytes != verified.body.artefact_len {
+            cleanup_refused_download(&downloaded_artefact);
             return Err(UpdateError::ArtefactLength {
                 expected: verified.body.artefact_len,
-                actual: artefact.len() as u64,
+                actual: fetched.bytes,
             });
         }
-        let actual_digest = Crypto::new().sha256_hex(&artefact);
+        let actual_digest = hex_encode(&fetched.sha256);
         if actual_digest != verified.body.artefact_sha256.to_lowercase() {
+            cleanup_refused_download(&downloaded_artefact);
             return Err(UpdateError::DigestMismatch {
                 expected: verified.body.artefact_sha256.clone(),
                 actual: actual_digest,
@@ -537,7 +555,7 @@ impl UpdateChecker {
         }
         let previous_staged = state.staged.clone();
         let staged_info = self.stage_artefact(
-            &artefact,
+            &downloaded_artefact,
             &manifest_bytes,
             &verified.body.artefact_sha256,
             version,
@@ -566,76 +584,75 @@ impl UpdateChecker {
         })
     }
 
-    /// Extract verified artefact bytes into the staging area,
+    /// Extract the verified artefact file into the staging area,
     /// keep the artefact archive itself beside it (so the
     /// preflight can re-hash and freshly re-extract it), and
-    /// return the staged record. Extraction targets a fresh
-    /// sibling directory that is renamed into place, so a
-    /// crash mid-extraction never leaves a plausible bundle.
+    /// return the staged record. Extraction reads the archive
+    /// from disk and targets a fresh sibling directory that is
+    /// renamed into place, so a crash mid-extraction never
+    /// leaves a plausible bundle. A failure removes the
+    /// downloaded temp archive.
     fn stage_artefact(
         &self,
-        artefact: &[u8],
+        downloaded_artefact: &Path,
         manifest_bytes: &[u8],
         artefact_sha256: &str,
         version: UpdateVersion,
     ) -> Result<StagedInfo, UpdateError> {
-        let staging_root = self.state_dir.join("staging");
-        std::fs::create_dir_all(&staging_root)?;
-        let tmp_root = staging_root.join(format!("staged-{version}.tmp-{}", std::process::id()));
-        let bundle_tmp = staging::extract_bundle(artefact, &tmp_root)?;
-        let top = bundle_tmp
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .ok_or_else(|| UpdateError::Extract("extracted bundle has no file name".to_string()))?;
-        let manifest = String::from_utf8(manifest_bytes.to_vec()).map_err(|_| {
-            UpdateError::InvalidManifest("verified manifest is not utf-8".to_string())
-        })?;
-        // Publish the artefact (temp file, then rename) before
-        // the extracted tree, so a visible staged record never
-        // points at a missing archive.
-        let artefact_path = expected_artefact_path(&self.state_dir, &version);
-        let artefact_tmp = staging_root.join(format!(
-            "staged-{version}.artefact.tar.gz.tmp-{}",
-            std::process::id()
-        ));
-        if let Err(err) = std::fs::write(&artefact_tmp, artefact)
-            .and_then(|()| std::fs::rename(&artefact_tmp, &artefact_path))
-        {
-            if let Err(cleanup_err) = staging::remove_path(&tmp_root) {
-                log::warn!(
-                    "removing failed staging {} failed: {cleanup_err}",
-                    tmp_root.display()
-                );
+        let result = (|| -> Result<StagedInfo, UpdateError> {
+            let staging_root = self.state_dir.join("staging");
+            std::fs::create_dir_all(&staging_root)?;
+            let tmp_root =
+                staging_root.join(format!("staged-{version}.tmp-{}", std::process::id()));
+            let bundle_tmp = staging::extract_bundle_file(downloaded_artefact, &tmp_root)?;
+            let top = bundle_tmp
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    UpdateError::Extract("extracted bundle has no file name".to_string())
+                })?;
+            let manifest = String::from_utf8(manifest_bytes.to_vec()).map_err(|_| {
+                UpdateError::InvalidManifest("verified manifest is not utf-8".to_string())
+            })?;
+            // Publish the artefact archive before the extracted
+            // tree, so a visible staged record never points at a
+            // missing archive.
+            let artefact_path = expected_artefact_path(&self.state_dir, &version);
+            if let Err(err) = std::fs::rename(downloaded_artefact, &artefact_path) {
+                if let Err(cleanup_err) = staging::remove_path(&tmp_root) {
+                    log::warn!(
+                        "removing failed staging {} failed: {cleanup_err}",
+                        tmp_root.display()
+                    );
+                }
+                return Err(UpdateError::Io(err));
             }
-            if let Err(cleanup_err) = staging::remove_path(&artefact_tmp) {
-                log::warn!(
-                    "removing failed artefact temp {} failed: {cleanup_err}",
-                    artefact_tmp.display()
-                );
+            let final_root = expected_staging_root(&self.state_dir, &version);
+            if final_root.exists() {
+                staging::remove_path(&final_root)?;
             }
-            return Err(UpdateError::Io(err));
-        }
-        let final_root = expected_staging_root(&self.state_dir, &version);
-        if final_root.exists() {
-            staging::remove_path(&final_root)?;
-        }
-        if let Err(err) = std::fs::rename(&tmp_root, &final_root) {
-            if let Err(cleanup_err) = staging::remove_path(&tmp_root) {
-                log::warn!(
-                    "removing failed staging {} failed: {cleanup_err}",
-                    tmp_root.display()
-                );
+            if let Err(err) = std::fs::rename(&tmp_root, &final_root) {
+                if let Err(cleanup_err) = staging::remove_path(&tmp_root) {
+                    log::warn!(
+                        "removing failed staging {} failed: {cleanup_err}",
+                        tmp_root.display()
+                    );
+                }
+                return Err(UpdateError::Io(err));
             }
-            return Err(UpdateError::Io(err));
+            let bundle_path = final_root.join(&top);
+            Ok(StagedInfo {
+                version: version.to_string(),
+                bundle_path: bundle_path.to_string_lossy().into_owned(),
+                artefact_path: artefact_path.to_string_lossy().into_owned(),
+                artefact_sha256: artefact_sha256.to_lowercase(),
+                manifest,
+            })
+        })();
+        if result.is_err() {
+            cleanup_refused_download(downloaded_artefact);
         }
-        let bundle_path = final_root.join(&top);
-        Ok(StagedInfo {
-            version: version.to_string(),
-            bundle_path: bundle_path.to_string_lossy().into_owned(),
-            artefact_path: artefact_path.to_string_lossy().into_owned(),
-            artefact_sha256: artefact_sha256.to_lowercase(),
-            manifest,
-        })
+        result
     }
 }
 
@@ -1006,21 +1023,21 @@ pub fn startup_update_preflight(
             },
         );
     }
-    let artefact = match std::fs::read(&artefact_path) {
-        Ok(bytes) => bytes,
-        Err(err) => return refuse_staged(state_dir, &mut state, UpdateError::Io(err)),
+    let (artefact_len, artefact_sha256) = match staging::hash_file(&artefact_path) {
+        Ok(hashed) => hashed,
+        Err(err) => return refuse_staged(state_dir, &mut state, err),
     };
-    if artefact.len() as u64 != verified.body.artefact_len {
+    if artefact_len != verified.body.artefact_len {
         return refuse_staged(
             state_dir,
             &mut state,
             UpdateError::ArtefactLength {
                 expected: verified.body.artefact_len,
-                actual: artefact.len() as u64,
+                actual: artefact_len,
             },
         );
     }
-    let actual_digest = Crypto::new().sha256_hex(&artefact);
+    let actual_digest = hex_encode(&artefact_sha256);
     if actual_digest != verified.body.artefact_sha256.to_lowercase() {
         return refuse_staged(
             state_dir,
@@ -1036,7 +1053,7 @@ pub fn startup_update_preflight(
     let fresh_root = state_dir
         .join("staging")
         .join(format!("staged-{version}.preflight-{}", std::process::id()));
-    let fresh_bundle = match staging::extract_bundle(&artefact, &fresh_root) {
+    let fresh_bundle = match staging::extract_bundle_file(&artefact_path, &fresh_root) {
         Ok(bundle) => bundle,
         Err(err) => {
             if let Err(cleanup_err) = staging::remove_path(&fresh_root) {
@@ -1124,6 +1141,7 @@ pub fn startup_update_preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spiral_crypto::Crypto;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

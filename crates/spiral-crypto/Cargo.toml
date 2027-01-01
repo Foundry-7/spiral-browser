@@ -10,5 +10,6 @@ description = "Cryptographic primitives for Spiral Browser"
 spiral-core.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
+ed25519-dalek = "3"
 log.workspace = true
 thiserror.workspace = true

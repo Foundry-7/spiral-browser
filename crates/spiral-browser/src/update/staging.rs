@@ -6,14 +6,20 @@
 //! link-local destinations refused on the canonical URL and on
 //! every resolved address, per hop, redirects included). This
 //! module never executes what it downloads: the artefact is
-//! digest-checked in memory, then extracted as data into a
-//! fresh staging directory, and applied later by rename-swapping
-//! bundle directories (see `mod.rs`).
+//! streamed to a temporary file while an incremental SHA-256
+//! hasher digests it, verified against the signed manifest,
+//! then extracted as data into a fresh staging directory, and
+//! applied later by rename-swapping bundle directories (see
+//! `mod.rs`).
 
-use std::io::Cursor;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(test)]
+use std::io::Cursor;
+
 use flate2::read::GzDecoder;
+use spiral_crypto::Crypto;
 use spiral_net::DnsResolver;
 use spiral_network::Client;
 
@@ -57,6 +63,96 @@ pub(crate) async fn fetch_capped(
     Ok(body)
 }
 
+/// Result of streaming a capped fetch into a file: how many
+/// bytes were written and the SHA-256 digest of exactly those
+/// bytes, computed incrementally as they arrived.
+pub(crate) struct FetchedFile {
+    /// Total bytes written to the file.
+    pub(crate) bytes: u64,
+    /// SHA-256 digest of the written bytes.
+    pub(crate) sha256: [u8; 32],
+}
+
+/// Fetch `url` through `client` into `dest`, refusing a non-2xx
+/// status and any body longer than `cap` bytes. The body is
+/// streamed in chunks to `dest` while an incremental SHA-256
+/// hasher digests it, so a large artefact is never held whole
+/// in memory. A failure removes the partial `dest` file.
+pub(crate) async fn fetch_capped_to_file(
+    client: &Client<DnsResolver>,
+    url: &str,
+    dest: &Path,
+    cap: u64,
+    what: &'static str,
+) -> Result<FetchedFile, UpdateError> {
+    client.set_security_context(None);
+    let result: Result<FetchedFile, UpdateError> =
+        async {
+            let mut response = client.get_streaming(url).await.map_err(|err| {
+                UpdateError::Network(format!("{what} fetch from {url} failed: {err}"))
+            })?;
+            if !(200..300).contains(&response.status()) {
+                return Err(UpdateError::Network(format!(
+                    "{what} fetch from {url} returned HTTP {}",
+                    response.status()
+                )));
+            }
+            let mut file = std::fs::File::create(dest)?;
+            let mut hasher = Crypto::new().sha256_hasher();
+            let mut written: u64 = 0;
+            while let Some(chunk) = response.next_chunk().await.map_err(|err| {
+                UpdateError::Network(format!("{what} fetch from {url} failed: {err}"))
+            })? {
+                let new_total = written.checked_add(chunk.len() as u64).ok_or_else(|| {
+                    UpdateError::TooLarge(format!("{what} from {url} exceeds the {cap}-byte cap"))
+                })?;
+                if new_total > cap {
+                    return Err(UpdateError::TooLarge(format!(
+                        "{what} from {url} exceeds the {cap}-byte cap"
+                    )));
+                }
+                file.write_all(&chunk)?;
+                hasher.update(&chunk);
+                written = new_total;
+            }
+            file.flush()?;
+            Ok(FetchedFile {
+                bytes: written,
+                sha256: hasher.finalize(),
+            })
+        }
+        .await;
+    if result.is_err() {
+        if let Err(err) = std::fs::remove_file(dest) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("removing partial fetch {} failed: {err}", dest.display());
+            }
+        }
+    }
+    result
+}
+
+/// Stream the file at `path` through the incremental SHA-256
+/// hasher, returning its byte length and digest without reading
+/// it whole into memory.
+pub(crate) fn hash_file(path: &Path) -> Result<(u64, [u8; 32]), UpdateError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Crypto::new().sha256_hasher();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        total = total
+            .checked_add(read as u64)
+            .ok_or_else(|| UpdateError::TooLarge("artefact length overflows u64".to_string()))?;
+    }
+    Ok((total, hasher.finalize()))
+}
+
 /// Extract a gzipped tar artefact into `dest` (created fresh;
 /// it must not already hold a bundle) and return the bundle
 /// path: `dest` plus the archive's single top-level entry.
@@ -69,6 +165,7 @@ pub(crate) async fn fetch_capped(
 /// and summed sizes stay under caps, and there is exactly one
 /// top-level entry (the bundle). Only then is a fresh reader
 /// unpacked into `dest`.
+#[cfg(test)]
 pub(crate) fn extract_bundle(artefact: &[u8], dest: &Path) -> Result<PathBuf, UpdateError> {
     extract_bundle_capped(artefact, dest, MAX_EXTRACTED_BYTES)
 }
@@ -76,12 +173,39 @@ pub(crate) fn extract_bundle(artefact: &[u8], dest: &Path) -> Result<PathBuf, Up
 /// [`extract_bundle`] with an explicit extracted-size cap (the
 /// production cap is [`super::MAX_EXTRACTED_BYTES`]; tests pass
 /// a tiny one).
+#[cfg(test)]
 pub(crate) fn extract_bundle_capped(
     artefact: &[u8],
     dest: &Path,
     max_extracted: u64,
 ) -> Result<PathBuf, UpdateError> {
-    let top_level = validate_archive(artefact, max_extracted)?;
+    extract_with(|| Ok(Cursor::new(artefact)), dest, max_extracted)
+}
+
+/// [`extract_bundle`] over an artefact archive already on disk,
+/// reading it through [`std::fs::File`] instead of a buffered
+/// byte slice.
+pub(crate) fn extract_bundle_file(
+    artefact_path: &Path,
+    dest: &Path,
+) -> Result<PathBuf, UpdateError> {
+    extract_with(
+        || {
+            std::fs::File::open(artefact_path).map_err(|err| {
+                UpdateError::Extract(format!("open {}: {err}", artefact_path.display()))
+            })
+        },
+        dest,
+        MAX_EXTRACTED_BYTES,
+    )
+}
+
+fn extract_with<R, F>(open: F, dest: &Path, max_extracted: u64) -> Result<PathBuf, UpdateError>
+where
+    R: Read,
+    F: Fn() -> Result<R, UpdateError>,
+{
+    let top_level = validate_archive(open()?, max_extracted)?;
     if dest.exists() {
         return Err(UpdateError::Extract(format!(
             "extraction destination {} already exists",
@@ -91,7 +215,7 @@ pub(crate) fn extract_bundle_capped(
     std::fs::create_dir_all(dest)
         .map_err(|err| UpdateError::Extract(format!("create {}: {err}", dest.display())))?;
     let unpack = |dest: &Path| -> Result<(), UpdateError> {
-        let decoder = GzDecoder::new(Cursor::new(artefact));
+        let decoder = GzDecoder::new(open()?);
         let mut archive = tar::Archive::new(decoder);
         archive
             .unpack(dest)
@@ -115,8 +239,8 @@ pub(crate) fn extract_bundle_capped(
 
 /// Validate the archive's entry table; returns the single
 /// top-level component name.
-fn validate_archive(artefact: &[u8], max_extracted: u64) -> Result<String, UpdateError> {
-    let decoder = GzDecoder::new(Cursor::new(artefact));
+fn validate_archive<R: Read>(reader: R, max_extracted: u64) -> Result<String, UpdateError> {
+    let decoder = GzDecoder::new(reader);
     let mut archive = tar::Archive::new(decoder);
     let mut top: Option<String> = None;
     let mut total: u64 = 0;
@@ -407,7 +531,6 @@ pub(crate) fn rollback_bundles(current: &Path, backup: &Path) -> Result<(), Upda
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     /// A hand-built ustar archive (the `tar` writer refuses to
     /// emit hostile paths, which is exactly what the refusal
@@ -485,6 +608,37 @@ mod tests {
             std::fs::read(bundle.join("Contents/MacOS/spiral-browser")).expect("binary"),
             b"new binary"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extraction_from_a_file_lands_the_same_bundle() {
+        let artefact = tar_gz(&[
+            ("Spiral.app/Contents/MacOS/spiral-browser", b"new binary"),
+            ("Spiral.app/Contents/Info.plist", b"<plist/>"),
+        ]);
+        let root = temp_dir("extract-file");
+        let archive = root.join("artefact.tar.gz");
+        std::fs::write(&archive, &artefact).expect("write archive");
+        let dest = root.join("staged-0.2.0");
+        let bundle = extract_bundle_file(&archive, &dest).expect("extract from file");
+        assert_eq!(bundle, dest.join("Spiral.app"));
+        assert_eq!(
+            std::fs::read(bundle.join("Contents/MacOS/spiral-browser")).expect("binary"),
+            b"new binary"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_hash_matches_whole_buffer_hash_and_length() {
+        let root = temp_dir("hash-file");
+        let path = root.join("artefact.bin");
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write artefact");
+        let (len, digest) = hash_file(&path).expect("hash file");
+        assert_eq!(len, bytes.len() as u64);
+        assert_eq!(digest, Crypto::new().sha256(&bytes));
         let _ = std::fs::remove_dir_all(&root);
     }
 
