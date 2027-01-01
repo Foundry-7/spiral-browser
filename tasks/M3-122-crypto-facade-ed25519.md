@@ -7,6 +7,7 @@ agent:
 depends_on:
   - M3-31
 owns:
+  - Cargo.toml
   - crates/spiral-crypto/
   - crates/spiral-browser/src/update/
   - crates/spiral-browser/Cargo.toml
