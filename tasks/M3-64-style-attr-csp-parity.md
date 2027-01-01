@@ -1,9 +1,9 @@
 ---
 id: M3-64
 title: Gate style attributes by CSP, and page styles and images on every render path
-status: todo
-branch:
-agent:
+status: claimed
+branch: task/M3-64
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-50
 owns:
