@@ -404,6 +404,36 @@ impl ResolvedStyle {
     }
 }
 
+/// Return a copy of `dom` with every element's inline `style`
+/// attribute removed (M3-64). Style resolution reads the inline
+/// style tranche from the DOM attribute in both layout and
+/// paint, so a render pass whose document policy refuses inline
+/// style attributes (`style-src-attr`) prepares a filtered view
+/// with this helper before passing it to either pass. The live
+/// DOM is untouched, and callers with no document CSP do not
+/// filter, so attributes apply exactly as before.
+#[must_use]
+pub fn without_inline_style_attributes(dom: &Dom) -> Dom {
+    let mut filtered = dom.clone();
+    let ids: Vec<NodeId> = dom.descendants(dom.root).map(|(id, _)| id).collect();
+    for id in ids {
+        let keys: Vec<String> = dom
+            .get_attributes(id)
+            .map(|attrs| {
+                attrs
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("style"))
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in keys {
+            filtered.remove_attribute(id, &key);
+        }
+    }
+    filtered
+}
+
 /// The stylesheets participating in the cascade for one
 /// resolution: user-agent, user and author origins, weakest
 /// first. Lifetimes tie the sheets to the caller's storage.
@@ -5008,6 +5038,66 @@ mod tests {
         let style = ResolvedStyle::resolve(&dom, div, &sheet);
         assert_eq!(style.width, Some(Value::Length(7.0)));
         assert_eq!(style.height, Some(Value::Length(9.0)));
+    }
+
+    #[test]
+    fn without_inline_style_attributes_suppresses_the_inline_tranche() {
+        let mut dom = Dom::new();
+        let div = dom.create_element("div");
+        dom.append_child(dom.root, div).unwrap();
+        dom.set_attribute(div, "class", "box").expect("set class");
+        dom.set_attribute(div, "style", "width: 42px")
+            .expect("set style");
+        let sheet = box_width_sheet(10.0);
+        assert_eq!(
+            ResolvedStyle::resolve(&dom, div, &sheet).width,
+            Some(Value::Length(42.0)),
+            "the inline attribute wins without filtering"
+        );
+
+        let filtered = without_inline_style_attributes(&dom);
+        assert_eq!(
+            ResolvedStyle::resolve(&filtered, div, &sheet).width,
+            Some(Value::Length(10.0)),
+            "the filtered view falls back to the selector rule"
+        );
+        assert_eq!(
+            filtered.get_attribute(div, "style"),
+            None,
+            "the style attribute is gone"
+        );
+        assert_eq!(
+            filtered.get_attribute(div, "class"),
+            Some("box"),
+            "other attributes survive"
+        );
+        assert_eq!(
+            dom.get_attribute(div, "style"),
+            Some("width: 42px"),
+            "the original DOM is untouched"
+        );
+
+        let mut default_dom = Dom::new();
+        let plain = default_dom.create_element("div");
+        default_dom.append_child(default_dom.root, plain).unwrap();
+        default_dom
+            .set_attribute(plain, "style", "height: 8px")
+            .expect("set style");
+        let default_style = ResolvedStyle::default();
+        assert_eq!(
+            ResolvedStyle::resolve(
+                &without_inline_style_attributes(&default_dom),
+                plain,
+                &Stylesheet::default()
+            )
+            .height,
+            default_style.height,
+            "with no rule and no attribute the height falls back to initial"
+        );
+    }
+
+    fn box_width_sheet(width: f32) -> Stylesheet {
+        spiral_fmt::parse_css(&format!(".box {{ width: {width}px; }}")).expect("css")
     }
 
     #[test]

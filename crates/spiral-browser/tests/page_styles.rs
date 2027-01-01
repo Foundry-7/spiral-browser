@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
+use spiral_browser::{fetch_and_render, fixture_by_name, ShellApp, WindowConfig};
 
 const RED: [u8; 3] = [255, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
@@ -31,12 +31,61 @@ fn red_rules() -> &'static str {
     "body { background-color: #ff0000; }"
 }
 
+fn styled_attr(body_attrs: &str) -> Vec<u8> {
+    format!(
+        "<html><head><title>Styles</title></head>\
+         <body style=\"background-color: #ff0000\" {body_attrs}><p>Styled</p></body></html>"
+    )
+    .into_bytes()
+}
+
 /// `(status, extra headers, body)` for a path.
 fn respond(path: &str) -> (&'static str, &'static str, Vec<u8>) {
     let ok = "200 OK";
     let html = "content-type: text/html\r\n";
+    let csp = |policy: &'static str| {
+        Box::leak(
+            format!("content-type: text/html\r\ncontent-security-policy: {policy}\r\n")
+                .into_boxed_str(),
+        )
+    };
     match path {
         "/basic" => (ok, html, styled("", red_rules())),
+        "/linked" => (
+            ok,
+            html,
+            b"<html><head><title>Styles</title>\
+              <link rel=\"stylesheet\" href=\"/red.css\"></head>\
+              <body><p>Styled</p></body></html>"
+                .to_vec(),
+        ),
+        "/red.css" => (
+            ok,
+            "content-type: text/css\r\n",
+            red_rules().as_bytes().to_vec(),
+        ),
+        "/attr-basic" => (ok, html, styled_attr("")),
+        "/attr-csp-none" => (ok, csp("style-src 'none'"), styled_attr("")),
+        "/attr-csp-attr-none" => (
+            ok,
+            csp("style-src 'unsafe-inline'; style-src-attr 'none'"),
+            styled_attr(""),
+        ),
+        "/attr-csp-attr-inline" => (
+            ok,
+            csp("style-src 'none'; style-src-attr 'unsafe-inline'"),
+            styled_attr(""),
+        ),
+        "/attr-csp-default-none" => (ok, csp("default-src 'none'"), styled_attr("")),
+        "/attr-csp-nonce" => (ok, csp("style-src 'nonce-xyz'"), styled_attr("")),
+        "/attr-meta-csp-none" => (
+            ok,
+            html,
+            b"<html><head><title>Styles</title>\
+              <meta http-equiv=\"Content-Security-Policy\" content=\"style-src-attr 'none'\">\
+              </head><body style=\"background-color: #ff0000\"><p>Styled</p></body></html>"
+                .to_vec(),
+        ),
         "/order" => (
             ok,
             html,
@@ -176,6 +225,18 @@ fn has_colour(app: &ShellApp, rgb: [u8; 3]) -> bool {
         .any(|px| px[0] == rgb[0] && px[1] == rgb[1] && px[2] == rgb[2])
 }
 
+fn png_has_colour(png: &[u8], rgb: [u8; 3]) -> bool {
+    let decoded = spiral_imagedecoder::ImageDecoder::new()
+        .decode(png)
+        .expect("PNG decodes");
+    decoded
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] == rgb[0] && px[1] == rgb[1] && px[2] == rgb[2])
+}
+
 #[test]
 fn style_rules_apply_in_order_and_unevaluable_media_does_not() {
     let port = start_server();
@@ -247,4 +308,105 @@ fn styles_added_or_changed_by_script_count() {
 
     open(&mut app, port, "/script-changed");
     assert!(has_colour(&app, RED), "a script-changed <style> applies");
+}
+
+#[test]
+fn style_attributes_are_gated_by_the_document_csp() {
+    let port = start_server();
+    let mut app = shell();
+
+    open(&mut app, port, "/attr-basic");
+    assert!(
+        has_colour(&app, RED),
+        "a style attribute applies with no CSP"
+    );
+
+    open(&mut app, port, "/attr-csp-none");
+    assert!(
+        !has_colour(&app, RED),
+        "style-src 'none' blocks style attributes through the fallback chain"
+    );
+
+    open(&mut app, port, "/attr-csp-attr-none");
+    assert!(
+        !has_colour(&app, RED),
+        "style-src-attr 'none' overrides style-src 'unsafe-inline'"
+    );
+
+    open(&mut app, port, "/attr-csp-attr-inline");
+    assert!(
+        has_colour(&app, RED),
+        "style-src-attr 'unsafe-inline' overrides style-src 'none'"
+    );
+
+    open(&mut app, port, "/attr-csp-default-none");
+    assert!(
+        !has_colour(&app, RED),
+        "default-src 'none' blocks style attributes"
+    );
+
+    open(&mut app, port, "/attr-csp-nonce");
+    assert!(
+        !has_colour(&app, RED),
+        "a nonce-only style-src does not allow style attributes"
+    );
+
+    open(&mut app, port, "/attr-meta-csp-none");
+    assert!(
+        !has_colour(&app, RED),
+        "a meta style-src-attr policy blocks the attribute"
+    );
+}
+
+#[tokio::test]
+async fn the_png_slice_applies_page_styles_and_respects_csp() {
+    let port = start_server();
+
+    let basic = fetch_and_render(&url(port, "/basic"))
+        .await
+        .expect("slice renders /basic");
+    assert!(
+        png_has_colour(&basic.png, RED),
+        "the slice applies a page <style> block"
+    );
+
+    let linked = fetch_and_render(&url(port, "/linked"))
+        .await
+        .expect("slice renders /linked");
+    assert!(
+        png_has_colour(&linked.png, RED),
+        "the slice loads and applies a linked stylesheet"
+    );
+
+    let blocked = fetch_and_render(&url(port, "/csp-none"))
+        .await
+        .expect("slice renders /csp-none");
+    assert!(
+        !png_has_colour(&blocked.png, RED),
+        "the slice applies the document CSP to <style> blocks"
+    );
+
+    let attr = fetch_and_render(&url(port, "/attr-basic"))
+        .await
+        .expect("slice renders /attr-basic");
+    assert!(
+        png_has_colour(&attr.png, RED),
+        "the slice applies style attributes with no CSP"
+    );
+
+    let attr_blocked = fetch_and_render(&url(port, "/attr-csp-none"))
+        .await
+        .expect("slice renders /attr-csp-none");
+    assert!(
+        !png_has_colour(&attr_blocked.png, RED),
+        "the slice applies the CSP to style attributes"
+    );
+
+    let attr_allowed = fetch_and_render(&url(port, "/attr-csp-attr-inline"))
+        .await
+        .expect("slice renders /attr-csp-attr-inline");
+    assert!(
+        png_has_colour(&attr_allowed.png, RED),
+        "the slice honours style-src-attr 'unsafe-inline'"
+    );
 }

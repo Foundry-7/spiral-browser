@@ -66,7 +66,10 @@ use crate::mcp::{
 use crate::renderer_host::{
     classify_url, EnsureOutcome, IsolationClass, RendererFailureKind, RendererHost,
 };
-use crate::slice::{render_dom_frame_view, render_html_frame, PageView, RenderImages, SliceError};
+use crate::slice::{
+    collect_inline_page_stylesheet, collect_page_stylesheet, load_page_images_from_dom,
+    render_dom_frame_view, render_html_frame, PageView, RenderImages, SliceError,
+};
 
 /// Errors from the windowed shell.
 #[derive(Debug, Error)]
@@ -2848,6 +2851,14 @@ pub struct ShellApp {
     /// (fixtures, `about:`) only. Network pages never enter it
     /// (M3-19 slice 3 removes its client from this module).
     session: PageSession,
+    /// Trusted-surface subresource client and runtime (M3-64):
+    /// trusted in-process pages collect page styles and load
+    /// page images through the same shared helpers as the
+    /// renderer and PNG slice. Trusted surfaces have no document
+    /// CSP context, so their styles and attributes apply
+    /// unfiltered.
+    trusted_client: spiral_network::Client<spiral_net::DnsResolver>,
+    trusted_runtime: tokio::runtime::Runtime,
     /// Command channel to the renderer-host worker thread,
     /// which owns the `RendererHost` and its tokio runtime for
     /// this shell's whole life (transports are runtime-bound:
@@ -3111,6 +3122,16 @@ impl ShellApp {
         // network pages are fetched and parsed by renderer
         // processes (M3-19), never by this process.
         let session = PageSession::new().map_err(|err| WindowError::Session(err.to_string()))?;
+        let trusted_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| WindowError::Session(err.to_string()))?;
+        let mut trusted_resolver = spiral_net::DnsResolver::new();
+        trusted_resolver
+            .init()
+            .map_err(|err| WindowError::Session(err.to_string()))?;
+        let mut trusted_client = spiral_network::Client::new(trusted_resolver);
+        trusted_client.set_filter(Some(Box::new(spiral_filter::Filter::with_default_policy())));
         // The renderer host lives on its own worker thread
         // with its own runtime (transports are runtime-bound);
         // the shell talks to it over channels only.
@@ -3215,6 +3236,8 @@ impl ShellApp {
             ui,
             surface_state: None,
             session,
+            trusted_client,
+            trusted_runtime,
             host_cmd: Some(host_cmd),
             host_worker: Some(host_worker),
             frame_rx,
@@ -5094,10 +5117,49 @@ impl ShellApp {
             .session
             .dom()
             .ok_or_else(|| WindowError::Session("no page loaded".to_string()))?;
+        let current = self
+            .session
+            .current_url()
+            .unwrap_or(self.fixture.url)
+            .to_string();
+        let document = spiral_core::Url::parse(&current).ok();
+        let mut loader = crate::subresource::SubresourceLoader::default();
+        let mut font_faces = Vec::new();
+        let (stylesheet, images) = {
+            let client = &self.trusted_client;
+            let runtime = &self.trusted_runtime;
+            runtime.block_on(async {
+                let Some(document) = document.as_ref() else {
+                    return (
+                        collect_inline_page_stylesheet(dom, None, None),
+                        RenderImages::default(),
+                    );
+                };
+                let stylesheet = collect_page_stylesheet(
+                    dom,
+                    document,
+                    client,
+                    &mut loader,
+                    None,
+                    &mut font_faces,
+                )
+                .await;
+                let images = load_page_images_from_dom(
+                    client,
+                    &mut loader,
+                    dom,
+                    document,
+                    &stylesheet,
+                    true,
+                )
+                .await;
+                (stylesheet, images)
+            })
+        };
         let rendered = render_dom_frame_view(
             dom,
-            &spiral_fmt::Stylesheet::default(),
-            &RenderImages::default(),
+            &stylesheet,
+            &images,
             &PageView {
                 width: self.viewport.0,
                 height: self.viewport.1,
@@ -6469,6 +6531,77 @@ mod tests {
                 committed.display()
             );
         }
+    }
+
+    #[test]
+    fn trusted_refresh_applies_page_styles_and_loads_images() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let png = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../spiral-imagedecoder/tests/fixtures/red.png"
+        ))
+        .expect("red fixture");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let html = format!(
+            "<html><head><style>body {{ background-color: #0000ff; }}</style></head>\
+             <body><img src=\"http://127.0.0.1:{port}/red.png\"></body></html>"
+        );
+        let served_html = html.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut received = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => received.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&received);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let (headers, body): (&str, &[u8]) = if path == "/red.png" {
+                    ("content-type: image/png\r\n", &png)
+                } else {
+                    ("content-type: text/html\r\n", served_html.as_bytes())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let mut app = ShellApp::new(
+            WindowConfig {
+                ephemeral: true,
+                ..WindowConfig::default()
+            },
+            fixture_by_name("alpha").expect("alpha"),
+        )
+        .expect("shell app");
+        app.session
+            .load_document(&format!("http://127.0.0.1:{port}/page"), &html)
+            .expect("load trusted page");
+        app.kind = PageKind::Fixture;
+        app.scroll_y = 0.0;
+        app.refresh_frame().expect("refresh trusted frame");
+        let pixels = app.frame().pixels().to_vec();
+        assert!(
+            pixels.iter().any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255),
+            "trusted refresh applies the page's style block"
+        );
+        assert!(
+            pixels.iter().any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0),
+            "trusted refresh loads and draws the page image"
+        );
     }
 
     #[test]

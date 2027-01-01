@@ -29,11 +29,12 @@ use std::path::{Path, PathBuf};
 use log::info;
 use thiserror::Error;
 
-use spiral_core::{BrowserConfig, Resolver};
+use spiral_core::{BrowserConfig, Resolver, Url};
 use spiral_gyre::LayoutEngine;
 use spiral_net::DnsResolver;
 use spiral_network::document_type::{disposition, document_type, DocumentType, SNIFF_LEN};
-use spiral_network::{Client, StreamingResponse};
+use spiral_network::policy::{CspFetchKind, ResponseSecurityHeaders};
+use spiral_network::{document_security_context, Client, StreamingResponse};
 use spiral_paint::{DirtyRegion, DisplayList, ImageStore, PaintEngine, PaintRect, RenderOp};
 use spiral_render::{encode_png, TileCache};
 
@@ -96,6 +97,11 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
     if !(200..300).contains(&response.status) {
         return Err(SliceError::BadStatus(response.status, url.to_string()));
     }
+    let headers: Vec<(String, String)> = response
+        .headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
 
     let dom = document_from_response(response.status, &response.headers, &response.body).map_err(
         |err| match err {
@@ -105,11 +111,40 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
             DocumentError::File { .. } => SliceError::NotAPage(url.to_string()),
         },
     )?;
-    let (renderer, op_count) = render_dom_core(
+    let document_url = Url::parse(url).map_err(|err| SliceError::Parse(err.to_string()))?;
+    let bundle = ResponseSecurityHeaders::collect(&headers);
+    let meta = spiral_fmt::extract_meta_policies(&dom);
+    let context = document_security_context(
+        &document_url,
+        &bundle,
+        &meta.csp_policies,
+        meta.referrer_policy.as_deref(),
+    );
+    let headers = context.document_headers.clone();
+    client.set_security_context(Some(context));
+    let inline_styles_allowed = inline_style_attributes_allowed(Some(&headers));
+
+    let mut loader = SubresourceLoader::default();
+    let mut font_faces = Vec::new();
+    let stylesheet = collect_page_stylesheet(
         &dom,
-        &spiral_fmt::Stylesheet::default(),
-        &RenderImages::default(),
-    )?;
+        &document_url,
+        &client,
+        &mut loader,
+        Some(&headers),
+        &mut font_faces,
+    )
+    .await;
+    let images = load_page_images_from_dom(
+        &client,
+        &mut loader,
+        &dom,
+        &document_url,
+        &stylesheet,
+        inline_styles_allowed,
+    )
+    .await;
+    let (renderer, op_count) = render_dom_core(&dom, &stylesheet, &images)?;
     Ok(SliceOutput {
         png: encode_png(&renderer).map_err(SliceError::Png)?,
         status: response.status,
@@ -262,9 +297,11 @@ pub fn render_html_frame(html: &str, url: &str) -> SliceResult<spiral_render::So
 /// Render an already-parsed DOM to a software framebuffer
 /// (M3-02): the shell's stored-DOM path after navigation, over
 /// the identical layout→paint→tile pipeline as
-/// [`render_html_frame`].
+/// [`render_html_frame`]. The page's inline `<style>` blocks
+/// are collected and applied as the renderer does (M3-64).
 pub fn render_dom_frame(dom: &spiral_dom::Dom) -> SliceResult<spiral_render::SoftwareRenderer> {
-    render_dom_frame_with_stylesheet(dom, &spiral_fmt::Stylesheet::default())
+    let stylesheet = collect_inline_page_stylesheet(dom, None, None);
+    render_dom_frame_with_images(dom, &stylesheet, &RenderImages::default())
 }
 
 /// Render an already-parsed DOM against a caller-supplied author
@@ -312,6 +349,10 @@ pub struct RenderImages {
     /// Live form state for paint (M3-55): the renderer's
     /// edited values/focus ride along with the images.
     pub forms: spiral_paint::FormState,
+    /// Whether the document policy allows inline `style`
+    /// attributes (M3-64): false suppresses the inline-style
+    /// tranche for this render without mutating the DOM.
+    pub inline_styles_allowed: bool,
 }
 
 impl Default for RenderImages {
@@ -323,11 +364,25 @@ impl Default for RenderImages {
             decoded_cap: MAX_DECODED_BYTES,
             decoded_bytes: 0,
             forms: spiral_paint::FormState::default(),
+            inline_styles_allowed: true,
         }
     }
 }
 
 impl RenderImages {
+    /// Render-images state for one document (M3-64): the
+    /// document URL relative references resolve against and
+    /// whether the document policy allows inline style
+    /// attributes.
+    #[must_use]
+    pub fn for_document(base_url: &str, inline_styles_allowed: bool) -> Self {
+        Self {
+            base_url: base_url.to_string(),
+            inline_styles_allowed,
+            ..Self::default()
+        }
+    }
+
     /// Store one decoded image under its (resolved URL,
     /// integrity) key if the decoded-byte budget allows;
     /// returns whether it was stored. Re-inserting a
@@ -546,15 +601,13 @@ pub fn render_dom_frame_with_images(
 /// it (the count is a logging/observable property of the PNG path).
 fn render_html_core(
     html: &str,
-    _url: &str,
+    url: &str,
 ) -> SliceResult<(spiral_render::SoftwareRenderer, usize)> {
     let dom = spiral_fmt::parse_html(html)
         .map_err(|e| SliceError::Parse(format!("HTML parse failed for {html:?}: {e}")))?;
-    render_dom_core(
-        &dom,
-        &spiral_fmt::Stylesheet::default(),
-        &RenderImages::default(),
-    )
+    let base = Url::parse(url).ok();
+    let stylesheet = collect_inline_page_stylesheet(&dom, base.as_ref(), None);
+    render_dom_core(&dom, &stylesheet, &RenderImages::default())
 }
 
 fn render_dom_core(
@@ -661,9 +714,16 @@ fn render_dom_core_view(
     let vw = sane(view.width, default_w);
     let vh = sane(view.height, default_h);
     let scale = sane(view.scale, 1.0);
+    let filtered_dom;
+    let style_dom = if images.inline_styles_allowed {
+        dom
+    } else {
+        filtered_dom = spiral_gyre::without_inline_style_attributes(dom);
+        &filtered_dom
+    };
     let engine = LayoutEngine::new(vw, vh);
     let layout = engine
-        .layout_with_image_sizes(dom, stylesheet, &images.sizes)
+        .layout_with_image_sizes(style_dom, stylesheet, &images.sizes)
         .map_err(SliceError::Layout)?;
 
     let page_height = layout_page_height(&layout);
@@ -681,7 +741,7 @@ fn render_dom_core_view(
     let paint = PaintEngine::new();
     let list = paint
         .paint_with_images_and_forms(
-            dom,
+            style_dom,
             &layout,
             stylesheet,
             &images.base_url,
@@ -838,6 +898,701 @@ pub fn slice_config() -> BrowserConfig {
     BrowserConfig::default()
 }
 
+/// Whether the document policy allows inline `style` attributes
+/// (M3-64): the `style-src-attr` → `style-src` → `default-src`
+/// chain through the `StyleAttr` inline verdict. No document
+/// headers (a trusted browser-process surface) means allowed.
+#[must_use]
+pub fn inline_style_attributes_allowed(headers: Option<&ResponseSecurityHeaders>) -> bool {
+    headers.is_none_or(|headers| {
+        headers
+            .csp_allows_inline(CspFetchKind::StyleAttr, b"", None)
+            .is_allowed()
+    })
+}
+
+/// Raw text of an element's text children, untrimmed (shared by
+/// the page script and page style collectors).
+pub fn collect_element_text(dom: &spiral_dom::Dom, id: spiral_dom::NodeId, out: &mut String) {
+    if dom.node_kind(id) == Some(spiral_dom::NodeKind::Text) {
+        if let Some(text) = dom.get_text(id) {
+            out.push_str(&text.content);
+        }
+        return;
+    }
+    for child in dom.get_children(id).unwrap_or_default() {
+        collect_element_text(dom, child, out);
+    }
+}
+
+/// One author stylesheet source queued for the cascade, in
+/// document order (M3-50, M3-51, shared by every render path
+/// since M3-64): an inline `<style>` block (raw text and
+/// `nonce`; the document CSP inline verdict is taken when the
+/// sheet is assembled) or an external `<link rel="stylesheet">`
+/// (resolved URL and `integrity`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StylesheetItem {
+    /// An inline `<style>` block.
+    Inline {
+        /// Raw CSS text of the block.
+        text: String,
+        /// The block's `nonce` attribute, if any.
+        nonce: Option<String>,
+    },
+    /// A `<link rel="stylesheet">` reference.
+    Linked {
+        /// Resolved absolute URL of the linked sheet.
+        url: String,
+        /// The link's `integrity` attribute, if any.
+        integrity: Option<String>,
+    },
+}
+
+/// Queue the document's `<style>` elements and stylesheet links
+/// in document order (M3-50; links since M3-51; shared by every
+/// render path since M3-64). Only CSS applies: a present `type`
+/// other than `text/css` is skipped, and a `media` attribute Gyre
+/// has no context to evaluate (anything beyond a bare
+/// `all`/`screen` token) does not apply. A link applies only
+/// when its `rel` token list contains `stylesheet`, it is not
+/// `disabled`, and its `href` resolves against `base`.
+#[must_use]
+pub fn collect_stylesheet_items(dom: &spiral_dom::Dom, base: Option<&Url>) -> Vec<StylesheetItem> {
+    let mut items = Vec::new();
+    collect_stylesheet_items_into(dom, dom.root, base, &mut items);
+    items
+}
+
+fn collect_stylesheet_items_into(
+    dom: &spiral_dom::Dom,
+    id: spiral_dom::NodeId,
+    base: Option<&Url>,
+    out: &mut Vec<StylesheetItem>,
+) {
+    for child in dom.get_children(id).unwrap_or_default() {
+        let tag = dom.get_tag(child).unwrap_or_default();
+        if tag.eq_ignore_ascii_case("style") {
+            if css_type_applies(dom, child)
+                && style_media_applies(dom.get_attribute(child, "media"))
+            {
+                let mut text = String::new();
+                collect_element_text(dom, child, &mut text);
+                out.push(StylesheetItem::Inline {
+                    text,
+                    nonce: dom.get_attribute(child, "nonce").map(str::to_string),
+                });
+            }
+        } else if tag.eq_ignore_ascii_case("link") {
+            let rel = dom.get_attribute(child, "rel").unwrap_or_default();
+            let is_stylesheet = rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+            let is_alternate = rel
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("alternate"));
+            let href = dom.get_attribute(child, "href").map(str::trim);
+            if is_stylesheet
+                && !is_alternate
+                && dom.get_attribute(child, "disabled").is_none()
+                && css_type_applies(dom, child)
+                && style_media_applies(dom.get_attribute(child, "media"))
+                && href.is_some_and(|href| !href.is_empty())
+            {
+                match base {
+                    Some(base) => {
+                        let href = href.unwrap_or_default();
+                        match Url::parse_with_base(href, base) {
+                            Ok(resolved) => out.push(StylesheetItem::Linked {
+                                url: resolved.as_str().to_string(),
+                                integrity: dom
+                                    .get_attribute(child, "integrity")
+                                    .map(str::to_string),
+                            }),
+                            Err(err) => {
+                                eprintln!(
+                                    "spiral-browser: unresolvable stylesheet href {href:?}: {err}"
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "spiral-browser: stylesheet link skipped: no base URL to resolve against"
+                        );
+                    }
+                }
+            }
+        }
+        collect_stylesheet_items_into(dom, child, base, out);
+    }
+}
+
+fn css_type_applies(dom: &spiral_dom::Dom, id: spiral_dom::NodeId) -> bool {
+    let ty = dom
+        .get_attribute(id, "type")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    ty.is_empty() || ty == "text/css"
+}
+
+fn style_media_applies(media: Option<&str>) -> bool {
+    let Some(media) = media.map(str::trim) else {
+        return true;
+    };
+    if media.is_empty() {
+        return true;
+    }
+    media
+        .split(',')
+        .any(|token| matches!(token.trim().to_ascii_lowercase().as_str(), "all" | "screen"))
+}
+
+fn split_css_rules(css: &str) -> Vec<String> {
+    let bytes = css.as_bytes();
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_comment {
+            if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_comment = true;
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    chunks.push(css[start..=i].to_string());
+                    start = i + 1;
+                }
+            }
+            b';' if depth == 0 => {
+                chunks.push(css[start..=i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < bytes.len() && !css[start..].trim().is_empty() {
+        chunks.push(css[start..].to_string());
+    }
+    chunks
+}
+
+struct SheetFrame {
+    chunks: std::collections::VecDeque<String>,
+    base: Url,
+    depth: usize,
+    seen_non_import: bool,
+}
+
+fn sheet_frame(text: &str, base: Url, depth: usize) -> SheetFrame {
+    SheetFrame {
+        chunks: split_css_rules(text).into(),
+        base,
+        depth,
+        seen_non_import: false,
+    }
+}
+
+fn strip_leading_css_comments(css: &str) -> &str {
+    let mut rest = css.trim_start();
+    while let Some(after_open) = rest.strip_prefix("/*") {
+        match after_open.find("*/") {
+            Some(close) => rest = after_open[close + 2..].trim_start(),
+            None => return "",
+        }
+    }
+    rest
+}
+
+fn parse_import_chunk(chunk: &str) -> Option<(String, String)> {
+    let trimmed = strip_leading_css_comments(chunk);
+    if !trimmed.get(..7)?.eq_ignore_ascii_case("@import") {
+        return None;
+    }
+    let rest = trimmed[7..].trim_start();
+    let (url, after) = if rest
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+    {
+        let inner = &rest[4..];
+        let close = inner.find(')')?;
+        let raw = inner[..close]
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        (raw.to_string(), &inner[close + 1..])
+    } else {
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let body = &rest[quote.len_utf8()..];
+        let close = body.find(quote)?;
+        (body[..close].to_string(), &body[close + quote.len_utf8()..])
+    };
+    let media = after.trim().trim_end_matches(';').trim();
+    Some((url, media.to_string()))
+}
+
+fn decode_loaded_stylesheet(loaded: &crate::subresource::LoadedSubresource) -> String {
+    let charset = loaded.content_type.as_deref().and_then(|content_type| {
+        content_type.split(';').skip(1).find_map(|parameter| {
+            let (key, value) = parameter.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches(|c| c == '"' || c == '\''))
+        })
+    });
+    spiral_fmt::encoding::decode_text_bytes(&loaded.body, charset)
+}
+
+fn absolutise_background_urls(rules: &mut [spiral_fmt::Rule], base: &Url) {
+    fn rewrite(value: &mut spiral_fmt::Value, base: &Url) {
+        match value {
+            spiral_fmt::Value::Function(name, args) if name == "url" => {
+                if let Some(spiral_fmt::Value::String(url)) = args.first_mut() {
+                    if let Ok(resolved) = Url::parse_with_base(url.trim(), base) {
+                        *url = resolved.as_str();
+                    }
+                }
+            }
+            spiral_fmt::Value::List(parts) => {
+                for part in parts {
+                    rewrite(part, base);
+                }
+            }
+            _ => {}
+        }
+    }
+    for rule in rules {
+        match rule {
+            spiral_fmt::Rule::Qualified(qualified) => {
+                for declaration in &mut qualified.declarations {
+                    if declaration.name == "background" || declaration.name == "background-image" {
+                        rewrite(&mut declaration.value, base);
+                    }
+                }
+            }
+            spiral_fmt::Rule::At(at_rule) => {
+                if let Some(block) = &mut at_rule.block {
+                    absolutise_background_urls(&mut block.rules, base);
+                }
+            }
+        }
+    }
+}
+
+async fn drain_sheet_frames<R: Resolver>(
+    stack: &mut Vec<SheetFrame>,
+    loader: &mut SubresourceLoader,
+    client: &Client<R>,
+    sheet: &mut spiral_fmt::Stylesheet,
+    font_faces: &mut Vec<(spiral_gyre::fonts::FontFaceSource, Url)>,
+) {
+    while !stack.is_empty() {
+        let (chunk, depth, base, seen_non_import) = {
+            let frame = stack.last_mut().expect("stack checked non-empty");
+            match frame.chunks.pop_front() {
+                Some(chunk) => (
+                    chunk,
+                    frame.depth,
+                    frame.base.clone(),
+                    frame.seen_non_import,
+                ),
+                None => {
+                    stack.pop();
+                    continue;
+                }
+            }
+        };
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((raw_url, media)) = parse_import_chunk(trimmed) {
+            if seen_non_import {
+                eprintln!("spiral-browser: @import after other rules ignored: {chunk:?}");
+                continue;
+            }
+            if raw_url.is_empty() {
+                eprintln!("spiral-browser: @import with an empty URL ignored");
+                continue;
+            }
+            if !style_media_applies(Some(&media)) {
+                continue;
+            }
+            if depth + 1 > loader.limits().max_import_depth {
+                eprintln!(
+                    "spiral-browser: @import {raw_url:?} exceeds the import depth limit; skipped"
+                );
+                continue;
+            }
+            let resolved = match Url::parse_with_base(&raw_url, &base) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    eprintln!("spiral-browser: unresolvable @import {raw_url:?}: {err}");
+                    continue;
+                }
+            };
+            match loader
+                .fetch_stylesheet(client, &resolved.as_str(), None)
+                .await
+            {
+                Ok(loaded) => {
+                    let text = decode_loaded_stylesheet(&loaded);
+                    let child_base =
+                        Url::parse(&loaded.final_url).unwrap_or_else(|_| resolved.clone());
+                    stack.push(sheet_frame(&text, child_base, depth + 1));
+                }
+                Err(refusal) => {
+                    eprintln!("spiral-browser: @import {resolved} skipped: {refusal}");
+                }
+            }
+            continue;
+        }
+        let stripped = strip_leading_css_comments(trimmed);
+        let is_font_face = stripped
+            .get(..10)
+            .is_some_and(|head| head.eq_ignore_ascii_case("@font-face"))
+            && stripped
+                .get(10..)
+                .is_some_and(|after| after.starts_with(|c: char| c.is_whitespace() || c == '{'));
+        if is_font_face {
+            match spiral_gyre::fonts::parse_font_face_block(trimmed) {
+                Some(source) => font_faces.push((source, base.clone())),
+                None => {
+                    eprintln!("spiral-browser: @font-face rule skipped, not parseable");
+                }
+            }
+            if let Some(frame) = stack.last_mut() {
+                frame.seen_non_import = true;
+            }
+            continue;
+        }
+        if !strip_leading_css_comments(trimmed)
+            .to_ascii_lowercase()
+            .starts_with("@charset")
+        {
+            if let Some(frame) = stack.last_mut() {
+                frame.seen_non_import = true;
+            }
+        }
+        match spiral_fmt::parse_css(trimmed) {
+            Ok(mut parsed) => {
+                absolutise_background_urls(&mut parsed.rules, &base);
+                sheet.rules.extend(parsed.rules);
+            }
+            Err(err) => {
+                eprintln!("spiral-browser: style rule skipped, not parseable: {err}");
+            }
+        }
+    }
+}
+
+fn inline_block_allowed(
+    headers: Option<&ResponseSecurityHeaders>,
+    text: &str,
+    nonce: Option<&str>,
+) -> bool {
+    let Some(headers) = headers else {
+        return true;
+    };
+    let verdict = headers.csp_allows_inline(CspFetchKind::StyleElem, text.as_bytes(), nonce);
+    if verdict.is_allowed() {
+        return true;
+    }
+    eprintln!("spiral-browser: style block blocked by CSP ({verdict:?})");
+    false
+}
+
+fn append_inline_rules(sheet: &mut spiral_fmt::Stylesheet, text: &str, base: Option<&Url>) {
+    for chunk in split_css_rules(text) {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if strip_leading_css_comments(trimmed)
+            .to_ascii_lowercase()
+            .starts_with("@charset")
+        {
+            continue;
+        }
+        let stripped = strip_leading_css_comments(trimmed);
+        let is_font_face = stripped
+            .get(..10)
+            .is_some_and(|head| head.eq_ignore_ascii_case("@font-face"))
+            && stripped
+                .get(10..)
+                .is_some_and(|after| after.starts_with(|c: char| c.is_whitespace() || c == '{'));
+        if is_font_face {
+            continue;
+        }
+        match spiral_fmt::parse_css(trimmed) {
+            Ok(mut parsed) => {
+                if let Some(base) = base {
+                    absolutise_background_urls(&mut parsed.rules, base);
+                }
+                sheet.rules.extend(parsed.rules);
+            }
+            Err(err) => {
+                eprintln!("spiral-browser: style rule skipped, not parseable: {err}");
+            }
+        }
+    }
+}
+
+/// Collect the page's inline `<style>` blocks into an author
+/// stylesheet without network access (M3-64): the path for
+/// fetch-free renders and synchronous callers. `<link>` sheets
+/// are skipped because there is no loader here; the renderer,
+/// PNG slice and trusted refresh use [`collect_page_stylesheet`].
+#[must_use]
+pub fn collect_inline_page_stylesheet(
+    dom: &spiral_dom::Dom,
+    base: Option<&Url>,
+    headers: Option<&ResponseSecurityHeaders>,
+) -> spiral_fmt::Stylesheet {
+    let mut sheet = spiral_fmt::Stylesheet::default();
+    for item in collect_stylesheet_items(dom, base) {
+        if let StylesheetItem::Inline { text, nonce } = item {
+            if inline_block_allowed(headers, &text, nonce.as_deref()) {
+                append_inline_rules(&mut sheet, &text, base);
+            }
+        }
+    }
+    sheet
+}
+
+/// Collect the page's author stylesheet (M3-50, M3-51, shared
+/// with every render path since M3-64): every `<style>` block
+/// and linked sheet in document order, resolving `@import`s,
+/// absolutising sheet-relative background URLs, and collecting
+/// `@font-face` descriptor sources into `font_faces`. Inline
+/// blocks are judged by `headers` under the `style-src-elem`
+/// chain when a document policy is supplied; linked sheets and
+/// imports are judged per hop inside `client` by the installed
+/// document `SecurityContext`, and every fetch spends from the
+/// shared `loader` budget. Rules are parsed one at a time so a
+/// construct the parser rejects is skipped alone.
+pub async fn collect_page_stylesheet<R: Resolver>(
+    dom: &spiral_dom::Dom,
+    document: &Url,
+    client: &Client<R>,
+    loader: &mut SubresourceLoader,
+    headers: Option<&ResponseSecurityHeaders>,
+    font_faces: &mut Vec<(spiral_gyre::fonts::FontFaceSource, Url)>,
+) -> spiral_fmt::Stylesheet {
+    let mut sheet = spiral_fmt::Stylesheet::default();
+    for item in collect_stylesheet_items(dom, Some(document)) {
+        let mut stack: Vec<SheetFrame> = Vec::new();
+        match item {
+            StylesheetItem::Inline { text, nonce } => {
+                if !inline_block_allowed(headers, &text, nonce.as_deref()) {
+                    continue;
+                }
+                stack.push(sheet_frame(&text, document.clone(), 0));
+            }
+            StylesheetItem::Linked { url, integrity } => {
+                match loader
+                    .fetch_stylesheet(client, &url, integrity.as_deref())
+                    .await
+                {
+                    Ok(loaded) => {
+                        let text = decode_loaded_stylesheet(&loaded);
+                        let base =
+                            Url::parse(&loaded.final_url).unwrap_or_else(|_| document.clone());
+                        stack.push(sheet_frame(&text, base, 0));
+                    }
+                    Err(refusal) => {
+                        eprintln!("spiral-browser: stylesheet {url} skipped: {refusal}");
+                        continue;
+                    }
+                }
+            }
+        }
+        drain_sheet_frames(&mut stack, loader, client, &mut sheet, font_faces).await;
+    }
+    sheet
+}
+
+/// Fetch and decode one page image through the shared resource
+/// loader and `spiral-imagedecoder` (M3-52, M3-64): the single
+/// fetch/decode step shared by the renderer and the browser
+/// paths, so CSP `img-src`, SRI, content type, limits and the
+/// decoder's dimension gates all apply identically. Failures are
+/// returned as their display text for the caller to log; the
+/// image is skipped and rendering carries on.
+///
+/// # Errors
+///
+/// The loader's refusal or the decoder's error, as text.
+pub async fn load_decoded_image<R: Resolver>(
+    client: &Client<R>,
+    loader: &mut SubresourceLoader,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<spiral_paint::PaintImage, String> {
+    let loaded = loader
+        .fetch_image(client, url, integrity)
+        .await
+        .map_err(|refusal| refusal.to_string())?;
+    let image = spiral_imagedecoder::ImageDecoder::new()
+        .decode(&loaded.body)
+        .map_err(|err| err.to_string())?;
+    Ok(spiral_paint::PaintImage {
+        width: image.width,
+        height: image.height,
+        rgba: std::sync::Arc::from(image.data),
+    })
+}
+
+struct ImageRef {
+    node: Option<spiral_dom::NodeId>,
+    url: String,
+    integrity: Option<String>,
+}
+
+fn collect_slice_image_refs(
+    dom: &spiral_dom::Dom,
+    document: &Url,
+    stylesheet: &spiral_fmt::Stylesheet,
+) -> Vec<ImageRef> {
+    let mut refs = Vec::new();
+    let mut stack = vec![(dom.root, false)];
+    while let Some((id, hidden)) = stack.pop() {
+        let mut child_hidden = hidden;
+        if let Some(tag) = dom.get_tag(id) {
+            if tag.eq_ignore_ascii_case("img") {
+                let src = dom
+                    .get_attribute(id, "src")
+                    .map(str::trim)
+                    .filter(|src| !src.is_empty());
+                if let Some(src) = src {
+                    match Url::parse_with_base(src, document) {
+                        Ok(resolved) => refs.push(ImageRef {
+                            node: Some(id),
+                            url: resolved.as_str().to_string(),
+                            integrity: dom.get_attribute(id, "integrity").map(str::to_string),
+                        }),
+                        Err(err) => {
+                            eprintln!("spiral-browser: unresolvable img src {src:?}: {err}");
+                        }
+                    }
+                }
+            }
+            if !hidden {
+                let style = spiral_gyre::ResolvedStyle::resolve(dom, id, stylesheet);
+                if style.display == "none" {
+                    child_hidden = true;
+                }
+                let raw = style
+                    .background_image
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty());
+                if let Some(raw) = raw {
+                    match Url::parse_with_base(raw, document) {
+                        Ok(resolved) => refs.push(ImageRef {
+                            node: None,
+                            url: resolved.as_str().to_string(),
+                            integrity: None,
+                        }),
+                        Err(err) => {
+                            eprintln!(
+                                "spiral-browser: unresolvable background-image {raw:?}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for child in dom.get_children(id).unwrap_or_default().into_iter().rev() {
+            stack.push((child, child_hidden));
+        }
+    }
+    refs
+}
+
+/// Collect, fetch and decode the page's `<img>` and CSS
+/// `background-image` resources for a render pass (M3-52, shared
+/// by the slice and trusted refresh since M3-64). Each distinct
+/// `(URL, integrity)` fetches once through the shared loader and
+/// decoder; failures log and skip. When the document policy
+/// refuses inline style attributes, background resolution uses
+/// the filtered DOM view so a blocked `style="background-image:…"`
+/// cannot fetch.
+pub async fn load_page_images_from_dom<R: Resolver>(
+    client: &Client<R>,
+    loader: &mut SubresourceLoader,
+    dom: &spiral_dom::Dom,
+    document: &Url,
+    stylesheet: &spiral_fmt::Stylesheet,
+    inline_styles_allowed: bool,
+) -> RenderImages {
+    let mut images = RenderImages::for_document(&document.as_str(), inline_styles_allowed);
+    let filtered;
+    let style_dom = if inline_styles_allowed {
+        dom
+    } else {
+        filtered = spiral_gyre::without_inline_style_attributes(dom);
+        &filtered
+    };
+    let references = collect_slice_image_refs(style_dom, document, stylesheet);
+    let mut decoded: HashMap<(String, String), Option<spiral_paint::PaintImage>> = HashMap::new();
+    for reference in references {
+        let url = reference.url.clone();
+        let cache_key = (url.clone(), reference.integrity.clone().unwrap_or_default());
+        if !decoded.contains_key(&cache_key) {
+            match load_decoded_image(client, loader, &url, reference.integrity.as_deref()).await {
+                Ok(image) => {
+                    if images.insert_image(url.clone(), cache_key.1.clone(), image.clone()) {
+                        decoded.insert(cache_key.clone(), Some(image));
+                    } else {
+                        eprintln!("spiral-browser: image {url} skipped: decoded byte cap reached");
+                        decoded.insert(cache_key.clone(), None);
+                    }
+                }
+                Err(detail) => {
+                    eprintln!("spiral-browser: image {url} skipped: {detail}");
+                    decoded.insert(cache_key.clone(), None);
+                }
+            }
+        }
+        if let (Some(node), Some(Some(image))) = (reference.node, decoded.get(&cache_key)) {
+            images.sizes.insert(node, (image.width, image.height));
+        }
+    }
+    images
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -871,6 +1626,118 @@ mod tests {
     fn slice_config_defaults() {
         let cfg = slice_config();
         assert_eq!(cfg.homepage, "about:blank");
+    }
+
+    #[test]
+    fn inline_style_verdict_follows_the_style_src_attr_chain() {
+        let bundle = |policy: &str| {
+            ResponseSecurityHeaders::collect(&[(
+                "content-security-policy".to_string(),
+                policy.to_string(),
+            )])
+        };
+        assert!(inline_style_attributes_allowed(None));
+        assert!(inline_style_attributes_allowed(Some(
+            &ResponseSecurityHeaders::default()
+        )));
+        assert!(
+            !inline_style_attributes_allowed(Some(&bundle("style-src 'none'"))),
+            "style-src is the fallback for style-src-attr"
+        );
+        assert!(
+            inline_style_attributes_allowed(Some(&bundle(
+                "style-src 'none'; style-src-attr 'unsafe-inline'"
+            ))),
+            "style-src-attr wins over style-src"
+        );
+        assert!(
+            !inline_style_attributes_allowed(Some(&bundle(
+                "style-src 'unsafe-inline'; style-src-attr 'none'"
+            ))),
+            "a refusing style-src-attr blocks the attribute"
+        );
+        assert!(
+            !inline_style_attributes_allowed(Some(&bundle("default-src 'none'"))),
+            "default-src is the last fallback"
+        );
+        assert!(
+            !inline_style_attributes_allowed(Some(&bundle("style-src 'nonce-xyz'"))),
+            "a nonce-only style-src does not authorise style attributes"
+        );
+        assert!(
+            inline_style_attributes_allowed(Some(&bundle("style-src-elem 'none'"))),
+            "style-src-elem does not govern style attributes"
+        );
+    }
+
+    #[test]
+    fn stylesheet_item_collection_agrees_on_order_type_and_media() {
+        let html = "<html><head>\
+            <style media=\"screen\">a{color:red}</style>\
+            <style media=\"print\">b{color:red}</style>\
+            <style type=\"text/plain\">c{color:red}</style>\
+            <link rel=\"alternate stylesheet\" href=\"/alt.css\">\
+            <link rel=\"stylesheet\" href=\"/site.css\" integrity=\"sha256-x\">\
+            <style>d{color:red}</style></head><body></body></html>";
+        let dom = spiral_fmt::parse_html(html).expect("parse");
+        let base = Url::parse("http://fixture.example/page").expect("base");
+        let items = collect_stylesheet_items(&dom, Some(&base));
+        assert_eq!(
+            items,
+            vec![
+                StylesheetItem::Inline {
+                    text: "a{color:red}".to_string(),
+                    nonce: None,
+                },
+                StylesheetItem::Linked {
+                    url: "http://fixture.example/site.css".to_string(),
+                    integrity: Some("sha256-x".to_string()),
+                },
+                StylesheetItem::Inline {
+                    text: "d{color:red}".to_string(),
+                    nonce: None,
+                },
+            ]
+        );
+        let no_base = collect_stylesheet_items(&dom, None);
+        assert!(
+            no_base
+                .iter()
+                .all(|item| matches!(item, StylesheetItem::Inline { .. })),
+            "without a base URL links are skipped, not guessed"
+        );
+    }
+
+    #[test]
+    fn inline_page_stylesheet_skips_unparseable_rules_alone() {
+        let html = "<html><head><style>\
+            @font-face { font-family: X; src: url(x.woff2); } \
+            body { background-color: #ff0000; } \
+            @keyframes fade { 0% { opacity: 0; } }</style></head>\
+            <body></body></html>";
+        let dom = spiral_fmt::parse_html(html).expect("parse");
+        let base = Url::parse("http://fixture.example/").expect("base");
+        let sheet = collect_inline_page_stylesheet(&dom, Some(&base), None);
+        assert_eq!(sheet.rules.len(), 1, "the supported rule survives alone");
+        let body = dom
+            .descendants_by_tag(dom.root, "body")
+            .into_iter()
+            .next()
+            .expect("body");
+        let style = spiral_gyre::ResolvedStyle::resolve(&dom, body, &sheet);
+        assert!(
+            style.background_color.is_some(),
+            "the surviving rule reaches the cascade"
+        );
+    }
+
+    #[test]
+    fn render_images_for_document_carries_base_and_inline_policy() {
+        let images = RenderImages::for_document("http://example.test/a/", false);
+        assert_eq!(images.base_url, "http://example.test/a/");
+        assert!(!images.inline_styles_allowed);
+        assert!(images.store.is_empty());
+        assert!(images.sizes.is_empty());
     }
 
     #[test]

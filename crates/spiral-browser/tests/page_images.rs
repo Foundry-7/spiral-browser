@@ -21,7 +21,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use spiral_browser::{fixture_by_name, ShellApp, WindowConfig};
+use spiral_browser::{fetch_and_render, fixture_by_name, ShellApp, WindowConfig};
 
 type Pixel = [u8; 4];
 
@@ -849,6 +849,83 @@ fn refused_images_do_not_draw() {
     assert!(
         bbox_matching(&app, exact_red).is_none(),
         "the SVG's local-file image href is not read"
+    );
+}
+
+fn png_has_exact_red(png: &[u8]) -> bool {
+    let decoded = spiral_imagedecoder::ImageDecoder::new()
+        .decode(png)
+        .expect("PNG decodes");
+    decoded
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] == 255 && px[1] == 0 && px[2] == 0)
+}
+
+fn png_has_dark_ink(png: &[u8]) -> bool {
+    let decoded = spiral_imagedecoder::ImageDecoder::new()
+        .decode(png)
+        .expect("PNG decodes");
+    decoded
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] < 100 && px[1] < 100 && px[2] < 100)
+}
+
+#[tokio::test]
+async fn png_slice_loads_page_images_through_the_shared_path() {
+    let (port, _) = start_server();
+
+    let png = fetch_and_render(&url(port, "/page-png"))
+        .await
+        .expect("slice renders /page-png")
+        .png;
+    assert!(png_has_exact_red(&png), "the slice draws <img src>");
+
+    let attr = fetch_and_render(&url(port, "/page-attrs"))
+        .await
+        .expect("slice renders /page-attrs")
+        .png;
+    assert!(png_has_exact_red(&attr), "the slice sizes an <img>");
+
+    let background = fetch_and_render(&url(port, "/page-bg"))
+        .await
+        .expect("slice renders /page-bg")
+        .png;
+    assert!(
+        png_has_exact_red(&background),
+        "the slice draws a CSS background-image"
+    );
+
+    let blocked = fetch_and_render(&url(port, "/page-csp-img"))
+        .await
+        .expect("slice renders /page-csp-img")
+        .png;
+    assert!(
+        !png_has_exact_red(&blocked),
+        "the slice refuses an image the document CSP blocks"
+    );
+
+    let sri = fetch_and_render(&url(port, "/page-sri-bad"))
+        .await
+        .expect("slice renders /page-sri-bad")
+        .png;
+    assert!(
+        !png_has_exact_red(&sri),
+        "the slice refuses an image with mismatching integrity"
+    );
+
+    let alt = fetch_and_render(&url(port, "/page-alt"))
+        .await
+        .expect("slice renders /page-alt")
+        .png;
+    assert!(
+        png_has_dark_ink(&alt),
+        "the slice draws alt text for a missing image"
     );
 }
 
