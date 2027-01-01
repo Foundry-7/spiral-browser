@@ -10,8 +10,8 @@
 //! checked against the caller's clock reading. Nothing in this
 //! module fetches, stages or executes anything.
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use spiral_crypto::Crypto;
 
 use super::{UpdateError, MAX_ARTEFACT_BYTES};
 
@@ -93,7 +93,8 @@ impl PinnedKey {
         })?;
         // Reject an undecodable point now, at pinning time,
         // rather than as a mysterious bad signature later.
-        VerifyingKey::from_bytes(&public_key)
+        Crypto::new()
+            .ed25519_public_key(&public_key)
             .map_err(|_| UpdateError::BadKey(format!("key {key_id:?} is not a valid point")))?;
         Ok(Self {
             key_id: key_id.to_string(),
@@ -236,11 +237,12 @@ pub fn verify_manifest(
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(UpdateError::BadSignature)?;
-    let verifying_key = VerifyingKey::from_bytes(&key.public_key)
+    let verifying_key = Crypto::new()
+        .ed25519_public_key(&key.public_key)
         .map_err(|_| UpdateError::BadKey(format!("pinned key {:?} is undecodable", key.key_id)))?;
     let payload = signed.body.signing_payload()?;
     verifying_key
-        .verify(&payload, &Signature::from_bytes(&signature_bytes))
+        .verify(&payload, &signature_bytes)
         .map_err(|_| UpdateError::BadSignature)?;
     if signed.body.expires_at_unix <= now_unix {
         return Err(UpdateError::Expired);

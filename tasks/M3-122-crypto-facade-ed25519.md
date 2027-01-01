@@ -1,9 +1,9 @@
 ---
 id: M3-122
 title: Fold update verification into the spiral-crypto facade
-status: todo
-branch:
-agent:
+status: done
+branch: task/M3-122
+agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
   - M3-31
 owns:
@@ -50,4 +50,32 @@ startup preflight as today.
 
 ## Result
 
-_Not started._
+Done. `crates/spiral-crypto` gains `Crypto::sha256_hasher`
+(`Sha256Hasher::update`/`finalize`), `Crypto::ed25519_public_key`
+decoding to `Ed25519PublicKey` with `verify`/`to_bytes`, and
+colocated tests for streamed digests, valid/tampered/wrong-message
+signatures and invalid key decoding; errors surface as
+`spiral_core::Error::Crypto`, and `ed25519-dalek = "3"` is now a
+crypto dependency.
+
+`crates/spiral-browser/Cargo.toml` moves `ed25519-dalek` to
+`[dev-dependencies]` for the test signers; production update code
+has no direct dependency. `update/manifest.rs` decodes pinned keys
+and verifies manifest signatures through the facade with the same
+refusal points and `BadKey`/`BadSignature` variants.
+`update/staging.rs` adds `fetch_capped_to_file` (streams capped
+body chunks to a file while incrementally hashing, removing the
+partial file on failure), `hash_file` (64 KiB streamed digest) and
+`extract_bundle_file`, with colocated tests for file extraction and
+file hashing. `update/mod.rs` downloads artefacts to a temp file,
+checks length and streamed digest before staging, cleans refused
+downloads, and hashes/extracts the kept preflight archive by path
+instead of buffering it whole. `Cargo.lock` updated.
+
+Commands run:
+- `cargo test -p spiral-crypto` — 22 passed, 0 failed.
+- `cargo test -p spiral-browser --test auto_update` — 12 passed, 0 failed.
+- `just check` — ALL GREEN (fmt, clippy, workspace tests, build,
+  orphan-exports, tool-coverage, doc-drift).
+
+Leftovers: none.
