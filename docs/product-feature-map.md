@@ -54,7 +54,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Local Network Access permission | M3-34, M3-36 | M3-127 |
 | Security-policy suite on navigation | M3-22 | — |
 | Agent trust from origin, MCP token | M3-20, M3-27, M3-45 | M3-73 |
-| Readable page text | M3-38, M3-39, M3-57, M3-41, M3-69, M3-128, M3-129 | M3-130 |
+| Readable page text | M3-38, M3-39, M3-57, M3-41, M3-69, M3-128, M3-129, M3-130 | — |
 | Agent (MCP) server started from the browser | M3-61 | — |
 | Page JavaScript execution | M3-24, M3-45, M3-71, M3-90, M3-10, M3-91 | M3-72, M3-74, M3-75, M3-103, M3-104 |
 | Workers / service workers (parked, resumes after page scripts) | — | M3-03 |
@@ -64,7 +64,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Networking 2 (HTTP/2, PSL, hardening), JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78, M3-113 | M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | M3-31 | M3-120, M3-121 |
-| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-65, M3-69, M3-78, M3-96, M3-129 | M3-114, M3-115, M3-130, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
+| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-65, M3-69, M3-78, M3-96, M3-129, M3-130 | M3-114, M3-115, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
 
 §3–§7 hold the full inventory and the detailed candidates; the
 2026-12-31 platform tasks are listed in §6.1 and the sections below

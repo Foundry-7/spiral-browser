@@ -507,43 +507,76 @@ impl SoftwareRenderer {
         for glyph in &glyphs {
             let face_ref = &faces[glyph.font_index.min(faces.len() - 1)];
             let face = face_ref.as_slice();
-            let key = (
-                face.as_ptr() as usize,
-                face.len(),
-                glyph.glyph_id,
-                px_size.to_bits(),
-            );
+            let dest_left = pen_x.floor() as i32;
+            let dest_top = baseline_y.floor() as i32;
+            if let Some(layers) = spiral_gyre::fonts::color_layers(face, glyph.glyph_id) {
+                // COLRv0/CPAL colour glyph (M3-130, ADR 0058):
+                // compose each layer's outline in its palette
+                // colour over the previous one at the glyph's
+                // baseline and pen origin. Layered `DrawText`
+                // colour does not tint the object (CSS Fonts:
+                // colour glyphs paint their own palette).
+                for layer in layers {
+                    let Some(bitmap) = self.cached_outline_glyph(face, layer.glyph_id, px_size)
+                    else {
+                        continue;
+                    };
+                    self.blit_outline(
+                        &bitmap,
+                        dest_left + bitmap.left,
+                        dest_top - bitmap.top,
+                        layer.color,
+                        clip,
+                    );
+                }
+                pen_x += advance_px(glyph);
+                continue;
+            }
             // Bounded by total bytes (M3-57 review round
             // 2): rasterise, cache only while the byte
             // budget allows, and draw either way.
-            let bitmap = match self.glyph_cache.get(&key) {
-                Some(cached) => cached.clone(),
-                None => match font::rasterize_outline(face, glyph.glyph_id, px_size) {
-                    Some(bitmap) => {
-                        let bytes = bitmap.coverage.len();
-                        if bytes <= GLYPH_CACHE_MAX_BYTES
-                            && self.glyph_cache_bytes + bytes <= GLYPH_CACHE_MAX_BYTES
-                        {
-                            self.glyph_cache_bytes += bytes;
-                            self.glyph_cache.insert(key, bitmap.clone());
-                        }
-                        bitmap
-                    }
-                    None => {
-                        pen_x += advance_px(glyph);
-                        continue;
-                    }
-                },
+            let Some(bitmap) = self.cached_outline_glyph(face, glyph.glyph_id, px_size) else {
+                pen_x += advance_px(glyph);
+                continue;
             };
             // Floor (not truncation) keeps placement
             // translation-invariant between tile space and
             // frame space (M2-14 tile cache), as the old
             // bitmap blit did.
-            let dest_left = pen_x.floor() as i32 + bitmap.left;
-            let dest_top = baseline_y.floor() as i32 - bitmap.top;
-            self.blit_outline(&bitmap, dest_left, dest_top, rgba, clip);
+            self.blit_outline(
+                &bitmap,
+                dest_left + bitmap.left,
+                dest_top - bitmap.top,
+                rgba,
+                clip,
+            );
             pen_x += advance_px(glyph);
         }
+    }
+
+    fn cached_outline_glyph(
+        &mut self,
+        face: &[u8],
+        glyph_id: u32,
+        px_size: f32,
+    ) -> Option<font::OutlineGlyphBitmap> {
+        let key = (
+            face.as_ptr() as usize,
+            face.len(),
+            glyph_id,
+            px_size.to_bits(),
+        );
+        if let Some(cached) = self.glyph_cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let bitmap = font::rasterize_outline(face, glyph_id, px_size)?;
+        let bytes = bitmap.coverage.len();
+        if bytes <= GLYPH_CACHE_MAX_BYTES && self.glyph_cache_bytes + bytes <= GLYPH_CACHE_MAX_BYTES
+        {
+            self.glyph_cache_bytes += bytes;
+            self.glyph_cache.insert(key, bitmap.clone());
+        }
+        Some(bitmap)
     }
 
     fn blit_outline(
@@ -1027,6 +1060,113 @@ mod tests {
             "oversized entries must be refused caching, kept {} of 120",
             r.glyph_cache.len()
         );
+    }
+
+    /// COLRv0/CPAL colour emoji (M3-130): layered outlines
+    /// compose their palette colours at the glyph's baseline
+    /// and pen origin, the advance comes from the chosen
+    /// face's metrics, and the single-colour outline path is
+    /// untouched.
+    #[test]
+    fn color_emoji_draws_palette_layers_at_face_advance() {
+        use spiral_gyre::fonts::{
+            begin_web_font_session, end_web_font_session, WebFontFace, WebFontRegistryHandle,
+        };
+        const TWEMOJI: &[u8] =
+            include_bytes!("../../spiral-gyre/tests/fixtures/fonts/twemoji-colr.ttf");
+        let handle = WebFontRegistryHandle::new();
+        let previous = begin_web_font_session(handle.session());
+        let _ = handle.set_page_web_fonts(vec![WebFontFace {
+            family: "Colour Emoji Test".to_string(),
+            weight: 400,
+            italic: false,
+            bytes: std::sync::Arc::from(TWEMOJI),
+            unicode_ranges: Vec::new(),
+        }]);
+        let font = TextFont {
+            webfont_id: 1,
+            webfont_session: handle.session(),
+            ..TextFont::default()
+        };
+        assert!(
+            (spiral_gyre::fonts::shaped_width_px("\u{1F600}", font, 64.0) - 64.0).abs() < 0.01,
+            "Twemoji advance must be one em from its 512 upem metrics"
+        );
+        let draw = |text: &str| -> SoftwareRenderer {
+            let mut r = SoftwareRenderer::new(200, 96, [255, 255, 255, 255]).unwrap();
+            r.draw(&DisplayList {
+                ops: vec![RenderOp::DrawText {
+                    x: 10.0,
+                    y: 8.0,
+                    text: text.to_string(),
+                    font_size: 64.0,
+                    font,
+                    color: opaque(0, 0, 0),
+                }],
+            })
+            .unwrap();
+            r
+        };
+        let one = draw("\u{1F600}");
+        // Yellow face, dark eyes and white teeth are distinct
+        // palette colours — not the black DrawText colour or
+        // a monochrome outline.
+        let yellow = one
+            .pixels()
+            .iter()
+            .filter(|p| p[3] > 0 && p[0] > 200 && p[1] > 150 && p[2] < 120)
+            .count();
+        assert!(
+            yellow > 100,
+            "emoji face must draw substantial yellow palette ink, got {yellow}"
+        );
+        let dark = one
+            .pixels()
+            .iter()
+            .filter(|p| p[3] > 0 && p[0] < 140 && p[1] < 120 && p[2] < 80)
+            .count();
+        assert!(dark > 0, "emoji eyes must draw dark brown palette ink");
+        let coloured = one
+            .pixels()
+            .iter()
+            .filter(|p| p[3] > 0 && p[0].abs_diff(p[2]) > 40)
+            .count();
+        assert!(
+            coloured > 100,
+            "emoji must draw chromatic pixels, got {coloured}"
+        );
+        let columns = |r: &SoftwareRenderer| -> (u32, u32) {
+            let xs: Vec<u32> = (0..r.width())
+                .filter(|&x| {
+                    (0..r.height())
+                        .any(|y| r.pixels()[(y * r.width() + x) as usize] != [255, 255, 255, 255])
+                })
+                .collect();
+            (
+                *xs.first().expect("ink present"),
+                *xs.last().expect("ink present"),
+            )
+        };
+        let (one_left, one_right) = columns(&one);
+        assert!(
+            one_left >= 10 && one_right < 10 + 64,
+            "one emoji must sit inside its 64px advance: {one_left}..={one_right}"
+        );
+        let two = draw("\u{1F600}\u{1F600}");
+        let (_, two_right) = columns(&two);
+        assert!(
+            two_right > one_right + 40,
+            "second emoji advances by the face's em: one {one_right}, two {two_right}"
+        );
+        // Single-colour text drawn with the same fallback
+        // faces stays monochrome.
+        let latin = draw("A");
+        assert!(
+            latin.pixels().iter().all(|p| p[0] == p[1] && p[1] == p[2]),
+            "single-colour outline text must stay monochrome"
+        );
+        end_web_font_session(previous);
+        handle.clear_page_web_fonts();
     }
 
     #[test]
