@@ -86,7 +86,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 # Gyre is custom; no transitional layout engine dependency.
 
 # Rendering
-vello = "0.9"
+vello = "0.12"
 wgpu = "29"
 
 # JavaScript
