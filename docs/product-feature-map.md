@@ -47,7 +47,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Windowed shell, per-site renderers | M3-01, M3-19, M3-37, M3-60 | — |
 | Page stylesheets, other page files, images | M3-50, M3-51, M3-52 | — |
 | Scrolling, links, back/forward, forms in the window | M3-53, M3-54, M3-55 | M3-70 |
-| Content types, encodings and error pages | M3-59, M3-58, M3-41 | M3-63 |
+| Content types, encodings and error pages | M3-59, M3-58, M3-41, M3-63 | — |
 | Cookies shared across a site and kept after a restart | M3-56 | — |
 | HTML parser conformance | M3-43, M3-58 | — |
 | Renderer sandboxes on macOS, Linux and Windows; network through the browser | M3-25, M3-08, M3-34 | M3-29 |
@@ -64,7 +64,7 @@ candidate that fails one is redesigned or dropped, not shipped:
 | Networking 2 (HTTP/2, PSL, hardening), JS depth 2, layout/CSS depth 2, GPU rasterisation | M3-07, M3-09, M3-13, M3-47, M3-90, M3-62, M3-78, M3-113 | M3-79, M3-12, M3-107, M3-108, M3-109, M3-110, M3-111, M3-112, M3-114, M3-115, M3-116, M3-117, M3-118, M3-119 |
 | Filter pillar conformance/breakage gate | — | M3-11 |
 | Auto-update | M3-31 | M3-120, M3-121 |
-| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-69, M3-78, M3-96, M3-129, M3-130 | M3-65, M3-114, M3-115, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
+| Web-platform media, platform and typography (M4 platform track) | M3-50, M3-52, M3-57, M3-65, M3-69, M3-78, M3-96, M3-129, M3-130 | M3-114, M3-115, M4-01…M4-51, M5-01…M5-26, M6-01…M6-07 |
 
 §3–§7 hold the full inventory and the detailed candidates; the
 2026-12-31 platform tasks are listed in §6.1 and the sections below

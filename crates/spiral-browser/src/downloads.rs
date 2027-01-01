@@ -32,6 +32,7 @@ use spiral_agent::EgressLedger;
 use spiral_net::DnsResolver;
 use spiral_network::{navigation_security_context, Client, CookieStore};
 use thiserror::Error;
+use tokio::sync::watch;
 
 use crate::agent::AgentRuntime;
 
@@ -49,6 +50,8 @@ pub enum DownloadError {
     Io(#[from] std::io::Error),
     #[error("ledger: {0}")]
     Ledger(String),
+    #[error("download cancelled")]
+    Cancelled,
 }
 
 pub type DownloadResult<T> = std::result::Result<T, DownloadError>;
@@ -60,6 +63,57 @@ pub enum DownloadState {
     Complete,
     /// Transfer failed; payload is the error's Display text.
     Failed(String),
+    /// The user cancelled the transfer; nothing was saved.
+    Cancelled,
+}
+
+/// Progress of a transfer in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// Bytes written to the `.part` file so far.
+    pub bytes: u64,
+    /// Declared response length, when the server gave one.
+    pub total: Option<u64>,
+}
+
+/// The cancellation handle for one transfer (M3-63). The window
+/// keeps a clone and calls [`DownloadCancel::cancel`]; the fetch
+/// watches the same flag between chunks and while waiting for
+/// the response, removes its `.part` file and stops promptly.
+#[derive(Clone, Debug)]
+pub struct DownloadCancel {
+    cancelled: watch::Sender<bool>,
+}
+
+impl Default for DownloadCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DownloadCancel {
+    /// A fresh, not-yet-cancelled handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cancelled: watch::channel(false).0,
+        }
+    }
+
+    /// Ask the transfer to stop; safe to call repeatedly.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    /// Whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.cancelled.subscribe()
+    }
 }
 
 /// One download attempt's record.
@@ -336,19 +390,54 @@ impl DownloadManager {
         dest: impl AsRef<Path>,
         page_url: Option<&str>,
     ) -> DownloadResult<DownloadRecord> {
-        self.download_with(Initiator::User, url, dest.as_ref(), page_url)
+        let cancel = DownloadCancel::new();
+        self.download_with_progress(url, dest, page_url, &cancel, |_| {})
             .await
     }
 
-    async fn download_with(
+    /// Download `url` like [`Self::download`], reporting progress as
+    /// chunks land and stopping promptly when `cancel` is used. A
+    /// cancelled transfer removes its `.part` file and records
+    /// [`DownloadState::Cancelled`]; the destination is never touched.
+    pub async fn download_with_progress<F>(
+        &mut self,
+        url: &str,
+        dest: impl AsRef<Path>,
+        page_url: Option<&str>,
+        cancel: &DownloadCancel,
+        progress: F,
+    ) -> DownloadResult<DownloadRecord>
+    where
+        F: FnMut(DownloadProgress),
+    {
+        self.download_with(
+            Initiator::User,
+            url,
+            dest.as_ref(),
+            page_url,
+            cancel,
+            progress,
+        )
+        .await
+    }
+
+    async fn download_with<F>(
         &mut self,
         initiator: Initiator,
         url: &str,
         dest: &Path,
         page_url: Option<&str>,
-    ) -> DownloadResult<DownloadRecord> {
+        cancel: &DownloadCancel,
+        progress: F,
+    ) -> DownloadResult<DownloadRecord>
+    where
+        F: FnMut(DownloadProgress),
+    {
         let dest = dest.to_path_buf();
-        match self.fetch_to(initiator, url, &dest, page_url).await {
+        match self
+            .fetch_to(initiator, url, &dest, page_url, cancel, progress)
+            .await
+        {
             Ok((written, bytes)) => {
                 let record = DownloadRecord {
                     url: url.to_string(),
@@ -360,11 +449,15 @@ impl DownloadManager {
                 Ok(record)
             }
             Err(err) => {
+                let state = match &err {
+                    DownloadError::Cancelled => DownloadState::Cancelled,
+                    _ => DownloadState::Failed(err.to_string()),
+                };
                 let record = DownloadRecord {
                     url: url.to_string(),
                     dest,
                     bytes: 0,
-                    state: DownloadState::Failed(err.to_string()),
+                    state,
                 };
                 self.records.push(record);
                 Err(err)
@@ -386,8 +479,9 @@ impl DownloadManager {
         page_url: Option<&str>,
     ) -> DownloadResult<DownloadRecord> {
         let dest = dest.as_ref().to_path_buf();
+        let cancel = DownloadCancel::new();
         let outcome = self
-            .download_with(Initiator::Agent, url, &dest, page_url)
+            .download_with(Initiator::Agent, url, &dest, page_url, &cancel, |_| {})
             .await;
         let ledger: &EgressLedger = runtime.ledger();
         // `complete` mirrors the gate's outcome vocabulary;
@@ -406,13 +500,18 @@ impl DownloadManager {
         outcome
     }
 
-    async fn fetch_to(
+    async fn fetch_to<F>(
         &self,
         initiator: Initiator,
         url: &str,
         dest: &Path,
         page_url: Option<&str>,
-    ) -> DownloadResult<(PathBuf, u64)> {
+        cancel: &DownloadCancel,
+        mut progress: F,
+    ) -> DownloadResult<(PathBuf, u64)>
+    where
+        F: FnMut(DownloadProgress),
+    {
         let client = match initiator {
             Initiator::User => &self.user_client,
             Initiator::Agent => &self.agent_client,
@@ -432,13 +531,24 @@ impl DownloadManager {
                 context
             });
         client.set_security_context(context);
-        let mut response = client
-            .get_streaming(url)
-            .await
-            .map_err(|err| DownloadError::Network(err.to_string()))?;
+        let mut cancel_rx = cancel.subscribe();
+        if *cancel_rx.borrow() {
+            return Err(DownloadError::Cancelled);
+        }
+        let mut response = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Err(DownloadError::Cancelled),
+            result = client.get_streaming(url) => {
+                result.map_err(|err| DownloadError::Network(err.to_string()))?
+            }
+        };
         if !(200..300).contains(&response.status()) {
             return Err(DownloadError::BadStatus(response.status(), url.to_string()));
         }
+        let total = response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok());
         if let Some(parent) = dest.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -455,15 +565,24 @@ impl DownloadManager {
             .create_new(true)
             .open(&part)?;
         let mut bytes: u64 = 0;
-        // A failed transfer removes its own `.part` file.
+        progress(DownloadProgress { bytes, total });
+        // A failed or cancelled transfer removes its own `.part` file.
         let streamed: DownloadResult<()> = async {
-            while let Some(chunk) = response
-                .next_chunk()
-                .await
-                .map_err(|err| DownloadError::Network(err.to_string()))?
-            {
+            loop {
+                if *cancel_rx.borrow() {
+                    return Err(DownloadError::Cancelled);
+                }
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => return Err(DownloadError::Cancelled),
+                    chunk = response.next_chunk() => {
+                        chunk.map_err(|err| DownloadError::Network(err.to_string()))?
+                    }
+                };
+                let Some(chunk) = next else { break };
                 file.write_all(&chunk)?;
                 bytes += chunk.len() as u64;
+                progress(DownloadProgress { bytes, total });
             }
             file.flush()?;
             Ok(())
@@ -563,6 +682,39 @@ mod tests {
                 let _ = stream.read(&mut buf);
                 let _ = stream.write_all(&response);
                 let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/file.bin"), port)
+    }
+
+    /// Serve a response whose body arrives in `chunks`, with
+    /// `delay` between them (M3-63).
+    fn serve_chunked(
+        chunks: &'static [&'static [u8]],
+        delay: std::time::Duration,
+    ) -> (String, u16) {
+        let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for (index, chunk) in chunks.iter().enumerate() {
+                    if index > 0 {
+                        std::thread::sleep(delay);
+                    }
+                    if stream.write_all(chunk).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                }
             }
         });
         (format!("http://127.0.0.1:{port}/file.bin"), port)
@@ -884,5 +1036,77 @@ mod tests {
         let parts = part_files(dest.parent().expect("dir"));
         assert_eq!(parts.len(), 1, "stuck .part remains: {parts:?}");
         let _ = std::fs::remove_dir_all(dest.parent().expect("dir"));
+    }
+
+    #[tokio::test]
+    async fn progress_reports_bytes_and_declared_total() {
+        let (url, port) = serve_chunked(
+            &[b"first-", b"second-chunk"],
+            std::time::Duration::from_millis(20),
+        );
+        let mut manager = loopback_manager(port);
+        let dest = temp_dest("progress");
+        let cancel = DownloadCancel::new();
+        let mut seen = Vec::new();
+        let record = manager
+            .download_with_progress(&url, &dest, None, &cancel, |progress| {
+                seen.push(progress);
+            })
+            .await
+            .expect("download");
+        assert_eq!(record.state, DownloadState::Complete);
+        assert_eq!(record.bytes, 18);
+        assert_eq!(seen[0].bytes, 0);
+        assert!(seen.iter().all(|progress| progress.total == Some(18)));
+        let last = seen.last().expect("progress reported");
+        assert_eq!(last.bytes, 18);
+        assert_eq!(std::fs::read(&dest).expect("file"), b"first-second-chunk");
+    }
+
+    #[tokio::test]
+    async fn cancel_before_start_saves_nothing() {
+        let (url, port) = serve_bytes(200, b"never written");
+        let mut manager = loopback_manager(port);
+        let dest = temp_dest("cancel-before");
+        let cancel = DownloadCancel::new();
+        cancel.cancel();
+        let err = manager
+            .download_with_progress(&url, &dest, None, &cancel, |_| {})
+            .await
+            .expect_err("cancelled before start");
+        assert!(matches!(err, DownloadError::Cancelled));
+        assert!(!dest.exists());
+        assert!(part_files(dest.parent().expect("dir")).is_empty());
+        assert_eq!(manager.records().len(), 1);
+        assert_eq!(manager.records()[0].state, DownloadState::Cancelled);
+        assert_eq!(manager.records()[0].bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_stream_removes_the_part_file() {
+        let (url, port) = serve_chunked(
+            &[b"first-chunk", b"never-arrives"],
+            std::time::Duration::from_secs(5),
+        );
+        let mut manager = loopback_manager(port);
+        let dest = temp_dest("cancel-mid");
+        let cancel = DownloadCancel::new();
+        let signal = cancel.clone();
+        let mut seen_bytes = Vec::new();
+        let result = manager
+            .download_with_progress(&url, &dest, None, &cancel, |progress| {
+                seen_bytes.push(progress.bytes);
+                if progress.bytes > 0 {
+                    signal.cancel();
+                }
+            })
+            .await;
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert!(seen_bytes.iter().any(|bytes| *bytes > 0));
+        assert!(!dest.exists());
+        assert!(part_files(dest.parent().expect("dir")).is_empty());
+        assert_eq!(manager.records().len(), 1);
+        assert_eq!(manager.records()[0].state, DownloadState::Cancelled);
+        assert_eq!(manager.records()[0].bytes, 0);
     }
 }
