@@ -13,6 +13,7 @@ owns:
   - crates/spiral-browser/src/window.rs
   - crates/spiral-browser/tests/page_styles.rs
   - crates/spiral-browser/tests/page_images.rs
+  - crates/spiral-network/src/lib.rs
   - tasks/M3-64-style-attr-csp-parity.md
   - CHANGELOG.md
 accept:

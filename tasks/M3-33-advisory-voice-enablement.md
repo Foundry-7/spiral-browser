@@ -14,6 +14,8 @@ owns:
   - crates/spiral-agent/
   - docs/decisions/
   - tasks/M3-33-advisory-voice-enablement.md
+  - tasks/M3-134-window-advisory-voice-wiring.md
+  - tasks/M3-135-re-home-advisory-voice-runtime.md
 accept:
   - "cargo test -p spiral-agent -p spiral-browser"
   - "cargo test -p spiral-browser --test advisory_voice"
