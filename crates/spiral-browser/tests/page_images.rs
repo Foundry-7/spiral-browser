@@ -42,6 +42,7 @@ fn fixtures() -> HashMap<&'static str, (&'static str, Vec<u8>)> {
     map.insert("/red.avif", ("image/avif", load("red.avif")));
     map.insert("/red.svg", ("image/svg+xml", load("red.svg")));
     map.insert("/sub/bg.png", ("image/png", load("red.png")));
+    map.insert("/dir/pic.png", ("image/png", load("red.png")));
     map
 }
 
@@ -99,6 +100,19 @@ fn respond(
             oversized_png(),
         ),
         "/page-png" => (ok, html, img_page("", "<img src=\"/red.png\">")),
+        "/img-start" => (
+            "302 Found",
+            "location: /dir/img-page\r\n".to_string(),
+            Vec::new(),
+        ),
+        "/dir/img-page" => (ok, html, img_page("", "<img src=\"pic.png\">")),
+        "/pic.png" => (
+            ok,
+            "content-type: image/svg+xml\r\n".to_string(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">\
+              <rect width=\"8\" height=\"8\" fill=\"#0000ff\"/></svg>"
+                .to_vec(),
+        ),
         "/page-jpeg" => (ok, html, img_page("", "<img src=\"/red.jpg\">")),
         "/page-gif" => (ok, html, img_page("", "<img src=\"/red.gif\">")),
         "/page-webp" => (ok, html, img_page("", "<img src=\"/red.webp\">")),
@@ -864,6 +878,18 @@ fn png_has_exact_red(png: &[u8]) -> bool {
         .any(|px| px[0] == 255 && px[1] == 0 && px[2] == 0)
 }
 
+fn png_has_exact_blue(png: &[u8]) -> bool {
+    let decoded = spiral_imagedecoder::ImageDecoder::new()
+        .decode(png)
+        .expect("PNG decodes");
+    decoded
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] == 0 && px[1] == 0 && px[2] == 255)
+}
+
 fn png_has_dark_ink(png: &[u8]) -> bool {
     let decoded = spiral_imagedecoder::ImageDecoder::new()
         .decode(png)
@@ -926,6 +952,19 @@ async fn png_slice_loads_page_images_through_the_shared_path() {
     assert!(
         png_has_dark_ink(&alt),
         "the slice draws alt text for a missing image"
+    );
+
+    let redirected = fetch_and_render(&url(port, "/img-start"))
+        .await
+        .expect("slice renders /img-start")
+        .png;
+    assert!(
+        png_has_exact_red(&redirected),
+        "a relative <img> resolves against the final redirected URL"
+    );
+    assert!(
+        !png_has_exact_blue(&redirected),
+        "the redirected page does not fetch the image against the pre-redirect URL"
     );
 }
 

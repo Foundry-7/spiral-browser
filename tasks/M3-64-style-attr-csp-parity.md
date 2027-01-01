@@ -1,7 +1,7 @@
 ---
 id: M3-64
 title: Gate style attributes by CSP, and page styles and images on every render path
-status: done
+status: blocked
 branch: task/M3-64
 agent: opencode/openrouter/~deepseek/deepseek-flash-latest
 depends_on:
@@ -147,3 +147,50 @@ which those callers do not yet load) — the existing M4-07 responsive
 image delivery task owns `<picture>`/`image-set` and sharing candidate
 selection, and M3-69/M3-128/M3-130 record the renderer-only web-font
 scope. No `srcset` or font behaviour was stubbed or claimed here.
+
+### Fix round (PR #250 review, 2027-01-01)
+
+Blocked on review finding 2; finding 1 is fixed.
+
+1. **Slice resolves the document against the final response URL (fixed).**
+   `fetch_and_render` in `crates/spiral-browser/src/slice.rs` now fetches
+   through `Client::get_streaming` + `read_document` (non-2xx still returns
+   `BadStatus` without reading the body) and derives `document_url` from
+   `response.final_url()`, falling back to the requested URL when empty.
+   The installed document `SecurityContext` and relative stylesheet/image
+   resolution therefore follow redirects. Regression tests: a 302 to
+   `/dir/page` with a relative `<link href="s.css">` in
+   `tests/page_styles.rs`, and a 302 with a relative `<img src="pic.png">`
+   in `tests/page_images.rs`.
+2. **Duplicate `Content-Security-Policy` headers (blocked — needs scope).**
+   `ResponseSecurityHeaders::collect` still receives a single-value map:
+   `StreamingResponse::headers()` and `HttpResponse.headers` are both the
+   last-wins `HashMap` built by `response_headers_map`/`headers_to_map`
+   (`crates/spiral-network/src/lib.rs`), and the duplicate-preserving
+   `RawHop.headers` list is private to `spiral-network`; no public API
+   exposes it, so `slice.rs` (the only owned fetch site) cannot pass every
+   CSP header value to the collector. A temporary two-CSP probe
+   (`content-security-policy: style-src-attr 'none'` followed by
+   `content-security-policy: img-src 'self'`) failed on the renderer path
+   too (`style_attributes_are_gated_by_the_document_csp`), confirming the
+   collapse happens in `spiral-network` before either path collects
+   headers; the probe was removed again so the accept commands stay green.
+   Next action: the orchestrator widens M3-64's `owns:` on `main` to
+   include `crates/spiral-network/src/lib.rs`; the fix round then adds a
+   duplicate-preserving accessor to `StreamingResponse`, collects
+   `ResponseSecurityHeaders` from it in `fetch_and_render` (and the
+   renderer's `navigate_inner` for parity), and adds the two-CSP slice
+   regression test.
+
+Commands run (in this worktree, macOS):
+
+- `cargo test -p spiral-browser --test page_styles` — 6 passed, 0 failed.
+- `cargo test -p spiral-browser --test page_images` — 8 passed, 0 failed,
+  1 ignored (evidence capture).
+- `just check` — ALL GREEN (fmt, clippy `-D warnings`, workspace tests,
+  build, orphan-exports 0 dead across 25 crates, tool-coverage, doc-drift
+  0 findings across 19 checks).
+- Temporary two-CSP probe (removed before hand-in):
+  `cargo test -p spiral-browser --test page_styles style_attributes_are_gated_by_the_document_csp`
+  — 0 passed, 1 failed at the two-CSP assertion on the renderer path, the
+  evidence for finding 2 above.

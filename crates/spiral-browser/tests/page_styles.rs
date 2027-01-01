@@ -78,6 +78,25 @@ fn respond(path: &str) -> (&'static str, &'static str, Vec<u8>) {
         ),
         "/attr-csp-default-none" => (ok, csp("default-src 'none'"), styled_attr("")),
         "/attr-csp-nonce" => (ok, csp("style-src 'nonce-xyz'"), styled_attr("")),
+        "/start" => ("302 Found", "location: /dir/page\r\n", Vec::new()),
+        "/dir/page" => (
+            ok,
+            html,
+            b"<html><head><title>Styles</title>\
+              <link rel=\"stylesheet\" href=\"s.css\"></head>\
+              <body><p>Styled</p></body></html>"
+                .to_vec(),
+        ),
+        "/dir/s.css" => (
+            ok,
+            "content-type: text/css\r\n",
+            red_rules().as_bytes().to_vec(),
+        ),
+        "/s.css" => (
+            ok,
+            "content-type: text/css\r\n",
+            b"body { background-color: #0000ff; }".to_vec(),
+        ),
         "/attr-meta-csp-none" => (
             ok,
             html,
@@ -408,5 +427,17 @@ async fn the_png_slice_applies_page_styles_and_respects_csp() {
     assert!(
         png_has_colour(&attr_allowed.png, RED),
         "the slice honours style-src-attr 'unsafe-inline'"
+    );
+
+    let redirected = fetch_and_render(&url(port, "/start"))
+        .await
+        .expect("slice renders /start");
+    assert!(
+        png_has_colour(&redirected.png, RED),
+        "a relative linked stylesheet resolves against the final redirected URL"
+    );
+    assert!(
+        !png_has_colour(&redirected.png, BLUE),
+        "the redirected page does not fetch the sheet against the pre-redirect URL"
     );
 }

@@ -93,25 +93,36 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
     let mut client = Client::new(resolver);
     client.set_filter(Some(Box::new(spiral_filter::Filter::with_default_policy())));
 
-    let response = client.get(url).await.map_err(SliceError::Network)?;
-    if !(200..300).contains(&response.status) {
-        return Err(SliceError::BadStatus(response.status, url.to_string()));
+    let mut response = client
+        .get_streaming(url)
+        .await
+        .map_err(SliceError::Network)?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(SliceError::BadStatus(status, url.to_string()));
     }
+    let final_url = response.final_url().to_string();
     let headers: Vec<(String, String)> = response
-        .headers
+        .headers()
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
 
-    let dom = document_from_response(response.status, &response.headers, &response.body).map_err(
-        |err| match err {
+    let document = read_document(&mut response)
+        .await
+        .map_err(|err| match err {
             DocumentError::Network(err) => SliceError::Network(err),
             DocumentError::Parse(detail) => SliceError::Parse(detail),
             DocumentError::Empty(status) => SliceError::BadStatus(status, url.to_string()),
             DocumentError::File { .. } => SliceError::NotAPage(url.to_string()),
-        },
-    )?;
-    let document_url = Url::parse(url).map_err(|err| SliceError::Parse(err.to_string()))?;
+        })?;
+    let dom = document.dom;
+    let document_url = Url::parse(if final_url.is_empty() {
+        url
+    } else {
+        &final_url
+    })
+    .map_err(|err| SliceError::Parse(err.to_string()))?;
     let bundle = ResponseSecurityHeaders::collect(&headers);
     let meta = spiral_fmt::extract_meta_policies(&dom);
     let context = document_security_context(
@@ -147,7 +158,7 @@ pub async fn fetch_and_render(url: &str) -> SliceResult<SliceOutput> {
     let (renderer, op_count) = render_dom_core(&dom, &stylesheet, &images)?;
     Ok(SliceOutput {
         png: encode_png(&renderer).map_err(SliceError::Png)?,
-        status: response.status,
+        status,
         op_count,
     })
 }
