@@ -38,7 +38,10 @@ pub use measure::{
     control_kind, initial_control_value, is_form_control, select_options, selected_option_value,
     ControlKind,
 };
-pub use style::{css_color, BorderSide, CascadeStylesheets, ResolvedStyle, StyleCache};
+pub use style::{
+    css_color, without_inline_style_attributes, BorderSide, CascadeStylesheets, ResolvedStyle,
+    StyleCache,
+};
 
 /// Layout node.
 #[derive(Debug, Clone)]
